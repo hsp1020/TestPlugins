@@ -208,11 +208,11 @@ internal object ElevateAniListActors {
 
     private fun parseCredits(node: JSONObject, source: ElevateActorSource): JSONObject {
         val items = JSONArray()
-        var more = false
+        val more = BooleanArray(2)
         for (index in creditFields(source).indices) for (order in 0..1) {
             val connection = node.optJSONObject("c${index}_$order")
                 ?: error("AniList credits unavailable")
-            more = more || connection.optJSONObject("pageInfo")?.optBoolean("hasNextPage") == true
+            more[order] = more[order] || connection.optJSONObject("pageInfo")?.optBoolean("hasNextPage") == true
             for (edge in connection.optJSONArray("edges").objects()) {
                 val media = edge.optJSONObject("node") ?: continue
                 if (media.string("type") != "ANIME") continue
@@ -239,10 +239,12 @@ internal object ElevateAniListActors {
                     put("popularity", media.optInt("popularity"))
                     put("status", media.string("status"))
                     put("credit_role", role)
+                    put("credit_order", order)
                     if (people.length() > 0) put("credit_people", people)
                 })
             }
         }
-        return JSONObject().put("cast", items).put("hasNextPage", more)
+        return JSONObject().put("cast", items).put("hasNextPage", more.any { it })
+            .put("popularHasNext", more[0]).put("latestHasNext", more[1])
     }
 }

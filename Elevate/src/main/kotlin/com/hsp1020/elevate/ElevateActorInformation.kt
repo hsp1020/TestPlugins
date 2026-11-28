@@ -416,13 +416,20 @@ internal object ElevateActorInformation {
         val status: String? = null,
         val people: Map<Int, String> = emptyMap()
     )
-    private fun credits(json: JSONObject, preferCrew: Boolean, anilist: Boolean = false): List<Credit> {
+    private fun creditPage(items: JSONArray, last: JSONObject): JSONObject =
+        JSONObject().put("cast", items).put("hasNextPage", last.optBoolean("hasNextPage"))
+            .put("popularHasNext", last.optBoolean("popularHasNext"))
+            .put("latestHasNext", last.optBoolean("latestHasNext"))
+
+    private fun credits(json: JSONObject, preferCrew: Boolean, anilist: Boolean = false,
+        order: Int? = null): List<Credit> {
         val primary = json.optJSONArray(if (preferCrew) "crew" else "cast") ?: JSONArray()
         val fallback = json.optJSONArray(if (preferCrew) "cast" else "crew") ?: JSONArray()
         val selected = if (primary.length() > 0) primary else fallback
         val unique = LinkedHashMap<String, Credit>()
         for (i in 0 until selected.length()) {
             val value = selected.optJSONObject(i) ?: continue
+            if (order != null && value.optInt("credit_order", -1) != order) continue
             val id = value.optInt("id")
             val media = value.optString("media_type")
             if (id <= 0 || media != "movie" && media != "tv") continue
@@ -1205,7 +1212,7 @@ internal object ElevateActorInformation {
                             if (!anilist) Result.success(cached(actor.id, "/combined_credits", language, key))
                             else {
                                 val merged = JSONArray()
-                                var more = false
+                                var last = JSONObject()
                                 for (page in 1..aniCreditPage) {
                                     val chunk = if (page == 1 && initialResult != null)
                                         initialResult.getOrThrow().optJSONObject("credits")
@@ -1213,10 +1220,10 @@ internal object ElevateActorInformation {
                                     else cached(actor.id, "/combined_credits:$page", "", "", actor.source)
                                     val items = chunk.optJSONArray("cast") ?: JSONArray()
                                     for (n in 0 until items.length()) merged.put(items.get(n))
-                                    more = chunk.optBoolean("hasNextPage")
-                                    if (!more) break
+                                    last = chunk
+                                    if (!chunk.optBoolean("hasNextPage")) break
                                 }
-                                Result.success(JSONObject().put("cast", merged).put("hasNextPage", more))
+                                Result.success(creditPage(merged, last))
                             }
                         }
                         catch (e: CancellationException) { throw e }
@@ -1307,7 +1314,8 @@ internal object ElevateActorInformation {
                     if (!isCurrent() || generation != ticket) return@launch
                     filmArea.removeAllViews()
                     val sectionUpdates = linkedMapOf<String, (List<Credit>) -> Unit>()
-                    var moreButton: TextView? = null
+                    var retryPage: TextView? = null
+                    var requestNextPage: (String) -> Unit = {}
                     var noCredits: TextView? = null
                     lateinit var renderWork: (JSONObject) -> Unit
                     renderWork = { workData ->
@@ -1325,13 +1333,15 @@ internal object ElevateActorInformation {
                             else summaryView = fact(summary).also { details.addView(it, creditsInsertAt) }
                         }
                         val today = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
-                        val popular = all.sortedByDescending(Credit::popularity)
-                        val latest = all.filter { item ->
+                        val popular = if (anilist) credits(workData, actor.preferCrew, true, 0)
+                            else all.sortedByDescending(Credit::popularity)
+                        val byDate = if (anilist) credits(workData, actor.preferCrew, true, 1) else all
+                        val latest = byDate.filter { item ->
                             if (anilist) item.status == "RELEASING" || item.status == "FINISHED" ||
                                 item.status == "HIATUS"
                             else item.date != null && item.date <= today
-                        }.sortedByDescending(Credit::date)
-                        val upcoming = all.filter { item ->
+                        }.let { if (anilist) it else it.sortedByDescending(Credit::date) }
+                        val upcoming = byDate.filter { item ->
                             if (anilist) item.status == "NOT_YET_RELEASED"
                             else item.date != null && item.date > today
                         }.sortedWith(if (anilist)
@@ -1425,7 +1435,8 @@ internal object ElevateActorInformation {
                                                 }
                                             }
                                             if (isLayout(TV)) setOnFocusChangeListener { focusedView, focused ->
-                                                if (focused && row.indexOfChild(focusedView) >= shown - 4) focusedView.post {
+                                                val threshold = shown - if (shown < entries.size) 4 else 1
+                                                if (focused && row.indexOfChild(focusedView) >= threshold) focusedView.post {
                                                     if (isCurrent() && focusedView.isAttachedToWindow)
                                                         requestMore()
                                                 }
@@ -1507,9 +1518,17 @@ internal object ElevateActorInformation {
                                 val restoreX = creditScroll[title] ?: 0
                                 renderCards((restoreX / dp(124) + 12).coerceAtLeast(12))
                                 requestMore = {
-                                    if (isCurrent() && shown < entries.size) {
-                                        renderCards(shown + 12)
-                                        preparePosters(entries, shown)
+                                    if (isCurrent()) {
+                                        if (shown < entries.size) {
+                                            renderCards(shown + 12)
+                                            preparePosters(entries, shown)
+                                        } else requestNextPage(title)
+                                    }
+                                }
+                                fun fillShortStrip() {
+                                    if (anilist && title != "Upcoming") strip.doOnPreDraw {
+                                        if (isCurrent() && strip.width > 0 && shown == entries.size &&
+                                            entries.size * dp(124) <= strip.width) requestNextPage(title)
                                     }
                                 }
                                 preloadSections.add { preparePosters(entries, shown) }
@@ -1529,16 +1548,20 @@ internal object ElevateActorInformation {
                                         save()
                                         // Only extend actual cards near their trailing edge;
                                         // the total scroll range is already fixed.
-                                        if (shown < entries.size && strip.width > 0 &&
-                                            strip.scrollX + strip.width >=
-                                                (shown - 4) * dp(124)) {
+                                        if (strip.width > 0 && shown < entries.size &&
+                                            strip.scrollX + strip.width >= (shown - 4) * dp(124)) {
                                             requestMore()
+                                        }
+                                        if (shown == entries.size && strip.width > 0 &&
+                                            strip.scrollX + strip.width >= entries.size * dp(124)) {
+                                            requestNextPage(title)
                                         }
                                     }
                                 }
                                 strip.viewTreeObserver.addOnScrollChangedListener(stripListener)
                                 scrollListeners.add(strip to stripListener)
                                 filmArea.addView(strip, insertAt + 1)
+                                fillShortStrip()
                                 sectionUpdates[title] = { updated ->
                                     if (updated != entries) {
                                         val wasFullyShown = shown == entries.size
@@ -1546,49 +1569,55 @@ internal object ElevateActorInformation {
                                         row.minimumWidth = entries.size * dp(124)
                                         renderCards(if (wasFullyShown) shown + 12 else shown.coerceAtLeast(12))
                                         preparePosters(entries, shown)
+                                        fillShortStrip()
+                                    } else if (anilist && title != "Upcoming") {
+                                        // Filtered/duplicate-only pages may not extend this row.
+                                        strip.post {
+                                            if (isCurrent() && strip.width > 0 && shown == entries.size &&
+                                                strip.scrollX + strip.width >= entries.size * dp(124))
+                                                requestNextPage(title)
+                                        }
                                     }
                                 }
                             }
                         }
                         // Native poster requests for initial cards precede offscreen preloads.
                         preloadSections.forEach { it() }
-                        if (anilist && workData.optBoolean("hasNextPage")) {
-                            val button = moreButton ?: label("Load more", 15f, true).apply {
-                                isClickable = true
-                                isFocusable = true
-                                foreground = elevateActorOutlinedForeground(this)
-                            }.also { moreButton = it; filmArea.addView(it) }
-                            button.text = "Load more"
-                            button.isEnabled = true
-                            button.setOnClickListener {
-                                button.isEnabled = false
-                                button.text = "Loading…"
-                                requestJob = scope.launch {
-                                    try {
-                                        val page = aniCreditPage + 1
-                                        val chunk = cached(actor.id, "/combined_credits:$page", "", "", actor.source)
-                                        if (!isCurrent() || generation != ticket) return@launch
-                                        val merged = JSONArray()
-                                        for (data in listOf(workData, chunk)) {
-                                            val items = data.optJSONArray("cast") ?: continue
-                                            for (n in 0 until items.length()) merged.put(items.get(n))
-                                        }
-                                        aniCreditPage = page
-                                        save()
-                                        renderWork(JSONObject().put("cast", merged)
-                                            .put("hasNextPage", chunk.optBoolean("hasNextPage")))
-                                    } catch (e: CancellationException) { throw e }
-                                    catch (_: Exception) {
-                                        if (isCurrent() && generation == ticket) {
-                                            button.text = "Retry load more"
-                                            button.isEnabled = true
-                                        }
+                        requestNextPage = next@{ title ->
+                            if (!anilist || !isCurrent() || generation != ticket ||
+                                requestJob?.isActive == true || retryPage != null ||
+                                !workData.optBoolean(if (title == "Popular") "popularHasNext" else "latestHasNext"))
+                                return@next
+                            requestJob = scope.launch {
+                                try {
+                                    val page = aniCreditPage + 1
+                                    val chunk = cached(actor.id, "/combined_credits:$page", "", "", actor.source)
+                                    if (!isCurrent() || generation != ticket) return@launch
+                                    val merged = JSONArray()
+                                    for (data in listOf(workData, chunk)) {
+                                        val items = data.optJSONArray("cast") ?: continue
+                                        for (n in 0 until items.length()) merged.put(items.get(n))
+                                    }
+                                    aniCreditPage = page
+                                    save()
+                                    renderWork(creditPage(merged, chunk))
+                                } catch (e: CancellationException) { throw e }
+                                catch (error: Exception) {
+                                    if (isCurrent() && generation == ticket) {
+                                        android.util.Log.w("ElevateAniListLink",
+                                            "phase=PAGE id=${actor.id} source=${actor.source}", error)
+                                        retryPage = label("Retry", 15f, true).apply {
+                                            isFocusable = true
+                                            foreground = elevateActorOutlinedForeground(this)
+                                            setOnClickListener {
+                                                filmArea.removeView(this)
+                                                retryPage = null
+                                                requestNextPage(title)
+                                            }
+                                        }.also { filmArea.addView(it) }
                                     }
                                 }
                             }
-                        } else {
-                            moreButton?.let { filmArea.removeView(it) }
-                            moreButton = null
                         }
                     }
                     fun renderCredits(result: Result<JSONObject>) {
