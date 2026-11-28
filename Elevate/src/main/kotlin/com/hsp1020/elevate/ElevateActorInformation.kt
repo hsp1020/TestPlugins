@@ -916,11 +916,10 @@ internal object ElevateActorInformation {
                                 item.status == "HIATUS"
                             else item.date != null && item.date <= today
                         }.sortedByDescending(Credit::date)
-                        // Nullable dates sort first: unscheduled AniList titles precede dated premieres.
                         val upcoming = all.filter { item ->
                             if (anilist) item.status == "NOT_YET_RELEASED"
                             else item.date != null && item.date > today
-                        }.sortedBy(Credit::date)
+                        }.sortedWith(compareBy<Credit> { it.date == null }.thenBy { it.date })
                         if (all.isEmpty()) filmArea.addView(label("No credits available."))
                         val preloadSections = mutableListOf<() -> Unit>()
                         fun preparePosters(entries: List<Credit>, shown: Int) {
