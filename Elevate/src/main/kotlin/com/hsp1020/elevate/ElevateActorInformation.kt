@@ -1094,7 +1094,13 @@ internal object ElevateActorInformation {
                 }
             }
             if (!reuse) windowDialog.requestWindowFeature(Window.FEATURE_NO_TITLE)
+            val pageJobs = arrayOfNulls<kotlinx.coroutines.Job>(2)
+            fun cancelPages() {
+                pageJobs.forEach { it?.cancel() }
+                pageJobs.fill(null)
+            }
             releaseContent = {
+                cancelPages()
                 scrollListeners.forEach { (view, listener) ->
                     view.viewTreeObserver.takeIf { it.isAlive }?.removeOnScrollChangedListener(listener)
                 }
@@ -1177,6 +1183,7 @@ internal object ElevateActorInformation {
             var ticket = 0
             fun begin() {
                 requestJob?.cancel()
+                cancelPages()
                 // Remove obsolete strip observers only on a full retry, not on pagination.
                 val iterator = scrollListeners.iterator()
                 while (iterator.hasNext()) {
@@ -1329,11 +1336,13 @@ internal object ElevateActorInformation {
                     if (!isCurrent() || generation != ticket) return@launch
                     filmArea.removeAllViews()
                     val sectionUpdates = linkedMapOf<String, (List<Credit>) -> Unit>()
-                    var retryPage: TextView? = null
+                    val retryPages = arrayOfNulls<TextView>(2)
                     var requestNextPage: (String) -> Unit = {}
                     var noCredits: TextView? = null
-                    lateinit var renderWork: (JSONObject) -> Unit
-                    renderWork = { workData ->
+                    var currentWork: JSONObject? = null
+                    lateinit var renderWork: (JSONObject, Int?) -> Unit
+                    renderWork = { workData, changedOrder ->
+                        currentWork = workData
                         val all = credits(workData, actor.preferCrew, anilist)
                         if (all.isNotEmpty()) {
 
@@ -1397,6 +1406,8 @@ internal object ElevateActorInformation {
                         }
                         val sections = listOf("Popular" to popular, "Latest" to latest, "Upcoming" to upcoming)
                         sections.forEachIndexed { index, (title, newEntries) ->
+                            if (changedOrder != null && changedOrder != (if (index == 0) 0 else 1))
+                                return@forEachIndexed
                             val update = sectionUpdates[title]
                             if (update != null) {
                                 update(newEntries)
@@ -1404,7 +1415,29 @@ internal object ElevateActorInformation {
                                 var entries = newEntries
                                 val insertAt = sections.take(index).count { sectionUpdates.containsKey(it.first) } * 2
                                 filmArea.addView(label(title, 19f, true), insertAt)
-                                val strip = HorizontalScrollView(activity)
+                                lateinit var requestMore: () -> Unit
+                                val strip = if (anilist && title != "Upcoming") object : HorizontalScrollView(activity) {
+                                    private var startX = 0f
+                                    private var startY = 0f
+                                    private var shortRow = false
+                                    override fun dispatchTouchEvent(event: android.view.MotionEvent): Boolean {
+                                        when (event.actionMasked) {
+                                            android.view.MotionEvent.ACTION_DOWN -> {
+                                                startX = event.x
+                                                startY = event.y
+                                                shortRow = !canScrollHorizontally(1) && !canScrollHorizontally(-1)
+                                            }
+                                            android.view.MotionEvent.ACTION_UP -> {
+                                                val dx = startX - event.x
+                                                if (shortRow && dx > dp(32) && dx > kotlin.math.abs(startY - event.y))
+                                                    requestMore()
+                                                shortRow = false
+                                            }
+                                            android.view.MotionEvent.ACTION_CANCEL -> shortRow = false
+                                        }
+                                        return super.dispatchTouchEvent(event)
+                                    }
+                                } else HorizontalScrollView(activity)
                                 val row = LinearLayout(activity).apply {
                                     orientation = LinearLayout.HORIZONTAL
                                     // HorizontalScrollView measures its child with UNSPECIFIED width:
@@ -1412,7 +1445,6 @@ internal object ElevateActorInformation {
                                     minimumWidth = entries.size * dp(124)
                                 }
                                 var shown = 0
-                                lateinit var requestMore: () -> Unit
                                 fun renderCards(targetCount: Int) {
                                     val target = targetCount.coerceAtMost(entries.size)
                                     shown = target
@@ -1452,7 +1484,7 @@ internal object ElevateActorInformation {
                                             if (isLayout(TV)) setOnFocusChangeListener { focusedView, focused ->
                                                 val threshold = shown - if (shown < entries.size) 4 else 1
                                                 if (focused && row.indexOfChild(focusedView) >= threshold) focusedView.post {
-                                                    if (isCurrent() && focusedView.isAttachedToWindow)
+                                                    if (isCurrent() && focusedView.isAttachedToWindow && focusedView.hasFocus())
                                                         requestMore()
                                                 }
                                             }
@@ -1537,25 +1569,20 @@ internal object ElevateActorInformation {
                                         if (shown < entries.size) {
                                             renderCards(shown + 12)
                                             preparePosters(entries, shown)
-                                        } else requestNextPage(title)
-                                    }
-                                }
-                                fun fillShortStrip() {
-                                    if (anilist && title != "Upcoming") strip.doOnPreDraw {
-                                        if (isCurrent() && strip.width > 0 && shown == entries.size &&
-                                            entries.size * dp(124) <= strip.width) requestNextPage(title)
+                                        } else if (title != "Upcoming") requestNextPage(title)
                                     }
                                 }
                                 preloadSections.add { preparePosters(entries, shown) }
                                 // Fixed row minimum width keeps fling bounds stable as cards append.
                                 strip.addView(row)
+                                var lastStripX = strip.scrollX
                                 strip.post {
                                     if (isCurrent()) {
                                         val x = creditScroll[title] ?: 0
                                         strip.scrollTo(x, 0)
+                                        lastStripX = strip.scrollX
                                     }
                                 }
-                                var lastStripX = strip.scrollX
                                 val stripListener = ViewTreeObserver.OnScrollChangedListener {
                                     if (isCurrent() && strip.scrollX != lastStripX) {
                                         lastStripX = strip.scrollX
@@ -1567,7 +1594,7 @@ internal object ElevateActorInformation {
                                             strip.scrollX + strip.width >= (shown - 4) * dp(124)) {
                                             requestMore()
                                         }
-                                        if (shown == entries.size && strip.width > 0 &&
+                                        if (title != "Upcoming" && shown == entries.size && strip.width > 0 &&
                                             strip.scrollX + strip.width >= entries.size * dp(124)) {
                                             requestNextPage(title)
                                         }
@@ -1576,7 +1603,6 @@ internal object ElevateActorInformation {
                                 strip.viewTreeObserver.addOnScrollChangedListener(stripListener)
                                 scrollListeners.add(strip to stripListener)
                                 filmArea.addView(strip, insertAt + 1)
-                                fillShortStrip()
                                 sectionUpdates[title] = { updated ->
                                     if (updated != entries) {
                                         val wasFullyShown = shown == entries.size
@@ -1584,69 +1610,78 @@ internal object ElevateActorInformation {
                                         row.minimumWidth = entries.size * dp(124)
                                         renderCards(if (wasFullyShown) shown + 12 else shown.coerceAtLeast(12))
                                         preparePosters(entries, shown)
-                                        fillShortStrip()
                                     }
                                 }
                             }
                         }
                         // Native poster requests for initial cards precede offscreen preloads.
                         preloadSections.forEach { it() }
-                        requestNextPage = next@{ title ->
-                            if (!anilist || !isCurrent() || generation != ticket ||
-                                requestJob?.isActive == true || retryPage != null ||
-                                !workData.optBoolean(if (title == "Popular") "popularHasNext" else "latestHasNext"))
-                                return@next
-                            requestJob = scope.launch {
-                                try {
-                                    val order = if (title == "Popular") 0 else 1
-                                    val page = aniCreditPages[order] + 1
+                    }
+                    requestNextPage = next@{ title ->
+                        if (!anilist || !isCurrent() || generation != ticket ||
+                            (title != "Popular" && title != "Latest")) return@next
+                        val order = if (title == "Popular") 0 else 1
+                        val initialWork = currentWork ?: return@next
+                        if (pageJobs[order]?.isActive == true || retryPages[order] != null ||
+                            !initialWork.optBoolean(creditMoreKey(order))) return@next
+                        pageJobs[order] = scope.launch {
+                            var page = aniCreditPages[order] + 1
+                            try {
+                                while (isCurrent() && generation == ticket) {
+                                    val before = currentWork ?: break
+                                    if (!before.optBoolean(creditMoreKey(order))) break
+                                    page = aniCreditPages[order] + 1
+                                    android.util.Log.i("ElevateAniListPage",
+                                        "phase=REQUEST id=${actor.id} source=${actor.source} order=$title page=$page popularPage=${aniCreditPages[0]} latestPage=${aniCreditPages[1]}")
                                     val chunk = cached(actor.id, creditEndpoint(order, page), "", "", actor.source)
-                                    if (!isCurrent() || generation != ticket) return@launch
+                                    if (!isCurrent() || generation != ticket) break
+                                    val previous = currentWork ?: break
+                                    val requested = credits(previous, actor.preferCrew, true, order)
+                                    val updated = credits(chunk, actor.preferCrew, true, order)
+                                    val extendsRow = updated.any { item ->
+                                        requested.none { it.id == item.id } && (order == 0 ||
+                                            item.status == "RELEASING" || item.status == "FINISHED" || item.status == "HIATUS")
+                                    }
                                     val merged = JSONArray()
-                                    for (data in listOf(workData, chunk)) {
+                                    for (data in listOf(previous, chunk)) {
                                         val items = data.optJSONArray("cast") ?: continue
                                         for (n in 0 until items.length()) merged.put(items.get(n))
                                     }
                                     aniCreditPages[order] = page
-                                    save()
                                     val more = BooleanArray(2) {
-                                        (if (it == order) chunk else workData).optBoolean(creditMoreKey(it))
+                                        (if (it == order) chunk else previous).optBoolean(creditMoreKey(it))
                                     }
-                                    renderWork(creditPage(merged, more[0], more[1]))
-                                    // Continue only the requested stream when filtering leaves the row unchanged.
-                                    val requested = if (order == 0) popular else if (title == "Upcoming") upcoming else latest
-                                    val updated = credits(chunk, actor.preferCrew, true, order)
-                                    val extendsRow = updated.any { item ->
-                                        requested.none { it.id == item.id } && when (title) {
-                                            "Latest" -> item.status in setOf("RELEASING", "FINISHED", "HIATUS")
-                                            "Upcoming" -> item.status == "NOT_YET_RELEASED"
-                                            else -> true
+                                    val result = creditPage(merged, more[0], more[1])
+                                    save()
+                                    renderWork(result, order)
+                                    android.util.Log.i("ElevateAniListPage",
+                                        "phase=RESULT id=${actor.id} order=$title page=$page received=${updated.size} hasNext=${more[order]} popularPage=${aniCreditPages[0]} latestPage=${aniCreditPages[1]}")
+                                    if (extendsRow || !more[order]) break
+                                }
+                            } catch (e: CancellationException) { throw e }
+                            catch (error: Exception) {
+                                if (isCurrent() && generation == ticket) {
+                                    android.util.Log.w("ElevateAniListPage",
+                                        "phase=ERROR id=${actor.id} order=$title page=$page", error)
+                                    retryPages[order] = label("Retry $title", 15f, true).apply {
+                                        isFocusable = true
+                                        foreground = elevateActorOutlinedForeground(this)
+                                        setOnClickListener {
+                                            filmArea.removeView(this)
+                                            retryPages[order] = null
+                                            requestNextPage(title)
                                         }
-                                    }
-                                    if (!extendsRow && more[order] && title != "Upcoming") {
-                                        filmArea.post { if (isCurrent() && generation == ticket) requestNextPage(title) }
-                                    }
-                                } catch (e: CancellationException) { throw e }
-                                catch (error: Exception) {
-                                    if (isCurrent() && generation == ticket) {
-                                        android.util.Log.w("ElevateAniListLink",
-                                            "phase=PAGE id=${actor.id} source=${actor.source}", error)
-                                        retryPage = label("Retry", 15f, true).apply {
-                                            isFocusable = true
-                                            foreground = elevateActorOutlinedForeground(this)
-                                            setOnClickListener {
-                                                filmArea.removeView(this)
-                                                retryPage = null
-                                                requestNextPage(title)
-                                            }
-                                        }.also { filmArea.addView(it) }
-                                    }
+                                    }.also { filmArea.addView(it) }
                                 }
                             }
                         }
                     }
                     fun renderCredits(result: Result<JSONObject>) {
-                        result.onSuccess { renderWork(it) }.onFailure { error ->
+                        result.onSuccess {
+                            if (anilist) android.util.Log.i("ElevateAniListPage",
+                                "phase=INITIAL id=${actor.id} popularPage=${aniCreditPages[0]} latestPage=${aniCreditPages[1]} popularHasNext=${it.optBoolean("popularHasNext")} latestHasNext=${it.optBoolean("latestHasNext")}")
+                            renderWork(it, null)
+                        }.onFailure { error ->
                             if (anilist) android.util.Log.w("ElevateAniListLink",
                                 "phase=CREDITS id=${actor.id} source=${actor.source}", error)
                             showError(filmArea, "Credits unavailable: " +

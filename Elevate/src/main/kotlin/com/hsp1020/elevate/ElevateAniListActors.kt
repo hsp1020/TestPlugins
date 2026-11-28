@@ -189,6 +189,7 @@ internal object ElevateAniListActors {
     /** Profile and first credit page share a single HTTP request on a cold open. */
     suspend fun initial(id: Int, source: ElevateActorSource): JSONObject {
         val root = root(source)
+        android.util.Log.i("ElevateAniListPage", "phase=HTTP id=$id source=$source order=BOTH page=1")
         val data = query("{ profile: $root(id: $id) { ${profileFields(source)} } credits: $root(id: $id) { ${creditSelection(source, 1)} } }")
         return JSONObject().apply {
             data.optJSONObject("profile")?.let { node ->
@@ -202,6 +203,7 @@ internal object ElevateAniListActors {
 
     suspend fun credits(id: Int, source: ElevateActorSource, page: Int, order: Int? = null): JSONObject {
         val root = root(source)
+        android.util.Log.i("ElevateAniListPage", "phase=HTTP id=$id source=$source order=${when (order) { 0 -> "Popular"; 1 -> "Latest"; else -> "BOTH" }} page=$page")
         val node = query("{ $root(id: $id) { ${creditSelection(source, page, order)} } }")
             .optJSONObject(root) ?: error("AniList credits unavailable")
         return parseCredits(node, source, order)
