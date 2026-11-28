@@ -490,9 +490,8 @@ internal class ElevateMetadataSwap(private val application: Application) :
         val extra = meta.optJSONObject("app_extras")
         val region = Locale.forLanguageTag(locale).country.ifBlank { "US" }
         val certifications = extra?.optJSONObject("certifications")
-        val age = certifications?.string(region)
-            ?: extra?.string("certificationLocal")
-            ?: certifications?.string("US")
+        val age = extra?.string("certificationLocal")
+            ?: certifications?.string(region, "US")
             ?: meta.string("contentRating", "certification")
         val status = meta.string("status")?.let { value ->
             when (value.lowercase(Locale.ROOT)) {
