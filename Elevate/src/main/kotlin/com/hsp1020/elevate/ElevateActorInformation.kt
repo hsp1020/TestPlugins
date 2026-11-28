@@ -1536,14 +1536,49 @@ internal object ElevateActorInformation {
                             withContext(Dispatchers.IO) {
                                 provider.getLoadUrl(SyncIdName.Anilist, animeUrl)
                             } else null
-                        direct ?: if (providerClass == "com.hsp1020.StremioC") {
-                            val addon = provider?.mainUrl?.takeIf { it.isNotBlank() }
-                            addon?.let {
-                                JSONObject().put("id", "anilist:${credit.id}")
-                                    .put("type", if (movie) "movie" else "series")
-                                    .put("addonUrl", it).toString()
+                        direct?.takeIf { it.isNotBlank() } ?: when (providerClass) {
+                            "com.Phisher98.StreamPlayAnime", "com.phisher98.StreamPlayAnime" -> animeUrl
+                            "com.hsp1020.StremioC" -> {
+                                val addon = provider?.mainUrl?.takeIf { it.isNotBlank() }
+                                addon?.let {
+                                    JSONObject().put("id", "anilist:${credit.id}")
+                                        .put("type", if (movie) "movie" else "series")
+                                        .put("addonUrl", it).toString()
+                                }
                             }
-                        } else null
+                            "com.Phisher98.StreamPlay", "com.phisher98.StreamPlay",
+                            "com.megix.CineTmdbProvider", "com.megix.CineStreamProvider",
+                            "com.megix.CineSimklProvider" -> withContext(Dispatchers.IO) {
+                                val id = credit.id.toString()
+                                val mapped = ElevateAnimeIdResolver.resolve("anilist", id)
+                                    ?.takeIf { it.anilist == id } ?: return@withContext null
+                                when (providerClass) {
+                                    "com.megix.CineStreamProvider" -> mapped.kitsu?.let {
+                                        JSONObject().put("id", "kitsu:$it")
+                                            .put("type", if (movie) "movie" else "series").toString()
+                                    }
+                                    "com.megix.CineSimklProvider" -> mapped.simkl?.let { simkl ->
+                                        val verified = ElevateIdResolver.simkl(simkl, movie, "anime")
+                                            ?.takeIf { it.movie == movie && it.segment == "anime" }
+                                        // Verify the exact AniList entry, not the shared franchise TMDB ID.
+                                        val same = verified != null && when {
+                                            verified.anilist != null -> verified.anilist == id
+                                            verified.mal != null && mapped.mal != null ->
+                                                verified.mal == mapped.mal &&
+                                                    (verified.kitsu == null || mapped.kitsu == null ||
+                                                        verified.kitsu == mapped.kitsu)
+                                            else -> verified.kitsu != null && verified.kitsu == mapped.kitsu
+                                        }
+                                        if (same) "https://simkl.com/anime/$simkl" else null
+                                    }
+                                    else -> mapped.tmdb?.toIntOrNull()?.takeIf { it > 0 }?.let {
+                                        JSONObject().put("id", it)
+                                            .put("type", if (movie) "movie" else "tv").toString()
+                                    }
+                                }
+                            }
+                            else -> null
+                        }
                     } else when (providerClass) {
                         "com.hsp1020.StremioC" -> {
                             val addon = provider?.mainUrl?.takeIf { it.isNotBlank() }
