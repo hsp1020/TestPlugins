@@ -122,6 +122,7 @@ internal object ElevateAniListActors {
         }
         return JSONObject().apply {
             put("name", node.name())
+            put("photo", node.photo())
             put("biography", node.string("description"))
             put("birthday", date(node.optJSONObject("dateOfBirth")))
             put("deathday", date(node.optJSONObject("dateOfDeath")))
@@ -130,6 +131,22 @@ internal object ElevateAniListActors {
             put("age", node.string("age"))
             put("blood_type", node.string("bloodType"))
             put("years_active", years?.takeIf(String::isNotBlank))
+        }
+    }
+
+    suspend fun media(id: Int): JSONObject {
+        val node = query("{ Media(id: $id, type: ANIME) { $MEDIA } }")
+            .optJSONObject("Media") ?: error("AniList anime unavailable")
+        val title = node.optJSONObject("title")?.let {
+            it.string("userPreferred") ?: it.string("romaji") ?: it.string("english") ?: it.string("native")
+        } ?: error("AniList title unavailable")
+        return JSONObject().apply {
+            put("id", id)
+            put("title", title)
+            put("movie", node.string("format") == "MOVIE")
+            put("poster", node.optJSONObject("coverImage")?.let {
+                it.string("large") ?: it.string("medium")
+            })
         }
     }
 

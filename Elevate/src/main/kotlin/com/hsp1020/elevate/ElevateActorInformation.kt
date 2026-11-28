@@ -57,6 +57,7 @@ import coil3.network.httpHeaders
 import coil3.request.ImageRequest
 import coil3.request.SuccessResult
 import com.lagradost.cloudstream3.TvType
+import com.lagradost.cloudstream3.syncproviders.SyncIdName
 import com.lagradost.cloudstream3.newMovieSearchResponse
 import com.lagradost.cloudstream3.mvvm.Resource
 import com.lagradost.cloudstream3.ui.result.ResultData
@@ -173,7 +174,7 @@ internal object ElevateActorInformation {
     private suspend fun cached(personId: Int, endpoint: String, lang: String, apiKey: String,
         source: ElevateActorSource = ElevateActorSource.TMDB): JSONObject {
         val cacheKey = source.name + "|" + personId + "|" + endpoint + "|" + lang + "|" + apiKey +
-            if (source != ElevateActorSource.TMDB && endpoint.isEmpty()) "|html" else ""
+            if (source != ElevateActorSource.TMDB && endpoint.isEmpty()) "|html-photo" else ""
         val hit = synchronized(cache) {
             val entry = cache[cacheKey]
             if (entry != null && System.currentTimeMillis() - entry.time < TTL) {
@@ -274,7 +275,8 @@ internal object ElevateActorInformation {
 
     /** Use AniList's rendered HTML, keeping spoilers hidden until explicitly opened. */
     private fun anilistBiography(
-        html: String, revealed: Set<Int>, reveal: (Int) -> Unit
+        html: String, revealed: Set<Int>, openInternal: (Uri, View) -> Boolean,
+        reveal: (Int) -> Unit
     ): CharSequence {
         val document = Jsoup.parseBodyFragment(html.replace(
             Regex("~!([\\s\\S]*?)!~"), "<span class=\"markdown_spoiler\">$1</span>"),
@@ -313,6 +315,7 @@ internal object ElevateActorInformation {
                         reveal(spoiler)
                         return
                     }
+                    if (openInternal(uri, widget)) return
                     try {
                         widget.context.startActivity(Intent(Intent.ACTION_VIEW, uri)
                             .addCategory(Intent.CATEGORY_BROWSABLE))
@@ -386,6 +389,9 @@ internal object ElevateActorInformation {
         private var bioExpanded = false
         private val creditScroll = mutableMapOf<String, Int>()
         private var aniCreditPage = 1
+        private val actorHistory = ArrayList<JSONObject>()
+        private var linkedPerson: ElevateActorPersonRef? = null
+        private var linkJob: kotlinx.coroutines.Job? = null
         private var closed = false
         private val resumeObserver = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) maybeRestore()
@@ -418,10 +424,8 @@ internal object ElevateActorInformation {
                     list.findContainingItemView(card)?.let { list.getChildAdapterPosition(it) }?.takeIf { it >= 0 }
                 }
             } else null
-            focusedCreditKey = null
-            bioExpanded = false
-            creditScroll.clear()
-            aniCreditPage = 1
+            actorHistory.clear()
+            resetActorPosition()
             show(null, person, page.url)
         }
 
@@ -430,10 +434,17 @@ internal object ElevateActorInformation {
                 fragment.findNavController().currentBackStackEntry?.savedStateHandle
             }.getOrNull()
 
-        private fun save() {
-            val actor = currentPerson ?: return
-            val origin = currentOrigin ?: return
-            state()?.set(stateKey, JSONObject().apply {
+        private fun resetActorPosition() {
+            focusedCreditKey = null
+            bioExpanded = false
+            creditScroll.clear()
+            aniCreditPage = 1
+        }
+
+        private fun snapshot(): JSONObject? {
+            val actor = currentPerson ?: return null
+            val origin = currentOrigin ?: return null
+            return JSONObject().apply {
                 put("origin", origin)
                 put("source", currentSource)
                 put("id", actor.id)
@@ -446,7 +457,13 @@ internal object ElevateActorInformation {
                 put("creditScroll", JSONObject(creditScroll.toMap()))
                 put("creditFocus", focusedCreditKey)
                 put("expanded", bioExpanded)
-            }.toString())
+            }
+        }
+
+        private fun save() {
+            val current = snapshot() ?: return
+            current.put("history", JSONArray(actorHistory))
+            state()?.set(stateKey, current.toString())
         }
 
         private fun clearState() {
@@ -460,6 +477,14 @@ internal object ElevateActorInformation {
             val raw = state()?.get<String>(stateKey) ?: return
             val obj = runCatching { JSONObject(raw) }.getOrNull() ?: return
             if (obj.optString("origin") != page.url) return
+            actorHistory.clear()
+            obj.optJSONArray("history")?.let { history ->
+                for (index in 0 until history.length()) history.optJSONObject(index)?.let(actorHistory::add)
+            }
+            restoreActor(obj)
+        }
+
+        private fun restoreActor(obj: JSONObject) {
             val ref = ElevateActorPersonRef(
                 obj.optInt("id").takeIf { it > 0 },
                 obj.optString("name"),
@@ -478,7 +503,7 @@ internal object ElevateActorInformation {
                 saved.keys().forEach { name -> creditScroll[name] = saved.optInt(name) }
             }
             show(obj.optString("source").takeIf { it.isNotBlank() && it != "null" },
-                ref, page.url, obj.optInt("scroll"))
+                ref, obj.optString("origin"), obj.optInt("scroll"))
         }
 
         private fun dp(n: Int): Int = (n * fragment.resources.displayMetrics.density).toInt()
@@ -621,6 +646,7 @@ internal object ElevateActorInformation {
                 activity, windowDialog, navigation,
                 onLeave = {
                     if (dialog === windowDialog) {
+                        actorHistory.clear()
                         preserve = false
                         windowDialog.dismiss()
                     }
@@ -842,11 +868,25 @@ internal object ElevateActorInformation {
                 nativePosterScope.cancel()
                 handoff.close()
                 if (detailHandoff === handoff) detailHandoff = null
+                skeleton.loading(false)
+                if (dialog !== windowDialog) return@setOnDismissListener
                 requestJob?.cancel()
                 requestJob = null
-                skeleton.loading(false)
+                linkJob?.cancel()
+                linkJob = null
                 dialog = null
                 scroll = null
+                val next = linkedPerson
+                linkedPerson = null
+                if (!closed && next != null) {
+                    resetActorPosition()
+                    show(originProvider, next, origin)
+                    return@setOnDismissListener
+                }
+                if (!preserve && !closed && actorHistory.isNotEmpty()) {
+                    restoreActor(actorHistory.removeAt(actorHistory.lastIndex))
+                    return@setOnDismissListener
+                }
                 if (!preserve && !closed) {
                     clearState()
                     val focusTarget = originActorFocus?.takeIf { it.isAttachedToWindow }
@@ -990,7 +1030,7 @@ internal object ElevateActorInformation {
                         if (anilist) {
                             val revealed = mutableSetOf<Int>()
                             fun renderBiography() {
-                                biography.text = anilistBiography(about, revealed) { index ->
+                                biography.text = anilistBiography(about, revealed, ::openAniListLink) { index ->
                                     revealed.add(index)
                                     renderBiography()
                                     updateBiographyToggle()
@@ -1287,6 +1327,56 @@ internal object ElevateActorInformation {
             return if (years >= 0) " (" + years + ")" else ""
         }
 
+        private fun openAniListLink(uri: Uri, view: View): Boolean {
+            if (uri.host?.lowercase(Locale.ROOT) !in setOf("anilist.co", "www.anilist.co")) return false
+            val path = uri.pathSegments
+            val kind = path.firstOrNull()?.lowercase(Locale.ROOT)
+            if (kind !in setOf("character", "staff", "anime")) return false
+            val id = path.getOrNull(1)?.toIntOrNull()?.takeIf { it > 0 } ?: return true
+            if (closed || creditClickInFlight || linkJob?.isActive == true ||
+                detailHandoff?.isActive == true) return true
+            val originDialog = dialog ?: return true
+            val source = when (kind) {
+                "character" -> ElevateActorSource.ANILIST_CHARACTER
+                "staff" -> ElevateActorSource.ANILIST_STAFF
+                else -> null
+            }
+            if (source != null && currentPerson?.let { it.id == id && it.source == source } == true)
+                return true
+            linkJob = scope.launch {
+                try {
+                    if (source != null) {
+                        val (_, language) = configuration(fragment.requireContext())
+                        val info = cached(id, "", language, "", source)
+                        if (closed || dialog !== originDialog || !originDialog.isShowing) return@launch
+                        val name = info.optString("name").takeIf { it.isNotBlank() && it != "null" }
+                            ?: error("AniList name unavailable")
+                        val photo = info.optString("photo").takeIf { it.isNotBlank() && it != "null" }
+                        val previous = snapshot() ?: return@launch
+                        actorHistory.add(previous)
+                        linkedPerson = ElevateActorPersonRef(id, name, photo,
+                            source == ElevateActorSource.ANILIST_STAFF, source)
+                        preserve = true
+                        originDialog.dismiss()
+                    } else {
+                        val item = withContext(Dispatchers.IO) { ElevateAniListActors.media(id) }
+                        if (closed || dialog !== originDialog || !originDialog.isShowing) return@launch
+                        openCredit(currentSource, Credit(id,
+                            if (item.optBoolean("movie")) "movie" else "tv",
+                            item.getString("title"),
+                            item.optString("poster").takeIf { it.isNotBlank() && it != "null" },
+                            null, 0.0, anilist = true), view)
+                    }
+                } catch (e: CancellationException) { throw e }
+                catch (_: Exception) {
+                    if (!closed && dialog === originDialog)
+                        android.widget.Toast.makeText(view.context, "Unable to open AniList link",
+                            android.widget.Toast.LENGTH_SHORT).show()
+                }
+            }
+            return true
+        }
+
         private fun openCredit(providerUrl: String?, credit: Credit, view: View) {
             if (detailHandoff?.isActive == true || creditClickInFlight || closed) return
             val provider = model.currentRepo?.api
@@ -1298,7 +1388,12 @@ internal object ElevateActorInformation {
                     // Only these verified providers accept a TMDB ID in their load URL.
                     val providerClass = provider?.javaClass?.name
                     val route = if (credit.anilist) {
-                        if (providerClass == "com.hsp1020.StremioC") {
+                        val animeUrl = "https://anilist.co/anime/${credit.id}"
+                        val direct = if (provider != null && SyncIdName.Anilist in provider.supportedSyncNames)
+                            withContext(Dispatchers.IO) {
+                                provider.getLoadUrl(SyncIdName.Anilist, animeUrl)
+                            } else null
+                        direct ?: if (providerClass == "com.hsp1020.StremioC") {
                             val addon = provider?.mainUrl?.takeIf { it.isNotBlank() }
                             addon?.let {
                                 JSONObject().put("id", "anilist:${credit.id}")
@@ -1402,6 +1497,9 @@ internal object ElevateActorInformation {
             }
             closed = true
             preserve = true
+            linkedPerson = null
+            actorHistory.clear()
+            linkJob?.cancel()
             originActorFocus = null
             originActorPosition = null
             focusedCreditKey = null
