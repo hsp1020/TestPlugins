@@ -389,7 +389,7 @@ internal class ElevateActorHook(
                 nextFocusLeftId = View.NO_ID
                 nextFocusRightId = View.NO_ID
             }
-            for (id in listOf(R.id.actor_name, R.id.voice_actor_name)) {
+            for (id in listOf(R.id.actor_name, R.id.voice_actor_name, R.id.actor_extra)) {
                 card.findViewById<View>(id)?.apply {
                     setOnClickListener(null)
                     isClickable = false
@@ -401,7 +401,7 @@ internal class ElevateActorHook(
         private fun bindAnimeNames(card: View, actor: ActorData, adapter: ActorAdaptor) {
             animeNames[card] = true
             if (actor.voiceActor == null) {
-                for (id in listOf(R.id.actor_name, R.id.voice_actor_name)) {
+                for (id in listOf(R.id.actor_name, R.id.voice_actor_name, R.id.actor_extra)) {
                     card.findViewById<View>(id)?.apply {
                         setOnClickListener(null)
                         isClickable = false
@@ -410,7 +410,7 @@ internal class ElevateActorHook(
                 }
                 return
             }
-            for (id in listOf(R.id.actor_name, R.id.voice_actor_name)) {
+            for (id in listOf(R.id.actor_name, R.id.voice_actor_name, R.id.actor_extra)) {
                 card.findViewById<View>(id)?.apply {
                     isFocusable = true
                     setOnClickListener {
