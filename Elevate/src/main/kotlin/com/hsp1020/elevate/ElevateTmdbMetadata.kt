@@ -1,6 +1,9 @@
 package com.hsp1020.elevate
 
 import com.lagradost.cloudstream3.app
+import com.lagradost.cloudstream3.ui.settings.getCurrentLocale
+import android.content.Context
+import android.icu.util.ULocale
 import android.os.SystemClock
 import android.util.Log
 import kotlinx.coroutines.CancellationException
@@ -13,6 +16,24 @@ import kotlinx.coroutines.async
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.Locale
+
+private val iso639Languages = Locale.getISOLanguages().toSet()
+
+/** Derive a TMDB language-region tag from Android's CLDR locale data, without a language map. */
+internal fun tmdbLanguage(context: Context): String? {
+    val locale = Locale.forLanguageTag(getCurrentLocale(context).replace('_', '-'))
+    val language = locale.language
+    if (language !in iso639Languages) return null
+    val region = locale.country.ifBlank {
+        // CloudStream distinguishes pt (Portugal) from pt-BR (Brazil).
+        if (language == "pt") "PT"
+        else ULocale.addLikelySubtags(ULocale.forLocale(locale)).country
+    }
+    return if (region.length == 2) "${language}-${region}" else language
+}
+
+internal fun tmdbAppLocale(context: Context): String =
+    tmdbLanguage(context) ?: getCurrentLocale(context).replace('_', '-')
 
 /** Shared work-level TMDB language and credits cache, independent of providers. */
 internal object ElevateTmdbMetadata {

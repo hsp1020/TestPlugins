@@ -68,7 +68,6 @@ import com.lagradost.cloudstream3.ui.settings.Globals.isLayout
 import com.lagradost.cloudstream3.ui.search.SEARCH_ACTION_LOAD
 import com.lagradost.cloudstream3.ui.search.SearchClickCallback
 import com.lagradost.cloudstream3.ui.search.SearchHelper
-import com.lagradost.cloudstream3.ui.settings.getCurrentLocale
 import com.lagradost.cloudstream3.app
 import kotlinx.coroutines.withContext
 import com.lagradost.cloudstream3.utils.ImageLoader.loadImage
@@ -148,7 +147,7 @@ internal object ElevateActorInformation {
     private const val TTL = 12L * 60 * 60 * 1000
 
     private fun configuration(context: Context): Pair<String, String> =
-        ElevateIdResolver.tmdbApiKey().orEmpty() to getCurrentLocale(context)
+        ElevateIdResolver.tmdbApiKey().orEmpty() to tmdbAppLocale(context)
 
     private suspend fun request(
         personId: Int, endpoint: String, language: String, apiKey: String

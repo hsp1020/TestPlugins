@@ -297,7 +297,7 @@ internal class ElevateAudioTrackSelector(private val application: Application) :
             (lookupTmdb != null || lookupImdb != null || lookupSimkl != null ||
                 lookupAnimeIds.isNotEmpty() || unresolvedOffline?.parentId != null)) {
             val locale = fragment?.context?.let {
-                com.lagradost.cloudstream3.ui.settings.getCurrentLocale(it).replace('_', '-')
+                tmdbAppLocale(it)
             } ?: return
             originAttempted = true
                 val version = sourceVersion

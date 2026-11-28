@@ -2,8 +2,6 @@ package com.hsp1020.elevate
 
 import android.app.Activity
 import android.app.Application
-import android.content.Context
-import android.icu.util.ULocale
 import android.graphics.Rect
 import android.os.Bundle
 import android.os.Handler
@@ -28,7 +26,6 @@ import com.lagradost.cloudstream3.app
 import com.lagradost.cloudstream3.ui.search.SearchSuggestionAdapter
 import com.lagradost.cloudstream3.ui.search.SearchViewModel
 import com.lagradost.cloudstream3.ui.settings.Globals
-import com.lagradost.cloudstream3.ui.settings.getCurrentLocale
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -37,7 +34,6 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import org.json.JSONObject
-import java.util.Locale
 
 /**
  * Overrides only the native SearchFragment suggestion request, not search submission/history.
@@ -46,7 +42,6 @@ import java.util.Locale
 internal class ElevateSearchSuggestionsHook(private val application: Application) :
     Application.ActivityLifecycleCallbacks {
     private val main = Handler(Looper.getMainLooper())
-    private val iso639Languages = Locale.getISOLanguages().toSet()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var started = false
     private var host: FragmentActivity? = null
@@ -167,19 +162,6 @@ internal class ElevateSearchSuggestionsHook(private val application: Application
         search = SearchBinding(fragment, root, searchView, suggestionList, original, model, suggestions).also {
             it.open()
         }
-    }
-
-    /** Derive a TMDB language-region tag from Android's CLDR locale data, without a language map. */
-    private fun tmdbLanguage(context: Context): String? {
-        val locale = Locale.forLanguageTag(getCurrentLocale(context).replace('_', '-'))
-        val language = locale.language
-        if (language !in iso639Languages) return null
-        val region = locale.country.ifBlank {
-            // CloudStream distinguishes pt (Portugal) from pt-BR (Brazil).
-            if (language == "pt") "PT"
-            else ULocale.addLikelySubtags(ULocale.forLocale(locale)).country
-        }
-        return if (region.length == 2) "${language}-${region}" else language
     }
 
     private inner class SearchBinding(

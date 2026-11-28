@@ -38,7 +38,6 @@ import com.lagradost.cloudstream3.ui.result.ExtractedTrailerData
 import com.lagradost.cloudstream3.ui.result.ResultFragmentPhone
 import com.lagradost.cloudstream3.ui.result.ResultFragmentTv
 import com.lagradost.cloudstream3.ui.result.ResultViewModel2
-import com.lagradost.cloudstream3.ui.settings.getCurrentLocale
 import com.lagradost.cloudstream3.utils.txt
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -333,7 +332,7 @@ internal class ElevateMetadataSwap(private val application: Application) :
     private fun tmdbTrailers(json: JSONObject, locale: String): List<TrailerChoice> {
         val array = json.optJSONObject("videos")?.optJSONArray("results") ?: return emptyList()
         val language = locale.substringBefore('-').lowercase(Locale.ROOT)
-        val region = locale.substringAfter('-', "").uppercase(Locale.ROOT)
+        val region = Locale.forLanguageTag(locale).country
         val ranked = ArrayList<Triple<Int, JSONObject, String>>()
         for (i in 0 until array.length()) {
             val item = array.optJSONObject(i) ?: continue
@@ -392,7 +391,7 @@ internal class ElevateMetadataSwap(private val application: Application) :
     }
 
     private fun certification(json: JSONObject, movie: Boolean, locale: String): String? {
-        val region = locale.substringAfter('-', "US").uppercase(Locale.ROOT)
+        val region = Locale.forLanguageTag(locale).country.ifBlank { "US" }
         val results = json.optJSONObject(if (movie) "release_dates" else "content_ratings")
             ?.optJSONArray("results") ?: return null
         fun from(country: String): String? {
@@ -489,9 +488,11 @@ internal class ElevateMetadataSwap(private val application: Application) :
             .mapNotNull { it?.toDoubleOrNull()?.takeIf { v -> v.isFinite() && v > 0 && v <= 10 } }
             .firstOrNull()
         val extra = meta.optJSONObject("app_extras")
-        val region = locale.substringAfter('-', "US").uppercase(Locale.ROOT)
-        val age = extra?.string("certificationLocal")
-            ?: extra?.optJSONObject("certifications")?.string(region, "US")
+        val region = Locale.forLanguageTag(locale).country.ifBlank { "US" }
+        val certifications = extra?.optJSONObject("certifications")
+        val age = certifications?.string(region)
+            ?: extra?.string("certificationLocal")
+            ?: certifications?.string("US")
             ?: meta.string("contentRating", "certification")
         val status = meta.string("status")?.let { value ->
             when (value.lowercase(Locale.ROOT)) {
@@ -921,7 +922,7 @@ internal class ElevateMetadataSwap(private val application: Application) :
                     response, extraSync = page.syncData, urls = listOf(page.url))
                 val movie = response?.type in setOf(TvType.Movie, TvType.AnimeMovie) ||
                     runCatching { JSONObject(page.url).optString("type") == "movie" }.getOrDefault(false)
-                val locale = getCurrentLocale(fragment.requireContext()).replace('_', '-')
+                val locale = tmdbAppLocale(fragment.requireContext())
                 if (provider == "AIO") Log.i("ElevateAioTrace",
                     "phase=IDS key=$traceKey responseMatched=${response != null}" +
                         " ignoreNative=${ElevateMediaIdentity.ignoreNativeAnimeIds(response)}" +

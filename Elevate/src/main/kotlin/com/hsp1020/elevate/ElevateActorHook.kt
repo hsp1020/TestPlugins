@@ -31,7 +31,6 @@ import com.lagradost.cloudstream3.mvvm.Resource
 import com.lagradost.cloudstream3.syncproviders.AccountManager
 import com.lagradost.cloudstream3.ui.ViewHolderState
 import com.lagradost.cloudstream3.ui.result.ActorAdaptor
-import com.lagradost.cloudstream3.ui.settings.getCurrentLocale
 import com.lagradost.cloudstream3.ui.result.ResultData
 import com.lagradost.cloudstream3.ui.result.ResultViewModel2
 import kotlinx.coroutines.CancellationException
@@ -594,7 +593,7 @@ internal class ElevateActorHook(
             loadJob = main.launch {
                 val loaded = try {
                     resolve(page, response, ids, season, multiSeason,
-                        getCurrentLocale(fragment.requireContext()).replace('_', '-'))
+                        tmdbAppLocale(fragment.requireContext()))
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (error: Exception) {
