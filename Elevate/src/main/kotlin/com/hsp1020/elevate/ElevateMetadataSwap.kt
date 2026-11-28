@@ -475,7 +475,7 @@ internal class ElevateMetadataSwap(private val application: Application) :
             (if ('?' in value) "?" + value.substringAfter('?') else "")
     }
 
-    private fun metadataFromAddon(json: JSONObject, includeActors: Boolean): Metadata? {
+    private fun metadataFromAddon(json: JSONObject, includeActors: Boolean, locale: String): Metadata? {
         val meta = json.optJSONObject("meta") ?: json
         val title = meta.string("name", "title")
         if (title == null && meta.string("description", "overview", "poster",
@@ -489,10 +489,9 @@ internal class ElevateMetadataSwap(private val application: Application) :
             .mapNotNull { it?.toDoubleOrNull()?.takeIf { v -> v.isFinite() && v > 0 && v <= 10 } }
             .firstOrNull()
         val extra = meta.optJSONObject("app_extras")
-        val locale = getCurrentLocale(application).replace('_', '-')
-            .substringAfter('-', "US").uppercase(Locale.ROOT)
+        val region = locale.substringAfter('-', "US").uppercase(Locale.ROOT)
         val age = extra?.string("certificationLocal")
-            ?: extra?.optJSONObject("certifications")?.string(locale, "US")
+            ?: extra?.optJSONObject("certifications")?.string(region, "US")
             ?: meta.string("contentRating", "certification")
         val status = meta.string("status")?.let { value ->
             when (value.lowercase(Locale.ROOT)) {
@@ -922,7 +921,7 @@ internal class ElevateMetadataSwap(private val application: Application) :
                     response, extraSync = page.syncData, urls = listOf(page.url))
                 val movie = response?.type in setOf(TvType.Movie, TvType.AnimeMovie) ||
                     runCatching { JSONObject(page.url).optString("type") == "movie" }.getOrDefault(false)
-                val locale = getCurrentLocale(application).replace('_', '-')
+                val locale = getCurrentLocale(fragment.requireContext()).replace('_', '-')
                 if (provider == "AIO") Log.i("ElevateAioTrace",
                     "phase=IDS key=$traceKey responseMatched=${response != null}" +
                         " ignoreNative=${ElevateMediaIdentity.ignoreNativeAnimeIds(response)}" +
@@ -945,7 +944,7 @@ internal class ElevateMetadataSwap(private val application: Application) :
                         val aioRaw = if (provider == "AIO") Addon.load(
                             manifest, movie, aioIds, page.url, locale, policy == "true", traceKey)
                         else null
-                        val aio = aioRaw?.let { metadataFromAddon(it, includeActors) }
+                        val aio = aioRaw?.let { metadataFromAddon(it, includeActors, locale) }
                         if (provider == "AIO") Log.i("ElevateAioTrace",
                             "phase=PARSE key=$traceKey response=${aioRaw != null}" +
                                 " parsed=${aio != null} plotChars=${aio?.overview?.length ?: 0}" +

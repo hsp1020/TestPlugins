@@ -296,6 +296,9 @@ internal class ElevateAudioTrackSelector(private val application: Application) :
         if (originLanguage == null && !originAttempted && available > 1 &&
             (lookupTmdb != null || lookupImdb != null || lookupSimkl != null ||
                 lookupAnimeIds.isNotEmpty() || unresolvedOffline?.parentId != null)) {
+            val locale = fragment?.context?.let {
+                com.lagradost.cloudstream3.ui.settings.getCurrentLocale(it).replace('_', '-')
+            } ?: return
             originAttempted = true
                 val version = sourceVersion
             val sourcePlayer = current
@@ -344,7 +347,7 @@ internal class ElevateAudioTrackSelector(private val application: Application) :
                     }
                     tmdbId?.let {
                         ElevateTmdbMetadata.originalLanguage(it, resolvedMovie,
-                            com.lagradost.cloudstream3.ui.settings.getCurrentLocale(application),
+                            locale,
                             includeCredits = ElevateFeaturePrefs.enabled(application,
                                 ElevateFeature.ACTOR_INFORMATION))
                     }

@@ -148,14 +148,13 @@ internal class ElevateActorHook(
         return mapped.anilist?.let { anilist(it) }
     }
 
-    private suspend fun tmdb(raw: String, movie: Boolean): CastResult? {
+    private suspend fun tmdb(raw: String, movie: Boolean, locale: String): CastResult? {
         val id = positive(raw)
         val apiKey = ElevateIdResolver.tmdbApiKey()
         if (id == null || apiKey == null) {
             return null
         }
         return try {
-            val locale = getCurrentLocale(appContext)
             // Credits live in a separate shared cache entry, not inside details().
             val json = ElevateTmdbMetadata.credits(id, movie, locale) ?: return null
             val pairs = ArrayList<Pair<ActorData, ElevateActorPersonRef>>()
@@ -201,7 +200,7 @@ internal class ElevateActorHook(
 
     /** Provider actors remain available only after Elevate API resolution has failed. */
     private suspend fun resolve(page: ResultData, response: LoadResponse?, ids: Ids,
-        selectedSeason: Int?, multiSeason: Boolean): CastResult? {
+        selectedSeason: Int?, multiSeason: Boolean, locale: String): CastResult? {
         val type = response?.type
         val kind = runCatching {
             JSONObject(response?.url ?: page.url).optString("type").lowercase()
@@ -309,12 +308,12 @@ internal class ElevateActorHook(
             val result = when (candidate) {
                 "anilist" -> ids.anilist?.let { anilist(it) }
                 "mal" -> ids.mal?.let { animeMapped("mal", it) }
-                "tmdb" -> ids.tmdb?.let { tmdb(it, movie) }
+                "tmdb" -> ids.tmdb?.let { tmdb(it, movie, locale) }
                 "imdb" -> ids.imdb?.let { imdb ->
-                    ElevateIdResolver.tmdbForImdb(imdb, movie)?.let { tmdb(it, movie) }
+                    ElevateIdResolver.tmdbForImdb(imdb, movie)?.let { tmdb(it, movie, locale) }
                 }
                 "simkl" -> ids.simkl?.let { simkl ->
-                    (simklMapping ?: ElevateIdResolver.simkl(simkl, movie))?.tmdb?.let { tmdb(it, movie) }
+                    (simklMapping ?: ElevateIdResolver.simkl(simkl, movie))?.tmdb?.let { tmdb(it, movie, locale) }
                 }
                 else -> null
             }
@@ -594,7 +593,8 @@ internal class ElevateActorHook(
             }
             loadJob = main.launch {
                 val loaded = try {
-                    resolve(page, response, ids, season, multiSeason)
+                    resolve(page, response, ids, season, multiSeason,
+                        getCurrentLocale(fragment.requireContext()).replace('_', '-'))
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (error: Exception) {
