@@ -438,9 +438,14 @@ internal class ElevateMetadataSwap(private val application: Application) :
                         it.string("iso_639_1") == "en" || it.string("iso_3166_1") == "US"
                     }?.optJSONObject("data")?.string("title", "name")
             } ?: if (json.string("original_language") == "en") originalName else null
+        val age = certification(json, movie, locale)
+        val ratingsField = if (movie) "release_dates" else "content_ratings"
+        Log.i("ElevateCertification", "phase=TMDB id=$id movie=$movie locale=$locale" +
+            " entries=${json.optJSONObject(ratingsField)?.optJSONArray("results")?.length() ?: -1}" +
+            " selected=$age")
         return Metadata(title, overview, poster, backdrop, logo, json.names("genres"),
             year, rating, minutes?.let { "$it mins" },
-            certification(json, movie, locale), status, tmdbTrailers(json, locale),
+            age, status, tmdbTrailers(json, locale),
             emptyMap(), logoForeign = foreign,
             originalTitle = originalName, englishTitle = english ?: originalName,
             originalLanguage = json.string("original_language"),
@@ -731,6 +736,22 @@ internal class ElevateMetadataSwap(private val application: Application) :
             }
         }
 
+        private fun publishSwap(page: ResultData) {
+            val badge = fragment.view?.findViewById<android.widget.TextView>(R.id.result_meta_content_rating)
+            fun report(phase: String) {
+                Log.i("ElevateCertification", "phase=$phase key=${page.url.hashCode()}" +
+                    " id=$detailId originalHasRating=${original?.contentRatingText != null}" +
+                    " swapHasRating=${page.contentRatingText != null}" +
+                    " text=${badge?.text} width=${badge?.width}" +
+                    " layoutWidth=${badge?.layoutParams?.width} visibility=${badge?.visibility}")
+            }
+            report("UI_BEFORE")
+            nativePage(model, page)
+            badge?.post {
+                if (swapped === page && badge.isAttachedToWindow) report("UI_AFTER")
+            }
+        }
+
         private var serial = 0
         private val observer = Observer<Resource<ResultData>?> { state ->
             when (state) {
@@ -765,7 +786,7 @@ internal class ElevateMetadataSwap(private val application: Application) :
                             val refreshed = current.toPage(page, movie, !ElevateFeaturePrefs.enabled(
                                 application, ElevateFeature.ACTOR_INFORMATION))
                             swapped = refreshed
-                            nativePage(model, refreshed)
+                            publishSwap(refreshed)
                         } else if (pendingPage != null) {
                             // Do not reveal a prior provider's page while the new swap loads.
                             nativePageLoading(page)
@@ -1023,7 +1044,7 @@ internal class ElevateMetadataSwap(private val application: Application) :
                 detailLocale = locale
                 swapped = current.toPage(page, movie, includeActors)
                 pendingPage = null
-                swapped?.let { nativePage(model, it) }
+                swapped?.let(::publishSwap)
                 if (provider == "AIO") Log.i("ElevateAioTrace",
                     "phase=PAGE key=$traceKey source=${current.source}" +
                         " plotChars=${current.overview?.length ?: 0}" +
