@@ -332,7 +332,6 @@ internal class ElevateMetadataSwap(private val application: Application) :
     private fun tmdbTrailers(json: JSONObject, locale: String): List<TrailerChoice> {
         val array = json.optJSONObject("videos")?.optJSONArray("results") ?: return emptyList()
         val language = locale.substringBefore('-').lowercase(Locale.ROOT)
-        val region = Locale.forLanguageTag(locale).country
         val ranked = ArrayList<Triple<Int, JSONObject, String>>()
         for (i in 0 until array.length()) {
             val item = array.optJSONObject(i) ?: continue
@@ -343,12 +342,9 @@ internal class ElevateMetadataSwap(private val application: Application) :
                 item.string("type") ?: "Trailer", item.string("iso_639_1"))
             if (choice.youtubeId == null) continue
             val lang = item.string("iso_639_1")
-            val country = item.string("iso_3166_1")
             val rank = when {
-                lang.equals(language, true) && region.isNotBlank() &&
-                    country.equals(region, true) -> 0
-                lang.equals(language, true) -> 1
-                lang.equals("en", true) -> 2
+                lang.equals(language, true) -> 0
+                lang.equals("en", true) -> 1
                 else -> continue
             }
             ranked += Triple(rank, item, url)
