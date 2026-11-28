@@ -158,21 +158,15 @@ internal class ElevateMdbRatings(
         val response = try {
             val modern = "https://api.mdblist.com/" + key.provider + "/" + kind + "/" + key.id +
                 "/?apikey=" + android.net.Uri.encode(apiKey) + "&append_to_response=keyword"
-            val response = app.get(modern, timeout = 15L)
-            if (response.code !in 200..299) android.util.Log.w("ElevateMdbRatings",
-                "Modern MDB HTTP ${response.code} for ${key.provider}:${key.id}")
-            JSONObject(response.text).also {
+            JSONObject(app.get(modern, timeout = 15L).text).also {
                 if (it.optJSONArray("ratings") == null) error("MDBList missing ratings")
             }
         } catch (e: CancellationException) {
             throw e
         } catch (_: Exception) {
             val field = if (key.provider == "tmdb") "tm" else "i"
-            val response = app.get("https://mdblist.com/api/?apikey=" + android.net.Uri.encode(apiKey) +
-                "&" + field + "=" + key.id, timeout = 15L)
-            if (response.code !in 200..299) android.util.Log.w("ElevateMdbRatings",
-                "Legacy MDB HTTP ${response.code} for ${key.provider}:${key.id}")
-            JSONObject(response.text)
+            JSONObject(app.get("https://mdblist.com/api/?apikey=" + android.net.Uri.encode(apiKey) +
+                "&" + field + "=" + key.id, timeout = 15L).text)
         }
         val ratings = response.optJSONArray("ratings") ?: return emptyList()
         val keywords = response.optJSONArray("keywords")
@@ -377,14 +371,9 @@ internal class ElevateMdbRatings(
             val requested = generation
             io.launch {
                 val target = key ?: resolveOther(candidates, movie, apiKey.hashCode())
-                if (target == null) {
-                    android.util.Log.w("ElevateMdbRatings", "No verified MDB ID for ${candidates.joinToString()}")
-                    return@launch
-                }
+                    ?: return@launch
                 val found = try { get(target, apiKey) }
                     catch (e: CancellationException) { return@launch }
-                if (found.isEmpty()) android.util.Log.w("ElevateMdbRatings",
-                    "No ratings returned for ${target.provider}:${target.id} movie=${target.movie}")
                 main.post {
                     if (!active || fragment.view !== root || bindings[fragment] !== this@Binding ||
                         identity != selected || generation != requested) return@post
