@@ -177,9 +177,10 @@ internal object ElevateAniListActors {
         else -> listOf("media" to "characterRole voiceActors(language: JAPANESE) { id name { userPreferred full native } }")
     }
 
-    private fun creditSelection(source: ElevateActorSource, page: Int): String =
+    private fun creditSelection(source: ElevateActorSource, page: Int, onlyOrder: Int? = null): String =
         creditFields(source).flatMapIndexed { index, (field, edgeFields) ->
-            listOf("POPULARITY_DESC", "START_DATE_DESC").mapIndexed { order, sort ->
+            listOf("POPULARITY_DESC", "START_DATE_DESC").mapIndexedNotNull { order, sort ->
+                if (onlyOrder != null && onlyOrder != order) return@mapIndexedNotNull null
                 val type = if (field == "characterMedia") "" else ", type: ANIME"
                 "c${index}_$order: $field(page: $page, perPage: 25, sort: $sort$type) { pageInfo { hasNextPage } edges { $edgeFields node { $MEDIA } } }"
             }
@@ -199,17 +200,18 @@ internal object ElevateAniListActors {
         }
     }
 
-    suspend fun credits(id: Int, source: ElevateActorSource, page: Int): JSONObject {
+    suspend fun credits(id: Int, source: ElevateActorSource, page: Int, order: Int? = null): JSONObject {
         val root = root(source)
-        val node = query("{ $root(id: $id) { ${creditSelection(source, page)} } }")
+        val node = query("{ $root(id: $id) { ${creditSelection(source, page, order)} } }")
             .optJSONObject(root) ?: error("AniList credits unavailable")
-        return parseCredits(node, source)
+        return parseCredits(node, source, order)
     }
 
-    private fun parseCredits(node: JSONObject, source: ElevateActorSource): JSONObject {
+    private fun parseCredits(node: JSONObject, source: ElevateActorSource, onlyOrder: Int? = null): JSONObject {
         val items = JSONArray()
         val more = BooleanArray(2)
         for (index in creditFields(source).indices) for (order in 0..1) {
+            if (onlyOrder != null && onlyOrder != order) continue
             val connection = node.optJSONObject("c${index}_$order")
                 ?: error("AniList credits unavailable")
             more[order] = more[order] || connection.optJSONObject("pageInfo")?.optBoolean("hasNextPage") == true

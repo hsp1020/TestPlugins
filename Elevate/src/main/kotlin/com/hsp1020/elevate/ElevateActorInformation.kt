@@ -229,7 +229,12 @@ internal object ElevateActorInformation {
                     source == ElevateActorSource.TMDB -> request(personId, endpoint, lang, apiKey)
                     endpoint == "/initial" -> ElevateAniListActors.initial(personId, source)
                     endpoint.isEmpty() -> ElevateAniListActors.profile(personId, source)
-                    else -> ElevateAniListActors.credits(personId, source, endpoint.substringAfterLast(':').toInt())
+                    else -> ElevateAniListActors.credits(personId, source, endpoint.substringAfterLast(':').toInt(),
+                        when (endpoint.substringBefore(':')) {
+                            "/popular_credits" -> 0
+                            "/latest_credits" -> 1
+                            else -> null
+                        })
                 }
                 if (endpoint == "/initial") {
                     result.optJSONObject("profile")?.let {
@@ -416,10 +421,14 @@ internal object ElevateActorInformation {
         val status: String? = null,
         val people: Map<Int, String> = emptyMap()
     )
-    private fun creditPage(items: JSONArray, last: JSONObject): JSONObject =
-        JSONObject().put("cast", items).put("hasNextPage", last.optBoolean("hasNextPage"))
-            .put("popularHasNext", last.optBoolean("popularHasNext"))
-            .put("latestHasNext", last.optBoolean("latestHasNext"))
+    private fun creditPage(items: JSONArray, popularMore: Boolean, latestMore: Boolean): JSONObject =
+        JSONObject().put("cast", items).put("hasNextPage", popularMore || latestMore)
+            .put("popularHasNext", popularMore).put("latestHasNext", latestMore)
+
+    private fun creditEndpoint(order: Int, page: Int) =
+        (if (order == 0) "/popular_credits:" else "/latest_credits:") + page
+
+    private fun creditMoreKey(order: Int) = if (order == 0) "popularHasNext" else "latestHasNext"
 
     private fun credits(json: JSONObject, preferCrew: Boolean, anilist: Boolean = false,
         order: Int? = null): List<Credit> {
@@ -585,7 +594,7 @@ internal object ElevateActorInformation {
         private var scroll: ScrollView? = null
         private var bioExpanded = false
         private val creditScroll = mutableMapOf<String, Int>()
-        private var aniCreditPage = 1
+        private val aniCreditPages = intArrayOf(1, 1)
         private val actorHistory = ArrayList<JSONObject>()
         private var contentToken: Any? = null
         private var releaseContent: (() -> Unit)? = null
@@ -636,7 +645,7 @@ internal object ElevateActorInformation {
             focusedCreditKey = null
             bioExpanded = false
             creditScroll.clear()
-            aniCreditPage = 1
+            aniCreditPages.fill(1)
         }
 
         private fun snapshot(): JSONObject? {
@@ -650,7 +659,8 @@ internal object ElevateActorInformation {
                 put("photo", actor.photo)
                 put("crew", actor.preferCrew)
                 put("actorSource", actor.source.name)
-                put("aniCreditPage", aniCreditPage)
+                put("aniPopularPage", aniCreditPages[0])
+                put("aniLatestPage", aniCreditPages[1])
                 put("scroll", scroll?.scrollY ?: 0)
                 put("creditScroll", JSONObject(creditScroll.toMap()))
                 put("creditFocus", focusedCreditKey)
@@ -694,7 +704,8 @@ internal object ElevateActorInformation {
                             ElevateActorSource.ANILIST_VOICE else it
                     }
             )
-            aniCreditPage = obj.optInt("aniCreditPage", 1).coerceAtLeast(1)
+            aniCreditPages[0] = obj.optInt("aniPopularPage", obj.optInt("aniCreditPage", 1)).coerceAtLeast(1)
+            aniCreditPages[1] = obj.optInt("aniLatestPage", obj.optInt("aniCreditPage", 1)).coerceAtLeast(1)
             bioExpanded = obj.optBoolean("expanded")
             focusedCreditKey = obj.optString("creditFocus").takeIf {
                 it.isNotBlank() && it != "null"
@@ -1211,19 +1222,23 @@ internal object ElevateActorInformation {
                         return try {
                             if (!anilist) Result.success(cached(actor.id, "/combined_credits", language, key))
                             else {
-                                val merged = JSONArray()
-                                var last = JSONObject()
-                                for (page in 1..aniCreditPage) {
-                                    val chunk = if (page == 1 && initialResult != null)
-                                        initialResult.getOrThrow().optJSONObject("credits")
-                                            ?: error("AniList credits unavailable")
-                                    else cached(actor.id, "/combined_credits:$page", "", "", actor.source)
-                                    val items = chunk.optJSONArray("cast") ?: JSONArray()
-                                    for (n in 0 until items.length()) merged.put(items.get(n))
-                                    last = chunk
-                                    if (!chunk.optBoolean("hasNextPage")) break
+                                val first = if (initialResult != null)
+                                    initialResult.getOrThrow().optJSONObject("credits")
+                                        ?: error("AniList credits unavailable")
+                                else cached(actor.id, "/combined_credits:1", "", "", actor.source)
+                                val merged = first.optJSONArray("cast") ?: JSONArray()
+                                val more = BooleanArray(2) { first.optBoolean(creditMoreKey(it)) }
+                                for (order in 0..1) {
+                                    val target = aniCreditPages[order]
+                                    for (page in 2..target) {
+                                        if (!more[order]) break
+                                        val chunk = cached(actor.id, creditEndpoint(order, page), "", "", actor.source)
+                                        val items = chunk.optJSONArray("cast") ?: JSONArray()
+                                        for (n in 0 until items.length()) merged.put(items.get(n))
+                                        more[order] = chunk.optBoolean(creditMoreKey(order))
+                                    }
                                 }
-                                Result.success(creditPage(merged, last))
+                                Result.success(creditPage(merged, more[0], more[1]))
                             }
                         }
                         catch (e: CancellationException) { throw e }
@@ -1570,13 +1585,6 @@ internal object ElevateActorInformation {
                                         renderCards(if (wasFullyShown) shown + 12 else shown.coerceAtLeast(12))
                                         preparePosters(entries, shown)
                                         fillShortStrip()
-                                    } else if (anilist && title != "Upcoming") {
-                                        // Filtered/duplicate-only pages may not extend this row.
-                                        strip.post {
-                                            if (isCurrent() && strip.width > 0 && shown == entries.size &&
-                                                strip.scrollX + strip.width >= entries.size * dp(124))
-                                                requestNextPage(title)
-                                        }
                                     }
                                 }
                             }
@@ -1590,17 +1598,34 @@ internal object ElevateActorInformation {
                                 return@next
                             requestJob = scope.launch {
                                 try {
-                                    val page = aniCreditPage + 1
-                                    val chunk = cached(actor.id, "/combined_credits:$page", "", "", actor.source)
+                                    val order = if (title == "Popular") 0 else 1
+                                    val page = aniCreditPages[order] + 1
+                                    val chunk = cached(actor.id, creditEndpoint(order, page), "", "", actor.source)
                                     if (!isCurrent() || generation != ticket) return@launch
                                     val merged = JSONArray()
                                     for (data in listOf(workData, chunk)) {
                                         val items = data.optJSONArray("cast") ?: continue
                                         for (n in 0 until items.length()) merged.put(items.get(n))
                                     }
-                                    aniCreditPage = page
+                                    aniCreditPages[order] = page
                                     save()
-                                    renderWork(creditPage(merged, chunk))
+                                    val more = BooleanArray(2) {
+                                        (if (it == order) chunk else workData).optBoolean(creditMoreKey(it))
+                                    }
+                                    renderWork(creditPage(merged, more[0], more[1]))
+                                    // Continue only the requested stream when filtering leaves the row unchanged.
+                                    val requested = if (order == 0) popular else if (title == "Upcoming") upcoming else latest
+                                    val updated = credits(chunk, actor.preferCrew, true, order)
+                                    val extendsRow = updated.any { item ->
+                                        requested.none { it.id == item.id } && when (title) {
+                                            "Latest" -> item.status in setOf("RELEASING", "FINISHED", "HIATUS")
+                                            "Upcoming" -> item.status == "NOT_YET_RELEASED"
+                                            else -> true
+                                        }
+                                    }
+                                    if (!extendsRow && more[order] && title != "Upcoming") {
+                                        filmArea.post { if (isCurrent() && generation == ticket) requestNextPage(title) }
+                                    }
                                 } catch (e: CancellationException) { throw e }
                                 catch (error: Exception) {
                                     if (isCurrent() && generation == ticket) {
