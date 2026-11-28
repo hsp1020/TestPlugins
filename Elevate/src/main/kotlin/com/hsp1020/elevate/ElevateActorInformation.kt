@@ -422,7 +422,8 @@ internal object ElevateActorInformation {
         private val creditScroll = mutableMapOf<String, Int>()
         private var aniCreditPage = 1
         private val actorHistory = ArrayList<JSONObject>()
-        private var linkedPerson: ElevateActorPersonRef? = null
+        private var contentToken: Any? = null
+        private var releaseContent: (() -> Unit)? = null
         private var linkJob: kotlinx.coroutines.Job? = null
         private var closed = false
         private val resumeObserver = LifecycleEventObserver { _, event ->
@@ -555,23 +556,42 @@ internal object ElevateActorInformation {
         private fun show(originProvider: String?, actor: ElevateActorPersonRef, origin: String, resumeY: Int = 0) {
             if (!fragment.isAdded || closed) return
             if (dialog?.isShowing == true && currentPerson == actor && currentSource == originProvider) return
+            val activity = fragment.activity ?: return
+            val previous = dialog
+            val reuse = previous?.isShowing == true
+            val token = Any()
+            contentToken = token
             val originEntry = runCatching {
                 fragment.findNavController().currentBackStackEntry
             }.getOrNull()
             originState = originEntry?.savedStateHandle
             originEntryId = originEntry?.id
             requestJob?.cancel()
-            detailHandoff?.close()
+            requestJob = null
+            linkJob?.cancel()
+            linkJob = null
+            releaseContent?.invoke()
+            releaseContent = null
             detailHandoff = null
             preserve = true
-            dialog?.dismiss()
+            if (!reuse) previous?.dismiss()
             currentPerson = actor
             currentSource = originProvider
             currentOrigin = origin
             preserve = false
 
-            val activity = fragment.activity ?: return
-            val windowDialog = AppCompatDialog(activity, R.style.DialogFullscreen)
+            // Keep the same opaque window when following an actor link or returning to its parent.
+            val windowDialog = if (reuse) previous!! else object : AppCompatDialog(activity, R.style.DialogFullscreen) {
+                override fun dismiss() {
+                    if (dialog === this && !preserve && !closed && actorHistory.isNotEmpty() &&
+                        detailHandoff?.isActive != true) {
+                        restoreActor(actorHistory.removeAt(actorHistory.lastIndex))
+                        return
+                    }
+                    super.dismiss()
+                }
+            }
+            fun isCurrent() = dialog === windowDialog && contentToken === token
             // Decode a TMDB credit poster once for every Popular/Latest occurrence.
             // Each card retains its own ImageView, focus and custom-poster overlay.
             val nativePosterScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -631,14 +651,14 @@ internal object ElevateActorInformation {
                     nativePosterScope.launch {
                         try {
                             val decoded = flight?.await()
-                            if (decoded != null && dialog === windowDialog &&
+                            if (decoded != null && isCurrent() &&
                                 image.drawable === initial && image.isAttachedToWindow)
                                 image.setImageDrawable(decoded.asDrawable(resources))
                         } catch (cancelled: CancellationException) { throw cancelled }
                           catch (_: Exception) { /* Keep native placeholder on failure. */ }
 
                         // Custom Posters is independent of the Actor Information toggle.
-                        if (dialog !== windowDialog || !image.isAttachedToWindow ||
+                        if (!isCurrent() || !image.isAttachedToWindow ||
                             !ElevateFeaturePrefs.enabled(activity, ElevateFeature.LIBRARY_POSTERS))
                             return@launch
                         val config = LibraryPosterPrefs.get(activity)
@@ -649,7 +669,7 @@ internal object ElevateActorInformation {
                         else null
                         suspend fun display(poster: String): Boolean {
                             val result = PosterWipe.load(image, poster) {
-                                dialog === windowDialog && image.isAttachedToWindow &&
+                                isCurrent() && image.isAttachedToWindow &&
                                     ElevateFeaturePrefs.enabled(activity, ElevateFeature.LIBRARY_POSTERS) &&
                                     LibraryPosterPrefs.get(activity) == config
                             }
@@ -677,7 +697,7 @@ internal object ElevateActorInformation {
             val handoff = ElevateActorHandoff(
                 activity, windowDialog, navigation,
                 onLeave = {
-                    if (dialog === windowDialog) {
+                    if (isCurrent()) {
                         actorHistory.clear()
                         preserve = false
                         windowDialog.dismiss()
@@ -685,17 +705,18 @@ internal object ElevateActorInformation {
                 },
                 onReturnStart = {
                     // hide() does not necessarily reset isShowing; always call show() to unhide.
-                    if (!closed && dialog === windowDialog) windowDialog.show()
+                    if (!closed && isCurrent()) windowDialog.show()
                 },
                 onReturn = {
-                    if (closed) {
+                    if (!isCurrent()) Unit
+                    else if (closed) {
                         preserve = true
                         windowDialog.dismiss()
                     } else {
                         windowDialog.show()
                         focusedCreditView?.takeIf { it.isAttachedToWindow }?.let { focus ->
                             focus.post {
-                                if (dialog === windowDialog && windowDialog.isShowing &&
+                                if (isCurrent() && windowDialog.isShowing &&
                                     focus.isAttachedToWindow && focus.isShown)
                                     focus.requestFocus()
                             }
@@ -703,7 +724,7 @@ internal object ElevateActorInformation {
                     }
                 },
                 onReady = {
-                    if (closed && dialog === windowDialog) {
+                    if (closed && isCurrent()) {
                         preserve = true
                         windowDialog.dismiss()
                     }
@@ -756,7 +777,7 @@ internal object ElevateActorInformation {
             root.addView(scroller, LinearLayout.LayoutParams(-1, 0, 1f))
             fun revealBody() {
                 body.doOnPreDraw {
-                    if (dialog === windowDialog) {
+                    if (isCurrent()) {
                         body.visibility = View.VISIBLE
                         skeleton.loading(false)
                         if (isLayout(TV)) focusedCreditView?.takeIf {
@@ -799,7 +820,7 @@ internal object ElevateActorInformation {
             var profileLoaded = false
             var extraProfileFacts = 0
             details.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
-                if (!profileLoaded || dialog !== windowDialog) return@addOnLayoutChangeListener
+                if (!profileLoaded || !isCurrent()) return@addOnLayoutChangeListener
 
                 val maxDiameter = (profileRow.width - dp(140)).coerceAtLeast(dp(70))
 
@@ -828,7 +849,7 @@ internal object ElevateActorInformation {
 
             var biographyReady = false
             fun updateBiographyToggle() {
-                if (!biographyReady || dialog !== windowDialog) return
+                if (!biographyReady || !isCurrent()) return
                 val contentWidth = biography.width - biography.compoundPaddingLeft -
                     biography.compoundPaddingRight
                 if (contentWidth <= 0) return
@@ -869,7 +890,7 @@ internal object ElevateActorInformation {
             body.addView(filmArea, if (wide) LinearLayout.LayoutParams(0, -2, 3f)
                 else LinearLayout.LayoutParams(-1, -2))
             root.doOnPreDraw {
-                if (dialog !== windowDialog) return@doOnPreDraw
+                if (!isCurrent()) return@doOnPreDraw
                 val rootScreen = IntArray(2).also { root.getLocationOnScreen(it) }
                 val left = backScreen?.get(0)?.minus(rootScreen[0])?.coerceAtLeast(0) ?: dp(15)
                 val statusTop = ViewCompat.getRootWindowInsets(root)
@@ -887,13 +908,9 @@ internal object ElevateActorInformation {
                     heading.layoutParams = this
                 }
             }
-            windowDialog.requestWindowFeature(Window.FEATURE_NO_TITLE)
-            windowDialog.setContentView(root)
-            windowDialog.window?.setLayout(-1, -1)
-            windowDialog.setOnDismissListener {
-                forgetController(activity, originEntryId, this@Controller)
-                    scrollListeners.forEach { (view, listener) ->
-    
+            if (!reuse) windowDialog.requestWindowFeature(Window.FEATURE_NO_TITLE)
+            releaseContent = {
+                scrollListeners.forEach { (view, listener) ->
                     view.viewTreeObserver.takeIf { it.isAlive }?.removeOnScrollChangedListener(listener)
                 }
                 scrollListeners.clear()
@@ -901,24 +918,19 @@ internal object ElevateActorInformation {
                 handoff.close()
                 if (detailHandoff === handoff) detailHandoff = null
                 skeleton.loading(false)
-                if (dialog !== windowDialog) return@setOnDismissListener
+            }
+            windowDialog.setOnDismissListener {
+                if (!isCurrent()) return@setOnDismissListener
+                forgetController(activity, originEntryId, this@Controller)
+                contentToken = null
+                releaseContent?.invoke()
+                releaseContent = null
                 requestJob?.cancel()
                 requestJob = null
                 linkJob?.cancel()
                 linkJob = null
                 dialog = null
                 scroll = null
-                val next = linkedPerson
-                linkedPerson = null
-                if (!closed && next != null) {
-                    resetActorPosition()
-                    show(originProvider, next, origin)
-                    return@setOnDismissListener
-                }
-                if (!preserve && !closed && actorHistory.isNotEmpty()) {
-                    restoreActor(actorHistory.removeAt(actorHistory.lastIndex))
-                    return@setOnDismissListener
-                }
                 if (!preserve && !closed) {
                     clearState()
                     val focusTarget = originActorFocus?.takeIf { it.isAttachedToWindow }
@@ -943,13 +955,14 @@ internal object ElevateActorInformation {
                 }
             }
             dialog = windowDialog
-            windowDialog.show()
+            windowDialog.setContentView(root)
+            if (!reuse) windowDialog.show()
             windowDialog.window?.setLayout(-1, -1)
             if (isLayout(TV)) back.requestFocus()
             save()
             scroller.post { scroller.scrollTo(0, resumeY) }
             val scrollerListener = ViewTreeObserver.OnScrollChangedListener {
-                if (dialog === windowDialog) save()
+                if (isCurrent()) save()
             }
             scroller.viewTreeObserver.addOnScrollChangedListener(scrollerListener)
             scrollListeners.add(scroller to scrollerListener)
@@ -1085,7 +1098,7 @@ internal object ElevateActorInformation {
                             biographyReady = true
                             updateBiographyToggle()
                             biography.doOnPreDraw {
-                                if (dialog === windowDialog && generation == ticket)
+                                if (isCurrent() && generation == ticket)
                                     updateBiographyToggle()
                             }
                         }.onFailure { error ->
@@ -1101,7 +1114,7 @@ internal object ElevateActorInformation {
                                         isEnabled = false
                                         requestJob = scope.launch {
                                             val result = loadProfile()
-                                            if (dialog === windowDialog && generation == ticket)
+                                            if (isCurrent() && generation == ticket)
                                                 renderProfile(result)
                                         }
                                     }
@@ -1111,10 +1124,10 @@ internal object ElevateActorInformation {
                         summary?.let { details.addView(it, creditsInsertAt.coerceAtMost(details.childCount)) }
                     }
                     val personResult = profile.await()
-                    if (dialog !== windowDialog || generation != ticket) return@launch
+                    if (!isCurrent() || generation != ticket) return@launch
                     renderProfile(personResult)
                     val workResult = work.await()
-                    if (dialog !== windowDialog || generation != ticket) return@launch
+                    if (!isCurrent() || generation != ticket) return@launch
                     filmArea.removeAllViews()
                     val sectionUpdates = linkedMapOf<String, (List<Credit>) -> Unit>()
                     var moreButton: TextView? = null
@@ -1171,7 +1184,7 @@ internal object ElevateActorInformation {
                                         withContext(Dispatchers.IO) { ElevateXrdbVersion.resolve(config) }
                                     else null
                                     val poster = config.image(ids, movie, version) ?: return@launch
-                                    if (dialog === windowDialog &&
+                                    if (isCurrent() &&
                                         ElevateFeaturePrefs.enabled(activity, ElevateFeature.LIBRARY_POSTERS) &&
                                         LibraryPosterPrefs.get(activity) == config)
                                         PosterWipe.prefetch(activity, poster, dp(114), dp(180))
@@ -1234,7 +1247,7 @@ internal object ElevateActorInformation {
                                             }
                                             if (isLayout(TV)) setOnFocusChangeListener { focusedView, focused ->
                                                 if (focused && row.indexOfChild(focusedView) >= shown - 4) focusedView.post {
-                                                    if (dialog === windowDialog && focusedView.isAttachedToWindow)
+                                                    if (isCurrent() && focusedView.isAttachedToWindow)
                                                         requestMore()
                                                 }
                                             }
@@ -1278,7 +1291,7 @@ internal object ElevateActorInformation {
                                 val restoreX = creditScroll[title] ?: 0
                                 renderCards((restoreX / dp(124) + 12).coerceAtLeast(12))
                                 requestMore = {
-                                    if (dialog === windowDialog && shown < entries.size) {
+                                    if (isCurrent() && shown < entries.size) {
                                         renderCards(shown + 12)
                                         preparePosters(entries, shown)
                                     }
@@ -1287,14 +1300,14 @@ internal object ElevateActorInformation {
                                 // Fixed row minimum width keeps fling bounds stable as cards append.
                                 strip.addView(row)
                                 strip.post {
-                                    if (dialog === windowDialog) {
+                                    if (isCurrent()) {
                                         val x = creditScroll[title] ?: 0
                                         strip.scrollTo(x, 0)
                                     }
                                 }
                                 var lastStripX = strip.scrollX
                                 val stripListener = ViewTreeObserver.OnScrollChangedListener {
-                                    if (dialog === windowDialog && strip.scrollX != lastStripX) {
+                                    if (isCurrent() && strip.scrollX != lastStripX) {
                                         lastStripX = strip.scrollX
                                         creditScroll[title] = strip.scrollX
                                         save()
@@ -1338,7 +1351,7 @@ internal object ElevateActorInformation {
                                     try {
                                         val page = aniCreditPage + 1
                                         val chunk = cached(actor.id, "/combined_credits:$page", "", "", actor.source)
-                                        if (dialog !== windowDialog || generation != ticket) return@launch
+                                        if (!isCurrent() || generation != ticket) return@launch
                                         val merged = JSONArray()
                                         for (data in listOf(workData, chunk)) {
                                             val items = data.optJSONArray("cast") ?: continue
@@ -1350,7 +1363,7 @@ internal object ElevateActorInformation {
                                             .put("hasNextPage", chunk.optBoolean("hasNextPage")))
                                     } catch (e: CancellationException) { throw e }
                                     catch (_: Exception) {
-                                        if (dialog === windowDialog && generation == ticket) {
+                                        if (isCurrent() && generation == ticket) {
                                             button.text = "Retry load more"
                                             button.isEnabled = true
                                         }
@@ -1372,7 +1385,7 @@ internal object ElevateActorInformation {
                                     filmArea.addView(label("Loading credits…"))
                                     requestJob = scope.launch {
                                         val retry = loadWork()
-                                        if (dialog === windowDialog && generation == ticket) {
+                                        if (isCurrent() && generation == ticket) {
                                             filmArea.removeAllViews()
                                             renderCredits(retry)
                                         }
@@ -1409,6 +1422,7 @@ internal object ElevateActorInformation {
             if (closed || creditClickInFlight || linkJob?.isActive == true ||
                 detailHandoff?.isActive == true) return true
             val originDialog = dialog ?: return true
+            val token = contentToken ?: return true
             val source = when (kind) {
                 "character" -> ElevateActorSource.ANILIST_CHARACTER
                 "staff" -> ElevateActorSource.ANILIST_STAFF
@@ -1424,19 +1438,20 @@ internal object ElevateActorInformation {
                         val info = if (initial != null)
                             initial.getOrThrow().optJSONObject("profile") ?: error("AniList profile unavailable")
                         else cached(id, "", language, "", source)
-                        if (closed || dialog !== originDialog || !originDialog.isShowing) return@launch
+                        if (closed || dialog !== originDialog || !originDialog.isShowing ||
+                            contentToken !== token) return@launch
                         val name = info.optString("name").takeIf { it.isNotBlank() && it != "null" }
                             ?: error("AniList name unavailable")
                         val photo = info.optString("photo").takeIf { it.isNotBlank() && it != "null" }
                         val previous = snapshot() ?: return@launch
                         actorHistory.add(previous)
-                        linkedPerson = ElevateActorPersonRef(id, name, photo,
-                            source == ElevateActorSource.ANILIST_STAFF, source)
-                        preserve = true
-                        originDialog.dismiss()
+                        resetActorPosition()
+                        show(currentSource, ElevateActorPersonRef(id, name, photo,
+                            source == ElevateActorSource.ANILIST_STAFF, source), previous.getString("origin"))
                     } else {
                         val item = withContext(Dispatchers.IO) { ElevateAniListActors.media(id) }
-                        if (closed || dialog !== originDialog || !originDialog.isShowing) return@launch
+                        if (closed || dialog !== originDialog || !originDialog.isShowing ||
+                            contentToken !== token) return@launch
                         openCredit(currentSource, Credit(id,
                             if (item.optBoolean("movie")) "movie" else "tv",
                             item.getString("title"),
@@ -1445,7 +1460,7 @@ internal object ElevateActorInformation {
                     }
                 } catch (e: CancellationException) { throw e }
                 catch (_: Exception) {
-                    if (!closed && dialog === originDialog)
+                    if (!closed && dialog === originDialog && contentToken === token)
                         android.widget.Toast.makeText(view.context, "Unable to open AniList link",
                             android.widget.Toast.LENGTH_SHORT).show()
                 }
@@ -1455,6 +1470,7 @@ internal object ElevateActorInformation {
 
         private fun openCredit(providerUrl: String?, credit: Credit, view: View) {
             if (detailHandoff?.isActive == true || creditClickInFlight || closed) return
+            val token = contentToken ?: return
             val provider = model.currentRepo?.api
             val movie = credit.media == "movie"
             creditClickInFlight = true
@@ -1508,7 +1524,8 @@ internal object ElevateActorInformation {
                         }?.let { (id, type) -> "https://simkl.com/$type/$id" }
                         else -> null
                     }
-                    if (closed || !fragment.isAdded || dialog?.isShowing != true) return@launch
+                    if (closed || !fragment.isAdded || dialog?.isShowing != true ||
+                        contentToken !== token) return@launch
                     if (provider != null && route != null) {
                         val result = provider.newMovieSearchResponse(
                             credit.title, route,
@@ -1520,6 +1537,7 @@ internal object ElevateActorInformation {
                                 ?.let { "https://image.tmdb.org/t/p/w600_and_h900_bestv2$it" }
                         }
                         val covered = detailHandoff?.begin() == true
+                        if (!covered && credit.anilist) return@launch
                         SearchHelper.handleSearchClickCallback(
                             SearchClickCallback(SEARCH_ACTION_LOAD, view, -1, result))
                         if (!covered) {
@@ -1540,6 +1558,7 @@ internal object ElevateActorInformation {
                     val enter = activity.resources.getIdentifier("enter_anim", "anim", activity.packageName)
                     val exit = activity.resources.getIdentifier("exit_anim", "anim", activity.packageName)
                     val covered = detailHandoff?.begin() == true
+                    if (!covered && credit.anilist) return@launch
                     activity.navigate(searchId, Bundle().apply {
                         putString("search_query", credit.title)
                         putBoolean("global_detail_search", true)
@@ -1553,7 +1572,7 @@ internal object ElevateActorInformation {
                     throw cancelled
                 } catch (error: Throwable) {
                     if (error is VirtualMachineError || error is ThreadDeath) throw error
-                    detailHandoff?.close()
+                    if (contentToken === token) detailHandoff?.close()
                 } finally {
                     creditClickInFlight = false
                 }
@@ -1573,7 +1592,6 @@ internal object ElevateActorInformation {
             }
             closed = true
             preserve = true
-            linkedPerson = null
             actorHistory.clear()
             linkJob?.cancel()
             originActorFocus = null
