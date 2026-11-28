@@ -1337,6 +1337,8 @@ internal object ElevateActorInformation {
                     filmArea.removeAllViews()
                     val sectionUpdates = linkedMapOf<String, (List<Credit>) -> Unit>()
                     val retryPages = arrayOfNulls<TextView>(2)
+                    val rowCounts = IntArray(2)
+                    val fillTargets = IntArray(2)
                     var requestNextPage: (String) -> Unit = {}
                     var noCredits: TextView? = null
                     var currentWork: JSONObject? = null
@@ -1365,6 +1367,8 @@ internal object ElevateActorInformation {
                                 item.status == "HIATUS"
                             else item.date != null && item.date <= today
                         }.let { if (anilist) it else it.sortedByDescending(Credit::date) }
+                        rowCounts[0] = popular.size
+                        rowCounts[1] = latest.size
                         val upcoming = byDate.filter { item ->
                             if (anilist) item.status == "NOT_YET_RELEASED"
                             else item.date != null && item.date > today
@@ -1416,28 +1420,7 @@ internal object ElevateActorInformation {
                                 val insertAt = sections.take(index).count { sectionUpdates.containsKey(it.first) } * 2
                                 filmArea.addView(label(title, 19f, true), insertAt)
                                 lateinit var requestMore: () -> Unit
-                                val strip = if (anilist && title != "Upcoming") object : HorizontalScrollView(activity) {
-                                    private var startX = 0f
-                                    private var startY = 0f
-                                    private var shortRow = false
-                                    override fun dispatchTouchEvent(event: android.view.MotionEvent): Boolean {
-                                        when (event.actionMasked) {
-                                            android.view.MotionEvent.ACTION_DOWN -> {
-                                                startX = event.x
-                                                startY = event.y
-                                                shortRow = !canScrollHorizontally(1) && !canScrollHorizontally(-1)
-                                            }
-                                            android.view.MotionEvent.ACTION_UP -> {
-                                                val dx = startX - event.x
-                                                if (shortRow && dx > dp(32) && dx > kotlin.math.abs(startY - event.y))
-                                                    requestMore()
-                                                shortRow = false
-                                            }
-                                            android.view.MotionEvent.ACTION_CANCEL -> shortRow = false
-                                        }
-                                        return super.dispatchTouchEvent(event)
-                                    }
-                                } else HorizontalScrollView(activity)
+                                val strip = HorizontalScrollView(activity)
                                 val row = LinearLayout(activity).apply {
                                     orientation = LinearLayout.HORIZONTAL
                                     // HorizontalScrollView measures its child with UNSPECIFIED width:
@@ -1569,7 +1552,9 @@ internal object ElevateActorInformation {
                                         if (shown < entries.size) {
                                             renderCards(shown + 12)
                                             preparePosters(entries, shown)
-                                        } else if (title != "Upcoming") requestNextPage(title)
+                                        } else if (title != "Upcoming" && strip.scrollX > 0 &&
+                                            strip.scrollX + strip.width >= entries.size * dp(124))
+                                            requestNextPage(title)
                                     }
                                 }
                                 preloadSections.add { preparePosters(entries, shown) }
@@ -1585,6 +1570,7 @@ internal object ElevateActorInformation {
                                 }
                                 val stripListener = ViewTreeObserver.OnScrollChangedListener {
                                     if (isCurrent() && strip.scrollX != lastStripX) {
+                                        val movedForward = strip.scrollX > lastStripX
                                         lastStripX = strip.scrollX
                                         creditScroll[title] = strip.scrollX
                                         save()
@@ -1594,7 +1580,7 @@ internal object ElevateActorInformation {
                                             strip.scrollX + strip.width >= (shown - 4) * dp(124)) {
                                             requestMore()
                                         }
-                                        if (title != "Upcoming" && shown == entries.size && strip.width > 0 &&
+                                        if (title != "Upcoming" && movedForward && shown == entries.size && strip.width > 0 &&
                                             strip.scrollX + strip.width >= entries.size * dp(124)) {
                                             requestNextPage(title)
                                         }
@@ -1651,7 +1637,11 @@ internal object ElevateActorInformation {
                                     val result = creditPage(merged, more[0], more[1])
                                     save()
                                     renderWork(result, order)
-                                    if (extendsRow || !more[order]) break
+                                    val target = fillTargets[order]
+                                    if (!more[order] || (if (target > 0) rowCounts[order] >= target else extendsRow)) {
+                                        fillTargets[order] = 0
+                                        break
+                                    }
                                 }
                             } catch (e: CancellationException) { throw e }
                             catch (_: Exception) {
@@ -1679,6 +1669,22 @@ internal object ElevateActorInformation {
                     fun renderCredits(result: Result<JSONObject>) {
                         result.onSuccess {
                             renderWork(it, null)
+                            if (anilist) filmArea.doOnPreDraw {
+                                if (isCurrent() && generation == ticket) {
+                                    val width = filmArea.width - filmArea.paddingLeft - filmArea.paddingRight
+                                    if (width > 0) {
+                                        // Leave at least one scrollable card beyond the viewport.
+                                        val target = width / dp(124) + 1
+                                        listOf("Popular", "Latest").forEachIndexed { order, title ->
+                                            if (rowCounts[order] < target &&
+                                                currentWork?.optBoolean(creditMoreKey(order)) == true) {
+                                                fillTargets[order] = target
+                                                requestNextPage(title)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         }.onFailure { error ->
                             if (anilist) android.util.Log.w("ElevateAniListLink",
                                 "phase=CREDITS id=${actor.id} source=${actor.source}", error)
