@@ -171,10 +171,13 @@ internal object ElevateActorInformation {
         return JSONObject(response.text)
     }
 
-    private suspend fun cached(personId: Int, endpoint: String, lang: String, apiKey: String,
-        source: ElevateActorSource = ElevateActorSource.TMDB): JSONObject {
-        val cacheKey = source.name + "|" + personId + "|" + endpoint + "|" + lang + "|" + apiKey +
+    private fun cacheKey(personId: Int, endpoint: String, lang: String, apiKey: String,
+        source: ElevateActorSource): String =
+        source.name + "|" + personId + "|" + endpoint + "|" +
+            (if (source == ElevateActorSource.TMDB) lang else "") + "|" + apiKey +
             if (source != ElevateActorSource.TMDB && endpoint.isEmpty()) "|html-photo" else ""
+
+    private fun readCache(cacheKey: String): JSONObject? {
         val hit = synchronized(cache) {
             val entry = cache[cacheKey]
             if (entry != null && System.currentTimeMillis() - entry.time < TTL) {
@@ -192,28 +195,46 @@ internal object ElevateActorInformation {
                 cache.remove(cacheKey)?.let { cacheBytes -= it.bytes.size.toLong() }
             }
         }
+        return null
+    }
+
+    private fun writeCache(cacheKey: String, result: JSONObject) {
+        val bytes = result.toString().toByteArray(Charsets.UTF_8)
+        if (bytes.size.toLong() > MAX_CACHE_BYTES) return
+        synchronized(cache) {
+            cache.remove(cacheKey)?.let { cacheBytes -= it.bytes.size.toLong() }
+            cache[cacheKey] = CacheEntry(bytes, System.currentTimeMillis())
+            cacheBytes += bytes.size.toLong()
+            val iterator = cache.entries.iterator()
+            while ((cache.size > MAX_CACHE_ENTRIES || cacheBytes > MAX_CACHE_BYTES) && iterator.hasNext()) {
+                cacheBytes -= iterator.next().value.bytes.size.toLong()
+                iterator.remove()
+            }
+        }
+    }
+
+    private suspend fun cached(personId: Int, endpoint: String, lang: String, apiKey: String,
+        source: ElevateActorSource = ElevateActorSource.TMDB): JSONObject {
+        val cacheKey = cacheKey(personId, endpoint, lang, apiKey, source)
+        readCache(cacheKey)?.let { return it }
         val task = synchronized(flights) {
             flights[cacheKey] ?: sharedScope.async(start = CoroutineStart.LAZY) {
+                // Recheck after acquiring the flight in case another request just populated the cache.
+                readCache(cacheKey)?.let { return@async it }
                 val result = when {
                     source == ElevateActorSource.TMDB -> request(personId, endpoint, lang, apiKey)
+                    endpoint == "/initial" -> ElevateAniListActors.initial(personId, source)
                     endpoint.isEmpty() -> ElevateAniListActors.profile(personId, source)
                     else -> ElevateAniListActors.credits(personId, source, endpoint.substringAfterLast(':').toInt())
                 }
-                val bytes = result.toString().toByteArray(Charsets.UTF_8)
-                if (bytes.size.toLong() <= MAX_CACHE_BYTES) {
-                    synchronized(cache) {
-                        cache.remove(cacheKey)?.let { cacheBytes -= it.bytes.size.toLong() }
-                        cache[cacheKey] = CacheEntry(bytes, System.currentTimeMillis())
-                        cacheBytes += bytes.size.toLong()
-                        val iterator = cache.entries.iterator()
-                        while ((cache.size > MAX_CACHE_ENTRIES || cacheBytes > MAX_CACHE_BYTES) &&
-                            iterator.hasNext()) {
-                            val evicted = iterator.next()
-                            cacheBytes -= evicted.value.bytes.size.toLong()
-                            iterator.remove()
-                        }
+                if (endpoint == "/initial") {
+                    result.optJSONObject("profile")?.let {
+                        writeCache(cacheKey(personId, "", lang, "", source), it)
                     }
-                }
+                    result.optJSONObject("credits")?.let {
+                        writeCache(cacheKey(personId, "/combined_credits:1", "", "", source), it)
+                    }
+                } else writeCache(cacheKey, result)
                 result
             }.also { flight ->
                 flights[cacheKey] = flight
@@ -226,6 +247,17 @@ internal object ElevateActorInformation {
         }
         task.start()
         return task.await()
+    }
+
+    private suspend fun initialAniList(personId: Int, language: String,
+        source: ElevateActorSource): Result<JSONObject>? {
+        val profileKey = cacheKey(personId, "", language, "", source)
+        val creditsKey = cacheKey(personId, "/combined_credits:1", "", "", source)
+        if (readCache(profileKey) != null || readCache(creditsKey) != null ||
+            synchronized(flights) { profileKey in flights || creditsKey in flights }) return null
+        return try { Result.success(cached(personId, "/initial", "", "", source)) }
+        catch (e: CancellationException) { throw e }
+        catch (e: Exception) { Result.failure(e) }
     }
 
     private data class Credit(
@@ -971,9 +1003,13 @@ internal object ElevateActorInformation {
                 filmArea.tag = null
                 filmArea.addView(label("Loading credits…"))
                 requestJob = scope.launch {
-                    val profile = async(Dispatchers.IO) {
-                        try {
-                            val first = cached(actor.id, "", language, if (anilist) "" else key, actor.source)
+                    val initial = if (anilist) initialAniList(actor.id, language, actor.source) else null
+                    suspend fun loadProfile(initialResult: Result<JSONObject>? = null): Result<JSONObject> {
+                        return try {
+                            val first = if (initialResult != null)
+                                initialResult.getOrThrow().optJSONObject("profile")
+                                    ?: error("AniList profile unavailable")
+                            else cached(actor.id, "", language, if (anilist) "" else key, actor.source)
                             val bio = first.optString("biography")
                             if (!anilist && bio.isBlank() && !language.startsWith("en", true)) {
                                 val english = runCatching { cached(actor.id, "", "en-US", key) }.getOrNull()
@@ -984,14 +1020,17 @@ internal object ElevateActorInformation {
                         } catch (e: CancellationException) { throw e }
                         catch (e: Exception) { Result.failure<JSONObject>(e) }
                     }
-                    val work = async(Dispatchers.IO) {
-                        try {
+                    suspend fun loadWork(initialResult: Result<JSONObject>? = null): Result<JSONObject> {
+                        return try {
                             if (!anilist) Result.success(cached(actor.id, "/combined_credits", language, key))
                             else {
                                 val merged = JSONArray()
                                 var more = false
                                 for (page in 1..aniCreditPage) {
-                                    val chunk = cached(actor.id, "/combined_credits:$page", "", "", actor.source)
+                                    val chunk = if (page == 1 && initialResult != null)
+                                        initialResult.getOrThrow().optJSONObject("credits")
+                                            ?: error("AniList credits unavailable")
+                                    else cached(actor.id, "/combined_credits:$page", "", "", actor.source)
                                     val items = chunk.optJSONArray("cast") ?: JSONArray()
                                     for (n in 0 until items.length()) merged.put(items.get(n))
                                     more = chunk.optBoolean("hasNextPage")
@@ -1003,63 +1042,81 @@ internal object ElevateActorInformation {
                         catch (e: CancellationException) { throw e }
                         catch (e: Exception) { Result.failure<JSONObject>(e) }
                     }
+                    val profile = async(Dispatchers.IO) { loadProfile(initial) }
+                    val work = async(Dispatchers.IO) { loadWork(initial) }
+                    var summaryView: TextView? = null
+                    fun renderProfile(personResult: Result<JSONObject>) {
+                        val summary = summaryView
+                        details.removeViews(1, details.childCount - 1)
+                        personResult.onSuccess { info ->
+                            actorNameLabel.text = localizedActorName(info, actor.name, language)
+                            val birth = info.optString("birthday").takeIf { it.isNotBlank() && it != "null" }
+                            val death = info.optString("deathday").takeIf { it.isNotBlank() && it != "null" }
+                            val place = info.optString("place_of_birth").takeIf { it.isNotBlank() && it != "null" }
+                            val known = info.optString("known_for_department").takeIf { it.isNotBlank() && it != "null" }
+                            creditsInsertAt = if (known != null) 2 else 1
+                            val age = if (anilist) info.optString("age").takeIf { it.isNotBlank() && it != "null" } else null
+                            listOfNotNull(known?.let { "Known for: " + it },
+                                birth?.let { "Born: " + it + (if (anilist) age?.let { a -> " ($a)" }.orEmpty() else ageText(it, death)) },
+                                death?.let { "Died: " + it },
+                                place).forEach { details.addView(fact(it)) }
+                            if (anilist) {
+                                val extras = listOfNotNull(age?.takeIf { birth == null }?.let { "Age: $it" },
+                                    info.optString("blood_type").takeIf { it.isNotBlank() && it != "null" }?.let { "Blood type: $it" },
+                                    info.optString("years_active").takeIf { it.isNotBlank() && it != "null" }?.let { "Years active: $it" })
+                                extraProfileFacts = extras.size
+                                extras.forEach { details.addView(fact(it)) }
+                            }
+                            profileLoaded = true
+                            val about = info.optString("biography").takeIf { it.isNotBlank() && it != "null" }
+                                ?: "No biography available."
+                            if (anilist) {
+                                val revealed = mutableSetOf<Int>()
+                                fun renderBiography() {
+                                    biography.text = anilistBiography(about, revealed, ::openAniListLink) { index ->
+                                        revealed.add(index)
+                                        renderBiography()
+                                        updateBiographyToggle()
+                                    }
+                                    biography.movementMethod = LinkMovementMethod.getInstance()
+                                }
+                                renderBiography()
+                            } else biography.text = about
+                            biographyReady = true
+                            updateBiographyToggle()
+                            biography.doOnPreDraw {
+                                if (dialog === windowDialog && generation == ticket)
+                                    updateBiographyToggle()
+                            }
+                        }.onFailure { error ->
+                            profileLoaded = true
+                            biography.text = "Biography unavailable: " + (error.message ?: "Network error")
+                            details.addView(label("Retry profile", 14f, true).apply {
+                                isClickable = true
+                                isFocusable = true
+                                foreground = elevateActorOutlinedForeground(this)
+                                setOnClickListener {
+                                    if (!anilist) begin()
+                                    else if (requestJob?.isActive != true) {
+                                        isEnabled = false
+                                        requestJob = scope.launch {
+                                            val result = loadProfile()
+                                            if (dialog === windowDialog && generation == ticket)
+                                                renderProfile(result)
+                                        }
+                                    }
+                                }
+                            })
+                        }
+                        summary?.let { details.addView(it, creditsInsertAt.coerceAtMost(details.childCount)) }
+                    }
                     val personResult = profile.await()
                     if (dialog !== windowDialog || generation != ticket) return@launch
-                    personResult.onSuccess { info ->
-                        actorNameLabel.text = localizedActorName(info, actor.name, language)
-                        val birth = info.optString("birthday").takeIf { it.isNotBlank() && it != "null" }
-                        val death = info.optString("deathday").takeIf { it.isNotBlank() && it != "null" }
-                        val place = info.optString("place_of_birth").takeIf { it.isNotBlank() && it != "null" }
-                        val known = info.optString("known_for_department").takeIf { it.isNotBlank() && it != "null" }
-                        creditsInsertAt = if (known != null) 2 else 1
-                        val age = if (anilist) info.optString("age").takeIf { it.isNotBlank() && it != "null" } else null
-                        listOfNotNull(known?.let { "Known for: " + it },
-                            birth?.let { "Born: " + it + (if (anilist) age?.let { a -> " ($a)" }.orEmpty() else ageText(it, death)) },
-                            death?.let { "Died: " + it },
-                            place).forEach { details.addView(fact(it)) }
-                        if (anilist) {
-                            val extras = listOfNotNull(age?.takeIf { birth == null }?.let { "Age: $it" },
-                                info.optString("blood_type").takeIf { it.isNotBlank() && it != "null" }?.let { "Blood type: $it" },
-                                info.optString("years_active").takeIf { it.isNotBlank() && it != "null" }?.let { "Years active: $it" })
-                            extraProfileFacts = extras.size
-                            extras.forEach { details.addView(fact(it)) }
-                        }
-                        profileLoaded = true
-                        val about = info.optString("biography").takeIf { it.isNotBlank() && it != "null" }
-                            ?: "No biography available."
-                        if (anilist) {
-                            val revealed = mutableSetOf<Int>()
-                            fun renderBiography() {
-                                biography.text = anilistBiography(about, revealed, ::openAniListLink) { index ->
-                                    revealed.add(index)
-                                    renderBiography()
-                                    updateBiographyToggle()
-                                }
-                                biography.movementMethod = LinkMovementMethod.getInstance()
-                            }
-                            renderBiography()
-                        } else biography.text = about
-                        biographyReady = true
-                        updateBiographyToggle()
-                        biography.doOnPreDraw {
-                            if (dialog === windowDialog && generation == ticket)
-                                updateBiographyToggle()
-                        }
-                    }.onFailure { error ->
-                        profileLoaded = true
-                        biography.text = "Biography unavailable: " + (error.message ?: "Network error")
-                        details.addView(label("Retry profile", 14f, true).apply {
-                            isClickable = true
-                            isFocusable = true
-                            foreground = elevateActorOutlinedForeground(this)
-                            setOnClickListener { begin() }
-                        })
-                    }
+                    renderProfile(personResult)
                     val workResult = work.await()
                     if (dialog !== windowDialog || generation != ticket) return@launch
                     filmArea.removeAllViews()
                     val sectionUpdates = linkedMapOf<String, (List<Credit>) -> Unit>()
-                    var summaryView: TextView? = null
                     var moreButton: TextView? = null
                     var noCredits: TextView? = null
                     lateinit var renderWork: (JSONObject) -> Unit
@@ -1305,10 +1362,26 @@ internal object ElevateActorInformation {
                             moreButton = null
                         }
                     }
-                    workResult.onSuccess { renderWork(it) }.onFailure { error ->
-                        showError(filmArea, "Credits unavailable: " +
-                            (error.message ?: "Network error")) { begin() }
+                    fun renderCredits(result: Result<JSONObject>) {
+                        result.onSuccess { renderWork(it) }.onFailure { error ->
+                            showError(filmArea, "Credits unavailable: " +
+                                (error.message ?: "Network error")) {
+                                if (!anilist) begin()
+                                else if (requestJob?.isActive != true) {
+                                    filmArea.removeAllViews()
+                                    filmArea.addView(label("Loading credits…"))
+                                    requestJob = scope.launch {
+                                        val retry = loadWork()
+                                        if (dialog === windowDialog && generation == ticket) {
+                                            filmArea.removeAllViews()
+                                            renderCredits(retry)
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
+                    renderCredits(workResult)
                     revealBody()
                 }
             }
@@ -1347,7 +1420,10 @@ internal object ElevateActorInformation {
                 try {
                     if (source != null) {
                         val (_, language) = configuration(fragment.requireContext())
-                        val info = cached(id, "", language, "", source)
+                        val initial = initialAniList(id, language, source)
+                        val info = if (initial != null)
+                            initial.getOrThrow().optJSONObject("profile") ?: error("AniList profile unavailable")
+                        else cached(id, "", language, "", source)
                         if (closed || dialog !== originDialog || !originDialog.isShowing) return@launch
                         val name = info.optString("name").takeIf { it.isNotBlank() && it != "null" }
                             ?: error("AniList name unavailable")

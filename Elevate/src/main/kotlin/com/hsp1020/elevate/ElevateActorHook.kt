@@ -107,9 +107,16 @@ internal class ElevateActorHook(
                 val rows = try {
                     id.toIntOrNull()?.let { ElevateAniListActors.cast(it) }.orEmpty()
                 } catch (cancelled: CancellationException) { throw cancelled }
+                  catch (_: ElevateAniListActors.RateLimited) {
+                    return@async synchronized(anilistCache) { anilistCache[id]?.result }
+                  }
                   catch (_: Exception) { emptyList() }
                 val found = if (rows.isNotEmpty() && rows.any { it.second.source == ElevateActorSource.ANILIST_CHARACTER }) {
                     CastResult(rows.map { it.first }, rows.map { it.second })
+                } else if (ElevateAniListActors.isLimited()) {
+                    rows.takeIf { it.isNotEmpty() }?.let {
+                        CastResult(it.map { row -> row.first }, it.map { row -> row.second })
+                    }
                 } else {
                     val cast = try { AccountManager.aniListApi.load(null, id)?.actors }
                     catch (cancelled: CancellationException) { throw cancelled }

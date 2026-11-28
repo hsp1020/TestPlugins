@@ -4,7 +4,9 @@ import com.lagradost.cloudstream3.Actor
 import com.lagradost.cloudstream3.ActorData
 import com.lagradost.cloudstream3.ActorRole
 import com.lagradost.cloudstream3.app
-import kotlinx.coroutines.CancellationException
+import android.os.SystemClock
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -14,7 +16,7 @@ internal enum class ElevateActorSource { TMDB, ANILIST_STAFF, ANILIST_CHARACTER 
 internal object ElevateAniListActors {
     private const val PERSON = "id name { userPreferred full native } image { large medium }"
     private const val MEDIA = "id type format title { userPreferred romaji english native } coverImage { large medium } startDate { year month day } popularity status"
-    private const val STAFF = "pageInfo { hasNextPage } edges { role node { $PERSON } }"
+    private const val STAFF = "edges { role node { $PERSON } }"
     private val crewRoles = listOf("Original Creator", "Original Story", "Original Character Design", "Director")
 
     private fun JSONObject.string(key: String): String? =
@@ -31,12 +33,33 @@ internal object ElevateAniListActors {
         it.string("large") ?: it.string("medium")
     }
 
-    private suspend fun query(query: String): JSONObject {
+    private val requestMutex = Mutex()
+    @Volatile private var blockedUntil = 0L
+    internal class RateLimited(seconds: Long) :
+        IllegalStateException("AniList rate limit reached (429). Retry in $seconds s")
+
+    fun isLimited(): Boolean = SystemClock.elapsedRealtime() < blockedUntil
+
+    private suspend fun query(query: String): JSONObject = requestMutex.withLock {
+        fun limitError() = RateLimited(
+            ((blockedUntil - SystemClock.elapsedRealtime() + 999L) / 1000L).coerceAtLeast(1L))
+        if (isLimited()) throw limitError()
         val response = app.post("https://graphql.anilist.co", data = mapOf("query" to query),
             cacheTime = 0, timeout = 15L)
+        val body = response.text
+        if (response.code == 429 || response.headers["X-RateLimit-Remaining"]?.toIntOrNull() == 0) {
+            val retry = response.headers["Retry-After"]?.toLongOrNull()?.takeIf { it >= 0 }
+            val reset = response.headers["X-RateLimit-Reset"]?.toLongOrNull()?.let {
+                (it - System.currentTimeMillis() / 1000L).coerceAtLeast(0L)
+            }
+            val seconds = maxOf(retry ?: 0L, reset ?: 0L)
+                .takeIf { it > 0L } ?: 60L
+            blockedUntil = SystemClock.elapsedRealtime() + seconds * 1000L
+        }
+        if (response.code == 429) throw limitError()
         check(response.code in 200..299) { "AniList HTTP ${response.code}" }
-        val root = JSONObject(response.text)
-        return root.optJSONObject("data") ?: error(
+        val root = JSONObject(body)
+        root.optJSONObject("data") ?: error(
             root.optJSONArray("errors")?.optJSONObject(0)?.string("message") ?: "AniList data unavailable")
     }
 
@@ -64,22 +87,11 @@ internal object ElevateAniListActors {
                 voiceActor = voice?.let { Actor(it.name, it.photo) }) to ref.copy(voiceId = voice?.id)
         }
         val crew = linkedMapOf<Int, Pair<ElevateActorPersonRef, MutableSet<String>>>()
-        var staff = media.optJSONObject("staff")
-        var page = 1
-        while (staff != null) {
-            for (edge in staff.optJSONArray("edges").objects()) {
-                val role = edge.string("role") ?: continue
-                if (role !in crewRoles) continue
-                val ref = edge.optJSONObject("node")?.ref(ElevateActorSource.ANILIST_STAFF, true) ?: continue
-                crew.getOrPut(ref.id ?: continue) { ref to linkedSetOf() }.second.add(role)
-            }
-            if (staff.optJSONObject("pageInfo")?.optBoolean("hasNextPage") != true) break
-            page++
-            staff = try {
-                query("{ Media(id: $id, type: ANIME) { staff(page: $page, perPage: 25) { $STAFF } } }")
-                    .optJSONObject("Media")?.optJSONObject("staff")
-            } catch (e: CancellationException) { throw e }
-              catch (_: Exception) { break }
+        for (edge in media.optJSONObject("staff")?.optJSONArray("edges").objects()) {
+            val role = edge.string("role") ?: continue
+            if (role !in crewRoles) continue
+            val ref = edge.optJSONObject("node")?.ref(ElevateActorSource.ANILIST_STAFF, true) ?: continue
+            crew.getOrPut(ref.id ?: continue) { ref to linkedSetOf() }.second.add(role)
         }
         val creators = crew.values.sortedBy { (_, roles) ->
             crewRoles.indexOfFirst { it in roles }
@@ -107,12 +119,21 @@ internal object ElevateAniListActors {
     private fun root(source: ElevateActorSource) =
         if (source == ElevateActorSource.ANILIST_STAFF) "Staff" else "Character"
 
-    suspend fun profile(id: Int, source: ElevateActorSource): JSONObject {
-        val root = root(source)
+    private fun profileFields(source: ElevateActorSource): String {
         val extra = if (source == ElevateActorSource.ANILIST_STAFF)
             "dateOfDeath { year month day } homeTown primaryOccupations yearsActive" else ""
-        val node = query("{ $root(id: $id) { $PERSON description(asHtml: true) dateOfBirth { year month day } age bloodType $extra } }")
+        return "$PERSON description(asHtml: true) dateOfBirth { year month day } age bloodType $extra"
+    }
+
+    suspend fun profile(id: Int, source: ElevateActorSource): JSONObject {
+        val root = root(source)
+        val node = query("{ $root(id: $id) { ${profileFields(source)} } }")
             .optJSONObject(root) ?: error("AniList profile unavailable")
+        return parseProfile(node)
+    }
+
+    private fun parseProfile(node: JSONObject): JSONObject {
+        check(node.optInt("id") > 0 && node.name() != null) { "AniList profile unavailable" }
         val jobs = node.optJSONArray("primaryOccupations")?.let { a ->
             (0 until a.length()).mapNotNull { a.optString(it).takeIf { s -> s.isNotBlank() && s != "null" } }
                 .joinToString(", ")
@@ -150,24 +171,46 @@ internal object ElevateAniListActors {
         }
     }
 
-    /** Fetch one page of each ordering; the dialog requests later pages only on demand. */
-    suspend fun credits(id: Int, source: ElevateActorSource, page: Int): JSONObject {
-        val root = root(source)
-        val fields = if (source == ElevateActorSource.ANILIST_STAFF)
+    private fun creditFields(source: ElevateActorSource) =
+        if (source == ElevateActorSource.ANILIST_STAFF)
             listOf("staffMedia" to "staffRole", "characterMedia" to "characters { name { userPreferred full native } }")
         else listOf("media" to "characterRole")
-        val selections = fields.flatMapIndexed { index, (field, edgeFields) ->
+
+    private fun creditSelection(source: ElevateActorSource, page: Int): String =
+        creditFields(source).flatMapIndexed { index, (field, edgeFields) ->
             listOf("POPULARITY_DESC", "START_DATE_DESC").mapIndexed { order, sort ->
                 val type = if (field == "characterMedia") "" else ", type: ANIME"
                 "c${index}_$order: $field(page: $page, perPage: 25, sort: $sort$type) { pageInfo { hasNextPage } edges { $edgeFields node { $MEDIA } } }"
             }
+        }.joinToString(" ")
+
+    /** Profile and first credit page share a single HTTP request on a cold open. */
+    suspend fun initial(id: Int, source: ElevateActorSource): JSONObject {
+        val root = root(source)
+        val data = query("{ profile: $root(id: $id) { ${profileFields(source)} } credits: $root(id: $id) { ${creditSelection(source, 1)} } }")
+        return JSONObject().apply {
+            data.optJSONObject("profile")?.let { node ->
+                runCatching { parseProfile(node) }.getOrNull()?.let { put("profile", it) }
+            }
+            data.optJSONObject("credits")?.let { node ->
+                runCatching { parseCredits(node, source) }.getOrNull()?.let { put("credits", it) }
+            }
         }
-        val node = query("{ $root(id: $id) { ${selections.joinToString(" ")} } }")
+    }
+
+    suspend fun credits(id: Int, source: ElevateActorSource, page: Int): JSONObject {
+        val root = root(source)
+        val node = query("{ $root(id: $id) { ${creditSelection(source, page)} } }")
             .optJSONObject(root) ?: error("AniList credits unavailable")
+        return parseCredits(node, source)
+    }
+
+    private fun parseCredits(node: JSONObject, source: ElevateActorSource): JSONObject {
         val items = JSONArray()
         var more = false
-        for (index in fields.indices) for (order in 0..1) {
-            val connection = node.optJSONObject("c${index}_$order") ?: continue
+        for (index in creditFields(source).indices) for (order in 0..1) {
+            val connection = node.optJSONObject("c${index}_$order")
+                ?: error("AniList credits unavailable")
             more = more || connection.optJSONObject("pageInfo")?.optBoolean("hasNextPage") == true
             for (edge in connection.optJSONArray("edges").objects()) {
                 val media = edge.optJSONObject("node") ?: continue
