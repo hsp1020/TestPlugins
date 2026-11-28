@@ -438,14 +438,9 @@ internal class ElevateMetadataSwap(private val application: Application) :
                         it.string("iso_639_1") == "en" || it.string("iso_3166_1") == "US"
                     }?.optJSONObject("data")?.string("title", "name")
             } ?: if (json.string("original_language") == "en") originalName else null
-        val age = certification(json, movie, locale)
-        val ratingsField = if (movie) "release_dates" else "content_ratings"
-        Log.i("ElevateCertification", "phase=TMDB id=$id movie=$movie locale=$locale" +
-            " entries=${json.optJSONObject(ratingsField)?.optJSONArray("results")?.length() ?: -1}" +
-            " selected=$age")
         return Metadata(title, overview, poster, backdrop, logo, json.names("genres"),
             year, rating, minutes?.let { "$it mins" },
-            age, status, tmdbTrailers(json, locale),
+            certification(json, movie, locale), status, tmdbTrailers(json, locale),
             emptyMap(), logoForeign = foreign,
             originalTitle = originalName, englishTitle = english ?: originalName,
             originalLanguage = json.string("original_language"),
@@ -737,19 +732,12 @@ internal class ElevateMetadataSwap(private val application: Application) :
         }
 
         private fun publishSwap(page: ResultData) {
-            val badge = fragment.view?.findViewById<android.widget.TextView>(R.id.result_meta_content_rating)
-            fun report(phase: String) {
-                Log.i("ElevateCertification", "phase=$phase key=${page.url.hashCode()}" +
-                    " id=$detailId originalHasRating=${original?.contentRatingText != null}" +
-                    " swapHasRating=${page.contentRatingText != null}" +
-                    " text=${badge?.text} width=${badge?.width}" +
-                    " layoutWidth=${badge?.layoutParams?.width} visibility=${badge?.visibility}")
+            if (page.contentRatingText != null) {
+                fragment.view?.findViewById<android.widget.TextView>(R.id.result_meta_content_rating)
+                    ?.takeIf { it.minWidth == 0 && it.maxWidth == 0 }
+                    ?.maxWidth = Int.MAX_VALUE
             }
-            report("UI_BEFORE")
             nativePage(model, page)
-            badge?.post {
-                if (swapped === page && badge.isAttachedToWindow) report("UI_AFTER")
-            }
         }
 
         private var serial = 0
