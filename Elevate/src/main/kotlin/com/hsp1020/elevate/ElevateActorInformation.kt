@@ -48,8 +48,6 @@ import androidx.navigation.fragment.findNavController
 import androidx.navigation.NavOptions
 import com.lagradost.cloudstream3.utils.UIHelper.navigate
 import com.lagradost.cloudstream3.ActorData
-import com.lagradost.cloudstream3.LoadResponse
-import com.lagradost.cloudstream3.MainAPI
 import com.lagradost.cloudstream3.R
 import com.lagradost.cloudstream3.USER_AGENT
 import coil3.SingletonImageLoader
@@ -103,9 +101,6 @@ internal data class ElevateActorPersonRef(
 internal object ElevateActorInformation {
     // Keep only active detail handoffs, isolated by Activity and original back-stack entry.
     private val retained = WeakHashMap<FragmentActivity, MutableMap<String, Controller>>()
-    private val responseField = runCatching {
-        ResultViewModel2::class.java.getDeclaredField("currentResponse").apply { isAccessible = true }
-    }.getOrNull()
 
     internal fun controllerFor(fragment: Fragment): Controller {
         val activity = fragment.activity as? FragmentActivity
@@ -262,146 +257,6 @@ internal object ElevateActorInformation {
         return try { Result.success(cached(personId, "/initial", "", "", source)) }
         catch (e: CancellationException) { throw e }
         catch (e: Exception) { Result.failure(e) }
-    }
-
-    /** Resolve a credit against the current load URL, without provider-specific routes. */
-    private suspend fun creditRoute(
-        provider: MainAPI, url: String, response: LoadResponse?,
-        sync: Map<String, String>, credit: Credit
-    ): String? {
-        val movie = credit.media == "movie"
-        suspend fun official(name: SyncIdName, id: String): String? = try {
-            provider.getLoadUrl(name, id)?.takeIf { it.isNotBlank() }
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (_: Exception) { null }
-        val json = runCatching { JSONObject(url) }.getOrNull()
-        val uri = if (json == null) Uri.parse(url) else null
-        val parts = uri?.pathSegments.orEmpty()
-        val urlIds = ElevateMediaIdentity.collect(urls = listOf(url)).asMap()
-        val raw = json?.opt("id")
-        val token = raw?.toString() ?: parts.firstOrNull {
-            val value = it.removeSuffix(".json")
-            urlIds.any { (kind, id) -> value == id || value == "$kind:$id" ||
-                value == "tmdb:tv:$id" && kind == "tmdb" ||
-                value == "tmdb:movie:$id" && kind == "tmdb" ||
-                value == "tmdb:series:$id" && kind == "tmdb" }
-        }?.removeSuffix(".json")
-        val typed = token?.let { value ->
-            when {
-                value.matches(Regex("tt[0-9]+")) -> "imdb"
-                ':' in value -> value.substringBefore(':').takeIf { it in urlIds }
-                else -> null
-            }
-        }
-        val sourceIds = ElevateMediaIdentity.collect(response, extraSync = sync)
-        val known = sourceIds.asMap().toMutableMap()
-        if (json != null && typed == null && token?.toLongOrNull()?.let { it > 0 } == true &&
-            known["tmdb"] == null) {
-            val imdb = sourceIds.imdb
-            val sourceMovie = response?.type in setOf(TvType.Movie, TvType.AnimeMovie) ||
-                json.optString("type") == "movie"
-            val mapped = if (imdb != null) ElevateIdResolver.tmdbForImdb(imdb, sourceMovie)
-                else sourceIds.anilist?.let { ElevateAnimeIdResolver.resolve("anilist", it)?.tmdb }
-            if (mapped != null) known["tmdb"] = mapped
-        }
-        val kind = typed ?: token?.let { value ->
-            val ids = if (json != null) known else urlIds
-            ids.filterValues { it == value }.keys.singleOrNull()
-        }
-        // If the current URL exposes no reliable ID, only the official interface can supply a route.
-        if (kind == null) {
-            if (credit.anilist && SyncIdName.Anilist in provider.supportedSyncNames)
-                return official(SyncIdName.Anilist, "https://anilist.co/anime/${credit.id}")
-            return null
-        }
-        if (token == null) return null
-        val originalId = urlIds[kind] ?: known[kind] ?: return null
-        if (token != originalId && token != "$kind:$originalId" &&
-            !(kind == "tmdb" && token in setOf("tmdb:tv:$originalId", "tmdb:movie:$originalId",
-                "tmdb:series:$originalId"))) return null
-
-        val selected = credit.id.toString()
-        val mapping = if (credit.anilist && kind != "anilist")
-            ElevateAnimeIdResolver.resolve("anilist", selected)?.takeIf { it.anilist == selected }
-            else null
-        val simkl = if (kind == "simkl") {
-            if (credit.anilist) {
-                val exact = mapping ?: return null
-                val id = exact.simkl ?: return null
-                val checked = ElevateIdResolver.simkl(id, movie, "anime") ?: return null
-                val matches = when {
-                    checked.anilist != null -> checked.anilist == selected
-                    checked.mal != null && exact.mal != null && checked.mal != exact.mal -> false
-                    checked.kitsu != null && exact.kitsu != null && checked.kitsu != exact.kitsu -> false
-                    else -> (checked.mal != null && checked.mal == exact.mal) ||
-                        (checked.kitsu != null && checked.kitsu == exact.kitsu)
-                }
-                if (checked.movie != movie || checked.segment != "anime" || !matches) return null
-                id to checked.segment
-            } else ElevateIdResolver.simklForTmdb(credit.id, movie) ?: return null
-        } else null
-        val target = when (kind) {
-            "anilist" -> selected.takeIf { credit.anilist }
-            "tmdb" -> if (credit.anilist) mapping?.tmdb else selected
-            "imdb" -> if (credit.anilist) mapping?.imdb
-                else ElevateIdResolver.imdbForTmdb(selected, movie)
-            "kitsu" -> mapping?.kitsu
-            "mal" -> mapping?.mal
-            "simkl" -> simkl?.first
-            else -> null
-        } ?: return null
-        val replacement = token.removeSuffix(originalId) + target
-        val syncName = when (kind) {
-            "anilist" -> SyncIdName.Anilist
-            "imdb" -> SyncIdName.Imdb
-            "kitsu" -> SyncIdName.Kitsu
-            "mal" -> SyncIdName.MyAnimeList
-            "simkl" -> SyncIdName.Simkl
-            else -> null
-        }
-        if (syncName != null && syncName in provider.supportedSyncNames) {
-            val input = if (uri != null && kind in setOf("anilist", "mal") &&
-                parts.firstOrNull() == "anime" && parts.getOrNull(1) == originalId)
-                uri.buildUpon().path("/anime/$target").clearQuery().fragment(null).build().toString()
-                else target
-            official(syncName, input)?.let { return it }
-        }
-        if (json != null) {
-            if (json.keys().asSequence().any {
-                    it !in setOf("id", "type", "addonUrl") && !json.isNull(it)
-                }) return null
-            val type = json.optString("type")
-            if (type !in setOf("movie", "tv", "series")) return null
-            val nextType = if (movie) "movie" else if (type != "movie") type
-                else if (kind == "tmdb" && raw is Number && !json.has("addonUrl")) "tv" else "series"
-            val nextId = if (kind == "tmdb" && token.startsWith("tmdb:") && token.count { it == ':' } == 2)
-                "tmdb:${if (movie) "movie" else if (token.startsWith("tmdb:series:")) "series" else "tv"}:$target"
-                else replacement
-            return JSONObject().put("id", if (raw is Number) nextId.toLongOrNull() ?: return null else nextId)
-                .put("type", nextType).apply {
-                    if (json.has("addonUrl")) put("addonUrl", json.get("addonUrl"))
-                }.toString()
-        }
-        if (uri == null || uri.scheme !in setOf("http", "https") || uri.host.isNullOrBlank() ||
-            uri.query != null || uri.fragment != null) return null
-        val positions = parts.indices.filter { parts[it].removeSuffix(".json") == token }
-        val index = positions.singleOrNull() ?: return null
-        val route = when {
-            index == 1 && parts[0] in setOf("anime", "movie", "movies", "tv", "show", "shows") -> {
-                val section = simkl?.second ?: when (kind) {
-                    "anilist", "mal", "kitsu" -> if (credit.anilist) parts[0] else return null
-                    "tmdb" -> if (movie) "movie" else "tv"
-                    else -> return null
-                }
-                listOf(section, target)
-            }
-            index == parts.lastIndex && index >= 2 && parts[index - 2] == "meta" &&
-                parts[index - 1] in setOf("movie", "series") && parts[index].endsWith(".json") ->
-                parts.take(index - 1) + (if (movie) "movie" else "series") + "$replacement.json"
-            else -> return null
-        }
-        return uri.buildUpon().path("/" + route.joinToString("/")).build().toString()
     }
 
     private data class Credit(
@@ -1401,7 +1256,7 @@ internal object ElevateActorInformation {
                                                     focusedCreditView = it
                                                 }
                                                 try {
-                                                    openCredit(credit, it)
+                                                    openCredit(originProvider, credit, it)
                                                 } catch (error: Throwable) {
                                                     if (error is VirtualMachineError || error is ThreadDeath) throw error
                                                 }
@@ -1648,7 +1503,7 @@ internal object ElevateActorInformation {
                         val item = withContext(Dispatchers.IO) { ElevateAniListActors.media(id) }
                         if (closed || dialog !== originDialog || !originDialog.isShowing ||
                             contentToken !== token) return@launch
-                        openCredit(Credit(id,
+                        openCredit(currentSource, Credit(id,
                             if (item.optBoolean("movie")) "movie" else "tv",
                             item.getString("title"),
                             item.optString("poster").takeIf { it.isNotBlank() && it != "null" },
@@ -1664,7 +1519,7 @@ internal object ElevateActorInformation {
             return true
         }
 
-        private fun openCredit(credit: Credit, view: View) {
+        private fun openCredit(providerUrl: String?, credit: Credit, view: View) {
             if (detailHandoff?.isActive == true || creditClickInFlight || closed) return
             val token = contentToken ?: return
             val provider = model.currentRepo?.api
@@ -1673,13 +1528,53 @@ internal object ElevateActorInformation {
             scroll?.let { save() }
             scope.launch {
                 try {
-                    val page = (model.page.value as? Resource.Success<ResultData>)?.value
-                    val response = runCatching { responseField?.get(model) as? LoadResponse }
-                        .getOrNull()?.takeIf { it.url == currentOrigin }
-                    val route = if (provider != null && page != null && page.url == currentOrigin)
-                        withContext(Dispatchers.IO) {
-                            creditRoute(provider, page.url, response, page.syncData, credit)
+                    // Only these verified providers accept a TMDB ID in their load URL.
+                    val providerClass = provider?.javaClass?.name
+                    val route = if (credit.anilist) {
+                        val animeUrl = "https://anilist.co/anime/${credit.id}"
+                        val direct = if (provider != null && SyncIdName.Anilist in provider.supportedSyncNames)
+                            withContext(Dispatchers.IO) {
+                                provider.getLoadUrl(SyncIdName.Anilist, animeUrl)
+                            } else null
+                        direct ?: if (providerClass == "com.hsp1020.StremioC") {
+                            val addon = provider?.mainUrl?.takeIf { it.isNotBlank() }
+                            addon?.let {
+                                JSONObject().put("id", "anilist:${credit.id}")
+                                    .put("type", if (movie) "movie" else "series")
+                                    .put("addonUrl", it).toString()
+                            }
                         } else null
+                    } else when (providerClass) {
+                        "com.hsp1020.StremioC" -> {
+                            val addon = provider?.mainUrl?.takeIf { it.isNotBlank() }
+                            if (addon != null) JSONObject().put("id", "tmdb:${credit.id}")
+                                .put("type", if (movie) "movie" else "series")
+                                .put("addonUrl", addon).toString()
+                            else currentOrigin?.substringBefore("/meta/", "")
+                                ?.takeIf { it.startsWith("https://") || it.startsWith("http://") }
+                                ?.let { "$it/meta/${if (movie) "movie" else "series"}/tmdb%3A${credit.id}.json" }
+                        }
+                        "com.megix.CineTmdbProvider",
+                        "com.Phisher98.StreamPlay",
+                        "com.phisher98.SuperStream",
+                        "com.phisher98.TorraStream",
+                        "com.phisher98.StremioAddon",
+                        "com.phisher98.StremioX" -> JSONObject()
+                            .put("id", credit.id)
+                            .put("type", if (movie) "movie" else "tv")
+                            .toString()
+                        "com.megix.CineStreamProvider" -> withContext(Dispatchers.IO) {
+                            ElevateIdResolver.imdbForTmdb(credit.id.toString(), movie)
+                        }?.let { imdb ->
+                            JSONObject().put("id", imdb)
+                                .put("type", if (movie) "movie" else "series")
+                                .toString()
+                        }
+                        "com.megix.CineSimklProvider" -> withContext(Dispatchers.IO) {
+                            ElevateIdResolver.simklForTmdb(credit.id, movie)
+                        }?.let { (id, type) -> "https://simkl.com/$type/$id" }
+                        else -> null
+                    }
                     if (closed || !fragment.isAdded || dialog?.isShowing != true ||
                         contentToken !== token) return@launch
                     if (provider != null && route != null) {
