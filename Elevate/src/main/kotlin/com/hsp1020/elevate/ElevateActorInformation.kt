@@ -1297,13 +1297,23 @@ internal object ElevateActorInformation {
                                             setPadding(0, dp(6), 0, 0)
                                         }, LinearLayout.LayoutParams(posterWidth, -2))
                                         if (credit.role != null || credit.people.isNotEmpty()) {
-                                            card.addView(label(credit.role.orEmpty(), 11f).apply {
+                                            val role = if (actor.source == ElevateActorSource.ANILIST_CHARACTER)
+                                                credit.role.orEmpty().split(", ").joinToString(", ") {
+                                                    when (it) {
+                                                        "MAIN" -> activity.getString(R.string.actor_main)
+                                                        "SUPPORTING" -> activity.getString(R.string.actor_supporting)
+                                                        "BACKGROUND" -> activity.getString(R.string.actor_background)
+                                                        else -> it
+                                                    }
+                                                }
+                                            else credit.role.orEmpty()
+                                            card.addView(label(role, 11f).apply {
                                                 setPadding(0, dp(4), 0, 0)
                                                 if (credit.people.isEmpty()) maxLines = 2
                                                 else {
                                                     val kind = if (actor.source == ElevateActorSource.ANILIST_STAFF) "character" else "staff"
                                                     val linkColor = activity.colorFromAttribute(R.attr.colorPrimary)
-                                                    val names = SpannableStringBuilder(credit.role.orEmpty())
+                                                    val names = SpannableStringBuilder(role)
                                                     credit.people.forEach { (id, name) ->
                                                         if (names.isNotEmpty()) names.append(", ")
                                                         val start = names.length
