@@ -682,7 +682,10 @@ internal object ElevateActorInformation {
                 obj.optString("photo").takeIf { it.isNotBlank() && it != "null" },
                 obj.optBoolean("crew"),
                 runCatching { ElevateActorSource.valueOf(obj.optString("actorSource")) }
-                    .getOrDefault(ElevateActorSource.TMDB)
+                    .getOrDefault(ElevateActorSource.TMDB).let {
+                        if (it == ElevateActorSource.ANILIST_STAFF && !obj.optBoolean("crew"))
+                            ElevateActorSource.ANILIST_VOICE else it
+                    }
             )
             aniCreditPage = obj.optInt("aniCreditPage", 1).coerceAtLeast(1)
             bioExpanded = obj.optBoolean("expanded")
@@ -1245,7 +1248,8 @@ internal object ElevateActorInformation {
                                 val revealed = mutableSetOf<Int>()
                                 fun renderBiography() {
                                     biography.text = anilistBiography(about, revealed,
-                                        activity.colorFromAttribute(R.attr.colorPrimary), ::openAniListLink) { index ->
+                                        activity.colorFromAttribute(R.attr.colorPrimary),
+                                        { uri, view -> openAniListLink(uri, view) }) { index ->
                                         revealed.add(index)
                                         renderBiography()
                                         updateBiographyToggle()
@@ -1455,7 +1459,7 @@ internal object ElevateActorInformation {
                                                 setPadding(0, dp(4), 0, 0)
                                                 if (credit.people.isEmpty()) maxLines = 2
                                                 else {
-                                                    val kind = if (actor.source == ElevateActorSource.ANILIST_STAFF) "character" else "staff"
+                                                    val kind = if (actor.source == ElevateActorSource.ANILIST_VOICE) "character" else "staff"
                                                     val linkColor = activity.colorFromAttribute(R.attr.colorPrimary)
                                                     val names = SpannableStringBuilder(role)
                                                     credit.people.forEach { (id, name) ->
@@ -1467,7 +1471,8 @@ internal object ElevateActorInformation {
                                                                 if (!isCurrent()) return
                                                                 focusedCreditKey = "${title}:${credit.media}:${credit.id}"
                                                                 focusedCreditView = card
-                                                                openAniListLink(Uri.parse("https://anilist.co/$kind/$id"), widget)
+                                                                openAniListLink(Uri.parse("https://anilist.co/$kind/$id"), widget,
+                                                                    voice = kind == "staff")
                                                             }
                                                             override fun updateDrawState(ds: TextPaint) {
                                                                 ds.color = linkColor
@@ -1609,7 +1614,7 @@ internal object ElevateActorInformation {
             return if (years >= 0) " (" + years + ")" else ""
         }
 
-        private fun openAniListLink(uri: Uri, view: View): Boolean {
+        private fun openAniListLink(uri: Uri, view: View, voice: Boolean = false): Boolean {
             if (uri.host?.lowercase(Locale.ROOT) !in setOf("anilist.co", "www.anilist.co")) return false
             val path = uri.pathSegments
             val kind = path.firstOrNull()?.lowercase(Locale.ROOT)
@@ -1621,7 +1626,7 @@ internal object ElevateActorInformation {
             val token = contentToken ?: return true
             val source = when (kind) {
                 "character" -> ElevateActorSource.ANILIST_CHARACTER
-                "staff" -> ElevateActorSource.ANILIST_STAFF
+                "staff" -> if (voice) ElevateActorSource.ANILIST_VOICE else ElevateActorSource.ANILIST_STAFF
                 else -> null
             }
             if (source != null && currentPerson?.let { it.id == id && it.source == source } == true)

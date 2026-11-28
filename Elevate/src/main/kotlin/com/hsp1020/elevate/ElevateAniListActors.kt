@@ -10,7 +10,7 @@ import kotlinx.coroutines.sync.withLock
 import org.json.JSONArray
 import org.json.JSONObject
 
-internal enum class ElevateActorSource { TMDB, ANILIST_STAFF, ANILIST_CHARACTER }
+internal enum class ElevateActorSource { TMDB, ANILIST_STAFF, ANILIST_CHARACTER, ANILIST_VOICE }
 
 /** AniList IDs are kept separate from TMDB IDs, including the secondary voice actor. */
 internal object ElevateAniListActors {
@@ -69,13 +69,13 @@ internal object ElevateAniListActors {
     }
 
     suspend fun cast(id: Int): List<Pair<ActorData, ElevateActorPersonRef>> {
-        val media = query("{ Media(id: $id, type: ANIME) { characters(sort: ROLE, page: 1, perPage: 20) { edges { role node { $PERSON } voiceActors(language: JAPANESE) { $PERSON } } } staff(sort: RELEVANCE, page: 1, perPage: 25) { $STAFF } } }")
+        val media = query("{ Media(id: $id, type: ANIME) { characters(sort: ROLE, page: 1, perPage: 25) { edges { role node { $PERSON } voiceActors(language: JAPANESE) { $PERSON } } } staff(sort: RELEVANCE, page: 1, perPage: 25) { $STAFF } } }")
             .optJSONObject("Media") ?: return emptyList()
         val characters = media.optJSONObject("characters")?.optJSONArray("edges").objects().mapNotNull { edge ->
             val ref = edge.optJSONObject("node")?.ref(ElevateActorSource.ANILIST_CHARACTER)
                 ?: return@mapNotNull null
             val voice = edge.optJSONArray("voiceActors").objects().firstNotNullOfOrNull {
-                it.ref(ElevateActorSource.ANILIST_STAFF)
+                it.ref(ElevateActorSource.ANILIST_VOICE)
             }
             val role = when (edge.string("role")) {
                 "MAIN" -> ActorRole.Main
@@ -117,10 +117,10 @@ internal object ElevateAniListActors {
     }
 
     private fun root(source: ElevateActorSource) =
-        if (source == ElevateActorSource.ANILIST_STAFF) "Staff" else "Character"
+        if (source == ElevateActorSource.ANILIST_CHARACTER) "Character" else "Staff"
 
     private fun profileFields(source: ElevateActorSource): String {
-        val extra = if (source == ElevateActorSource.ANILIST_STAFF)
+        val extra = if (root(source) == "Staff")
             "dateOfDeath { year month day } homeTown primaryOccupations yearsActive" else ""
         return "$PERSON description(asHtml: true) dateOfBirth { year month day } age bloodType $extra"
     }
@@ -171,10 +171,11 @@ internal object ElevateAniListActors {
         }
     }
 
-    private fun creditFields(source: ElevateActorSource) =
-        if (source == ElevateActorSource.ANILIST_STAFF)
-            listOf("staffMedia" to "staffRole", "characterMedia" to "characters { id name { userPreferred full native } }")
-        else listOf("media" to "characterRole voiceActors(language: JAPANESE) { id name { userPreferred full native } }")
+    private fun creditFields(source: ElevateActorSource) = when (source) {
+        ElevateActorSource.ANILIST_STAFF -> listOf("staffMedia" to "staffRole")
+        ElevateActorSource.ANILIST_VOICE -> listOf("characterMedia" to "characters { id name { userPreferred full native } }")
+        else -> listOf("media" to "characterRole voiceActors(language: JAPANESE) { id name { userPreferred full native } }")
+    }
 
     private fun creditSelection(source: ElevateActorSource, page: Int): String =
         creditFields(source).flatMapIndexed { index, (field, edgeFields) ->
@@ -221,7 +222,7 @@ internal object ElevateAniListActors {
                 val movie = media.string("format") == "MOVIE"
                 val role = edge.string("staffRole") ?: edge.string("characterRole")
                 val people = JSONArray()
-                val field = if (source == ElevateActorSource.ANILIST_STAFF) "characters" else "voiceActors"
+                val field = if (source == ElevateActorSource.ANILIST_VOICE) "characters" else "voiceActors"
                 for (person in edge.optJSONArray(field).objects()) {
                     val personId = person.optInt("id").takeIf { it > 0 } ?: continue
                     val name = person.name() ?: continue

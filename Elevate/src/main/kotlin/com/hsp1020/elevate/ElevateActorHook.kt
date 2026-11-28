@@ -715,7 +715,7 @@ internal class ElevateActorHook(
                             adapter.inverted[actor] == true && voice != null && person.voiceId != null &&
                             !voice.image.isNullOrBlank()) {
                             ElevateActorPersonRef(person.voiceId, voice.name, voice.image, false,
-                                ElevateActorSource.ANILIST_STAFF)
+                                ElevateActorSource.ANILIST_VOICE)
                         } else person
                         portrait.animate().cancel()
                         portrait.scaleX = 1f
