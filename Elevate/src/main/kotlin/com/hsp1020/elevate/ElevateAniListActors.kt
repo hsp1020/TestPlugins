@@ -173,8 +173,8 @@ internal object ElevateAniListActors {
 
     private fun creditFields(source: ElevateActorSource) =
         if (source == ElevateActorSource.ANILIST_STAFF)
-            listOf("staffMedia" to "staffRole", "characterMedia" to "characters { name { userPreferred full native } }")
-        else listOf("media" to "characterRole")
+            listOf("staffMedia" to "staffRole", "characterMedia" to "characters { id name { userPreferred full native } }")
+        else listOf("media" to "characterRole voiceActors(language: JAPANESE) { id name { userPreferred full native } }")
 
     private fun creditSelection(source: ElevateActorSource, page: Int): String =
         creditFields(source).flatMapIndexed { index, (field, edgeFields) ->
@@ -220,8 +220,13 @@ internal object ElevateAniListActors {
                 } ?: continue
                 val movie = media.string("format") == "MOVIE"
                 val role = edge.string("staffRole") ?: edge.string("characterRole")
-                    ?: edge.optJSONArray("characters").objects().mapNotNull { it.name() }
-                        .distinct().joinToString(", ").takeIf(String::isNotBlank)
+                val people = JSONArray()
+                val field = if (source == ElevateActorSource.ANILIST_STAFF) "characters" else "voiceActors"
+                for (person in edge.optJSONArray(field).objects()) {
+                    val personId = person.optInt("id").takeIf { it > 0 } ?: continue
+                    val name = person.name() ?: continue
+                    people.put(JSONObject().put("id", personId).put("name", name))
+                }
                 items.put(JSONObject().apply {
                     put("id", media.optInt("id"))
                     put("media_type", if (movie) "movie" else "tv")
@@ -233,6 +238,7 @@ internal object ElevateAniListActors {
                     put("popularity", media.optInt("popularity"))
                     put("status", media.string("status"))
                     put("credit_role", role)
+                    if (people.length() > 0) put("credit_people", people)
                 })
             }
         }

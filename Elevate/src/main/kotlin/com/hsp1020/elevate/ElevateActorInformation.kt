@@ -269,7 +269,8 @@ internal object ElevateActorInformation {
         val popularity: Double,
         val anilist: Boolean = false,
         val role: String? = null,
-        val status: String? = null
+        val status: String? = null,
+        val people: Map<Int, String> = emptyMap()
     )
     private fun credits(json: JSONObject, preferCrew: Boolean, anilist: Boolean = false): List<Credit> {
         val primary = json.optJSONArray(if (preferCrew) "crew" else "cast") ?: JSONArray()
@@ -290,16 +291,29 @@ internal object ElevateActorInformation {
             val date = value.optString(if (media == "movie") "release_date" else "first_air_date")
                 .takeIf { if (anilist) it.matches(Regex("[0-9]{4}(-[0-9]{2}){0,2}"))
                     else it.length == 10 && it[4] == '-' && it[7] == '-' }
+            val people = if (anilist) buildMap {
+                val names = value.optJSONArray("credit_people")
+                if (names != null) for (n in 0 until names.length()) {
+                    val person = names.optJSONObject(n) ?: continue
+                    val personId = person.optInt("id").takeIf { it > 0 } ?: continue
+                    val name = person.optString("name").takeIf { it.isNotBlank() && it != "null" } ?: continue
+                    put(personId, name)
+                }
+            } else emptyMap()
             val credit = Credit(id, media, title, poster, date, value.optDouble("popularity", 0.0),
                 anilist, value.optString("credit_role").takeIf { it.isNotBlank() && it != "null" },
-                if (anilist) value.optString("status").takeIf { it.isNotBlank() && it != "null" } else null)
+                if (anilist) value.optString("status").takeIf { it.isNotBlank() && it != "null" } else null,
+                people)
             val k = media + ":" + id
             val previous = unique[k]
-            if (previous == null || credit.popularity > previous.popularity) unique[k] = credit
-            else if (anilist) unique[k] = previous.copy(
-                poster = previous.poster ?: credit.poster,
-                role = listOfNotNull(previous.role, credit.role).flatMap { it.split(", ") }
-                    .distinct().joinToString(", ").takeIf(String::isNotBlank))
+            if (previous == null) unique[k] = credit
+            else if (anilist) unique[k] =
+                (if (credit.popularity > previous.popularity) credit else previous).copy(
+                    poster = previous.poster ?: credit.poster,
+                    role = listOfNotNull(previous.role, credit.role).flatMap { it.split(", ") }
+                        .distinct().joinToString(", ").takeIf(String::isNotBlank),
+                    people = previous.people + credit.people)
+            else if (credit.popularity > previous.popularity) unique[k] = credit
         }
         return unique.values.toList()
     }
@@ -307,7 +321,7 @@ internal object ElevateActorInformation {
 
     /** Use AniList's rendered HTML, keeping spoilers hidden until explicitly opened. */
     private fun anilistBiography(
-        html: String, revealed: Set<Int>, openInternal: (Uri, View) -> Boolean,
+        html: String, revealed: Set<Int>, linkColor: Int, openInternal: (Uri, View) -> Boolean,
         reveal: (Int) -> Unit
     ): CharSequence {
         val document = Jsoup.parseBodyFragment(html.replace(
@@ -357,7 +371,7 @@ internal object ElevateActorInformation {
                     } catch (_: SecurityException) { }
                 }
                 override fun updateDrawState(ds: TextPaint) {
-                    ds.color = Color.rgb(229, 9, 20)
+                    ds.color = linkColor
                     ds.isUnderlineText = false
                 }
             }, start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
@@ -1086,7 +1100,8 @@ internal object ElevateActorInformation {
                             if (anilist) {
                                 val revealed = mutableSetOf<Int>()
                                 fun renderBiography() {
-                                    biography.text = anilistBiography(about, revealed, ::openAniListLink) { index ->
+                                    biography.text = anilistBiography(about, revealed,
+                                        activity.colorFromAttribute(R.attr.colorPrimary), ::openAniListLink) { index ->
                                         revealed.add(index)
                                         renderBiography()
                                         updateBiographyToggle()
@@ -1274,16 +1289,41 @@ internal object ElevateActorInformation {
                                         card.addView(posterHolder, LinearLayout.LayoutParams(posterWidth, dp(180)))
                                         card.addView(label(credit.title, 13f).apply {
                                             maxLines = 2
+                                            ellipsize = android.text.TextUtils.TruncateAt.END
                                             setPadding(0, dp(6), 0, 0)
                                         }, LinearLayout.LayoutParams(posterWidth, -2))
                                         card.addView(label((credit.date?.take(4) ?: "") +
                                             (if (credit.media == "movie") " · Movie" else " · Series"), 11f).apply {
                                             setPadding(0, dp(6), 0, 0)
                                         }, LinearLayout.LayoutParams(posterWidth, -2))
-                                        credit.role?.let { role ->
-                                            card.addView(label(role, 11f).apply {
-                                                maxLines = 2
+                                        if (credit.role != null || credit.people.isNotEmpty()) {
+                                            card.addView(label(credit.role.orEmpty(), 11f).apply {
                                                 setPadding(0, dp(4), 0, 0)
+                                                if (credit.people.isEmpty()) maxLines = 2
+                                                else {
+                                                    val kind = if (actor.source == ElevateActorSource.ANILIST_STAFF) "character" else "staff"
+                                                    val linkColor = activity.colorFromAttribute(R.attr.colorPrimary)
+                                                    val names = SpannableStringBuilder(credit.role.orEmpty())
+                                                    credit.people.forEach { (id, name) ->
+                                                        if (names.isNotEmpty()) names.append(", ")
+                                                        val start = names.length
+                                                        names.append(name)
+                                                        names.setSpan(object : ClickableSpan() {
+                                                            override fun onClick(widget: View) {
+                                                                if (!isCurrent()) return
+                                                                focusedCreditKey = "${title}:${credit.media}:${credit.id}"
+                                                                focusedCreditView = card
+                                                                openAniListLink(Uri.parse("https://anilist.co/$kind/$id"), widget)
+                                                            }
+                                                            override fun updateDrawState(ds: TextPaint) {
+                                                                ds.color = linkColor
+                                                                ds.isUnderlineText = false
+                                                            }
+                                                        }, start, names.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                                                    }
+                                                    text = names
+                                                    movementMethod = LinkMovementMethod.getInstance()
+                                                }
                                             }, LinearLayout.LayoutParams(posterWidth, -2))
                                         }
                                         row.addView(card, position, LinearLayout.LayoutParams(dp(124), -2))
