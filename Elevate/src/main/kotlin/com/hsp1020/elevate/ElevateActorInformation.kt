@@ -1157,7 +1157,9 @@ internal object ElevateActorInformation {
                         val upcoming = all.filter { item ->
                             if (anilist) item.status == "NOT_YET_RELEASED"
                             else item.date != null && item.date > today
-                        }.sortedWith(compareBy<Credit> { it.date == null }.thenBy { it.date })
+                        }.sortedWith(if (anilist)
+                            compareByDescending<Credit> { it.date == null }.thenByDescending { it.date }
+                        else compareBy<Credit> { it.date == null }.thenBy { it.date })
                         if (all.isEmpty() && noCredits == null)
                             noCredits = label("No credits available.").also { filmArea.addView(it, 0) }
                         else if (all.isNotEmpty()) {
