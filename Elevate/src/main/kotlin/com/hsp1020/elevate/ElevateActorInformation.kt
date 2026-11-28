@@ -1663,10 +1663,17 @@ internal object ElevateActorInformation {
                                 if (isCurrent() && generation == ticket) {
                                     android.util.Log.w("ElevateAniListPage",
                                         "phase=ERROR id=${actor.id} order=$title page=$page", error)
-                                    retryPages[order] = label("Retry $title", 15f, true).apply {
+                                    fun retryLabel(seconds: Long) =
+                                        if (seconds > 0) "Retry $title (after ${seconds}s)" else "Retry $title"
+                                    retryPages[order] = label(retryLabel(ElevateAniListActors.remainingLimitSeconds()), 15f, true).apply {
                                         isFocusable = true
                                         foreground = elevateActorOutlinedForeground(this)
                                         setOnClickListener {
+                                            val seconds = ElevateAniListActors.remainingLimitSeconds()
+                                            if (seconds > 0) {
+                                                text = retryLabel(seconds)
+                                                return@setOnClickListener
+                                            }
                                             filmArea.removeView(this)
                                             retryPages[order] = null
                                             requestNextPage(title)
