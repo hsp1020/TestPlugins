@@ -8,6 +8,16 @@ import android.graphics.drawable.GradientDrawable
 import android.graphics.Rect
 import android.text.Layout
 import android.text.StaticLayout
+import android.text.SpannableStringBuilder
+import android.text.Spanned
+import android.text.TextPaint
+import android.text.method.LinkMovementMethod
+import android.text.style.ClickableSpan
+import android.text.style.URLSpan
+import android.content.Intent
+import android.net.Uri
+import androidx.core.text.HtmlCompat
+import org.jsoup.Jsoup
 import android.os.Bundle
 import android.util.TypedValue
 import android.view.Gravity
@@ -162,7 +172,8 @@ internal object ElevateActorInformation {
 
     private suspend fun cached(personId: Int, endpoint: String, lang: String, apiKey: String,
         source: ElevateActorSource = ElevateActorSource.TMDB): JSONObject {
-        val cacheKey = source.name + "|" + personId + "|" + endpoint + "|" + lang + "|" + apiKey
+        val cacheKey = source.name + "|" + personId + "|" + endpoint + "|" + lang + "|" + apiKey +
+            if (source != ElevateActorSource.TMDB && endpoint.isEmpty()) "|html" else ""
         val hit = synchronized(cache) {
             val entry = cache[cacheKey]
             if (entry != null && System.currentTimeMillis() - entry.time < TTL) {
@@ -260,6 +271,64 @@ internal object ElevateActorInformation {
         return unique.values.toList()
     }
 
+
+    /** Use AniList's rendered HTML, keeping spoilers hidden until explicitly opened. */
+    private fun anilistBiography(
+        html: String, revealed: Set<Int>, reveal: (Int) -> Unit
+    ): CharSequence {
+        val document = Jsoup.parseBodyFragment(html.replace(
+            Regex("~!([\\s\\S]*?)!~"), "<span class=\"markdown_spoiler\">$1</span>"),
+            "https://anilist.co")
+        document.select("script, style, iframe, video, img").remove()
+        document.select("a[href]").forEach { link ->
+            link.absUrl("href").takeIf(String::isNotBlank)?.let { link.attr("href", it) }
+        }
+        document.select(".markdown_spoiler, [rel=spoiler]").toList().forEachIndexed { index, element ->
+            if (element.parent() == null) return@forEachIndexed
+            if (index !in revealed) {
+                element.clearAttributes()
+                element.tagName("a").attr("href", "elevate-spoiler:$index")
+                    .text("Spoiler (click to view)")
+            } else {
+                element.unwrap()
+            }
+        }
+        val text = SpannableStringBuilder(HtmlCompat.fromHtml(
+            document.body().html(), HtmlCompat.FROM_HTML_MODE_LEGACY))
+        while (text.isNotEmpty() && text.last().isWhitespace()) text.delete(text.length - 1, text.length)
+        for (link in text.getSpans(0, text.length, URLSpan::class.java)) {
+            val start = text.getSpanStart(link)
+            val end = text.getSpanEnd(link)
+            val target = link.url
+            val spoiler = target.takeIf { it.startsWith("elevate-spoiler:") }
+                ?.substringAfter(':')?.toIntOrNull()
+            val uri = Uri.parse(target)
+            text.removeSpan(link)
+            if (start >= end || (spoiler == null &&
+                    (uri.scheme?.lowercase(Locale.ROOT) !in setOf("http", "https") ||
+                        uri.host.isNullOrBlank()))) continue
+            text.setSpan(object : ClickableSpan() {
+                override fun onClick(widget: View) {
+                    if (spoiler != null) {
+                        reveal(spoiler)
+                        return
+                    }
+                    try {
+                        widget.context.startActivity(Intent(Intent.ACTION_VIEW, uri)
+                            .addCategory(Intent.CATEGORY_BROWSABLE))
+                    } catch (_: android.content.ActivityNotFoundException) {
+                        android.widget.Toast.makeText(widget.context, "No app to open link",
+                            android.widget.Toast.LENGTH_SHORT).show()
+                    } catch (_: SecurityException) { }
+                }
+                override fun updateDrawState(ds: TextPaint) {
+                    ds.color = Color.rgb(229, 9, 20)
+                    ds.isUnderlineText = false
+                }
+            }, start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        }
+        return text
+    }
 
     private fun localizedActorName(info: JSONObject, fallback: String, language: String): String {
         val name = info.optString("name").takeIf { it.isNotBlank() && it != "null" }
@@ -918,7 +987,18 @@ internal object ElevateActorInformation {
                         profileLoaded = true
                         val about = info.optString("biography").takeIf { it.isNotBlank() && it != "null" }
                             ?: "No biography available."
-                        biography.text = about
+                        if (anilist) {
+                            val revealed = mutableSetOf<Int>()
+                            fun renderBiography() {
+                                biography.text = anilistBiography(about, revealed) { index ->
+                                    revealed.add(index)
+                                    renderBiography()
+                                    updateBiographyToggle()
+                                }
+                                biography.movementMethod = LinkMovementMethod.getInstance()
+                            }
+                            renderBiography()
+                        } else biography.text = about
                         biographyReady = true
                         updateBiographyToggle()
                         biography.doOnPreDraw {

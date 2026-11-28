@@ -111,7 +111,7 @@ internal object ElevateAniListActors {
         val root = root(source)
         val extra = if (source == ElevateActorSource.ANILIST_STAFF)
             "dateOfDeath { year month day } homeTown primaryOccupations yearsActive" else ""
-        val node = query("{ $root(id: $id) { $PERSON description(asHtml: false) dateOfBirth { year month day } age bloodType $extra } }")
+        val node = query("{ $root(id: $id) { $PERSON description(asHtml: true) dateOfBirth { year month day } age bloodType $extra } }")
             .optJSONObject(root) ?: error("AniList profile unavailable")
         val jobs = node.optJSONArray("primaryOccupations")?.let { a ->
             (0 until a.length()).mapNotNull { a.optString(it).takeIf { s -> s.isNotBlank() && s != "null" } }

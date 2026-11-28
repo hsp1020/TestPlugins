@@ -376,6 +376,7 @@ internal class ElevateActorHook(
             card.findViewById<View>(R.id.voice_actor_image_holder2)?.apply {
                 setOnClickListener(null)
                 setOnLongClickListener(null)
+                setOnTouchListener(null)
                 isClickable = false
                 isLongClickable = false
                 isFocusable = false
@@ -424,8 +425,9 @@ internal class ElevateActorHook(
         private var longPressed = false
         private val touch = View.OnTouchListener { card, event ->
             if (pendingAnimation != null) return@OnTouchListener false
-            val portrait = card.findViewById<View>(R.id.voice_actor_image_holder2)
-                ?: return@OnTouchListener false
+            val portrait = if (card.id == R.id.voice_actor_image_holder2) card
+                else card.findViewById<View>(R.id.voice_actor_image_holder2)
+                    ?: return@OnTouchListener false
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
                     longPressed = false
@@ -695,8 +697,10 @@ internal class ElevateActorHook(
                     portrait.nextFocusLeftId = card.nextFocusLeftId
                     portrait.nextFocusRightId = card.nextFocusRightId
                     portrait.setOnLongClickListener { searchLongPress.onLongClick(card) }
+                    portrait.setOnTouchListener(touch)
                     portrait.setOnClickListener {
-                        if (!active || !ElevateFeaturePrefs.enabled(appContext, ElevateFeature.ACTOR_INFORMATION) ||
+                        if (!active || pendingAnimation != null ||
+                            !ElevateFeaturePrefs.enabled(appContext, ElevateFeature.ACTOR_INFORMATION) ||
                             list.getChildAdapterPosition(card) != pos || adapter.getItemOrNull(pos) !== actor ||
                             pageUrl != (model.page.value as? Resource.Success<ResultData>)?.value?.url)
                             return@setOnClickListener
@@ -707,7 +711,17 @@ internal class ElevateActorHook(
                             ElevateActorPersonRef(person.voiceId, voice.name, voice.image, false,
                                 ElevateActorSource.ANILIST_STAFF)
                         } else person
-                        controller.click(selected, portrait)
+                        portrait.animate().cancel()
+                        portrait.scaleX = 1f
+                        portrait.scaleY = 1f
+                        val holder = list.findViewHolderForAdapterPosition(pos)
+                        if (holder is ViewHolderState<*>) {
+                            @Suppress("UNCHECKED_CAST")
+                            adapter.onUpdateContent(holder as ViewHolderState<Any>, actor, pos)
+                            // Core rebinds the card; restore picture-only click routing.
+                            attachClicks()
+                        }
+                        openAfterAnimation(card, portrait, pos, actor, adapter, selected)
                     }
                     continue
                 }
@@ -736,31 +750,35 @@ internal class ElevateActorHook(
                             view.setOnLongClickListener(searchLongPress)
                             view.setOnTouchListener(touch)
                         }
-                        val running = view.findViewById<View>(
-                            R.id.voice_actor_image_holder2)?.animation
-                        if (running == null || running.hasEnded()) controller.click(person, view)
-                        else {
-                            pendingAnimation = running
-                            running.setAnimationListener(object :
-                                android.view.animation.Animation.AnimationListener {
-                                override fun onAnimationStart(a: android.view.animation.Animation?) = Unit
-                                override fun onAnimationRepeat(a: android.view.animation.Animation?) = Unit
-                                override fun onAnimationEnd(a: android.view.animation.Animation?) {
-                                    if (pendingAnimation !== running) return
-                                    pendingAnimation = null
-                                    running.setAnimationListener(null)
-                                    if (fragment.isAdded && view.isAttachedToWindow &&
-                                        list.getChildAdapterPosition(view) == pos &&
-                                        adapter.getItemOrNull(pos) === actor)
-                                        controller.click(person, view)
-                                }
-                            })
-                        }
+                        openAfterAnimation(card, view, pos, actor, adapter, person)
                     }
                 }
                 card.setOnClickListener(click)
                 // Long-press always opens the existing in-app CloudStream search.
             }
+        }
+
+        private fun openAfterAnimation(card: View, focus: View, pos: Int, actor: ActorData,
+            adapter: ActorAdaptor, person: ElevateActorPersonRef) {
+            val running = card.findViewById<View>(R.id.voice_actor_image_holder2)?.animation
+            if (running == null || running.hasEnded()) {
+                controller.click(person, focus)
+                return
+            }
+            pendingAnimation = running
+            running.setAnimationListener(object : android.view.animation.Animation.AnimationListener {
+                override fun onAnimationStart(a: android.view.animation.Animation?) = Unit
+                override fun onAnimationRepeat(a: android.view.animation.Animation?) = Unit
+                override fun onAnimationEnd(a: android.view.animation.Animation?) {
+                    if (pendingAnimation !== running) return
+                    pendingAnimation = null
+                    running.setAnimationListener(null)
+                    if (fragment.isAdded && focus.isAttachedToWindow &&
+                        list.getChildAdapterPosition(card) == pos &&
+                        adapter.getItemOrNull(pos) === actor)
+                        controller.click(person, focus)
+                }
+            })
         }
 
         private fun RecyclerView.childrenToReset() {
