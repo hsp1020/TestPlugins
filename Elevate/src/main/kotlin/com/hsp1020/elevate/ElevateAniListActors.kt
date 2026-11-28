@@ -69,7 +69,7 @@ internal object ElevateAniListActors {
     }
 
     suspend fun cast(id: Int): List<Pair<ActorData, ElevateActorPersonRef>> {
-        val media = query("{ Media(id: $id, type: ANIME) { characters(sort: ROLE, page: 1, perPage: 20) { edges { role node { $PERSON } voiceActors { $PERSON } } } staff(sort: RELEVANCE, page: 1, perPage: 25) { $STAFF } } }")
+        val media = query("{ Media(id: $id, type: ANIME) { characters(sort: ROLE, page: 1, perPage: 20) { edges { role node { $PERSON } voiceActors(language: JAPANESE) { $PERSON } } } staff(sort: RELEVANCE, page: 1, perPage: 25) { $STAFF } } }")
             .optJSONObject("Media") ?: return emptyList()
         val characters = media.optJSONObject("characters")?.optJSONArray("edges").objects().mapNotNull { edge ->
             val ref = edge.optJSONObject("node")?.ref(ElevateActorSource.ANILIST_CHARACTER)
