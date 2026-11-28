@@ -15,6 +15,7 @@ internal object ElevateAniListActors {
     private const val PERSON = "id name { userPreferred full native } image { large medium }"
     private const val MEDIA = "id type format title { userPreferred romaji english native } coverImage { large medium } startDate { year month day } popularity status"
     private const val STAFF = "pageInfo { hasNextPage } edges { role node { $PERSON } }"
+    private val crewRoles = listOf("Original Creator", "Original Story", "Original Character Design", "Director")
 
     private fun JSONObject.string(key: String): String? =
         optString(key).takeIf { it.isNotBlank() && it != "null" }
@@ -68,7 +69,7 @@ internal object ElevateAniListActors {
         while (staff != null) {
             for (edge in staff.optJSONArray("edges").objects()) {
                 val role = edge.string("role") ?: continue
-                if (role != "Original Creator" && role != "Director") continue
+                if (role !in crewRoles) continue
                 val ref = edge.optJSONObject("node")?.ref(ElevateActorSource.ANILIST_STAFF, true) ?: continue
                 crew.getOrPut(ref.id ?: continue) { ref to linkedSetOf() }.second.add(role)
             }
@@ -81,10 +82,10 @@ internal object ElevateAniListActors {
               catch (_: Exception) { break }
         }
         val creators = crew.values.sortedBy { (_, roles) ->
-            when { roles.size > 1 -> 0; "Original Creator" in roles -> 1; else -> 2 }
+            crewRoles.indexOfFirst { it in roles }
         }.map { (ref, roles) ->
             ActorData(Actor(ref.name, ref.photo),
-                roleString = listOf("Original Creator", "Director").filter { it in roles }.joinToString(", ")) to ref
+                roleString = crewRoles.filter { it in roles }.joinToString(", ")) to ref
         }
         return creators + characters
     }

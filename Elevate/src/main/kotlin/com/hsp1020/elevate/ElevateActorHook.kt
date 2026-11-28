@@ -372,6 +372,17 @@ internal class ElevateActorHook(
 
         private fun resetAnimeNames(card: View) {
             if (animeNames.remove(card) == null) return
+            card.isFocusable = true
+            card.findViewById<View>(R.id.voice_actor_image_holder2)?.apply {
+                setOnClickListener(null)
+                setOnLongClickListener(null)
+                isClickable = false
+                isLongClickable = false
+                isFocusable = false
+                nextFocusUpId = View.NO_ID
+                nextFocusLeftId = View.NO_ID
+                nextFocusRightId = View.NO_ID
+            }
             for (id in listOf(R.id.actor_name, R.id.voice_actor_name)) {
                 card.findViewById<View>(id)?.apply {
                     setOnClickListener(null)
@@ -382,9 +393,17 @@ internal class ElevateActorHook(
         }
 
         private fun bindAnimeNames(card: View, actor: ActorData, adapter: ActorAdaptor) {
-            resetAnimeNames(card)
-            if (actor.voiceActor == null) return
             animeNames[card] = true
+            if (actor.voiceActor == null) {
+                for (id in listOf(R.id.actor_name, R.id.voice_actor_name)) {
+                    card.findViewById<View>(id)?.apply {
+                        setOnClickListener(null)
+                        isClickable = false
+                        isFocusable = false
+                    }
+                }
+                return
+            }
             for (id in listOf(R.id.actor_name, R.id.voice_actor_name)) {
                 card.findViewById<View>(id)?.apply {
                     isFocusable = true
@@ -664,7 +683,34 @@ internal class ElevateActorHook(
                     continue
                 }
                 cards[card] = actor to person
-                if (person.source != ElevateActorSource.TMDB) bindAnimeNames(card, actor, adapter)
+                if (person.source != ElevateActorSource.TMDB) {
+                    val portrait = card.findViewById<View>(R.id.voice_actor_image_holder2) ?: continue
+                    bindAnimeNames(card, actor, adapter)
+                    card.setOnClickListener(null)
+                    card.setOnTouchListener(null)
+                    card.isClickable = false
+                    card.isFocusable = false
+                    portrait.isFocusable = true
+                    portrait.nextFocusUpId = card.nextFocusUpId
+                    portrait.nextFocusLeftId = card.nextFocusLeftId
+                    portrait.nextFocusRightId = card.nextFocusRightId
+                    portrait.setOnLongClickListener { searchLongPress.onLongClick(card) }
+                    portrait.setOnClickListener {
+                        if (!active || !ElevateFeaturePrefs.enabled(appContext, ElevateFeature.ACTOR_INFORMATION) ||
+                            list.getChildAdapterPosition(card) != pos || adapter.getItemOrNull(pos) !== actor ||
+                            pageUrl != (model.page.value as? Resource.Success<ResultData>)?.value?.url)
+                            return@setOnClickListener
+                        val voice = actor.voiceActor
+                        val selected = if (person.source == ElevateActorSource.ANILIST_CHARACTER &&
+                            adapter.inverted[actor] == true && voice != null && person.voiceId != null &&
+                            !voice.image.isNullOrBlank()) {
+                            ElevateActorPersonRef(person.voiceId, voice.name, voice.image, false,
+                                ElevateActorSource.ANILIST_STAFF)
+                        } else person
+                        controller.click(selected, portrait)
+                    }
+                    continue
+                }
                 card.setOnTouchListener(touch)
                 val click = object : View.OnClickListener {
                     override fun onClick(view: View) {
@@ -690,16 +736,9 @@ internal class ElevateActorHook(
                             view.setOnLongClickListener(searchLongPress)
                             view.setOnTouchListener(touch)
                         }
-                        val voice = actor.voiceActor
-                        val selected = if (person.source == ElevateActorSource.ANILIST_CHARACTER &&
-                            adapter.inverted[actor] == true && voice != null && person.voiceId != null &&
-                            !voice.image.isNullOrBlank()) {
-                            ElevateActorPersonRef(person.voiceId, voice.name, voice.image, false,
-                                ElevateActorSource.ANILIST_STAFF)
-                        } else person
                         val running = view.findViewById<View>(
                             R.id.voice_actor_image_holder2)?.animation
-                        if (running == null || running.hasEnded()) controller.click(selected, view)
+                        if (running == null || running.hasEnded()) controller.click(person, view)
                         else {
                             pendingAnimation = running
                             running.setAnimationListener(object :
@@ -713,7 +752,7 @@ internal class ElevateActorHook(
                                     if (fragment.isAdded && view.isAttachedToWindow &&
                                         list.getChildAdapterPosition(view) == pos &&
                                         adapter.getItemOrNull(pos) === actor)
-                                        controller.click(selected, view)
+                                        controller.click(person, view)
                                 }
                             })
                         }

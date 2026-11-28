@@ -23,6 +23,7 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import androidx.core.view.doOnPreDraw
+import androidx.core.view.doOnAttach
 import androidx.appcompat.app.AppCompatDialog
 import androidx.fragment.app.Fragment
 import androidx.fragment.app.FragmentActivity
@@ -251,8 +252,10 @@ internal object ElevateActorInformation {
             val k = media + ":" + id
             val previous = unique[k]
             if (previous == null || credit.popularity > previous.popularity) unique[k] = credit
-            else if (anilist && credit.role != null) unique[k] = previous.copy(
-                role = listOfNotNull(previous.role, credit.role).distinct().joinToString(", "))
+            else if (anilist) unique[k] = previous.copy(
+                poster = previous.poster ?: credit.poster,
+                role = listOfNotNull(previous.role, credit.role).flatMap { it.split(", ") }
+                    .distinct().joinToString(", ").takeIf(String::isNotBlank))
         }
         return unique.values.toList()
     }
@@ -342,7 +345,9 @@ internal object ElevateActorInformation {
             originActorFocus = if (isLayout(TV)) originCard else null
             originActorPosition = if (isLayout(TV)) originCard?.let { card ->
                 fragment.view?.findViewById<androidx.recyclerview.widget.RecyclerView>(
-                    R.id.result_cast_items)?.getChildAdapterPosition(card)?.takeIf { it >= 0 }
+                    R.id.result_cast_items)?.let { list ->
+                    list.findContainingItemView(card)?.let { list.getChildAdapterPosition(it) }?.takeIf { it >= 0 }
+                }
             } else null
             focusedCreditKey = null
             bioExpanded = false
@@ -479,45 +484,63 @@ internal object ElevateActorInformation {
                     }
                 }
             }
+            suspend fun posterIds(credit: Credit): PosterIds {
+                val movie = credit.media == "movie"
+                if (!credit.anilist) return PosterIds(tmdb = credit.id.toString()).preferImdb(movie)
+                val id = credit.id.toString()
+                val mapped = ElevateAnimeIdResolver.resolve("anilist", id)
+                return PosterIds(imdb = mapped?.imdb, tmdb = mapped?.tmdb,
+                    mal = mapped?.mal, anilist = id, kitsu = mapped?.kitsu).preferImdb(movie)
+            }
+
             fun ImageView.loadSharedNativePoster(url: String?, credit: Credit) {
                 setImageResource(R.drawable.default_cover)
                 val image = this
                 val initial = drawable
                 if (!url.isNullOrBlank()) nativePrefetched.add(url)
-                val flight = url?.let(::requestNativePoster)
-                nativePosterScope.launch {
-                    try {
-                        val decoded = flight?.await()
-                        if (decoded != null && dialog === windowDialog &&
-                            image.drawable === initial && image.isAttachedToWindow)
-                            image.setImageDrawable(decoded.asDrawable(resources))
-                    } catch (cancelled: CancellationException) { throw cancelled }
-                      catch (_: Exception) { /* Keep native placeholder on failure. */ }
+                // A cached decode can finish before the card is attached to its strip.
+                // Start display work only after attachment, including duplicate credit cards.
+                image.doOnAttach {
+                    val flight = url?.let(::requestNativePoster)
+                    nativePosterScope.launch {
+                        try {
+                            val decoded = flight?.await()
+                            if (decoded != null && dialog === windowDialog &&
+                                image.drawable === initial && image.isAttachedToWindow)
+                                image.setImageDrawable(decoded.asDrawable(resources))
+                        } catch (cancelled: CancellationException) { throw cancelled }
+                          catch (_: Exception) { /* Keep native placeholder on failure. */ }
 
-                    // Custom Posters is independent of the Actor Information toggle.
-                    if (credit.anilist || dialog !== windowDialog || !image.isAttachedToWindow ||
-                        !ElevateFeaturePrefs.enabled(activity, ElevateFeature.LIBRARY_POSTERS))
-                        return@launch
-                    val config = LibraryPosterPrefs.get(activity)
-                    if (!config.ready) return@launch
-                    val movie = credit.media == "movie"
-                    val ids = withContext(Dispatchers.IO) {
-                        PosterIds(tmdb = credit.id.toString()).preferImdb(movie)
-                    }
-                    val version = if (config.service == PosterService.XRDB)
-                        withContext(Dispatchers.IO) { ElevateXrdbVersion.resolve(config) }
-                    else null
-                    val primary = config.image(ids, movie, version)
-                    val fallback = if (ids.imdb != null)
-                        config.image(ids.copy(imdb = null), movie, version)
-                    else null
-                    for (poster in listOfNotNull(primary, fallback).distinct()) {
-                        val result = PosterWipe.load(image, poster) {
-                            dialog === windowDialog && image.isAttachedToWindow &&
-                                ElevateFeaturePrefs.enabled(activity, ElevateFeature.LIBRARY_POSTERS) &&
-                                LibraryPosterPrefs.get(activity) == config
+                        // Custom Posters is independent of the Actor Information toggle.
+                        if (dialog !== windowDialog || !image.isAttachedToWindow ||
+                            !ElevateFeaturePrefs.enabled(activity, ElevateFeature.LIBRARY_POSTERS))
+                            return@launch
+                        val config = LibraryPosterPrefs.get(activity)
+                        if (!config.ready) return@launch
+                        val movie = credit.media == "movie"
+                        val version = if (config.service == PosterService.XRDB)
+                            withContext(Dispatchers.IO) { ElevateXrdbVersion.resolve(config) }
+                        else null
+                        suspend fun display(poster: String): Boolean {
+                            val result = PosterWipe.load(image, poster) {
+                                dialog === windowDialog && image.isAttachedToWindow &&
+                                    ElevateFeaturePrefs.enabled(activity, ElevateFeature.LIBRARY_POSTERS) &&
+                                    LibraryPosterPrefs.get(activity) == config
+                            }
+                            return result.success || result.error == "stale"
                         }
-                        if (result.success || result.error == "stale") break
+                        val direct = if (credit.anilist && config.service == PosterService.XRDB)
+                            config.image(PosterIds(anilist = credit.id.toString()), movie, version,
+                                "anilist:${credit.id}") else null
+                        if (direct != null && display(direct)) return@launch
+                        val ids = withContext(Dispatchers.IO) { posterIds(credit) }
+                        val primary = config.image(ids, movie, version)
+                        val fallback = if (ids.imdb != null)
+                            config.image(ids.copy(imdb = null), movie, version)
+                        else null
+                        for (poster in listOfNotNull(primary, fallback).distinct()) {
+                            if (poster != direct && display(poster)) break
+                        }
                     }
                 }
             }
@@ -647,14 +670,16 @@ internal object ElevateActorInformation {
             details.addView(actorNameLabel)
             profileRow.addView(details, LinearLayout.LayoutParams(0, -2, 1f))
             var profileLoaded = false
+            var extraProfileFacts = 0
             details.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
                 if (!profileLoaded || dialog !== windowDialog) return@addOnLayoutChangeListener
 
                 val maxDiameter = (profileRow.width - dp(140)).coerceAtLeast(dp(70))
 
-                val lastPadding = (details.getChildAt(details.childCount - 1) as? TextView)
-                    ?.paddingBottom ?: 0
-                val diameter = (details.height - dp(12) - lastPadding)
+                val lastCoreFact = details.getChildAt((details.childCount - 1 - extraProfileFacts).coerceAtLeast(0))
+                val lastPadding = (lastCoreFact as? TextView)?.paddingBottom ?: 0
+                val coreHeight = if (extraProfileFacts == 0) details.height else lastCoreFact?.bottom ?: details.height
+                val diameter = (coreHeight - dp(12) - lastPadding)
                     .coerceIn(dp(70), maxDiameter)
                 val params = portraitHolder.layoutParams
                 if (params.width != diameter || params.height != diameter) {
@@ -759,7 +784,10 @@ internal object ElevateActorInformation {
                         ?: originActorPosition?.let { position ->
                             fragment.view?.findViewById<androidx.recyclerview.widget.RecyclerView>(
                                 R.id.result_cast_items)
-                                ?.findViewHolderForAdapterPosition(position)?.itemView
+                                ?.findViewHolderForAdapterPosition(position)?.itemView?.let { card ->
+                                    if (actor.source == ElevateActorSource.TMDB) card
+                                    else card.findViewById<View>(R.id.voice_actor_image_holder2)
+                                }
                         }
                     focusTarget?.let { focus ->
                         focus.post {
@@ -810,10 +838,20 @@ internal object ElevateActorInformation {
             var ticket = 0
             fun begin() {
                 requestJob?.cancel()
+                // Remove obsolete strip observers only on a full retry, not on pagination.
+                val iterator = scrollListeners.iterator()
+                while (iterator.hasNext()) {
+                    val (view, listener) = iterator.next()
+                    if (view !== scroller) {
+                        view.viewTreeObserver.takeIf { it.isAlive }?.removeOnScrollChangedListener(listener)
+                        iterator.remove()
+                    }
+                }
                 ticket++
                 val generation = ticket
                 var creditsInsertAt = 1
                 profileLoaded = false
+                extraProfileFacts = 0
                 skeleton.loading(true)
                 body.visibility = View.INVISIBLE
                 details.removeViews(1, details.childCount - 1)
@@ -865,14 +903,17 @@ internal object ElevateActorInformation {
                         val place = info.optString("place_of_birth").takeIf { it.isNotBlank() && it != "null" }
                         val known = info.optString("known_for_department").takeIf { it.isNotBlank() && it != "null" }
                         creditsInsertAt = if (known != null) 2 else 1
+                        val age = if (anilist) info.optString("age").takeIf { it.isNotBlank() && it != "null" } else null
                         listOfNotNull(known?.let { "Known for: " + it },
-                            birth?.let { "Born: " + it + if (anilist) "" else ageText(it, death) },
+                            birth?.let { "Born: " + it + (if (anilist) age?.let { a -> " ($a)" }.orEmpty() else ageText(it, death)) },
                             death?.let { "Died: " + it },
                             place).forEach { details.addView(fact(it)) }
-                        if (anilist) listOf("age" to "Age", "blood_type" to "Blood type",
-                            "years_active" to "Years active").forEach { (field, label) ->
-                            info.optString(field).takeIf { it.isNotBlank() && it != "null" }
-                                ?.let { details.addView(fact("$label: $it")) }
+                        if (anilist) {
+                            val extras = listOfNotNull(age?.takeIf { birth == null }?.let { "Age: $it" },
+                                info.optString("blood_type").takeIf { it.isNotBlank() && it != "null" }?.let { "Blood type: $it" },
+                                info.optString("years_active").takeIf { it.isNotBlank() && it != "null" }?.let { "Years active: $it" })
+                            extraProfileFacts = extras.size
+                            extras.forEach { details.addView(fact(it)) }
                         }
                         profileLoaded = true
                         val about = info.optString("biography").takeIf { it.isNotBlank() && it != "null" }
@@ -897,17 +938,24 @@ internal object ElevateActorInformation {
                     val workResult = work.await()
                     if (dialog !== windowDialog || generation != ticket) return@launch
                     filmArea.removeAllViews()
-                    workResult.onSuccess {
-                        val all = credits(it, actor.preferCrew, anilist)
+                    val sectionUpdates = linkedMapOf<String, (List<Credit>) -> Unit>()
+                    var summaryView: TextView? = null
+                    var moreButton: TextView? = null
+                    var noCredits: TextView? = null
+                    lateinit var renderWork: (JSONObject) -> Unit
+                    renderWork = { workData ->
+                        val all = credits(workData, actor.preferCrew, anilist)
                         if (all.isNotEmpty()) {
 
                             val counted = all.distinctBy(Credit::id)
                             val firstYear = counted.mapNotNull { credit ->
                                 credit.date?.take(4)?.toIntOrNull()
                             }.minOrNull()
-                            val summary = "${counted.size}${if (anilist && it.optBoolean("hasNextPage")) "+" else ""} ${if (counted.size == 1) "title" else "titles"}" +
+                            val summary = "${counted.size}${if (anilist && workData.optBoolean("hasNextPage")) "+" else ""} ${if (counted.size == 1) "title" else "titles"}" +
                                 (firstYear?.let { " · since $it" } ?: "")
-                            details.addView(fact(summary), creditsInsertAt)
+                            val existing = summaryView
+                            if (existing != null) existing.text = summary
+                            else summaryView = fact(summary).also { details.addView(it, creditsInsertAt) }
                         }
                         val today = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
                         val popular = all.sortedByDescending(Credit::popularity)
@@ -920,7 +968,12 @@ internal object ElevateActorInformation {
                             if (anilist) item.status == "NOT_YET_RELEASED"
                             else item.date != null && item.date > today
                         }.sortedWith(compareBy<Credit> { it.date == null }.thenBy { it.date })
-                        if (all.isEmpty()) filmArea.addView(label("No credits available."))
+                        if (all.isEmpty() && noCredits == null)
+                            noCredits = label("No credits available.").also { filmArea.addView(it, 0) }
+                        else if (all.isNotEmpty()) {
+                            noCredits?.let { filmArea.removeView(it) }
+                            noCredits = null
+                        }
                         val preloadSections = mutableListOf<() -> Unit>()
                         fun preparePosters(entries: List<Credit>, shown: Int) {
                             val end = (shown + 32).coerceAtMost(entries.size)
@@ -948,10 +1001,15 @@ internal object ElevateActorInformation {
                                 }
                             }
                         }
-                        listOf("Popular" to popular, "Latest" to latest,
-                            "Upcoming" to upcoming).forEach { (title, entries) ->
-                            if (entries.isNotEmpty()) {
-                                filmArea.addView(label(title, 19f, true))
+                        val sections = listOf("Popular" to popular, "Latest" to latest, "Upcoming" to upcoming)
+                        sections.forEachIndexed { index, (title, newEntries) ->
+                            val update = sectionUpdates[title]
+                            if (update != null) {
+                                update(newEntries)
+                            } else if (newEntries.isNotEmpty()) {
+                                var entries = newEntries
+                                val insertAt = sections.take(index).count { sectionUpdates.containsKey(it.first) } * 2
+                                filmArea.addView(label(title, 19f, true), insertAt)
                                 val strip = HorizontalScrollView(activity)
                                 val row = LinearLayout(activity).apply {
                                     orientation = LinearLayout.HORIZONTAL
@@ -961,12 +1019,24 @@ internal object ElevateActorInformation {
                                 }
                                 var shown = 0
                                 lateinit var requestMore: () -> Unit
-                                fun appendCredits(count: Int) {
-                                    val target = (shown + count).coerceAtMost(entries.size)
-                                    while (shown < target) {
-                                        val credit = entries[shown++]
-                                        val position = shown
+                                fun renderCards(targetCount: Int) {
+                                    val target = targetCount.coerceAtMost(entries.size)
+                                    shown = target
+                                    for (position in 0 until target) {
+                                        val credit = entries[position]
+                                        if (row.getChildAt(position)?.tag == credit) continue
+                                        val existing = (position until row.childCount).firstOrNull {
+                                            row.getChildAt(it).tag == credit
+                                        }
+                                        if (existing != null) {
+                                            val card = row.getChildAt(existing)
+                                            val params = card.layoutParams
+                                            row.removeViewAt(existing)
+                                            row.addView(card, position, params)
+                                            continue
+                                        }
                                         val card = column().apply {
+                                            tag = credit
                                             isClickable = true
                                             isFocusable = true
                                             setBackgroundResource(R.drawable.outline_drawable)
@@ -986,7 +1056,7 @@ internal object ElevateActorInformation {
                                                 }
                                             }
                                             if (isLayout(TV)) setOnFocusChangeListener { focusedView, focused ->
-                                                if (focused && position >= shown - 3) focusedView.post {
+                                                if (focused && row.indexOfChild(focusedView) >= shown - 4) focusedView.post {
                                                     if (dialog === windowDialog && focusedView.isAttachedToWindow)
                                                         requestMore()
                                                 }
@@ -1024,14 +1094,15 @@ internal object ElevateActorInformation {
                                                 setPadding(0, dp(4), 0, 0)
                                             }, LinearLayout.LayoutParams(posterWidth, -2))
                                         }
-                                        row.addView(card, LinearLayout.LayoutParams(dp(124), -2))
+                                        row.addView(card, position, LinearLayout.LayoutParams(dp(124), -2))
                                     }
+                                    while (row.childCount > target) row.removeViewAt(row.childCount - 1)
                                 }
                                 val restoreX = creditScroll[title] ?: 0
-                                appendCredits((restoreX / dp(124) + 12).coerceAtLeast(12))
+                                renderCards((restoreX / dp(124) + 12).coerceAtLeast(12))
                                 requestMore = {
                                     if (dialog === windowDialog && shown < entries.size) {
-                                        appendCredits(12)
+                                        renderCards(shown + 12)
                                         preparePosters(entries, shown)
                                     }
                                 }
@@ -1061,24 +1132,60 @@ internal object ElevateActorInformation {
                                 }
                                 strip.viewTreeObserver.addOnScrollChangedListener(stripListener)
                                 scrollListeners.add(strip to stripListener)
-                                filmArea.addView(strip)
+                                filmArea.addView(strip, insertAt + 1)
+                                sectionUpdates[title] = { updated ->
+                                    if (updated != entries) {
+                                        val wasFullyShown = shown == entries.size
+                                        entries = updated
+                                        row.minimumWidth = entries.size * dp(124)
+                                        renderCards(if (wasFullyShown) shown + 12 else shown.coerceAtLeast(12))
+                                        preparePosters(entries, shown)
+                                    }
+                                }
                             }
                         }
                         // Native poster requests for initial cards precede offscreen preloads.
                         preloadSections.forEach { it() }
-                        if (anilist && it.optBoolean("hasNextPage")) {
-                            filmArea.addView(label("Load more", 15f, true).apply {
+                        if (anilist && workData.optBoolean("hasNextPage")) {
+                            val button = moreButton ?: label("Load more", 15f, true).apply {
                                 isClickable = true
                                 isFocusable = true
                                 foreground = elevateActorOutlinedForeground(this)
-                                setOnClickListener {
-                                    aniCreditPage++
-                                    save()
-                                    begin()
+                            }.also { moreButton = it; filmArea.addView(it) }
+                            button.text = "Load more"
+                            button.isEnabled = true
+                            button.setOnClickListener {
+                                button.isEnabled = false
+                                button.text = "Loading…"
+                                requestJob = scope.launch {
+                                    try {
+                                        val page = aniCreditPage + 1
+                                        val chunk = cached(actor.id, "/combined_credits:$page", "", "", actor.source)
+                                        if (dialog !== windowDialog || generation != ticket) return@launch
+                                        val merged = JSONArray()
+                                        for (data in listOf(workData, chunk)) {
+                                            val items = data.optJSONArray("cast") ?: continue
+                                            for (n in 0 until items.length()) merged.put(items.get(n))
+                                        }
+                                        aniCreditPage = page
+                                        save()
+                                        renderWork(JSONObject().put("cast", merged)
+                                            .put("hasNextPage", chunk.optBoolean("hasNextPage")))
+                                    } catch (e: CancellationException) { throw e }
+                                    catch (_: Exception) {
+                                        if (dialog === windowDialog && generation == ticket) {
+                                            button.text = "Retry load more"
+                                            button.isEnabled = true
+                                        }
+                                    }
                                 }
-                            })
+                            }
+                        } else {
+                            moreButton?.let { filmArea.removeView(it) }
+                            moreButton = null
                         }
-                    }.onFailure { error ->
+                    }
+                    workResult.onSuccess { renderWork(it) }.onFailure { error ->
                         showError(filmArea, "Credits unavailable: " +
                             (error.message ?: "Network error")) { begin() }
                     }
