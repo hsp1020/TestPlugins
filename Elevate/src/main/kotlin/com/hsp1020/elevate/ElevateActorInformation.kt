@@ -1625,14 +1625,11 @@ internal object ElevateActorInformation {
                         if (pageJobs[order]?.isActive == true || retryPages[order] != null ||
                             !initialWork.optBoolean(creditMoreKey(order))) return@next
                         pageJobs[order] = scope.launch {
-                            var page = aniCreditPages[order] + 1
                             try {
                                 while (isCurrent() && generation == ticket) {
                                     val before = currentWork ?: break
                                     if (!before.optBoolean(creditMoreKey(order))) break
-                                    page = aniCreditPages[order] + 1
-                                    android.util.Log.i("ElevateAniListPage",
-                                        "phase=REQUEST id=${actor.id} source=${actor.source} order=$title page=$page popularPage=${aniCreditPages[0]} latestPage=${aniCreditPages[1]}")
+                                    val page = aniCreditPages[order] + 1
                                     val chunk = cached(actor.id, creditEndpoint(order, page), "", "", actor.source)
                                     if (!isCurrent() || generation != ticket) break
                                     val previous = currentWork ?: break
@@ -1654,15 +1651,11 @@ internal object ElevateActorInformation {
                                     val result = creditPage(merged, more[0], more[1])
                                     save()
                                     renderWork(result, order)
-                                    android.util.Log.i("ElevateAniListPage",
-                                        "phase=RESULT id=${actor.id} order=$title page=$page received=${updated.size} hasNext=${more[order]} popularPage=${aniCreditPages[0]} latestPage=${aniCreditPages[1]}")
                                     if (extendsRow || !more[order]) break
                                 }
                             } catch (e: CancellationException) { throw e }
-                            catch (error: Exception) {
+                            catch (_: Exception) {
                                 if (isCurrent() && generation == ticket) {
-                                    android.util.Log.w("ElevateAniListPage",
-                                        "phase=ERROR id=${actor.id} order=$title page=$page", error)
                                     fun retryLabel(seconds: Long) =
                                         if (seconds > 0) "Retry $title (after ${seconds}s)" else "Retry $title"
                                     retryPages[order] = label(retryLabel(ElevateAniListActors.remainingLimitSeconds()), 15f, true).apply {
@@ -1685,8 +1678,6 @@ internal object ElevateActorInformation {
                     }
                     fun renderCredits(result: Result<JSONObject>) {
                         result.onSuccess {
-                            if (anilist) android.util.Log.i("ElevateAniListPage",
-                                "phase=INITIAL id=${actor.id} popularPage=${aniCreditPages[0]} latestPage=${aniCreditPages[1]} popularHasNext=${it.optBoolean("popularHasNext")} latestHasNext=${it.optBoolean("latestHasNext")}")
                             renderWork(it, null)
                         }.onFailure { error ->
                             if (anilist) android.util.Log.w("ElevateAniListLink",
