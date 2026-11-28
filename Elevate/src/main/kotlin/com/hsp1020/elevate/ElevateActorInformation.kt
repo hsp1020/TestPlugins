@@ -701,8 +701,14 @@ internal object ElevateActorInformation {
         }
 
         private fun dp(n: Int): Int = (n * fragment.resources.displayMetrics.density).toInt()
-        private fun label(text: String, size: Float = 15f, strong: Boolean = false) =
-            TextView(fragment.requireContext()).apply {
+        private fun label(text: String, size: Float = 15f, strong: Boolean = false,
+            isolateTouch: Boolean = false) =
+            (if (isolateTouch) object : TextView(fragment.requireContext()) {
+                override fun onTouchEvent(event: android.view.MotionEvent): Boolean {
+                    super.onTouchEvent(event)
+                    return true // Never hand name-label taps to the enclosing work card.
+                }
+            } else TextView(fragment.requireContext())).apply {
                 this.text = text
                 textSize = size
                 setTextColor(fragment.requireContext().colorFromAttribute(R.attr.textColor))
@@ -1224,6 +1230,12 @@ internal object ElevateActorInformation {
                         details.removeViews(1, details.childCount - 1)
                         personResult.onSuccess { info ->
                             actorNameLabel.text = localizedActorName(info, actor.name, language)
+                            if (anilist && actor.photo.isNullOrBlank()) {
+                                info.optString("photo").takeIf { it.isNotBlank() && it != "null" }?.let { photo ->
+                                    (portraitHolder.getChildAt(0) as? ImageView)?.loadImage(photo)
+                                    currentPerson = currentPerson?.copy(photo = photo)
+                                }
+                            }
                             val birth = info.optString("birthday").takeIf { it.isNotBlank() && it != "null" }
                             val death = info.optString("deathday").takeIf { it.isNotBlank() && it != "null" }
                             val place = info.optString("place_of_birth").takeIf { it.isNotBlank() && it != "null" }
@@ -1265,6 +1277,8 @@ internal object ElevateActorInformation {
                                     updateBiographyToggle()
                             }
                         }.onFailure { error ->
+                            if (anilist) android.util.Log.w("ElevateAniListLink",
+                                "phase=PROFILE id=${actor.id} source=${actor.source}", error)
                             profileLoaded = true
                             biography.text = "Biography unavailable: " + (error.message ?: "Network error")
                             details.addView(label("Retry profile", 14f, true).apply {
@@ -1455,7 +1469,8 @@ internal object ElevateActorInformation {
                                                     }
                                                 }
                                             else credit.role.orEmpty()
-                                            card.addView(label(role, 11f).apply {
+                                            card.addView(label(role, 11f,
+                                                isolateTouch = credit.people.isNotEmpty()).apply {
                                                 setPadding(0, dp(4), 0, 0)
                                                 if (credit.people.isEmpty()) maxLines = 2
                                                 else {
@@ -1472,7 +1487,7 @@ internal object ElevateActorInformation {
                                                                 focusedCreditKey = "${title}:${credit.media}:${credit.id}"
                                                                 focusedCreditView = card
                                                                 openAniListLink(Uri.parse("https://anilist.co/$kind/$id"), widget,
-                                                                    voice = kind == "staff")
+                                                                    voice = kind == "staff", knownName = name)
                                                             }
                                                             override fun updateDrawState(ds: TextPaint) {
                                                                 ds.color = linkColor
@@ -1578,6 +1593,8 @@ internal object ElevateActorInformation {
                     }
                     fun renderCredits(result: Result<JSONObject>) {
                         result.onSuccess { renderWork(it) }.onFailure { error ->
+                            if (anilist) android.util.Log.w("ElevateAniListLink",
+                                "phase=CREDITS id=${actor.id} source=${actor.source}", error)
                             showError(filmArea, "Credits unavailable: " +
                                 (error.message ?: "Network error")) {
                                 if (!anilist) begin()
@@ -1614,7 +1631,8 @@ internal object ElevateActorInformation {
             return if (years >= 0) " (" + years + ")" else ""
         }
 
-        private fun openAniListLink(uri: Uri, view: View, voice: Boolean = false): Boolean {
+        private fun openAniListLink(uri: Uri, view: View, voice: Boolean = false,
+            knownName: String? = null): Boolean {
             if (uri.host?.lowercase(Locale.ROOT) !in setOf("anilist.co", "www.anilist.co")) return false
             val path = uri.pathSegments
             val kind = path.firstOrNull()?.lowercase(Locale.ROOT)
@@ -1631,6 +1649,14 @@ internal object ElevateActorInformation {
             }
             if (source != null && currentPerson?.let { it.id == id && it.source == source } == true)
                 return true
+            if (source != null && !knownName.isNullOrBlank()) {
+                val previous = snapshot() ?: return true
+                actorHistory.add(previous)
+                resetActorPosition()
+                show(currentSource, ElevateActorPersonRef(id, knownName, null,
+                    source == ElevateActorSource.ANILIST_STAFF, source), previous.getString("origin"))
+                return true
+            }
             linkJob = scope.launch {
                 try {
                     if (source != null) {
@@ -1660,7 +1686,8 @@ internal object ElevateActorInformation {
                             null, 0.0, anilist = true), view)
                     }
                 } catch (e: CancellationException) { throw e }
-                catch (_: Exception) {
+                catch (error: Exception) {
+                    android.util.Log.w("ElevateAniListLink", "phase=OPEN kind=$kind id=$id source=$source", error)
                     if (!closed && dialog === originDialog && contentToken === token)
                         android.widget.Toast.makeText(view.context, "Unable to open AniList link",
                             android.widget.Toast.LENGTH_SHORT).show()
