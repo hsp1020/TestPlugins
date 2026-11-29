@@ -226,12 +226,8 @@ internal class DaddyLiveCardHook(private val app: Application) : Application.Act
                     Build.VERSION.SDK_INT >= 29 && title.isSingleLine,
                     image, image?.scaleType
                 ).also { originals[view] = it }
-                if (item.posterUrl == DaddyLiveScheduleProvider.cardPosterUrl) {
-                    // The existing portrait logo is transparent; preserve the full LIVE text.
-                    if (image != null && image.scaleType != ImageView.ScaleType.FIT_CENTER) {
-                        image.scaleType = ImageView.ScaleType.FIT_CENTER
-                    }
-                } else original.restoreImageScale()
+                if (image != null && image.scaleType != ImageView.ScaleType.FIT_CENTER)
+                    image.scaleType = ImageView.ScaleType.FIT_CENTER
                 var changed = false
                 if (Build.VERSION.SDK_INT >= 29 && title.isSingleLine) {
                     title.setSingleLine(false)

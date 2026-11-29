@@ -260,8 +260,8 @@ internal class OriginalThumbnailRatioHook(private val app: Application) :
                 if (role != Role.RESUME && item != null &&
                     (item.apiName == "StremioC" || com.lagradost.cloudstream3.APIHolder.getApiFromNameNull(item.apiName)
                         ?.javaClass?.name == "com.hsp1020.StremioC")) return restore(view)
-                // YouTube's own hook owns expanded catalog sizing; keep search ratios unchanged.
-                if (role == Role.EXPANDED && item?.apiName == "YouTube") return restore(view)
+                // YouTube owns all of its thumbnail dimensions, including search and resume.
+                if (item?.apiName == "YouTube") return restore(view)
                 if (item == null || item.posterUrl.isNullOrBlank()) {
                     restore(view)
                     return
@@ -287,23 +287,6 @@ internal class OriginalThumbnailRatioHook(private val app: Application) :
 
                 // The drawable may be a placeholder or from a recycled card.
                 // A matching finished Coil request is the authoritative image.
-                // Search rows rebind recycled YouTube cards as portrait before Coil finishes.
-                // Their URLs identify the ratio, so apply it before the first visible frame.
-                if (role == Role.SEARCH_ROW && item.apiName == "YouTube") {
-                    val shorts = item.url.contains("/shorts/")
-                    if (shorts || item.url.contains("/watch?v=")) {
-                        stopWaiting(view)
-                        val width = (if (shorts) HomeChildItemAdapter.minPosterSize
-                            else HomeChildItemAdapter.maxPosterSize)
-                            .takeIf { it > 0 } ?: dp(if (shorts) 114 else 180)
-                        val height = (width * (if (shorts) 16f / 9f else 9f / 16f))
-                            .roundToInt()
-                        card.layout.setCardSize(width, height)
-                        if (!holder.contains(title)) card.layout.setTitleWidth(width)
-                        return
-                    }
-                }
-
                 val result = CoilUtils.result(image)
                 if (result == null || result.request.data.toString() != posterUrl) {
                     card.layout.restoreSize()
