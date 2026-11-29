@@ -74,62 +74,70 @@
             android:textSize="10sp"
             android:tag="stremioc_secondary" />
     </LinearLayout>
-    <HorizontalScrollView
+    <LinearLayout
+        android:id="@+id/addonActions"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:scrollbars="none"
-        android:fillViewport="true"
-        android:focusable="false">
-        <LinearLayout
-            android:layout_width="wrap_content"
+        android:gravity="center_vertical"
+        android:orientation="horizontal">
+        <HorizontalScrollView
+            android:layout_width="0dp"
             android:layout_height="wrap_content"
-            android:orientation="horizontal"
-            android:gravity="center">
-            <ImageButton
-                android:id="@+id/btnEditAddon"
-                android:layout_width="48dp"
-                android:layout_height="48dp"
-                android:padding="12dp"
-                android:scaleType="centerInside"
-                android:contentDescription="Edit addon"
-                android:focusable="true"
-                android:background="?android:attr/selectableItemBackgroundBorderless" />
-            <ImageButton
-                android:id="@+id/btnCatalogs"
-                android:layout_width="48dp"
-                android:layout_height="48dp"
-                android:padding="12dp"
-                android:scaleType="centerInside"
-                android:contentDescription="Configure catalogs"
-                android:focusable="true"
-                android:background="?android:attr/selectableItemBackgroundBorderless" />
-            <ImageButton
-                android:id="@+id/btnConfigureAddon"
-                android:layout_width="48dp"
-                android:layout_height="48dp"
-                android:padding="12dp"
-                android:scaleType="centerInside"
-                android:contentDescription="Addon settings"
-                android:focusable="true"
-                android:background="?android:attr/selectableItemBackgroundBorderless" />
-            <ImageButton
-                android:id="@+id/btnDelete"
-                android:layout_width="48dp"
-                android:layout_height="48dp"
-                android:padding="12dp"
-                android:scaleType="centerInside"
-                android:contentDescription="Delete addon"
-                android:focusable="true"
-                android:background="?android:attr/selectableItemBackgroundBorderless" />
-            <Switch
-                android:id="@+id/switchAddonEnabled"
+            android:layout_weight="1"
+            android:scrollbars="none"
+            android:fillViewport="true"
+            android:focusable="false">
+            <LinearLayout
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:minWidth="56dp"
-                android:minHeight="48dp"
-                android:layout_marginStart="4dp"
-                android:focusable="true"
-                android:contentDescription="Enable addon" />
-        </LinearLayout>
-    </HorizontalScrollView>
+                android:orientation="horizontal"
+                android:gravity="center">
+                <ImageButton
+                    android:id="@+id/btnEditAddon"
+                    android:layout_width="48dp"
+                    android:layout_height="48dp"
+                    android:padding="12dp"
+                    android:scaleType="centerInside"
+                    android:contentDescription="Edit addon"
+                    android:focusable="true"
+                    android:background="?android:attr/selectableItemBackgroundBorderless" />
+                <ImageButton
+                    android:id="@+id/btnCatalogs"
+                    android:layout_width="48dp"
+                    android:layout_height="48dp"
+                    android:padding="12dp"
+                    android:scaleType="centerInside"
+                    android:contentDescription="Configure catalogs"
+                    android:focusable="true"
+                    android:background="?android:attr/selectableItemBackgroundBorderless" />
+                <ImageButton
+                    android:id="@+id/btnConfigureAddon"
+                    android:layout_width="48dp"
+                    android:layout_height="48dp"
+                    android:padding="12dp"
+                    android:scaleType="centerInside"
+                    android:contentDescription="Addon settings"
+                    android:focusable="true"
+                    android:background="?android:attr/selectableItemBackgroundBorderless" />
+                <ImageButton
+                    android:id="@+id/btnDelete"
+                    android:layout_width="48dp"
+                    android:layout_height="48dp"
+                    android:padding="12dp"
+                    android:scaleType="centerInside"
+                    android:contentDescription="Delete addon"
+                    android:focusable="true"
+                    android:background="?android:attr/selectableItemBackgroundBorderless" />
+            </LinearLayout>
+        </HorizontalScrollView>
+        <Switch
+            android:id="@+id/switchAddonEnabled"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:minWidth="56dp"
+            android:minHeight="48dp"
+            android:layout_marginStart="4dp"
+            android:focusable="true"
+            android:contentDescription="Enable addon" />
+    </LinearLayout>
 </LinearLayout>

@@ -1706,6 +1706,7 @@ class SettingsBottomFragment(
                 TextView::class.java to listOf("tvNoLinks"))) ||
             !hasViews(sampleRow, mapOf(TextView::class.java to listOf("tvName", "tvLink", "tvType", "tvSyncBadge"),
                 ImageButton::class.java to listOf("btnDelete", "btnConfigureAddon", "btnEditAddon", "btnCatalogs"),
+                LinearLayout::class.java to listOf("addonActions"),
                 Switch::class.java to listOf("switchAddonEnabled")))) {
             showToast("Settings resources are unavailable. Reload the plugin and try again.")
             return
@@ -2501,11 +2502,13 @@ class SettingsBottomFragment(
             val view = getLayout("item_saved_link", LayoutInflater.from(parent.context), parent)
             view.background = null
             val wrapper = LinearLayout(parent.context).apply {
-                orientation = LinearLayout.HORIZONTAL
-
-                gravity = Gravity.TOP
+                orientation = LinearLayout.VERTICAL
                 layoutParams = RecyclerView.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+            }
+            val heading = LinearLayout(parent.context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.TOP
             }
             val dragHandle = ImageView(parent.context).apply {
                 setImageResource(android.R.drawable.ic_menu_sort_by_size)
@@ -2527,14 +2530,23 @@ class SettingsBottomFragment(
                 isSingleLine = true
                 contentDescription = "Addon position"
             }
-            wrapper.addView(dragHandle)
-            wrapper.addView(etOrder, LinearLayout.LayoutParams(dp(56), dp(24)).apply {
+            val actionRow = view.findView<LinearLayout>("addonActions")
+            (actionRow.parent as ViewGroup).removeView(actionRow)
+            heading.addView(dragHandle)
+            heading.addView(etOrder, LinearLayout.LayoutParams(dp(56), dp(24)).apply {
                 marginEnd = dp(8)
             })
-            wrapper.addView(view, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            heading.addView(view, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            wrapper.addView(heading, LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+            wrapper.addView(actionRow, LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                marginStart = dp(8)
+                marginEnd = dp(8)
+            })
             normalizeTypeface(wrapper)
 
-            prepareControls(view)
+            prepareControls(wrapper)
             etOrder.makeTvCompatible()
             if (isLayout(TV)) {
                 etOrder.showSoftInputOnFocus = false
@@ -2661,7 +2673,7 @@ class SettingsBottomFragment(
                                 if (recycler == null || target !in items.indices) false else {
                                     if (event.action == KeyEvent.ACTION_DOWN)
                                         restoreRow(recycler, target) { row ->
-                                            (row as ViewGroup).getChildAt(1)
+                                            ((row as ViewGroup).getChildAt(0) as ViewGroup).getChildAt(1)
                                         }
                                     true
                                 }
