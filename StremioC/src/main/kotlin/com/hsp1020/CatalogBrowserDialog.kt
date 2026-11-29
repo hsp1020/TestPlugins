@@ -778,6 +778,7 @@ internal class CatalogBrowserDialog(
         val forceGrid: Boolean = false, var configured: Boolean = false,
         var rows: Boolean = false, var showAll: Boolean = true,
         val scroll: MutableMap<String, Parcelable> = mutableMapOf(),
+        val headerScroll: MutableMap<String, Parcelable> = mutableMapOf(),
         val focus: MutableMap<String, String> = mutableMapOf(),
         var rowScroll: Parcelable? = null
     )
@@ -789,6 +790,7 @@ internal class CatalogBrowserDialog(
     private val collectionLimit = Semaphore(4)
     private var collectionCatalogMore = false
     private var collectionCatalogScroll: Parcelable? = null
+    private var collectionCatalogHeader: Parcelable? = null
     private val collectionBackdrop = ImageView(activity).apply {
         scaleType = ImageView.ScaleType.CENTER_CROP
         alpha = 0.18f
@@ -1747,6 +1749,8 @@ internal class CatalogBrowserDialog(
         generation++
         fetchingCatalogs = false
         job?.cancel()
+        grid.stopScroll()
+        collectionRows.stopScroll()
         loading = false
         initialProgress(false)
         pageProgress(false)
@@ -1763,6 +1767,10 @@ internal class CatalogBrowserDialog(
         seen.clear()
         pageSignatures.clear()
         adapter.submitList(emptyList())
+        grid.scrollToPosition(0)
+        restoreHeaderScroll(null)
+        collectionCatalogScroll = null
+        collectionCatalogHeader = null
         hasNext = false
         chosen = false
         retry.visibility = View.GONE
@@ -2276,7 +2284,28 @@ internal class CatalogBrowserDialog(
     private fun selectedFolderPages(): CollectionFolderPages? =
         collectionLevel?.selected?.let { collectionPages[it] }
 
+    private fun headerBehavior(header: AppBarLayout): AppBarLayout.Behavior? =
+        (header.layoutParams as? CoordinatorLayout.LayoutParams)?.behavior as? AppBarLayout.Behavior
+
+    private fun saveHeaderScroll(): Parcelable? = inlineHeader?.let { header ->
+        headerBehavior(header)?.onSaveInstanceState(root, header)
+    }
+
+    private fun restoreHeaderScroll(saved: Parcelable?) {
+        val header = inlineHeader ?: return
+        val behavior = headerBehavior(header)
+        if (saved == null || behavior == null) header.setExpanded(true, false)
+        else {
+            behavior.onRestoreInstanceState(root, header, saved)
+            header.requestLayout()
+        }
+    }
+
+    private fun collectionHeaderKey(level: CollectionLevel) =
+        if (level.rows) "rows" else collectionScrollKey(level)
+
     private fun saveCollectionScroll(level: CollectionLevel) {
+        saveHeaderScroll()?.let { level.headerScroll[collectionHeaderKey(level)] = it }
         if (level.rows) level.rowScroll = collectionRows.layoutManager?.onSaveInstanceState()
         else grid.layoutManager?.onSaveInstanceState()?.let {
             level.scroll[collectionScrollKey(level)] = it
@@ -2290,6 +2319,8 @@ internal class CatalogBrowserDialog(
     private fun stopCollectionRequest() {
         generation++
         job?.cancel()
+        grid.stopScroll()
+        collectionRows.stopScroll()
         loading = false
         initialProgress(false)
         pageProgress(false)
@@ -2326,6 +2357,7 @@ internal class CatalogBrowserDialog(
         if (previous == null) {
             collectionCatalogMore = hasNext
             collectionCatalogScroll = grid.layoutManager?.onSaveInstanceState()
+            collectionCatalogHeader = saveHeaderScroll()
         } else {
             saveCollectionScroll(previous)
             collectionParents.add(previous)
@@ -2341,6 +2373,8 @@ internal class CatalogBrowserDialog(
         mediaGridResolved = false
         setGridColumns(false)
         adapter.submitList(emptyList())
+        grid.scrollToPosition(0)
+        restoreHeaderScroll(null)
         chosen = true
         hasNext = true
         val detail = state.detail
@@ -2373,6 +2407,8 @@ internal class CatalogBrowserDialog(
         hasNext = collectionCatalogMore
         showCollectionCatalog()
         collectionCatalogScroll?.let { grid.layoutManager?.onRestoreInstanceState(it) }
+            ?: grid.scrollToPosition(0)
+        restoreHeaderScroll(collectionCatalogHeader)
         initialProgress(false)
         updateCatalogResultState()
     }
@@ -2573,6 +2609,7 @@ internal class CatalogBrowserDialog(
     private fun showCollectionContent(restore: Boolean = false, header: Boolean = true) {
         val level = collectionLevel ?: return
         if (header) renderCollectionHeader() else updateCollectionArtwork()
+        if (restore) restoreHeaderScroll(level.headerScroll[collectionHeaderKey(level)])
         if (level.rows) {
             items.clear()
             hasNext = false
@@ -2624,7 +2661,8 @@ internal class CatalogBrowserDialog(
         prepareMediaGrid()
         val key = collectionScrollKey(level)
         adapter.submitList(items.toList()) {
-            if (restore && collectionLevel === level && collectionScrollKey(level) == key) {
+            if (restore && ticket == generation && sequence == pageLoadSequence &&
+                collectionLevel === level && collectionScrollKey(level) == key) {
                 val saved = level.scroll[key]
                 if (saved != null) grid.layoutManager?.onRestoreInstanceState(saved)
                 else grid.scrollToPosition(0)
@@ -2647,6 +2685,7 @@ internal class CatalogBrowserDialog(
         val level = collectionLevel ?: return
         val source = provider ?: return
         if (closed || loading || inlineActive || level.configured && level.rows) return
+        val restore = !level.configured
         val ticket = generation
         pageLoadSequence++
         loading = true
@@ -2707,7 +2746,7 @@ internal class CatalogBrowserDialog(
                     }
                 }
                 if (ticket == generation && !closed) {
-                    showCollectionContent(header = false)
+                    showCollectionContent(restore = restore, header = false)
                     listSubmitted = true
                 }
             } catch (e: CancellationException) { throw e }
