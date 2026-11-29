@@ -75,8 +75,6 @@ import com.google.android.material.chip.ChipGroup
 import androidx.core.content.ContextCompat
 import androidx.appcompat.widget.AppCompatSpinner
 import androidx.recyclerview.widget.RecyclerView
-import androidx.viewpager2.widget.ViewPager2
-import android.widget.LinearLayout
 import androidx.navigation.NavOptions
 import androidx.navigation.fragment.findNavController
 import androidx.fragment.app.Fragment
@@ -269,128 +267,9 @@ internal class RatingPlotImageHook(
         collectionHome::onNativeRowAttached, collectionHome::onNativeRowDetached) { master ->
         val selected = host?.let { ViewModelProvider(it)[HomeViewModel::class.java].apiName.value }
         collectionHome.sync(host, master, selected?.let { APIHolder.getApiFromNameNull(it) as? StremioC })
-        renderHomeRatings(master)
     }
     private var homeRoot: View? = null
     private var removeHomeProviderObserver: (() -> Unit)? = null
-    private var removeRatingPreviewObserver: (() -> Unit)? = null
-    private var heroPlot: TextView? = null
-    private var heroScore: TextView? = null
-    private var heroScoreVisibility = View.VISIBLE
-    private var phoneRatingLabel: TextView? = null
-
-    private fun clearHomeRatings(restoreScore: Boolean = true) {
-        heroPlot?.let {
-            StremioCriticRatings.render(resources, it, "")
-            if (it.text.isNullOrBlank()) it.visibility = View.GONE
-        }
-        heroPlot = null
-        if (restoreScore) heroScore?.let {
-            it.visibility = if (it.text.isNullOrBlank()) View.GONE else heroScoreVisibility
-        }
-        heroScore = null
-        (phoneRatingLabel?.parent as? ViewGroup)?.removeView(phoneRatingLabel)
-        phoneRatingLabel = null
-    }
-
-    private fun renderHomeRatings(master: RecyclerView?) {
-        val activity = host
-        if (master == null || activity == null) { clearHomeRatings(); return }
-        val pager = master.findViewById<ViewPager2>(R.id.home_preview_viewpager)
-        val model = ViewModelProvider(activity)[HomeViewModel::class.java]
-        val item = if (pager?.isShown == true)
-            (model.preview.value as? Resource.Success<Pair<Boolean, List<LoadResponse>>>)
-                ?.value?.second?.getOrNull(pager.currentItem) else null
-        val line = item?.syncData?.get(StremioCriticRatings.KEY).orEmpty()
-        if (line.isEmpty() || pager == null) { clearHomeRatings(); return }
-        val plot = master.findViewById<TextView>(R.id.home_preview_description)
-        if (plot != null) {
-            if (StremioCriticRatings.elevateOwns(plot.text)) {
-                clearHomeRatings(restoreScore = false)
-                return
-            }
-            val score = master.findViewById<TextView>(R.id.home_preview_score)
-            if (heroPlot !== plot || heroScore !== score) {
-                clearHomeRatings()
-                heroPlot = plot
-                heroScore = score
-                heroScoreVisibility = score?.visibility ?: View.VISIBLE
-            }
-            StremioCriticRatings.render(resources, plot, line)
-            if (plot.visibility != View.VISIBLE) plot.visibility = View.VISIBLE
-            if (score?.visibility != View.GONE) score?.visibility = View.GONE
-            return
-        }
-        val list = pager.getChildAt(0) as? RecyclerView ?: return
-        val page = (0 until list.childCount).asSequence().map(list::getChildAt).firstOrNull {
-            list.getChildViewHolder(it).bindingAdapterPosition == pager.currentItem
-        } ?: return
-        val tags = page.findViewById<TextView>(R.id.home_scroll_preview_tags) ?: return
-        val holder = tags.parent as? LinearLayout ?: return
-        if ((0 until holder.childCount).asSequence().map(holder::getChildAt)
-                .filterIsInstance<TextView>().any { StremioCriticRatings.elevateOwns(it.text) }) {
-            clearHomeRatings(restoreScore = false)
-            return
-        }
-        val fallback = (0 until holder.childCount).asSequence().map(holder::getChildAt)
-            .filterIsInstance<TextView>().firstOrNull {
-                it !== tags && it !== phoneRatingLabel && it.text?.toString()?.trimStart()?.startsWith("★ ") == true
-            }
-        if (phoneRatingLabel?.parent !== holder || heroScore !== fallback) {
-            clearHomeRatings()
-            heroScore = fallback
-            heroScoreVisibility = fallback?.visibility ?: View.VISIBLE
-            phoneRatingLabel = TextView(holder.context).apply {
-                textSize = 14f
-                setTextColor(android.graphics.Color.WHITE)
-                setShadowLayer(4f, 0f, 2f, 0xB0000000.toInt())
-                isClickable = false
-                isFocusable = false
-                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
-            }.also {
-                holder.addView(it, holder.indexOfChild(fallback ?: tags).coerceAtLeast(0),
-                    LinearLayout.LayoutParams(-1, -2).apply {
-                        topMargin = (4 * holder.resources.displayMetrics.density).roundToInt()
-                    })
-            }
-        }
-        phoneRatingLabel?.let {
-            val gravity = if (tags.alpha == 0f) Gravity.START else Gravity.CENTER
-            if (it.gravity != gravity) it.gravity = gravity
-            StremioCriticRatings.render(resources, it, line)
-        }
-        if (fallback?.visibility != View.GONE) fallback?.visibility = View.GONE
-    }
-
-    private fun observeRatingPreview(activity: FragmentActivity) {
-        val model = ViewModelProvider(activity)[ResultViewModel2::class.java]
-        val observer = Observer<Resource<ResultData>?> { state ->
-            val data = (state as? Resource.Success<ResultData>)?.value ?: return@Observer
-            val line = data.syncData[StremioCriticRatings.KEY].orEmpty()
-            if (line.isEmpty()) return@Observer
-            main.post {
-                if (host !== activity || (model.page.value as? Resource.Success<ResultData>)?.value !== data)
-                    return@post
-                val dialog = runCatching {
-                    activity.javaClass.getDeclaredField("bottomPreviewPopup").apply {
-                        isAccessible = true
-                    }.get(activity) as? Dialog
-                }.getOrNull()?.takeIf { it.isShowing } ?: return@post
-                val id = activity.resources.getIdentifier("resultview_preview_description", "id", activity.packageName)
-                val view = dialog.findViewById<TextView>(id) ?: return@post
-                if (StremioCriticRatings.elevateOwns(view.text)) return@post
-                StremioCriticRatings.render(resources, view, line)
-                view.setOnClickListener {
-                    AlertDialog.Builder(view.context, R.style.AlertDialogCustom)
-                        .setTitle(data.plotHeaderText.asString(view.context))
-                        .setMessage(StremioCriticRatings.decorate(resources, line,
-                            data.plotText.asString(view.context).html(), view.textSize)).show()
-                }
-            }
-        }
-        model.page.observe(activity, observer)
-        removeRatingPreviewObserver = { model.page.removeObserver(observer) }
-    }
 
     private fun syncHomeHooks() {
         val activity = host
@@ -405,7 +284,6 @@ internal class RatingPlotImageHook(
             }
         } else {
             homeEntries.detach()
-            clearHomeRatings()
         }
     }
 
@@ -507,7 +385,6 @@ internal class RatingPlotImageHook(
             if (f.javaClass.name == "com.lagradost.cloudstream3.ui.home.HomeFragment") {
                 homeRoot = null
                 homeEntries.detach()
-                clearHomeRatings()
             }
             ratioScreens.remove(f)?.close()
             watchers.remove(f)?.detach()
@@ -522,11 +399,8 @@ internal class RatingPlotImageHook(
     fun stop() {
         removeHomeProviderObserver?.invoke()
         removeHomeProviderObserver = null
-        removeRatingPreviewObserver?.invoke()
-        removeRatingPreviewObserver = null
         homeRoot = null
         homeEntries.detach()
-        clearHomeRatings()
         collectionHome.close()
         clearRatioScreens()
         app.unregisterActivityLifecycleCallbacks(this)
@@ -540,18 +414,14 @@ internal class RatingPlotImageHook(
         if (host === activity) return
         removeHomeProviderObserver?.invoke()
         removeHomeProviderObserver = null
-        removeRatingPreviewObserver?.invoke()
-        removeRatingPreviewObserver = null
         homeRoot = null
         homeEntries.detach()
-        clearHomeRatings()
         collectionHome.close()
         clearRatioScreens()
         host?.supportFragmentManager?.unregisterFragmentLifecycleCallbacks(fragmentCallback)
         watchers.values.toList().forEach { it.detach() }
         watchers.clear()
         host = activity
-        observeRatingPreview(activity)
         activity.supportFragmentManager.registerFragmentLifecycleCallbacks(fragmentCallback, true)
         ratioFocusTree = activity.window.decorView.viewTreeObserver.also {
             if (it.isAlive) it.addOnWindowFocusChangeListener(ratioFocus)
@@ -620,62 +490,6 @@ internal class RatingPlotImageHook(
         private val genreGroup = root.findViewById<ChipGroup>(R.id.result_tag)
         private val boundGenreChips = mutableMapOf<View, CatalogShortcutTarget>()
         private var currentPageUrl: String? = detailUrl
-        private var ratingLine = ""
-        private var ratingPage: ResultData? = null
-        private var renderingRatings = false
-        private val nativeRating = root.findViewById<TextView>(R.id.result_meta_rating)
-        private var ratingHidden = false
-        private var popupBound = false
-        private val ratingPopup = Runnable {
-            if (fragment.view !== root || ratingLine.isEmpty() ||
-                StremioCriticRatings.elevateOwns(view.text)) return@Runnable
-            view.setOnClickListener {
-                val data = ratingPage ?: return@setOnClickListener
-                AlertDialog.Builder(view.context, R.style.AlertDialogCustom)
-                    .setTitle(data.plotHeaderText.asString(view.context))
-                    .setMessage(StremioCriticRatings.decorate(resources, ratingLine,
-                        data.plotText.asString(view.context).html(), view.textSize)).show()
-            }
-            popupBound = true
-        }
-
-        private fun renderRatings() {
-            if (!isNative || renderingRatings) return
-            if (StremioCriticRatings.elevateOwns(view.text)) {
-                ratingHidden = false
-                return
-            }
-            renderingRatings = true
-            try { StremioCriticRatings.render(resources, view, ratingLine) }
-            finally { renderingRatings = false }
-            if (ratingLine.isNotEmpty()) {
-                if (nativeRating?.visibility != View.GONE) nativeRating?.visibility = View.GONE
-                ratingHidden = true
-            } else if (ratingHidden) {
-                nativeRating?.visibility = if (ratingPage?.ratingText?.asString(view.context).isNullOrBlank())
-                    View.GONE else View.VISIBLE
-                ratingHidden = false
-            }
-        }
-
-        private fun refreshRatingPopup() {
-            if (fragment.javaClass.name != "com.lagradost.cloudstream3.ui.result.ResultFragmentTv") return
-            view.removeCallbacks(ratingPopup)
-            if (StremioCriticRatings.elevateOwns(view.text)) {
-                popupBound = false
-                return
-            }
-            if (ratingLine.isNotEmpty()) view.post(ratingPopup)
-            else if (popupBound) {
-                view.setOnClickListener {
-                    val data = ratingPage ?: return@setOnClickListener
-                    AlertDialog.Builder(view.context, R.style.AlertDialogCustom)
-                        .setTitle(data.plotHeaderText.asString(view.context))
-                        .setMessage(data.plotText.asString(view.context).html()).show()
-                }
-                popupBound = false
-            }
-        }
 
         private fun refreshGenres(page: ResultData) {
             currentPageUrl = page.url
@@ -708,10 +522,7 @@ internal class RatingPlotImageHook(
         }
 
         private val detailLayout = ViewTreeObserver.OnGlobalLayoutListener {
-            if (fragment.isAdded) {
-                bindGenreClicks()
-                if (ratingLine.isNotEmpty()) renderRatings()
-            }
+            if (fragment.isAdded) bindGenreClicks()
         }
         fun start() {
             val model = ViewModelProvider(fragment)[ResultViewModel2::class.java]
@@ -742,12 +553,6 @@ internal class RatingPlotImageHook(
                         }
                     }
                 }
-                if (isNative) {
-                    ratingPage = page
-                    ratingLine = page.syncData[StremioCriticRatings.KEY].orEmpty()
-                    renderRatings()
-                    refreshRatingPopup()
-                }
                 refreshGenres(page)
             }
             if (isNative) {
@@ -761,13 +566,7 @@ internal class RatingPlotImageHook(
             detailLayout.onGlobalLayout()
         }
         fun detach() {
-            if (isNative) {
-                view.removeTextChangedListener(this)
-                view.removeCallbacks(ratingPopup)
-                ratingLine = ""
-                renderRatings()
-                refreshRatingPopup()
-            }
+            if (isNative) view.removeTextChangedListener(this)
             if (root.viewTreeObserver.isAlive) root.viewTreeObserver.removeOnGlobalLayoutListener(detailLayout)
             boundGenreChips.keys.forEach { chip ->
                 chip.setOnClickListener(null)
@@ -779,12 +578,7 @@ internal class RatingPlotImageHook(
         }
         override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
         override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
-        override fun afterTextChanged(s: Editable?) {
-            if (!renderingRatings && ratingLine.isNotEmpty()) {
-                renderRatings()
-                refreshRatingPopup()
-            }
-        }
+        override fun afterTextChanged(s: Editable?) = Unit
 
     }
 
@@ -795,11 +589,8 @@ internal class RatingPlotImageHook(
         if (host === activity) {
         removeHomeProviderObserver?.invoke()
         removeHomeProviderObserver = null
-        removeRatingPreviewObserver?.invoke()
-        removeRatingPreviewObserver = null
         homeRoot = null
         homeEntries.detach()
-        clearHomeRatings()
         collectionHome.close()
         clearRatioScreens()
         host?.supportFragmentManager?.unregisterFragmentLifecycleCallbacks(fragmentCallback)

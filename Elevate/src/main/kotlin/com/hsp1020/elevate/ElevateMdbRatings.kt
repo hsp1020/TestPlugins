@@ -87,14 +87,11 @@ internal class ElevateMdbRatings(
     private val responseField = runCatching {
         ResultViewModel2::class.java.getDeclaredField("currentResponse").apply { isAccessible = true }
     }.getOrNull()
-    private fun sourceText(text: CharSequence, replaceAddon: Boolean = false): CharSequence {
-        var plain = text
-        while (plain.startsWith('\u2063') || replaceAddon && plain.startsWith('\u2064')) {
-            val end = plain.indexOf('\n')
-            plain = if (end >= 0) plain.subSequence(end + 1, plain.length) else ""
-        }
-        return plain
-    }
+    private fun sourceText(text: CharSequence): CharSequence =
+        if (text.startsWith('\u2063')) {
+            val end = text.indexOf('\n')
+            if (end >= 0) text.subSequence(end + 1, text.length) else ""
+        } else text
 
     private fun decorate(text: CharSequence, size: Float): CharSequence {
         val result = SpannableStringBuilder(text)
@@ -302,7 +299,6 @@ internal class ElevateMdbRatings(
             } else if (ratingHidden) {
                 val native = (model.page.value as? Resource.Success<ResultData>)?.value?.ratingText
                 rating.visibility = when {
-                    view.text?.startsWith('\u2064') == true -> View.GONE
                     native == null -> View.INVISIBLE
                     native.asString(rating.context).isBlank() -> View.GONE
                     else -> View.VISIBLE
@@ -380,8 +376,8 @@ internal class ElevateMdbRatings(
         fun render() {
             if (!active || fragment.view !== root || rendering) return
             val old = view.text ?: return
-            val plain = sourceText(old, replaceAddon = !values.isNullOrEmpty())
-            val next = if (values.isNullOrEmpty()) plain else decorate(
+            val plain = sourceText(old)
+            val next = if (values.isNullOrEmpty() || plain.isEmpty()) plain else decorate(
                 SpannableStringBuilder("\u2063" + values!!.joinToString("  ") + "\n").append(plain),
                 view.textSize)
             if (old.toString() != next.toString() || old.startsWith('\u2063') &&
@@ -625,8 +621,7 @@ internal class ElevateMdbRatings(
                 if (view.text.isNullOrBlank()) view.visibility = View.GONE
             }
             if (scoreHidden) {
-                nativeScore?.visibility = if (selected?.score == null ||
-                    description?.text?.startsWith('\u2064') == true) View.GONE else View.VISIBLE
+                nativeScore?.visibility = if (selected?.score == null) View.GONE else View.VISIBLE
                 scoreHidden = false
             }
         }
@@ -652,8 +647,9 @@ internal class ElevateMdbRatings(
         private fun renderTv() {
             val view = description ?: return
             val original = view.text ?: ""
+            val plain = if (decoratedTv != null && original.toString() == decoratedTv)
+                sourceText(original) else original
             val values = ratings
-            val plain = sourceText(original, replaceAddon = !values.isNullOrEmpty())
             val next = if (values.isNullOrEmpty()) plain else decorate(
                 SpannableStringBuilder("\u2063" + values.joinToString("  ") + "\n").append(plain),
                 view.textSize)
@@ -672,8 +668,7 @@ internal class ElevateMdbRatings(
                 nativeScore?.visibility = View.GONE
                 scoreHidden = true
             } else if (scoreHidden) {
-                nativeScore?.visibility = if (selected?.score == null ||
-                    view.text?.startsWith('\u2064') == true) View.GONE else View.VISIBLE
+                nativeScore?.visibility = if (selected?.score == null) View.GONE else View.VISIBLE
                 scoreHidden = false
             }
         }
@@ -834,7 +829,7 @@ internal class ElevateMdbRatings(
             main.post {
                 if (host !== activity || !dialog.isShowing || previewModel !== model ||
                     (model.page.value as? Resource.Success<ResultData>)?.value?.url != data.url) return@post
-                val raw = sourceText(description.text ?: return@post, replaceAddon = true)
+                val raw = sourceText(description.text ?: return@post)
                 description.setText(decorate(
                     SpannableStringBuilder("\u2063" + values.joinToString("  ") + "\n").append(raw),
                     description.textSize), TextView.BufferType.SPANNABLE)

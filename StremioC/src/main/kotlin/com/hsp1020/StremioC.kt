@@ -5164,8 +5164,7 @@ open class StremioC(
         @JsonProperty("directors") val directors: List<AioPerson>? = null,
         @JsonProperty("writers") val writers: List<AioPerson>? = null,
         @JsonProperty("certificationLocal") val certificationLocal: String? = null,
-        @JsonProperty("certifications") val certifications: Map<String, String>? = null,
-        @JsonProperty("ratings") val ratings: JsonNode? = null
+        @JsonProperty("certifications") val certifications: Map<String, String>? = null
     )
 
     private data class AioActorRow(val data: ActorData, val id: Int?, val crew: Boolean)
@@ -6352,9 +6351,6 @@ open class StremioC(
                     finalKitsuId?.let { syncData["kitsu"] = it.toString() }
                 }
                 apiName = provider.getTargetApiName()
-                StremioCriticRatings.line(detailedEntry.appExtras?.ratings)
-                    .ifEmpty { StremioCriticRatings.line(this@CatalogEntry.appExtras?.ratings) }
-                    .takeIf { it.isNotEmpty() }?.let { syncData[StremioCriticRatings.KEY] = it }
                 if (finalActors.isNotEmpty()) {
                     actors = finalActors.map { it.data }
                     syncData["tmdb_people"] = org.json.JSONArray().apply {
