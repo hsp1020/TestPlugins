@@ -560,6 +560,8 @@ internal class CollectionFolderPages(val summary: StremioCollectionFolder) {
     var detail: StremioCollectionFolder? = null
         private set
     private var pages = emptyList<SourcePage>()
+    private val genreSelections = mutableMapOf<Int, String?>()
+    private val genrePages = mutableMapOf<Pair<Int, String?>, SourcePage>()
     private val merged = mutableListOf<SearchResponse>()
     private val mergedSeen = mutableSetOf<String>()
     private var alternatingTurn = 0
@@ -568,11 +570,52 @@ internal class CollectionFolderPages(val summary: StremioCollectionFolder) {
         private set
     var error = false
     val titles get() = pages.map { it.source.title }
+
+    private fun defaultGenre(page: SourcePage): String? =
+        page.source.genre?.takeUnless { it.equals("None", true) || it.isBlank() }
+            ?: page.catalog?.let { catalog ->
+                catalog.homeGenre() ?: if (catalog.requiresExtra("genre")) catalog.browseGenres().firstOrNull() else null
+            }
+
+    val genreOptions: List<String?> get() {
+        // A leaf can occur at any nesting depth; folders keep their own navigation.
+        if (detail?.folders?.isNotEmpty() != false) return emptyList()
+        val page = pages.getOrNull(selectedSource) ?: return emptyList()
+        val catalog = page.catalog ?: return emptyList()
+        if (!page.source.genre.isNullOrBlank() && !page.source.genre.equals("None", true)) return emptyList()
+        val required = catalog.requiresExtra("genre")
+        val options = catalog.browseGenres().filter {
+            required || !it.equals("All", true) && !it.equals("None", true)
+        }
+        if (options.isEmpty()) return emptyList()
+        return (if (required) emptyList() else listOf(null)) + options
+    }
+
+    private fun genreFor(source: Int): String? =
+        if (genreSelections.containsKey(source)) genreSelections[source]
+        else pages.getOrNull(source)?.let(::defaultGenre)
+
+    val selectedGenre: String? get() = genreFor(selectedSource)
+
+    fun selectGenre(genre: String?) {
+        if (genre in genreOptions) {
+            genreSelections[selectedSource] = genre
+            error = false
+        }
+    }
+
+    private fun activePage(source: Int): SourcePage? {
+        val page = pages.getOrNull(source) ?: return null
+        val genre = genreFor(source)
+        if (genre == defaultGenre(page)) return page
+        return genrePages.getOrPut(source to genre) { SourcePage(page.source, page.catalog) }
+    }
+
     fun items(source: Int = -1): List<SearchResponse> =
-        if (source < 0) merged else pages.getOrNull(source)?.items.orEmpty()
+        if (source < 0) merged else activePage(source)?.items.orEmpty()
     fun hasNext(source: Int = -1): Boolean = detail == null ||
         (if (source < 0) pages.any { it.more || detail?.merge == "alternating" && it.mergedBatches < it.batchEnds.size }
-         else pages.getOrNull(source)?.more == true)
+         else activePage(source)?.more == true)
 
     suspend fun prepare(provider: StremioC, limit: Semaphore) {
         if (detail != null) return
@@ -595,13 +638,17 @@ internal class CollectionFolderPages(val summary: StremioCollectionFolder) {
 
     suspend fun next(provider: StremioC, limit: Semaphore, source: Int = -1) {
         error = false
+        var filtered = false
         try {
             prepare(provider, limit)
             val folder = requireNotNull(detail)
             val alternating = folder.merge == "alternating"
             val turn = if (alternating && source < 0) pages.indices.map { (alternatingTurn + it) % pages.size }
                 .firstOrNull { pages[it].more || pages[it].mergedBatches < pages[it].batchEnds.size } else null
-            val eligible = if (source >= 0) listOfNotNull(pages.getOrNull(source)).filter { it.more }
+            val selectedPage = activePage(source)
+            val requestedGenre = genreFor(source)
+            filtered = selectedPage != null && selectedPage !== pages.getOrNull(source)
+            val eligible = if (source >= 0) listOfNotNull(selectedPage).filter { it.more }
                 else if (alternating) listOfNotNull(turn?.let { pages[it] })
                     .filter { it.more && it.mergedBatches == it.batchEnds.size }
                 else if (folder.merge == "sequential") listOfNotNull(pages.firstOrNull { it.more })
@@ -617,8 +664,7 @@ internal class CollectionFolderPages(val summary: StremioCollectionFolder) {
                         val catalog = requireNotNull(page.catalog) { "Catalog unavailable" }
                         require(StremioC.isCatalogAddonEnabled(provider.mainUrl, provider.addonId)) { "Addon disabled" }
                         require(catalog.browseBlockReason() == null) { catalog.browseBlockReason().orEmpty() }
-                        val genre = page.source.genre ?: catalog.homeGenre() ?: if (catalog.requiresExtra("genre"))
-                            catalog.browseGenres().firstOrNull() else null
+                        val genre = if (filtered) requestedGenre else defaultGenre(page)
                         val (items, count) = withContext(Dispatchers.IO) {
                             limit.withPermit { provider.browsePage(catalog, genre, page.offset) }
                         }
@@ -634,7 +680,7 @@ internal class CollectionFolderPages(val summary: StremioCollectionFolder) {
                 } }.awaitAll()
             }
             error = failures.any { it }
-            if (alternating) {
+            if (!filtered && alternating) {
                 if (turn != null && !error) {
                     val page = pages[turn]
                     if (page.mergedBatches < page.batchEnds.size) {
@@ -644,10 +690,10 @@ internal class CollectionFolderPages(val summary: StremioCollectionFolder) {
                     }
                     alternatingTurn = (turn + 1) % pages.size
                 }
-            } else merge(folder)
+            } else if (!filtered) merge(folder)
             started = true
         } catch (e: CancellationException) {
-            detail?.takeUnless { it.merge == "alternating" }?.let(::merge)
+            if (!filtered) detail?.takeUnless { it.merge == "alternating" }?.let(::merge)
             throw e
         }
         catch (_: Exception) { error = true }

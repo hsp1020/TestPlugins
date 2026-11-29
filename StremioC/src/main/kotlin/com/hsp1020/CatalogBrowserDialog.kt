@@ -2231,7 +2231,8 @@ internal class CatalogBrowserDialog(
     }
 
     private fun collectionScrollKey(level: CollectionLevel) =
-        level.selected.orEmpty() + ":" + (selectedFolderPages()?.selectedSource ?: -1)
+        level.selected.orEmpty() + ":" + (selectedFolderPages()?.selectedSource ?: -1) +
+            ":" + selectedFolderPages()?.selectedGenre.orEmpty()
 
     private fun stopCollectionRequest() {
         generation++
@@ -2338,6 +2339,17 @@ internal class CatalogBrowserDialog(
         saveCollectionScroll(level)
         stopCollectionRequest()
         state.selectedSource = index
+        showCollectionContent(restore = true)
+        if (items.isEmpty() && hasNext) requestCollectionContent()
+    }
+
+    private fun selectCollectionGenre(genre: String?) {
+        val level = collectionLevel ?: return
+        val state = selectedFolderPages() ?: return
+        if (state.selectedGenre == genre || genre !in state.genreOptions) return
+        saveCollectionScroll(level)
+        stopCollectionRequest()
+        state.selectGenre(genre)
         showCollectionContent(restore = true)
         if (items.isEmpty() && hasNext) requestCollectionContent()
     }
@@ -2476,8 +2488,16 @@ internal class CatalogBrowserDialog(
                 add(CollectionTab("source:" + index, title, state.selectedSource == index) { selectCollectionSource(index) })
             }
         })
-        tabs(2, if (level.rows || detail == null) emptyList() else detail.folders.map { folder ->
-            CollectionTab(folder.id, folder.title, false) { openCollection(detail.title, detail.folders, folder) }
+        tabs(2, when {
+            level.rows || detail == null || state == null -> emptyList()
+            detail.folders.isNotEmpty() -> detail.folders.map { folder ->
+                CollectionTab(folder.id, folder.title, false) { openCollection(detail.title, detail.folders, folder) }
+            }
+            else -> state.genreOptions.map { genre ->
+                CollectionTab("genre:" + genre.orEmpty(), genre ?: "All", state.selectedGenre == genre) {
+                    selectCollectionGenre(genre)
+                }
+            }
         })
     }
 
