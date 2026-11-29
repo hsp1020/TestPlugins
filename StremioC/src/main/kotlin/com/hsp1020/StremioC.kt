@@ -4961,7 +4961,8 @@ open class StremioC(
     data class Extra(
         @JsonProperty("name") val name: String?, 
         @JsonProperty("isRequired") val isRequired: Boolean? = false,
-        @JsonProperty("options") val options: List<String>? = null
+        @JsonProperty("options") val options: List<String>? = null,
+        @JsonProperty("default") val defaultValue: String? = null
     )
 
     data class Catalog(

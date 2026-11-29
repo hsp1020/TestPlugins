@@ -573,24 +573,28 @@ internal class CollectionFolderPages(val summary: StremioCollectionFolder) {
     var error = false
     val titles get() = pages.map { it.source.title }
 
-    private fun defaultGenre(page: SourcePage): String? =
-        page.source.genre?.takeUnless { it.equals("None", true) || it.isBlank() }
-            ?: page.catalog?.let { catalog ->
-                catalog.homeGenre() ?: if (catalog.requiresExtra("genre")) catalog.browseGenres().firstOrNull() else null
-            }
+    private fun defaultGenre(page: SourcePage): String? {
+        val catalog = page.catalog ?: return page.source.genre?.takeUnless { it.isBlank() }
+        val options = catalog.browseGenres()
+        fun valid(value: String?): String? = options.firstOrNull { it.equals(value, true) }
+        return valid(page.source.genre)
+            ?: valid(catalog.extra?.firstOrNull { it.name == "genre" }?.defaultValue)
+            ?: catalog.homeGenre()
+            ?: options.firstOrNull { it.equals("None", true) || it.equals("All", true) }
+            ?: if (catalog.requiresExtra("genre")) options.firstOrNull() else null
+    }
 
     val genreOptions: List<String?> get() {
         // A leaf can occur at any nesting depth; folders keep their own navigation.
         if (detail?.folders?.isNotEmpty() != false) return emptyList()
         val page = pages.getOrNull(selectedSource) ?: return emptyList()
         val catalog = page.catalog ?: return emptyList()
-        if (!page.source.genre.isNullOrBlank() && !page.source.genre.equals("None", true)) return emptyList()
-        val required = catalog.requiresExtra("genre")
-        val options = catalog.browseGenres().filter {
-            required || !it.equals("All", true) && !it.equals("None", true)
-        }
+        val options = catalog.browseGenres()
         if (options.isEmpty()) return emptyList()
-        return (if (required) emptyList() else listOf(null)) + options
+        // Only optional catalogs without an explicit unfiltered option need a no-filter tab.
+        return if (catalog.requiresExtra("genre") ||
+            options.any { it.equals("All", true) || it.equals("None", true) }) options
+        else listOf(null) + options
     }
 
     private fun genreFor(source: Int): String? =
