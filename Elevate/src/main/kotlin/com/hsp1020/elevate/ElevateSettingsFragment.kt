@@ -91,6 +91,8 @@ internal enum class ElevateFeature(
         "Select app-language audio, then the title's original language, then English. Keep the default if none match."),
     SKIP("Playback & Subtitles", "Unified Skip Intervals",
         "Provide skip segments using native timestamps, AniSkip, Anime Skip, IntroDb and TheIntroDB. Configure automatic skipping separately below."),
+    OPENING_SKIP_BUTTON("Playback & Subtitles", "Opening Skip Button",
+        "Enable the native opening skip button for TV series without changing their content type."),
     PIP_LIBRARY_BROWSE("Playback & Subtitles", "Browse Library in PiP",
         "Keep native Android PiP playback while browsing CloudStream Home, Search and Library."),
     PIP_BUTTON("Playback & Subtitles", "Picture-in-Picture Button",

@@ -275,8 +275,12 @@ class ElevatePlugin : Plugin() {
             watchHistoryHook?.stop()
             watchHistoryHook = null
         }
-        if (enabled(ElevateFeature.AUTO_MARK_WATCHED)) {
-            if (autoWatched == null) autoWatched = ElevateAutoWatchedHook(application).also { it.start() }
+        val autoMarkEnabled = enabled(ElevateFeature.AUTO_MARK_WATCHED)
+        val openingSkipEnabled = enabled(ElevateFeature.OPENING_SKIP_BUTTON)
+        if (autoMarkEnabled || openingSkipEnabled) {
+            val positionHook = autoWatched ?: ElevateAutoWatchedHook(application).also { autoWatched = it }
+            positionHook.configure(autoMarkEnabled, openingSkipEnabled)
+            positionHook.start()
         } else {
             autoWatched?.stop()
             autoWatched = null

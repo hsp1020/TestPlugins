@@ -3,6 +3,13 @@ package com.hsp1020.elevate
 import android.app.Activity
 import android.app.Application
 import android.os.Bundle
+import android.view.View
+import androidx.core.view.isVisible
+import com.lagradost.cloudstream3.R
+import com.lagradost.cloudstream3.TvType
+import com.lagradost.cloudstream3.ui.player.SKIP_OP_VIDEO_PERCENTAGE
+import com.lagradost.cloudstream3.ui.settings.Globals.PHONE
+import com.lagradost.cloudstream3.ui.settings.Globals.isLayout
 import androidx.fragment.app.Fragment
 import androidx.fragment.app.FragmentActivity
 import androidx.fragment.app.FragmentManager
@@ -22,6 +29,9 @@ import com.lagradost.cloudstream3.utils.DataStoreHelper
 /** Reuses native position events; never adds timers, polling or Media3 listeners. */
 internal class ElevateAutoWatchedHook(private val application: Application) :
     Application.ActivityLifecycleCallbacks {
+    private var started = false
+    private var autoMarkEnabled = false
+    private var openingSkipEnabled = false
     private val owners = LinkedHashSet<FragmentActivity>()
     private val sessions = LinkedHashMap<GeneratorPlayer, Session>()
     private val hostField = runCatching {
@@ -46,7 +56,20 @@ internal class ElevateAutoWatchedHook(private val application: Application) :
         }
     }
 
+    fun configure(autoMark: Boolean, openingSkip: Boolean) {
+        if (autoMarkEnabled && !autoMark) sessions.values.forEach { it.finish() }
+        val resetWatch = autoMarkEnabled != autoMark
+        autoMarkEnabled = autoMark
+        openingSkipEnabled = openingSkip
+        sessions.values.forEach {
+            if (resetWatch) it.resetWatch()
+            it.refreshOpeningSkip()
+        }
+    }
+
     fun start() {
+        if (started) return
+        started = true
         application.registerActivityLifecycleCallbacks(this)
         (CommonActivity.activity as? FragmentActivity)?.let(::use)
     }
@@ -85,14 +108,56 @@ internal class ElevateAutoWatchedHook(private val application: Application) :
         private var reached = false
         private var percentage = 0L
         private var replayReset = false
+        private var detached = false
+        private val openingButton = fragment.view?.findViewById<View>(R.id.player_skip_op)
+        private val nextButton = fragment.view?.findViewById<View>(R.id.player_skip_episode)
+        private var openingOverride = false
+        private var openingEpisode: ResultEpisode? = null
+        private var openingInstance = -1
+        private var openingPercentage = 100L
+
+        fun resetWatch() {
+            instance = -1
+            reached = false
+        }
+
+        fun refreshOpeningSkip() {
+            if (detached) return
+            val state = model.state
+            val episode = state.generatorState?.meta as? ResultEpisode
+            val sameEpisode = episode?.id == openingEpisode?.id && state.instance == openingInstance
+            val show = openingSkipEnabled && sameEpisode &&
+                episode?.tvType == TvType.TvSeries && openingPercentage < SKIP_OP_VIDEO_PERCENTAGE
+            if (show) {
+                val button = openingButton ?: return
+                button.isVisible = true
+                if (isLayout(PHONE)) nextButton?.isVisible = false
+                openingOverride = true
+            } else if (openingOverride) {
+                // Never overwrite native Anime/OVA visibility on an episode change.
+                if (episode?.tvType == TvType.TvSeries && sameEpisode) {
+                    openingButton?.isVisible = false
+                    if (isLayout(PHONE)) nextButton?.isVisible = model.hasNextEpisode() == true
+                }
+                openingOverride = false
+            }
+        }
 
         override fun playerPositionChanged(position: Long, duration: Long) {
             // Keep CloudStream's progress updates, sync and preloading intact.
             delegate.playerPositionChanged(position, duration)
-            if (duration <= 0L || position < 0L) return
+            if (detached || duration <= 0L || position < 0L) return
             val state = model.state
             val generator = state.generatorState ?: return
             val episode = generator.meta as? ResultEpisode
+            // Native has just set both buttons. Extend only its TvSeries visibility rule.
+            if (openingSkipEnabled || openingOverride) {
+                openingEpisode = episode
+                openingInstance = state.instance
+                openingPercentage = position * 100L / duration
+                refreshOpeningSkip()
+            }
+            if (!autoMarkEnabled) return
             val file = generator.meta as? ExtractorUri
             val currentId = episode?.id ?: file?.id ?: return
             val currentParent = episode?.parentId ?: file?.parentId ?: return
@@ -131,7 +196,7 @@ internal class ElevateAutoWatchedHook(private val application: Application) :
 
         override fun playerStatusChanged() {
             delegate.playerStatusChanged()
-            if (!fragment.player.getIsPlaying()) finish()
+            if (!detached && autoMarkEnabled && !fragment.player.getIsPlaying()) finish()
         }
 
         private fun saveNext() {
@@ -150,7 +215,7 @@ internal class ElevateAutoWatchedHook(private val application: Application) :
         // Native's 90% resume logic may overwrite the 80% switch while playing.
         // Restore the final resume target on pause/exit, not every position event.
         fun finish() {
-            if (reached && percentage in 80L..89L &&
+            if (!detached && autoMarkEnabled && reached && percentage in 80L..89L &&
                 model.state.instance == instance && model.state.generatorState?.id == id) {
                 saveNext()
             }
@@ -158,11 +223,15 @@ internal class ElevateAutoWatchedHook(private val application: Application) :
 
         fun detach() {
             finish()
+            detached = true
             if (host.callbacks === this) host.callbacks = delegate
         }
     }
 
     fun stop() {
+        if (!started) return
+        configure(false, false)
+        started = false
         owners.forEach { activity ->
             activity.supportFragmentManager.unregisterFragmentLifecycleCallbacks(fragments)
         }
