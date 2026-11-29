@@ -289,7 +289,7 @@ class ElevatePlugin : Plugin() {
             watchProgressReporter?.stop()
             watchProgressReporter = null
         }
-        if (enabled(ElevateFeature.MDB_RATINGS)) {
+        if (enabled(ElevateFeature.PMDB_RATINGS)) {
             if (mdbRatings == null) {
                 mdbRatings = ElevateMdbRatings(application, resources).also { it.start() }
             }

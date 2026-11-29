@@ -3,7 +3,6 @@ package com.hsp1020.elevate
 import android.app.Activity
 import android.app.Application
 import android.app.Dialog
-import android.content.Context
 import android.content.res.Resources
 import android.os.Bundle
 import android.os.Handler
@@ -54,12 +53,11 @@ import java.util.Locale
 import kotlin.math.round
 import kotlin.math.roundToInt
 
-/** MDB ratings on native result screens, independent of any metadata provider plugin. */
+/** PMDB ratings on native result screens, independent of any metadata provider plugin. */
 internal class ElevateMdbRatings(
     private val application: Application,
     private val artwork: Resources?
 ) : Application.ActivityLifecycleCallbacks {
-    private val preferences = application.getSharedPreferences(ElevateFeaturePrefs.FILE, Context.MODE_PRIVATE)
     private val main = Handler(Looper.getMainLooper())
     private val io = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val semaphore = Semaphore(3)
@@ -68,7 +66,7 @@ internal class ElevateMdbRatings(
     private var previewObserver: Observer<Resource<ResultData>?>? = null
     private val bindings = mutableMapOf<Fragment, Binding>()
     private var homeBinding: HomeBinding? = null
-    private data class Key(val provider: String, val id: String, val movie: Boolean, val apiKeyHash: Int)
+    private data class Key(val provider: String, val id: String, val movie: Boolean)
     private data class Cached(val until: Long, val values: List<String>)
     private val cache = object : LinkedHashMap<Key, Cached>(64, .75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Key, Cached>) = size > 300
@@ -78,9 +76,7 @@ internal class ElevateMdbRatings(
         "Ⓜ️" to "rating_mal", "⭐" to "rating_imdb",
         "🟢" to "rating_letterboxd", "Ⓣ" to "rating_trakt",
         "🎬" to "rating_tmdb", "🎯" to "rating_metacritic", "👍" to "rating_roger_ebert",
-        "🍅\u2060\u2060" to "rating_rotten_tomatoes_certified",
         "🍅\u2060" to "rating_rotten_tomatoes_rotten", "🍅" to "rating_rotten_tomatoes",
-        "🍿\u2060\u2060" to "rating_audience_verified_hot",
         "🍿\u2060" to "rating_audience_stale", "🍿" to "rating_audience_score"
     )
     private val drawableIds = mutableMapOf<String, Int>()
@@ -91,20 +87,6 @@ internal class ElevateMdbRatings(
     private val responseField = runCatching {
         ResultViewModel2::class.java.getDeclaredField("currentResponse").apply { isAccessible = true }
     }.getOrNull()
-    private val metaId = Regex("/meta/(?:movie|series|tv)/([^/?]+)[.]json")
-    private val refreshKey = Runnable {
-        bindings.values.toList().forEach { binding ->
-            (binding.model.page.value as? Resource.Success<ResultData>)?.value?.let(binding::update)
-        }
-        homeBinding?.onApiKeyChanged()
-    }
-    private val keyListener = android.content.SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
-        if (key == "MDB_RATINGS_API_KEY") {
-            main.removeCallbacks(refreshKey)
-            main.postDelayed(refreshKey, 700L)
-        }
-    }
-
     private fun sourceText(text: CharSequence): CharSequence =
         if (text.startsWith('\u2063')) {
             val end = text.indexOf('\n')
@@ -141,84 +123,71 @@ internal class ElevateMdbRatings(
         return result
     }
 
-    private data class RatingSource(val symbol: String, val rank: Int)
+    private data class RatingSource(val symbol: String, val rank: Int, val zeroAllowed: Boolean = false)
     private val sources = mapOf(
-        "myanimelist" to RatingSource("Ⓜ️", 1), "mal" to RatingSource("Ⓜ️", 1),
-        "imdb" to RatingSource("⭐", 2), "letterboxd" to RatingSource("🟢", 3),
-        "lb" to RatingSource("🟢", 3), "audiencescore" to RatingSource("🍿", 5),
-        "tomatoesaudience" to RatingSource("🍿", 5), "popcorn" to RatingSource("🍿", 5),
-        "audience" to RatingSource("🍿", 5), "trakt" to RatingSource("Ⓣ", 6),
-        "tmdb" to RatingSource("🎬", 7), "metacritic" to RatingSource("🎯", 8),
-        "mc" to RatingSource("🎯", 8), "rottentomatoes" to RatingSource("🍅", 9),
-        "tomatoes" to RatingSource("🍅", 9), "rt" to RatingSource("🍅", 9),
-        "rogerebert" to RatingSource("👍", 10), "re" to RatingSource("👍", 10)
+        "ML" to RatingSource("Ⓜ️", 1), "MAL" to RatingSource("Ⓜ️", 1),
+        "IM" to RatingSource("⭐", 2), "LB" to RatingSource("🟢", 3),
+        "PC" to RatingSource("🍿", 5, true), "TR" to RatingSource("Ⓣ", 6),
+        "TM" to RatingSource("🎬", 7), "MC" to RatingSource("🎯", 8, true),
+        "RT" to RatingSource("🍅", 9, true), "RE" to RatingSource("👍", 10, true)
     )
-    private suspend fun query(key: Key, apiKey: String): List<String> {
-        val kind = if (key.movie) "movie" else "show"
-        val response = try {
-            val modern = "https://api.mdblist.com/" + key.provider + "/" + kind + "/" + key.id +
-                "/?apikey=" + android.net.Uri.encode(apiKey) + "&append_to_response=keyword"
-            JSONObject(app.get(modern, timeout = 15L).text).also {
-                if (it.optJSONArray("ratings") == null) error("MDBList missing ratings")
-            }
-        } catch (e: CancellationException) {
-            throw e
-        } catch (_: Exception) {
-            val field = if (key.provider == "tmdb") "tm" else "i"
-            JSONObject(app.get("https://mdblist.com/api/?apikey=" + android.net.Uri.encode(apiKey) +
-                "&" + field + "=" + key.id, timeout = 15L).text)
-        }
-        val ratings = response.optJSONArray("ratings") ?: return emptyList()
-        val keywords = response.optJSONArray("keywords")
-        val marks = (0 until (keywords?.length() ?: 0)).mapNotNull { n ->
-            val value = keywords?.opt(n)
-            (if (value is JSONObject) value.optString("name") else value as? String)
-                ?.substringAfterLast('.')?.lowercase()
-        }.toSet()
-        val results = mutableListOf<Triple<Int, String, Double>>()
-        for (n in 0 until ratings.length()) {
-            val rating = ratings.optJSONObject(n) ?: continue
-            val source = rating.optString("source", "").lowercase()
-            if (source == "metacriticuser") continue
-            val value = if (rating.has("value")) rating.optDouble("value") else rating.optDouble("score")
-            if (!value.isFinite() || value <= 0) continue
-            val scaled = when (source) {
-                "rogerebert", "re" -> value * 2.5
-                "letterboxd", "lb" -> rating.optDouble("score").takeUnless { it.isNaN() }
-                    ?.div(10.0) ?: if (value > 5.0) value else value * 2.0
-                "tmdb", "trakt", "metacritic", "mc", "tomatoes", "rottentomatoes",
-                "rt", "tomatoesaudience", "audiencescore", "popcorn", "audience" -> value / 10.0
-                else -> value
-            }
-            val score = round(scaled * 10.0) / 10.0
-            if (!score.isFinite() || score <= 0) continue
-            val known = sources[source] ?: RatingSource("🏷️", 99)
-            val symbol = when (known.symbol) {
-                "🍅" -> when {
-                    "certified-fresh" in marks && scaled >= 7.0 -> "🍅\u2060\u2060"
-                    scaled < 6.0 -> "🍅\u2060"
-                    else -> "🍅"
+    private data class Vote(var count: Int = 0, var updated: String = "")
+    @Volatile private var pausedUntil = 0L
+
+    private suspend fun query(key: Key): List<String> {
+        val kind = if (key.movie) "movie" else "tv"
+        val id = key.id.toLongOrNull()?.takeIf { it > 0 } ?: return emptyList()
+        val votes = mutableMapOf<RatingSource, MutableMap<Double, Vote>>()
+        for (page in 1..20) {
+            if (System.currentTimeMillis() < pausedUntil) return emptyList()
+            val response = app.get("https://api.publicmetadb.com/api/collections/ratings/records",
+                params = mapOf("page" to page.toString(), "perPage" to "500", "skipTotal" to "1",
+                    "fields" to "label,score,updated",
+                    "filter" to "tmdb_id=$id && media_type=\"$kind\" && label!~\"overall\""),
+                timeout = 10L)
+            if (response.code == 429) {
+                val retry = (response.headers["Retry-After"] ?: response.headers["retry-after"])
+                    ?.toLongOrNull()?.takeIf { it > 0 } ?: 30L
+                synchronized(cache) {
+                    pausedUntil = maxOf(pausedUntil, System.currentTimeMillis() + retry.coerceAtMost(86400L) * 1000L)
                 }
-                "🍿" -> when {
-                    "certified-hot" in marks && scaled >= 8.0 -> "🍿\u2060\u2060"
-                    scaled < 6.0 -> "🍿\u2060"
-                    else -> "🍿"
-                }
-                else -> known.symbol
+                return emptyList()
             }
-            results.add(Triple(known.rank, symbol, score))
+            if (response.code !in 200..299) return emptyList()
+            val rows = JSONObject(response.text).optJSONArray("items") ?: return emptyList()
+            for (i in 0 until rows.length()) {
+                val row = rows.optJSONObject(i) ?: continue
+                val source = sources[row.optString("label").trim().uppercase(Locale.ROOT)] ?: continue
+                val raw = row.optDouble("score")
+                if (!raw.isFinite() || raw !in 0.0..100.0 || raw == 0.0 && !source.zeroAllowed) continue
+                val score = round(raw * 10.0) / 10.0
+                val vote = votes.getOrPut(source) { mutableMapOf() }.getOrPut(score) { Vote() }
+                vote.count++
+                vote.updated = maxOf(vote.updated, row.optString("updated"))
+            }
+            if (rows.length() < 500) break
         }
-        return results.sortedBy { it.first }.map { (_, glyph, score) ->
-            glyph + " " + String.format(Locale.US, "%.1f", score)
+        return votes.entries.sortedBy { it.key.rank }.mapNotNull { (source, tally) ->
+            val score = tally.entries.maxWithOrNull(compareBy<Map.Entry<Double, Vote>> { it.value.count }
+                .thenBy { it.value.updated })?.key?.div(10.0) ?: return@mapNotNull null
+            val symbol = when (source.symbol) {
+                "🍅", "🍿" -> if (score < 6.0) source.symbol + "\u2060" else source.symbol
+                else -> source.symbol
+            }
+            symbol + " " + String.format(Locale.US, "%.1f", score)
         }
     }
-    private suspend fun get(key: Key, apiKey: String): List<String> {
+    private suspend fun get(request: Key): List<String> {
+        val key = if (request.provider == "tmdb") request else {
+            val tmdb = ElevateIdResolver.tmdbForImdb(request.id, request.movie) ?: return emptyList()
+            Key("tmdb", tmdb, request.movie)
+        }
         val now = System.currentTimeMillis()
         synchronized(cache) { cache[key]?.takeIf { it.until > now }?.let { return it.values } }
         val flight = synchronized(inflight) {
             inflight[key] ?: io.async(start = CoroutineStart.LAZY) {
                 val result = try {
-                    withTimeoutOrNull(32_000L) { semaphore.withPermit { query(key, apiKey) } }
+                    withTimeoutOrNull(32_000L) { semaphore.withPermit { query(key) } }
                         ?: emptyList()
                 } catch (e: CancellationException) { throw e }
                   catch (_: Exception) { emptyList() }
@@ -238,24 +207,24 @@ internal class ElevateMdbRatings(
         return flight.await()
     }
 
-    // Reuse one verified Simkl ID mapping across MDB, history and poster features.
-    private suspend fun resolveSimkl(id: String, movie: Boolean, hash: Int): Key? {
+    // Reuse one verified Simkl ID mapping across PMDB, history and poster features.
+    private suspend fun resolveSimkl(id: String, movie: Boolean): Key? {
         val mapped = ElevateIdResolver.simkl(id, movie) ?: return null
         return when {
-            mapped.imdb != null -> Key("imdb", mapped.imdb, movie, hash)
-            mapped.tmdb != null -> Key("tmdb", mapped.tmdb, movie, hash)
+            mapped.tmdb != null -> Key("tmdb", mapped.tmdb, movie)
+            mapped.imdb != null -> Key("imdb", mapped.imdb, movie)
             else -> null
         }
     }
 
     /** Map Kitsu/MAL/AniList through AIOStreams; preserve Simkl for Simkl-only IDs. */
-    private suspend fun resolveAnimeId(source: String, id: String, movie: Boolean, hash: Int): Key? {
+    private suspend fun resolveAnimeId(source: String, id: String, movie: Boolean): Key? {
         val mapped = ElevateAnimeIdResolver.resolve(source, id) ?: return null
         val imdb = mapped.imdb?.takeIf(imdbPattern::matches)
         val tmdb = mapped.tmdb?.takeIf { it.toLongOrNull()?.let { n -> n > 0L } == true }
         return when {
-            imdb != null -> Key("imdb", imdb, movie, hash)
-            tmdb != null -> Key("tmdb", tmdb, movie, hash)
+            tmdb != null -> Key("tmdb", tmdb, movie)
+            imdb != null -> Key("imdb", imdb, movie)
             else -> null
         }
     }
@@ -274,20 +243,18 @@ internal class ElevateMdbRatings(
     }
 
     private suspend fun resolveOther(
-        candidates: List<Pair<String, String>>, movie: Boolean, hash: Int
+        candidates: List<Pair<String, String>>, movie: Boolean
     ): Key? {
         for ((source, id) in candidates) {
-            val found = if (source == "simkl") resolveSimkl(id, movie, hash)
-                else resolveAnimeId(source, id, movie, hash)
+            val found = if (source == "simkl") resolveSimkl(id, movie)
+                else resolveAnimeId(source, id, movie)
             if (found != null) return found
         }
         return null
     }
 
 
-    private fun ids(page: ResultData, model: ResultViewModel2): Pair<Key?, String?> {
-        val apiKey = preferences.getString("MDB_RATINGS_API_KEY", "").orEmpty().trim()
-        if (apiKey.isBlank()) return null to null
+    private fun ids(page: ResultData, model: ResultViewModel2): Key? {
         val response = runCatching { responseField?.get(model) as? LoadResponse }.getOrNull()
             ?.takeIf { it.url == page.url }
         val found = ElevateMediaIdentity.collect(
@@ -295,12 +262,11 @@ internal class ElevateMdbRatings(
         )
         val movie = response?.type in setOf(TvType.Movie, TvType.AnimeMovie) ||
             (response == null && page.url.contains("/meta/movie/"))
-        val key = when {
-            found.imdb != null -> Key("imdb", found.imdb, movie, apiKey.hashCode())
-            found.tmdb != null -> Key("tmdb", found.tmdb, movie, apiKey.hashCode())
+        return when {
+            found.tmdb != null -> Key("tmdb", found.tmdb, movie)
+            found.imdb != null -> Key("imdb", found.imdb, movie)
             else -> null
         }
-        return key to apiKey
     }
 
     private inner class Binding(val fragment: Fragment, val root: View, val view: TextView) : TextWatcher {
@@ -354,25 +320,25 @@ internal class ElevateMdbRatings(
         }
         fun update(data: ResultData) {
             if (!active || fragment.view !== root) return
-            val (key, apiKey) = ids(data, model)
+            val key = ids(data, model)
             val candidates = if (key == null) otherIds(data, model) else emptyList()
             val movie = key?.movie ?: (data.url.contains("/meta/movie/") ||
                 runCatching { responseField?.get(model) as? LoadResponse }.getOrNull()
                     ?.type in setOf(TvType.Movie, TvType.AnimeMovie))
-            val selected = key?.toString() ?: if (candidates.isNotEmpty() && !apiKey.isNullOrBlank())
-                listOf(candidates.joinToString("|"), movie, apiKey.hashCode()).joinToString(":") else ""
+            val selected = key?.toString() ?: if (candidates.isNotEmpty())
+                listOf(candidates.joinToString("|"), movie).joinToString(":") else ""
             if (selected == identity) { render(); return }
             identity = selected
             generation++
             current = key
             values = null
             render()
-            if (apiKey.isNullOrBlank() || (key == null && candidates.isEmpty())) return
+            if (key == null && candidates.isEmpty()) return
             val requested = generation
             io.launch {
-                val target = key ?: resolveOther(candidates, movie, apiKey.hashCode())
+                val target = key ?: resolveOther(candidates, movie)
                     ?: return@launch
-                val found = try { get(target, apiKey) }
+                val found = try { get(target) }
                     catch (e: CancellationException) { return@launch }
                 main.post {
                     if (!active || fragment.view !== root || bindings[fragment] !== this@Binding ||
@@ -457,13 +423,13 @@ internal class ElevateMdbRatings(
             runCatching { JSONObject(item.url).optString("type").equals("movie", true) }
                 .getOrDefault(false)
 
-    /** Resolve the selected home hero using the same MDB key and anime/Simkl mapping. */
-    private fun heroIds(item: LoadResponse, hash: Int): Pair<Key?, List<Pair<String, String>>> {
+    /** Resolve the selected home hero using the same PMDB key and anime/Simkl mapping. */
+    private fun heroIds(item: LoadResponse): Pair<Key?, List<Pair<String, String>>> {
         val found = ElevateMediaIdentity.collect(item)
         val movie = heroMovie(item)
         val direct = when {
-            found.imdb != null -> Key("imdb", found.imdb, movie, hash)
-            found.tmdb != null -> Key("tmdb", found.tmdb, movie, hash)
+            found.tmdb != null -> Key("tmdb", found.tmdb, movie)
+            found.imdb != null -> Key("imdb", found.imdb, movie)
             else -> null
         }
         if (direct != null) return direct to emptyList()
@@ -545,7 +511,7 @@ internal class ElevateMdbRatings(
                     shown = visible
                     schedule()
                 } else if (visible && description == null && !ratings.isNullOrEmpty()) {
-                    // A phone hero's native score row can be rebound after MDB arrives.
+                    // A phone hero's native score row can be rebound after PMDB arrives.
                     renderPhone()
                 }
             }
@@ -563,18 +529,8 @@ internal class ElevateMdbRatings(
             schedule()
         }
 
-        fun onApiKeyChanged() {
-            clearRequests()
-            (model.preview.value as? Resource.Success<Pair<Boolean, List<LoadResponse>>>)
-                ?.value?.second?.let {
-                    bindHeader()
-                    preload(it)
-                }
-            schedule()
-        }
-
-        private fun ratingId(item: LoadResponse, apiKey: String): String =
-            listOf(item.apiName, item.url, item.type, apiKey.hashCode()).joinToString("|")
+        private fun ratingId(item: LoadResponse): String =
+            listOf(item.apiName, item.url, item.type).joinToString("|")
 
         private fun clearRequests() {
             batch++
@@ -588,27 +544,27 @@ internal class ElevateMdbRatings(
             ratings = null
         }
 
-        private suspend fun fetchHero(item: LoadResponse, apiKey: String): List<String> {
-            val (direct, other) = heroIds(item, apiKey.hashCode())
-            val target = direct ?: resolveOther(other, heroMovie(item), apiKey.hashCode())
+        private suspend fun fetchHero(item: LoadResponse): List<String> {
+            val (direct, other) = heroIds(item)
+            val target = direct ?: resolveOther(other, heroMovie(item))
                 ?: return emptyList()
-            return get(target, apiKey)
+            return get(target)
         }
 
-        private fun requestHero(item: LoadResponse, apiKey: String, foreground: Boolean) {
-            val key = ratingId(item, apiKey)
+        private fun requestHero(item: LoadResponse, foreground: Boolean) {
+            val key = ratingId(item)
             if (results.containsKey(key)) return
             requests[key]?.let { (job, background) ->
                 if (!foreground || !background) return
-                // Promote a queued prefetch without starting a second MDB network request.
+                // Promote a queued prefetch without starting a second PMDB network request.
                 job.cancel()
                 requests.remove(key)
             }
             val ticket = batch
             val job = io.launch {
                 val values = try {
-                    if (foreground) fetchHero(item, apiKey)
-                    else prefetchSlots.withPermit { fetchHero(item, apiKey) }
+                    if (foreground) fetchHero(item)
+                    else prefetchSlots.withPermit { fetchHero(item) }
                 } catch (e: CancellationException) { return@launch }
                   catch (_: Exception) { emptyList() }
                 val runningJob = coroutineContext[Job]
@@ -628,12 +584,11 @@ internal class ElevateMdbRatings(
         }
 
         private fun preload(items: List<LoadResponse>) {
-            val apiKey = preferences.getString("MDB_RATINGS_API_KEY", "").orEmpty().trim()
-            if (apiKey.isEmpty() || items.isEmpty()) return
+            if (items.isEmpty()) return
             val current = pager?.currentItem?.takeIf { it in items.indices } ?: 0
-            requestHero(items[current], apiKey, foreground = true)
+            requestHero(items[current], foreground = true)
             items.forEachIndexed { index, item ->
-                if (index != current) requestHero(item, apiKey, foreground = false)
+                if (index != current) requestHero(item, foreground = false)
             }
         }
         private fun bindHeader() {
@@ -785,9 +740,7 @@ internal class ElevateMdbRatings(
             val current = (model.preview.value as?
                 Resource.Success<Pair<Boolean, List<LoadResponse>>>)?.value?.second
                 ?.getOrNull(viewPager.currentItem)
-            val apiKey = preferences.getString("MDB_RATINGS_API_KEY", "").orEmpty().trim()
-            val next = if (current == null || apiKey.isEmpty()) "" else
-                ratingId(current, apiKey)
+            val next = current?.let(::ratingId).orEmpty()
             if (next != identity) {
                 selected = current
                 restoreTv()
@@ -796,7 +749,7 @@ internal class ElevateMdbRatings(
                 ratings = results[next]
             }
             if (next.isNotEmpty() && current != null)
-                requestHero(current, apiKey, foreground = true)
+                requestHero(current, foreground = true)
             if (description != null) renderTv() else renderPhone()
         }
         fun stop() {
@@ -861,17 +814,16 @@ internal class ElevateMdbRatings(
         if (id == 0) return
         val description = dialog.findViewById<TextView>(id) ?: return
         val model = previewModel ?: return
-        val (key, apiKey) = ids(data, model)
-        if (apiKey.isNullOrBlank()) return
+        val key = ids(data, model)
         val candidates = if (key == null) otherIds(data, model) else emptyList()
         if (key == null && candidates.isEmpty()) return
         val movie = data.url.contains("/meta/movie/") ||
             runCatching { responseField?.get(model) as? LoadResponse }.getOrNull()
                 ?.type in setOf(TvType.Movie, TvType.AnimeMovie)
         io.launch {
-            val target = key ?: resolveOther(candidates, movie, apiKey.hashCode())
+            val target = key ?: resolveOther(candidates, movie)
                 ?: return@launch
-            val values = try { get(target, apiKey) }
+            val values = try { get(target) }
                 catch (e: CancellationException) { return@launch }
             if (values.isEmpty()) return@launch
             main.post {
@@ -933,13 +885,10 @@ internal class ElevateMdbRatings(
         scan(activity.supportFragmentManager)
     }
     fun start() {
-        preferences.registerOnSharedPreferenceChangeListener(keyListener)
         application.registerActivityLifecycleCallbacks(this)
         (CommonActivity.activity as? MainActivity)?.let(::use)
     }
     fun stop() {
-        preferences.unregisterOnSharedPreferenceChangeListener(keyListener)
-        main.removeCallbacks(refreshKey)
         application.unregisterActivityLifecycleCallbacks(this)
         host?.supportFragmentManager?.unregisterFragmentLifecycleCallbacks(fragments)
         detachPreview()

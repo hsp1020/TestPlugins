@@ -63,8 +63,8 @@ internal enum class ElevateFeature(
         "Report playback progress and watched history to the configured AIOMetadata addon."),
     METADATA_SWAP("Home & Library", "Metadata Swap",
         "Swap displayed detail metadata from TMDB or an AIOMetadata addon without changing playback and sync data."),
-    MDB_RATINGS("Home & Library", "MDB Ratings",
-        "Show MDBList ratings before the plot on every provider's detail page."),
+    PMDB_RATINGS("Home & Library", "PMDB Ratings",
+        "Show PublicMetaDB ratings on home previews and detail pages without an API key."),
     EXTERNAL_DOWNLOADS("Home & Library", "External Downloads",
         "Send native download requests directly to the selected app and recognize files in CloudStream's download folder."),
     LIBRARY_POSTERS("Home & Library", "Custom Posters",
@@ -381,30 +381,6 @@ class ElevateSettingsFragment : DialogFragment() {
                             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
                     }
                 } else null
-                val mdbControls = if (feature == ElevateFeature.MDB_RATINGS) {
-                    LinearLayout(ctx).apply {
-                        orientation = LinearLayout.VERTICAL
-                        setPadding(dp(8), 0, 0, dp(12))
-                        addView(EditText(ctx).apply {
-                            hint = "MDBList API Key"
-                            inputType = android.text.InputType.TYPE_CLASS_TEXT or
-                                android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
-                            isSingleLine = true
-                            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
-                            applyElevateNativeFont()
-                            setText(preferences.getString("MDB_RATINGS_API_KEY", "").orEmpty())
-                            addTextChangedListener(object : TextWatcher {
-                                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
-                                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
-                                    preferences.edit().putString("MDB_RATINGS_API_KEY", s.toString().trim()).apply()
-                                }
-                                override fun afterTextChanged(s: Editable?) = Unit
-                            })
-                        }, LinearLayout.LayoutParams(
-                            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
-                        ))
-                    }
-                } else null
                 val externalControls = if (feature == ElevateFeature.EXTERNAL_DOWNLOADS) {
                     LinearLayout(ctx).apply {
                         orientation = LinearLayout.VERTICAL
@@ -499,7 +475,7 @@ class ElevateSettingsFragment : DialogFragment() {
                     skipControls?.visibility = if (isChecked) android.view.View.VISIBLE else android.view.View.GONE
                     externalControls?.visibility = if (isChecked) android.view.View.VISIBLE else android.view.View.GONE
                     progressControls?.visibility = if (isChecked) android.view.View.VISIBLE else android.view.View.GONE
-                    mdbControls?.visibility = if (isChecked) android.view.View.VISIBLE else android.view.View.GONE
+
                     metadataControls?.visibility = if (isChecked) View.VISIBLE else View.GONE
                     setOnCheckedChangeListener { _, checked ->
                         preferences.edit().putBoolean(feature.name, checked).apply()
@@ -512,15 +488,12 @@ class ElevateSettingsFragment : DialogFragment() {
                             if (checked) android.view.View.VISIBLE else android.view.View.GONE
                         progressControls?.visibility =
                             if (checked) android.view.View.VISIBLE else android.view.View.GONE
-                        mdbControls?.visibility =
-                            if (checked) android.view.View.VISIBLE else android.view.View.GONE
                         metadataControls?.visibility = if (checked) View.VISIBLE else View.GONE
                     }
                 }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginStart = dp(12) })
                 content.addView(row)
                 progressControls?.let { content.addView(it) }
-                mdbControls?.let { content.addView(it) }
                 metadataControls?.let { content.addView(it) }
                 externalControls?.let { content.addView(it) }
                 skipControls?.let { content.addView(it) }
