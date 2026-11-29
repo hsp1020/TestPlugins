@@ -15,7 +15,6 @@ import coil3.dispose
 import com.lagradost.cloudstream3.R
 import com.lagradost.cloudstream3.SearchResponse
 import com.lagradost.cloudstream3.ui.AutofitRecyclerView
-import com.lagradost.cloudstream3.ui.home.HomeChildItemAdapter
 import com.lagradost.cloudstream3.ui.home.ParentItemAdapter
 import com.lagradost.cloudstream3.ui.settings.Globals.TV
 import com.lagradost.cloudstream3.ui.settings.Globals.EMULATOR
@@ -27,7 +26,6 @@ import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import org.json.JSONArray
 import org.json.JSONObject
-import kotlin.math.roundToInt
 
 internal data class StremioCollectionSource(
     val type: String, val catalogId: String, val title: String, val genre: String?
@@ -152,7 +150,6 @@ internal fun parseStremioCollectionMeta(raw: String, id: String): StremioCollect
     return requireNotNull(folder(meta))
 }
 
-private fun Context.collectionDp(value: Int) = (value * resources.displayMetrics.density).roundToInt()
 
 /** Folder cards use the native card layouts, but never enter the media search/load pipeline. */
 internal class FolderCardAdapter(
@@ -210,10 +207,8 @@ internal class FolderCardAdapter(
         val folder = folders[position]
         holder.boundFolder = folder
         val ctx = holder.root.context
-        fun cardWidth(wide: Boolean) = grid?.itemWidth?.minus(ctx.collectionDp(4))?.takeIf { it > 0 }
-            ?: (if (wide) HomeChildItemAdapter.maxPosterSize else HomeChildItemAdapter.minPosterSize)
-                .takeIf { it > 0 } ?: ctx.collectionDp(if (wide) 180 else 114)
-        fun size(width: Int, height: Int) {
+        fun size(landscape: Boolean) {
+            val (width, height) = stremioPosterSize(landscape, ctx.resources.displayMetrics.density, grid?.itemWidth)
             val computing = holder.parentList?.isComputingLayout == true
             if (rows) {
                 val cardMargins = holder.card.layoutParams as ViewGroup.MarginLayoutParams
@@ -228,19 +223,16 @@ internal class FolderCardAdapter(
                     if (computing) { labels.forceLayout(); holder.card.forceLayout(); holder.root.forceLayout() }
                     else labels.layoutParams = params
                 }
+            } else if (grid != null) {
+                resizeStremioCard(holder.card, width = width, duringLayout = computing)
+                resizeStremioCard(holder.image, height = height, duringLayout = computing)
             } else {
                 resizeStremioCard(holder.card, width, height, computing)
                 if (holder.label.parent !== holder.card && holder.card !== holder.root)
                     resizeStremioCard(holder.label, width = width, duringLayout = computing)
             }
         }
-        val landscape = folder.shape.equals("landscape", true)
-        val width = cardWidth(landscape)
-        size(width, when {
-            landscape -> stremioPosterHeight(width, 16, 9)
-            folder.shape.equals("square", true) -> width
-            else -> stremioPosterHeight(width, 2, 3)
-        })
+        size(folder.shape.equals("landscape", true))
         holder.root.contentDescription = folder.title
         holder.label.text = folder.title
         if (rows) {
@@ -276,19 +268,16 @@ internal class FolderCardAdapter(
                 if (holder.boundFolder === folder && hasEmoji) holder.emoji?.visibility = View.VISIBLE
             }, onSuccess = success@{ request, result ->
                 if (holder.boundFolder !== folder || request.data.toString() != url) return@success
-                val w = result.image.width
-                val h = result.image.height
-                if (w > 0 && h > 0) {
-                    val applySize = {
-                        if (holder.boundFolder === folder) {
-                            onPosterShape?.invoke(folder, w > h)
-                            val width = cardWidth(w > h)
-                            size(width, stremioPosterHeight(width, w, h))
-                        }
+                val landscape = stremioPosterLandscape(result.image.width, result.image.height)
+                    ?: return@success
+                val applySize = {
+                    if (holder.boundFolder === folder) {
+                        onPosterShape?.invoke(folder, landscape)
+                        size(landscape)
                     }
-                    if (holder.parentList?.isComputingLayout == true) holder.parentList?.post { applySize() }
-                    else applySize()
                 }
+                if (holder.parentList?.isComputingLayout == true) holder.parentList?.post { applySize() }
+                else applySize()
             })
         }
         if (!rows) holder.root.setOnClickListener { select(folder, holder.root) }

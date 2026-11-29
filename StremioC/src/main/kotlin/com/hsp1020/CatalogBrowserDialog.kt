@@ -1106,7 +1106,7 @@ internal class CatalogBrowserDialog(
 
             val cellWidth = grid.itemWidth
             if (cellWidth <= dp(4) || grid.height <= 0) return
-            val posterHeight = (cellWidth / (if (gridHorizontal) 1.8 else 0.68)).roundToInt()
+            val posterHeight = stremioGridPosterHeight(cellWidth - dp(4), gridHorizontal)
             val rowHeight = posterHeight + dp(4)
             val rows = ((grid.height + rowHeight - 1) / rowHeight).coerceAtLeast(1)
             val count = rows * columns
