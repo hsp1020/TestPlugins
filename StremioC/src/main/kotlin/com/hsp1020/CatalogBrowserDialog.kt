@@ -718,6 +718,43 @@ internal class CatalogBrowserDialog(
         importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
     }
     private val grid = AutofitRecyclerView(activity)
+    private var gridHorizontal = false
+    private var mediaGridKey: String? = null
+    private var mediaGridResolved = false
+    private val posterShapes = mutableMapOf<String, Boolean>()
+
+    private fun setGridColumns(horizontal: Boolean, rebind: Boolean = false) {
+        gridHorizontal = horizontal
+        val columns = activity.getSpanCount(horizontal)
+        if (grid.spanCount == columns) return
+        grid.spanCount = columns
+        if (rebind) {
+            val current = grid.adapter
+            val ticket = generation
+            grid.post {
+                if (!closed && generation == ticket && grid.adapter === current)
+                    current?.notifyDataSetChanged()
+            }
+        }
+    }
+
+    private fun prepareMediaGrid() {
+        val key = items.firstOrNull()?.let { it.url + "|" + it.posterUrl }
+        if (key == mediaGridKey && mediaGridResolved) return
+        mediaGridKey = key
+        val known = items.firstNotNullOfOrNull { item -> item.posterUrl?.let(posterShapes::get) }
+        mediaGridResolved = known != null
+        setGridColumns(known ?: false)
+    }
+
+    private fun onMediaPosterShape(item: SearchResponse, horizontal: Boolean) {
+        val url = item.posterUrl ?: return
+        posterShapes[url] = horizontal
+        if (grid.adapter !== adapter || mediaGridResolved || items.none { it.url == item.url && it.posterUrl == url }) return
+        mediaGridResolved = true
+        setGridColumns(horizontal, rebind = true)
+    }
+
     private val thumbnailRatios = StremioThumbnailRatios(activity.resources.displayMetrics.density)
     private val collectionFolders = mutableListOf<StremioCollectionFolder>()
     private val adapter = SearchAdapter(grid, false) { clickMedia(it) }
@@ -1067,7 +1104,7 @@ internal class CatalogBrowserDialog(
 
             val cellWidth = grid.itemWidth
             if (cellWidth <= dp(4) || grid.height <= 0) return
-            val posterHeight = (cellWidth / 0.68).roundToInt()
+            val posterHeight = (cellWidth / (if (gridHorizontal) 1.8 else 0.68)).roundToInt()
             val rowHeight = posterHeight + dp(4)
             val rows = ((grid.height + rowHeight - 1) / rowHeight).coerceAtLeast(1)
             val count = rows * columns
@@ -1561,7 +1598,7 @@ internal class CatalogBrowserDialog(
             if (view.paddingTop != alignedTop) view.setPadding(0, alignedTop, 0, 0)
             insets
         }
-        grid.spanCount = activity.getSpanCount(false)
+        setGridColumns(gridHorizontal)
         (grid.layoutManager as? GridLayoutManager)?.let { manager ->
             manager.spanSizeLookup = object : GridLayoutManager.SpanSizeLookup() {
                 override fun getSpanSize(position: Int): Int =
@@ -1576,7 +1613,7 @@ internal class CatalogBrowserDialog(
             gravity = Gravity.BOTTOM
         })
         grid.adapter = adapter
-        thumbnailRatios.watch(grid)
+        thumbnailRatios.watch(grid, onPosterShape = ::onMediaPosterShape)
         thumbnailRatios.watch(inlineResults, true)
         dialog.onBackPressedDispatcher.addCallback(collectionBack)
         grid.addItemDecoration(catalogEndDecoration)
@@ -1585,7 +1622,7 @@ internal class CatalogBrowserDialog(
             if (right - left != oldRight - oldLeft) {
                 grid.post {
                     if (!closed) {
-                        grid.spanCount = activity.getSpanCount(false)
+                        setGridColumns(gridHorizontal)
                         grid.adapter?.notifyDataSetChanged()
                     }
                 }
@@ -1720,6 +1757,9 @@ internal class CatalogBrowserDialog(
         clearCollectionMode()
         updateCollectionArtwork()
         if (grid.adapter !== adapter) grid.adapter = adapter
+        mediaGridKey = null
+        mediaGridResolved = false
+        setGridColumns(false)
         seen.clear()
         pageSignatures.clear()
         adapter.submitList(emptyList())
@@ -1955,6 +1995,7 @@ internal class CatalogBrowserDialog(
             seen.addAll(home.items.map { it.url })
             offset = home.nextSkip
             hasNext = home.hasNext && next.catalog.supportsExtra("skip")
+            prepareMediaGrid()
             adapter.submitList(items.toList()) {
                 if (!closed) {
                     initialProgress(false)
@@ -2115,6 +2156,7 @@ internal class CatalogBrowserDialog(
                 items.addAll(fresh)
                 offset += rawCount 
                 hasNext = selectedCatalog.supportsExtra("skip") && rawCount > 0 && !repeated && fresh.isNotEmpty()
+                prepareMediaGrid()
                 adapter.submitList(items.toList()) {
                     if (ticket == generation && !closed) {
                         if (firstPage) initialProgress(false)
@@ -2210,8 +2252,19 @@ internal class CatalogBrowserDialog(
 
     private fun showCollectionCatalog() {
         updateCollectionArtwork()
-        val rows = collectionFolders.firstOrNull()?.rows == true
-        grid.adapter = FolderCardAdapter(collectionFolders.toList(), grid = if (rows) null else grid, rows = rows) { folder, _ ->
+        val first = collectionFolders.firstOrNull()
+        val rows = first?.rows == true
+        mediaGridKey = null
+        mediaGridResolved = false
+        setGridColumns(!rows && (first?.cover?.let(posterShapes::get)
+            ?: (first?.shape.equals("landscape", true))))
+        grid.adapter = FolderCardAdapter(collectionFolders.toList(), grid = if (rows) null else grid,
+            rows = rows, onPosterShape = { folder, horizontal ->
+                folder.cover?.let { posterShapes[it] = horizontal }
+                if (!closed && !rows && collectionLevel == null &&
+                    grid.adapter is FolderCardAdapter && collectionFolders.firstOrNull()?.id == folder.id)
+                    setGridColumns(horizontal, rebind = true)
+            }) { folder, _ ->
             if (!closed && !inlineActive && collectionLevel == null)
                 openCollection(catalog?.name ?: catalog?.id.orEmpty(), collectionFolders.toList(), folder, forceGrid = rows)
         }
@@ -2284,6 +2337,9 @@ internal class CatalogBrowserDialog(
         collectionBack.isEnabled = true
         grid.adapter = adapter
         items.clear()
+        mediaGridKey = null
+        mediaGridResolved = false
+        setGridColumns(false)
         adapter.submitList(emptyList())
         chosen = true
         hasNext = true
@@ -2565,6 +2621,7 @@ internal class CatalogBrowserDialog(
             autoFillIfShort(ticket)
         }
         if (grid.adapter !== adapter) grid.adapter = adapter
+        prepareMediaGrid()
         val key = collectionScrollKey(level)
         adapter.submitList(items.toList()) {
             if (restore && collectionLevel === level && collectionScrollKey(level) == key) {

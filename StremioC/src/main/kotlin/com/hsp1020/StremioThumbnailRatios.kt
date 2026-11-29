@@ -52,9 +52,10 @@ internal class StremioThumbnailRatios(private val density: Float) {
         }
     }
 
-    fun watch(list: RecyclerView, parent: Boolean = false) {
+    fun watch(list: RecyclerView, parent: Boolean = false,
+              onPosterShape: ((SearchResponse, Boolean) -> Unit)? = null) {
         if (!watchers.containsKey(list)) {
-            Watcher(list, parent).also { watchers[list] = it; it.open() }
+            Watcher(list, parent, onPosterShape).also { watchers[list] = it; it.open() }
         }
     }
 
@@ -70,7 +71,8 @@ internal class StremioThumbnailRatios(private val density: Float) {
         val originalImageHeight: Int, val originalTitleWidth: Int,
         var identity: String = "", var posterUrl: String = "", var applied: Boolean = false
     )
-    private inner class Watcher(private val list: RecyclerView, private val parent: Boolean) {
+    private inner class Watcher(private val list: RecyclerView, private val parent: Boolean,
+                                private val onPosterShape: ((SearchResponse, Boolean) -> Unit)?) {
         private val states = IdentityHashMap<View, CardState>()
         private val pending = IdentityHashMap<View, CardState>()
         private var preDrawTree: ViewTreeObserver? = null
@@ -211,6 +213,7 @@ internal class StremioThumbnailRatios(private val density: Float) {
             val h = loaded.image.height
             if (w <= 8 || h <= 8) return
             val landscape = w.toFloat() / h > 1.15f
+            onPosterShape?.invoke(item, landscape)
             val width = if (list is AutofitRecyclerView) {
                 (list.itemWidth - dp(4)).takeIf { it > 0 } ?: return
             } else (if (landscape) HomeChildItemAdapter.maxPosterSize

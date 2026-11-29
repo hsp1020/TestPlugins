@@ -159,6 +159,7 @@ internal class FolderCardAdapter(
     private val folders: List<StremioCollectionFolder>,
     private val grid: AutofitRecyclerView? = null,
     val rows: Boolean = false,
+    private val onPosterShape: ((StremioCollectionFolder, Boolean) -> Unit)? = null,
     private val select: (StremioCollectionFolder, View) -> Unit
 ) : RecyclerView.Adapter<FolderCardAdapter.Holder>() {
     class Holder(val root: View, rows: Boolean) : RecyclerView.ViewHolder(root) {
@@ -280,6 +281,7 @@ internal class FolderCardAdapter(
                 if (w > 0 && h > 0) {
                     val applySize = {
                         if (holder.boundFolder === folder) {
+                            onPosterShape?.invoke(folder, w > h)
                             val width = cardWidth(w > h)
                             size(width, stremioPosterHeight(width, w, h))
                         }
