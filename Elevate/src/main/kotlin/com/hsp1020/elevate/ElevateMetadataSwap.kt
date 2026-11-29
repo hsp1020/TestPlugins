@@ -32,6 +32,7 @@ import com.lagradost.cloudstream3.R
 import com.lagradost.cloudstream3.TvType
 import com.lagradost.cloudstream3.app
 import com.lagradost.cloudstream3.mvvm.Resource
+import com.lagradost.cloudstream3.ui.player.RepoLinkGenerator
 import com.lagradost.cloudstream3.ui.result.ResultData
 import com.lagradost.cloudstream3.ui.result.ResultEpisode
 import com.lagradost.cloudstream3.ui.result.ExtractedTrailerData
@@ -62,7 +63,7 @@ import java.util.TimeZone
 import kotlin.coroutines.intrinsics.suspendCoroutineUninterceptedOrReturn
 import java.lang.reflect.InvocationTargetException
 
-/** Detail presentation only: playback, episode identity and sync data remain provider-owned. */
+/** Metadata presentation only: playback, episode identity and sync data remain provider-owned. */
 internal class ElevateMetadataSwap(private val application: Application) :
     Application.ActivityLifecycleCallbacks {
 
@@ -536,6 +537,12 @@ internal class ElevateMetadataSwap(private val application: Application) :
     private val trailerField = runCatching {
         ResultViewModel2::class.java.getDeclaredField("_trailers").apply { isAccessible = true }
     }.getOrNull()
+    private val hostEpisodesField = runCatching {
+        ResultViewModel2::class.java.getDeclaredField("currentEpisodes").apply { isAccessible = true }
+    }.getOrNull()
+    private val generatorField = runCatching {
+        ResultViewModel2::class.java.getDeclaredField("generator").apply { isAccessible = true }
+    }.getOrNull()
     private val episodeField = runCatching {
         ResultViewModel2::class.java.getDeclaredField("_episodes").apply { isAccessible = true }
     }.getOrNull()
@@ -620,6 +627,8 @@ internal class ElevateMetadataSwap(private val application: Application) :
         private var swapped: ResultData? = null
         private var originalEpisodes: List<ResultEpisode>? = null
         private var swappedEpisodes: List<ResultEpisode>? = null
+        private val hostEpisodeOriginals = mutableMapOf<Pair<Int, String>, ResultEpisode>()
+        private var hostEpisodeResponse: LoadResponse? = null
         private var nativeSeries: TvSeriesLoadResponse? = null
         private var rebuiltSeries: TvSeriesLoadResponse? = null
         private var aioRebuilt = false
@@ -747,6 +756,7 @@ internal class ElevateMetadataSwap(private val application: Application) :
                     job?.cancel()
                     episodeJob?.cancel()
                     serial++
+                    restoreHostEpisodePresentation()
                     original = null
                     swapped = null
                     originalEpisodes = null
@@ -805,7 +815,12 @@ internal class ElevateMetadataSwap(private val application: Application) :
                         return@Observer
                     }
                     traceEpisodeIndices("ORIGINAL", list)
-                    originalEpisodes = list
+                    originalEpisodes = if (hostEpisodeOriginals.isEmpty()) list
+                    else list.map { episode ->
+                        hostEpisodeOriginals[episode.id to episode.data]?.let {
+                            episode.withPresentation(it)
+                        } ?: episode
+                    }
                     if (pendingPage != null || metadata != null) {
                         val masked = list.map { it.copy(poster = null) }
                         swappedEpisodes = masked
@@ -834,6 +849,59 @@ internal class ElevateMetadataSwap(private val application: Application) :
                         " index=$index season=${episode.season} seasonIndex=${episode.seasonIndex}" +
                         " episode=${episode.episode}")
             }
+        }
+
+        private fun ResultEpisode.withPresentation(source: ResultEpisode): ResultEpisode =
+            copy(name = source.name, description = source.description, poster = source.poster,
+                score = source.score, airDate = source.airDate, runTime = source.runTime)
+
+        /** Update the host's complete index and its already-created playback generator.
+         * Never replace episode identity, stream payload, ordering or watch state. */
+        private fun updateHostEpisodePresentation(
+            replacements: Map<Pair<Int, String>, ResultEpisode>,
+            rememberOriginals: Boolean
+        ) {
+            if (replacements.isEmpty()) return
+            val episodesField = hostEpisodesField ?: return
+            val playbackField = generatorField ?: return
+            runCatching {
+                @Suppress("UNCHECKED_CAST")
+                val indexed = episodesField.get(model) as? Map<Any, List<ResultEpisode>>
+                    ?: return
+                fun merge(episode: ResultEpisode): ResultEpisode {
+                    val key = episode.id to episode.data
+                    val replacement = replacements[key] ?: return episode
+                    val updated = episode.withPresentation(replacement)
+                    if (updated == episode) return episode
+                    if (rememberOriginals) hostEpisodeOriginals.putIfAbsent(key, episode)
+                    return updated
+                }
+                val updated = indexed.mapValues { (_, episodes) -> episodes.map(::merge) }
+                val generator = playbackField.get(model) as? RepoLinkGenerator
+                val videos = generator?.videos?.map(::merge)
+                episodesField.set(model, updated)
+                if (generator != null && videos != null && videos != generator.videos) {
+                    playbackField.set(model, RepoLinkGenerator(videos, page = generator.page))
+                }
+            }.onFailure { Log.w("ElevateMetaTiming", "Host episode presentation update failed", it) }
+        }
+
+        private fun applyHostEpisodePresentation(items: List<ResultEpisode>) {
+            val response = responseField?.get(model) as? LoadResponse ?: return
+            if (response.url != original?.url) return
+            if (hostEpisodeResponse !== response) {
+                hostEpisodeOriginals.clear()
+                hostEpisodeResponse = response
+            }
+            updateHostEpisodePresentation(items.associateBy { it.id to it.data }, true)
+        }
+
+        private fun restoreHostEpisodePresentation() {
+            if (hostEpisodeResponse != null && responseField?.get(model) === hostEpisodeResponse) {
+                updateHostEpisodePresentation(hostEpisodeOriginals, false)
+            }
+            hostEpisodeOriginals.clear()
+            hostEpisodeResponse = null
         }
 
         private fun nativeEpisodes(items: List<ResultEpisode>) {
@@ -868,6 +936,7 @@ internal class ElevateMetadataSwap(private val application: Application) :
 
         private fun update(page: ResultData) {
             if (original?.url != page.url) {
+                restoreHostEpisodePresentation()
                 originalEpisodes = null
                 swappedEpisodes = null
                 nativeSeries = null
@@ -1894,6 +1963,7 @@ internal class ElevateMetadataSwap(private val application: Application) :
                         runTime = info.runTime ?: episode.runTime
                     )
                 }
+                applyHostEpisodePresentation(result)
                 swappedEpisodes = result
                 traceEpisodeIndices("SWAPPED", result)
                 nativeEpisodes(result)
@@ -1913,6 +1983,7 @@ internal class ElevateMetadataSwap(private val application: Application) :
             serial++
             metadata = null
             detailId = null
+            restoreHostEpisodePresentation()
             restoreNativeSeries()
             restoreNativeTrailers()
             val visibleEpisodes = (model.episodes.value as?
@@ -1929,6 +2000,7 @@ internal class ElevateMetadataSwap(private val application: Application) :
             model.page.removeObserver(observer)
             model.episodes.removeObserver(episodeObserver)
             model.trailers.removeObserver(trailerObserver)
+            restoreHostEpisodePresentation()
             if (restoreOriginal) {
                 restoreNativeSeries()
                 restoreNativeTrailers()
