@@ -1746,7 +1746,7 @@ internal class YouTubeCardHook(private val app: Application) : Application.Activ
 
         private inner class Watcher(private val list: RecyclerView, private val role: Role) {
             private val modified = IdentityHashMap<View, CardState>()
-            private val episodeSizes = IdentityHashMap<View, EpisodeThumbnailState>()
+            private val episodeSizes = IdentityHashMap<View, Pair<View, Pair<Int, Int>>>()
             private val directClicks = IdentityHashMap<View, View.OnClickListener>()
             private var homeAdapter: HomeChildItemAdapter? = null
             private var homeOriginalClick: ((SearchClickCallback) -> Unit)? = null
@@ -1853,8 +1853,6 @@ internal class YouTubeCardHook(private val app: Application) : Application.Activ
                 override fun onChildViewDetachedFromWindow(view: View) {
                     if (isParent) {
                         view.findViewById<RecyclerView>(R.id.home_child_recyclerview)?.let(::unwatch)
-                        if (role == Role.HOME_PARENT)
-                            view.findViewById<RecyclerView>(R.id.home_watch_child_recyclerview)?.let(::unwatch)
                     } else if (role == Role.DETAIL_EPISODE) {
                         restoreEpisode(view)
                     } else if (role == Role.DETAIL_CAST) {
@@ -2039,9 +2037,6 @@ internal class YouTubeCardHook(private val app: Application) : Application.Activ
                 if (isParent) {
                     view.findViewById<RecyclerView>(R.id.home_child_recyclerview)
                         ?.let { watch(it, if (role == Role.SEARCH_PARENT) Role.SEARCH_CARD else Role.HOME_CARD) }
-                    if (role == Role.HOME_PARENT)
-                        view.findViewById<RecyclerView>(R.id.home_watch_child_recyclerview)
-                            ?.let { watch(it, Role.RESUME) }
                     return
                 }
 
@@ -2078,7 +2073,8 @@ internal class YouTubeCardHook(private val app: Application) : Application.Activ
                     view.setOnClickListener(click)
                     card.setOnClickListener(click)
                 }
-                // Own YouTube sizing in every card surface, independently of Elevate.
+                // Keep Search thumbnails under the native app/Elevate sizing logic,
+                // but still apply the same four-line title limit as Home.
                 val title = view.findViewById<TextView>(R.id.imageText) ?: return
                 val image = view.findViewById<ImageView>(R.id.imageView) ?: return
                 val state = modified[view] ?: CardState(title, card, image).also { modified[view] = it }
@@ -2089,39 +2085,49 @@ internal class YouTubeCardHook(private val app: Application) : Application.Activ
                 if (Build.VERSION.SDK_INT >= 29 && title.isSingleLine) title.setSingleLine(false)
                 if (title.maxLines != lines) title.maxLines = lines
                 if (title.minLines != 1) title.minLines = 1
-                if (!video && !shorts) {
-                    state.restoreSize()
-                    state.setImageFill()
-                    if (titleChanged) view.requestLayout()
+                if (role == Role.SEARCH_CARD || role == Role.SEARCH_GRID) {
+                    if (titleChanged) {
+                        view.requestLayout()
+                        if (role == Role.SEARCH_CARD) remeasureSearchRow()
+                    }
                     return
                 }
-                val grid = list as? AutofitRecyclerView
-                if (role == Role.SEARCH_GRID || role == Role.DIALOG_GRID ||
-                    role == Role.DETAIL_RECOMMENDATIONS) {
-                    val width = (if (role == Role.DETAIL_RECOMMENDATIONS)
-                        (view.width - dp(4)).takeIf { it > 0 } else null)
-                        ?: grid?.itemWidth?.minus(dp(4))?.takeIf { it > 0 }
+                if (!video && !shorts) {
+                    state.restoreSize()
+                    return
+                }
+
+                if (role == Role.DIALOG_GRID || role == Role.DETAIL_RECOMMENDATIONS) {
+                    // The real recommendation cell can be wider than AutofitRecyclerView.itemWidth.
+                    // Size the 16:9 image from the actual cell to avoid a smaller inset thumbnail.
+                    val actualWidth = if (role == Role.DETAIL_RECOMMENDATIONS && !shorts) {
+                        (view.width - dp(4)).takeIf { it > 0 }
+                    } else null
+                    val baseWidth = actualWidth
+                        ?: (list as? AutofitRecyclerView)?.itemWidth
+                            ?.minus(dp(4))?.takeIf { it > 0 }
                         ?: card.width.takeIf { it > 0 } ?: return
+                    val width = if (shorts) {
+                        minOf(baseWidth, (HomeChildItemAdapter.maxPosterSize * 1.4f).roundToInt()
+                            .takeIf { it > 0 } ?: dp(252))
+                    } else baseWidth
                     state.setCardWidth(width)
-                    state.setImageHeight(gridPosterHeight(width, !shorts))
+                    state.setImageHeight((width * (if (shorts) 16f / 9f else 9f / 16f)).roundToInt())
+                    if (role == Role.DETAIL_RECOMMENDATIONS) {
+                        if (video) state.setImageFill() else state.restoreImageScale()
+                    }
                 } else {
                     val wide = HomeChildItemAdapter.maxPosterSize.takeIf { it > 0 } ?: dp(180)
                     val narrow = HomeChildItemAdapter.minPosterSize.takeIf { it > 0 } ?: dp(114)
-                    val width = if (shorts) narrow else wide
-                    val height = if (shorts) wide else narrow
-                    val resized = card.layoutParams.width != width || card.layoutParams.height != height
-                    state.setCardSize(width, height)
-                    if (resized && role == Role.SEARCH_CARD) remeasureSearchRow()
+                    state.setCardSize(
+                        if (shorts) narrow else wide,
+                        if (shorts) (narrow * 16f / 9f).roundToInt() else (wide * 9f / 16f).roundToInt()
+                    )
                 }
-                state.setImageFill()
-                if (expanded && role !in setOf(Role.SEARCH_GRID, Role.DIALOG_GRID, Role.DETAIL_RECOMMENDATIONS)) {
+                if (expanded && role == Role.HOME_CARD) {
                     val titleWidth = card.layoutParams.width.takeIf { it > 0 }
                         ?: card.width.takeIf { it > 0 }
                     if (titleWidth != null) state.setTitleWidth(titleWidth)
-                }
-                if (titleChanged) {
-                    view.requestLayout()
-                    if (role == Role.SEARCH_CARD) remeasureSearchRow()
                 }
             }
 
@@ -2130,22 +2136,32 @@ internal class YouTubeCardHook(private val app: Application) : Application.Activ
                 val position = list.getChildViewHolder(view).bindingAdapterPosition
                 val ep = if (position == RecyclerView.NO_POSITION) null
                     else adapter.getItemOrNull(position) as? ResultEpisode
-                if (ep?.apiName != "YouTube") return restoreEpisode(view)
-                val image = view.findViewById<ImageView>(R.id.episode_poster) ?: return restoreEpisode(view)
-                val frame = image.parent as? View ?: return restoreEpisode(view)
-                if (episodeSizes[view]?.frame !== frame || episodeSizes[view]?.image !== image) {
+                if (ep?.apiName != "YouTube" || !ep.data.contains("/shorts/"))
+                    return restoreEpisode(view)
+                val frame = view.findViewById<ImageView>(R.id.episode_poster)?.parent as? View
+                    ?: return restoreEpisode(view)
+                if (episodeSizes[view]?.first !== frame) {
                     restoreEpisode(view)
-                    episodeSizes[view] = EpisodeThumbnailState(frame, image)
+                    episodeSizes[view] = frame to (frame.layoutParams.width to frame.layoutParams.height)
                 }
-                val state = episodeSizes[view] ?: return
-                val shorts = ep.data.contains("/shorts/")
-                val width = if (shorts) state.height.takeIf { it > 0 } ?: dp(72)
-                    else state.width.takeIf { it > 0 } ?: dp(126)
-                state.apply(width, gridPosterHeight(width, !shorts))
+                val params = frame.layoutParams
+                val width = dp(72)
+                val height = dp(128)
+                if (params.width != width || params.height != height) {
+                    params.width = width
+                    params.height = height
+                    frame.layoutParams = params
+                }
             }
 
             private fun restoreEpisode(view: View) {
-                episodeSizes.remove(view)?.restore()
+                val original = episodeSizes.remove(view) ?: return
+                val params = original.first.layoutParams
+                if (params.width != original.second.first || params.height != original.second.second) {
+                    params.width = original.second.first
+                    params.height = original.second.second
+                    original.first.layoutParams = params
+                }
             }
 
             /** Restore modified cast holders before RecyclerView recycles them. */
@@ -2269,32 +2285,6 @@ internal class YouTubeCardHook(private val app: Application) : Application.Activ
             private fun restore(view: View) {
                 modified.remove(view)?.restore()
             }
-        }
-    }
-
-    private fun gridPosterHeight(width: Int, landscape: Boolean): Int =
-        (width / (if (landscape) 1.8f else 0.68f)).roundToInt().coerceAtLeast(1)
-
-    private class EpisodeThumbnailState(val frame: View, val image: ImageView) {
-        val width = frame.layoutParams.width
-        val height = frame.layoutParams.height
-        private val scale = image.scaleType
-        private fun size(w: Int, h: Int) {
-            val params = frame.layoutParams
-            if (params.width != w || params.height != h) {
-                params.width = w
-                params.height = h
-                frame.layoutParams = params
-            }
-        }
-        fun apply(w: Int, h: Int) {
-            size(w, h)
-            if (image.scaleType != ImageView.ScaleType.FIT_XY)
-                image.scaleType = ImageView.ScaleType.FIT_XY
-        }
-        fun restore() {
-            size(width, height)
-            if (image.scaleType != scale) image.scaleType = scale
         }
     }
 
@@ -2503,7 +2493,7 @@ internal class YouTubeCardHook(private val app: Application) : Application.Activ
     override fun onActivityStopped(activity: Activity) = Unit
     override fun onActivitySaveInstanceState(activity: Activity, state: Bundle) = Unit
 
-    private enum class Role { HOME_PARENT, HOME_CARD, SEARCH_PARENT, SEARCH_CARD, SEARCH_GRID, DIALOG_GRID, DETAIL_RECOMMENDATIONS, DETAIL_EPISODE, DETAIL_CAST, RESUME }
+    private enum class Role { HOME_PARENT, HOME_CARD, SEARCH_PARENT, SEARCH_CARD, SEARCH_GRID, DIALOG_GRID, DETAIL_RECOMMENDATIONS, DETAIL_EPISODE, DETAIL_CAST }
 
     private class DescriptionLink(
         private val color: Int, private val action: () -> Unit
