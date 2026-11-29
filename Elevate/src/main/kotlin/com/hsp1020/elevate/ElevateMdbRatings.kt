@@ -320,6 +320,14 @@ internal class ElevateMdbRatings(
         }
         fun update(data: ResultData) {
             if (!active || fragment.view !== root) return
+            if (!data.syncData["stremioc_critic_ratings"].isNullOrBlank()) {
+                identity = ""
+                generation++
+                values = null
+                current = null
+                render()
+                return
+            }
             val key = ids(data, model)
             val candidates = if (key == null) otherIds(data, model) else emptyList()
             val movie = key?.movie ?: (data.url.contains("/meta/movie/") ||
@@ -545,6 +553,7 @@ internal class ElevateMdbRatings(
         }
 
         private suspend fun fetchHero(item: LoadResponse): List<String> {
+            if (!item.syncData["stremioc_critic_ratings"].isNullOrBlank()) return emptyList()
             val (direct, other) = heroIds(item)
             val target = direct ?: resolveOther(other, heroMovie(item))
                 ?: return emptyList()
@@ -804,6 +813,7 @@ internal class ElevateMdbRatings(
         }
     }
     private fun renderPreview(activity: FragmentActivity, data: ResultData) {
+        if (!data.syncData["stremioc_critic_ratings"].isNullOrBlank()) return
         val dialog = runCatching {
             activity.javaClass.getDeclaredField("bottomPreviewPopup").apply {
                 isAccessible = true
