@@ -629,6 +629,9 @@ internal class ElevateMetadataSwap(private val application: Application) :
         private var swappedEpisodes: List<ResultEpisode>? = null
         private val hostEpisodeOriginals = mutableMapOf<Pair<Int, String>, ResultEpisode>()
         private var hostEpisodeResponse: LoadResponse? = null
+        private var pendingHostBase: List<ResultEpisode>? = null
+        private var resolvedHostBase: List<ResultEpisode>? = null
+        private var resolvedHostResult: Map<Pair<Int, String>, ResultEpisode>? = null
         private var nativeSeries: TvSeriesLoadResponse? = null
         private var rebuiltSeries: TvSeriesLoadResponse? = null
         private var aioRebuilt = false
@@ -821,7 +824,8 @@ internal class ElevateMetadataSwap(private val application: Application) :
                             episode.withPresentation(it)
                         } ?: episode
                     }
-                    if (pendingPage != null || metadata != null) {
+                    if ((pendingPage != null || metadata != null) &&
+                        resolvedHostResult == null) {
                         val masked = list.map { it.copy(poster = null) }
                         swappedEpisodes = masked
                         nativeEpisodes(masked)
@@ -879,24 +883,58 @@ internal class ElevateMetadataSwap(private val application: Application) :
                 val updated = indexed.mapValues { (_, episodes) -> episodes.map(::merge) }
                 val generator = playbackField.get(model) as? RepoLinkGenerator
                 val videos = generator?.videos?.map(::merge)
-                episodesField.set(model, updated)
+                if (updated != indexed) episodesField.set(model, updated)
                 if (generator != null && videos != null && videos != generator.videos) {
                     playbackField.set(model, RepoLinkGenerator(videos, page = generator.page))
                 }
             }.onFailure { Log.w("ElevateMetaTiming", "Host episode presentation update failed", it) }
         }
 
-        private fun applyHostEpisodePresentation(items: List<ResultEpisode>) {
+        private fun allHostEpisodes(visible: List<ResultEpisode>): List<ResultEpisode> {
+            if (visible.isEmpty()) return visible
+            val response = responseField?.get(model) as? LoadResponse ?: return visible
+            if (response.url != original?.url) return visible
+            @Suppress("UNCHECKED_CAST")
+            val indexed = runCatching {
+                hostEpisodesField?.get(model) as? Map<Any, List<ResultEpisode>>
+            }.getOrNull() ?: return visible
+            val all = indexed.values.flatten()
+            val keys = all.mapTo(HashSet()) { it.id to it.data }
+            // Ignore an index left over from a previous response.
+            if (all.isEmpty() || visible.any { (it.id to it.data) !in keys }) return visible
+            return if (hostEpisodeResponse !== response || hostEpisodeOriginals.isEmpty()) all
+            else all.map { episode ->
+                hostEpisodeOriginals[episode.id to episode.data]?.let {
+                    episode.withPresentation(it)
+                } ?: episode
+            }
+        }
+
+        private fun publishHostEpisodes(items: Map<Pair<Int, String>, ResultEpisode>) {
+            applyHostEpisodePresentation(items)
+            // Preserve the host's current page, season, sort order and watch state.
+            val visible = originalEpisodes.orEmpty().map { episode ->
+                items[episode.id to episode.data]?.let { episode.withPresentation(it) } ?: episode
+            }
+            swappedEpisodes = visible
+            traceEpisodeIndices("SWAPPED", visible)
+            nativeEpisodes(visible)
+        }
+
+        private fun applyHostEpisodePresentation(items: Map<Pair<Int, String>, ResultEpisode>) {
             val response = responseField?.get(model) as? LoadResponse ?: return
             if (response.url != original?.url) return
             if (hostEpisodeResponse !== response) {
                 hostEpisodeOriginals.clear()
                 hostEpisodeResponse = response
             }
-            updateHostEpisodePresentation(items.associateBy { it.id to it.data }, true)
+            updateHostEpisodePresentation(items, true)
         }
 
         private fun restoreHostEpisodePresentation() {
+            pendingHostBase = null
+            resolvedHostBase = null
+            resolvedHostResult = null
             if (hostEpisodeResponse != null && responseField?.get(model) === hostEpisodeResponse) {
                 updateHostEpisodePresentation(hostEpisodeOriginals, false)
             }
@@ -935,8 +973,8 @@ internal class ElevateMetadataSwap(private val application: Application) :
         }
 
         private fun update(page: ResultData) {
+            restoreHostEpisodePresentation()
             if (original?.url != page.url) {
-                restoreHostEpisodePresentation()
                 originalEpisodes = null
                 swappedEpisodes = null
                 nativeSeries = null
@@ -1353,7 +1391,23 @@ internal class ElevateMetadataSwap(private val application: Application) :
                     "phase=EP_SKIP key=${original?.url?.hashCode()} reason=NO_NATIVE_EPISODES")
                 return
             }
-            val base = baseRef.orEmpty()
+            val base = if (completeAio) baseRef.orEmpty() else allHostEpisodes(baseRef.orEmpty())
+            if (!completeAio) {
+                val cached = resolvedHostResult
+                if (resolvedHostBase == base && cached != null) {
+                    publishHostEpisodes(cached)
+                    return
+                }
+                if (pendingHostBase == base && episodeJob?.isActive == true) return
+                resolvedHostBase = null
+                resolvedHostResult = null
+                pendingHostBase = base
+            }
+            // Map each logical episode once even when sub/dub variants share a season.
+            val mappingBase = if (completeAio) base else base
+                .sortedWith(compareBy<ResultEpisode> { it.seasonIndex ?: it.season ?: 0 }
+                    .thenBy { it.episode })
+                .distinctBy { Triple(it.seasonIndex, it.season, it.episode) }
             val generation = serial
             episodeJob?.cancel()
             episodeJob = scope.launch {
@@ -1389,7 +1443,7 @@ internal class ElevateMetadataSwap(private val application: Application) :
                 val aioBySeason = if (completeAio)
                     source.episodes.entries.groupBy { it.key.first } else emptyMap()
                 val seasons = if (completeAio) aioBySeason.keys.toList()
-                else base.mapNotNull { episode ->
+                else mappingBase.mapNotNull { episode ->
                     episode.seasonIndex?.takeIf {
                         it == episode.season && it in 0..99 && episode.episode > 0
                     }
@@ -1413,7 +1467,7 @@ internal class ElevateMetadataSwap(private val application: Application) :
                         val number = v.number?.takeIf { it > 0 } ?: return@mapNotNull null
                         season to number
                     }.groupBy({ it.first }, { it.second })
-                else base.mapNotNull { ep ->
+                else mappingBase.mapNotNull { ep ->
                     val season = ep.seasonIndex?.takeIf { it in 0..99 && it == ep.season }
                         ?: return@mapNotNull null
                     ep.episode.takeIf { it > 0 }?.let { season to it }
@@ -1507,7 +1561,7 @@ internal class ElevateMetadataSwap(private val application: Application) :
                 Log.i("ElevateMetaTiming",
                     "phase=SEASON_MAPPING key=$traceKey seasons=${seasons.size} mapped=${seasonMappings.values.count { it != null }} elapsedMs=${SystemClock.elapsedRealtime() - mappingStarted}")
                 val verifiedAddon = if (!completeAio && source.source == "AIO")
-                    verifiedAddonEpisodes(base, source, seasonMappings, imdb, anime,
+                    verifiedAddonEpisodes(mappingBase, source, seasonMappings, imdb, anime,
                         specialSeason, traceKey)
                 else emptyMap()
                 if (source.source == "AIO") Log.i("ElevateAioTrace",
@@ -1633,13 +1687,14 @@ internal class ElevateMetadataSwap(private val application: Application) :
                             val queuedAt = SystemClock.elapsedRealtime()
                             var queueMs = -1L
                             var concurrency = 0
-                            val response = withTimeoutOrNull(10_000L) {
-                                seasonRequests.withPermit {
-                                    queueMs = SystemClock.elapsedRealtime() - queuedAt
-                                    concurrency = activeSeasonRequests.incrementAndGet()
-                                    try { ElevateTmdbMetadata.season(id, targetSeason, detailLocale) }
-                                    finally { activeSeasonRequests.decrementAndGet() }
-                                }
+                            val response = seasonRequests.withPermit {
+                                queueMs = SystemClock.elapsedRealtime() - queuedAt
+                                concurrency = activeSeasonRequests.incrementAndGet()
+                                try {
+                                    withTimeoutOrNull(10_000L) {
+                                        ElevateTmdbMetadata.season(id, targetSeason, detailLocale)
+                                    }
+                                } finally { activeSeasonRequests.decrementAndGet() }
                             }
                             Log.i("ElevateMetaTiming", "phase=SEASON_WAIT id=$id season=$targetSeason sourceSeason=$appSeason queueMs=$queueMs concurrent=$concurrency elapsedMs=${SystemClock.elapsedRealtime() - queuedAt} success=${response != null}")
                             val values = response?.optJSONArray("episodes")
@@ -1718,7 +1773,7 @@ internal class ElevateMetadataSwap(private val application: Application) :
                             val sourceDate = if (completeAio)
                                 source.videos.firstOrNull { it.season == appSeason &&
                                     it.number == number }?.meta?.date
-                            else base.firstOrNull { it.seasonIndex == appSeason &&
+                            else mappingBase.firstOrNull { it.seasonIndex == appSeason &&
                                 it.season == appSeason && it.episode == number }
                                 ?.airDate?.let { nativeDate.format(java.util.Date(it)) }
                             val originalDay = dayOf(sourceDate)
@@ -1862,7 +1917,7 @@ internal class ElevateMetadataSwap(private val application: Application) :
                                 val sourceDate = if (completeAio)
                                     source.videos.firstOrNull { it.season == appSeason &&
                                         it.number == number }?.meta?.date
-                                else base.firstOrNull { it.seasonIndex == appSeason &&
+                                else mappingBase.firstOrNull { it.seasonIndex == appSeason &&
                                     it.season == appSeason && it.episode == number }
                                     ?.airDate?.let { nativeDate.format(java.util.Date(it)) }
                                 val sourceDay = dayOf(sourceDate)
@@ -1886,8 +1941,9 @@ internal class ElevateMetadataSwap(private val application: Application) :
                 }
                 Log.i("ElevateMetaTiming",
                     "phase=SEASONS_DONE key=$traceKey seasons=${seasons.size} tmdbEpisodes=${tmdbEpisodes.size} elapsedMs=${SystemClock.elapsedRealtime() - seasonStarted}")
-                if (generation != serial || metadata !== source ||
-                    originalEpisodes !== baseRef || !fragment.isAdded) {
+                if (generation != serial || metadata !== source || !fragment.isAdded ||
+                    (completeAio && originalEpisodes !== baseRef) ||
+                    (!completeAio && pendingHostBase != base)) {
                     return@launch
                 }
                 if (completeAio) {
@@ -1963,10 +2019,11 @@ internal class ElevateMetadataSwap(private val application: Application) :
                         runTime = info.runTime ?: episode.runTime
                     )
                 }
-                applyHostEpisodePresentation(result)
-                swappedEpisodes = result
-                traceEpisodeIndices("SWAPPED", result)
-                nativeEpisodes(result)
+                val indexedResult = result.associateBy { it.id to it.data }
+                pendingHostBase = null
+                resolvedHostBase = base
+                resolvedHostResult = indexedResult
+                publishHostEpisodes(indexedResult)
                 if (source.source == "AIO") Log.i("ElevateAioTrace",
                     "phase=EP_PUBLISHED key=$traceKey total=${result.size}" +
                         " aio=$appliedAio tmdb=$appliedTmdb native=$keptNative" +
