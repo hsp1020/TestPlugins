@@ -45,14 +45,12 @@ internal object StremioCriticRatings {
         }.joinToString("  ")
     }
 
-    private fun plain(text: CharSequence, replacing: Boolean): CharSequence {
-        var result = text
-        while (result.startsWith(MARK) || replacing && result.startsWith('\u2063')) {
-            val end = result.indexOf('\n')
-            result = if (end >= 0) result.subSequence(end + 1, result.length) else ""
-        }
-        return result
-    }
+    fun elevateOwns(text: CharSequence?): Boolean = text?.startsWith('\u2063') == true
+
+    private fun plain(text: CharSequence): CharSequence =
+        if (text.startsWith(MARK)) text.indexOf('\n').let {
+            if (it >= 0) text.subSequence(it + 1, text.length) else ""
+        } else text
 
     fun decorate(resources: Resources, line: String, plot: CharSequence, size: Float): CharSequence {
         val result = SpannableStringBuilder().append(MARK).append(line)
@@ -80,7 +78,8 @@ internal object StremioCriticRatings {
 
     fun render(resources: Resources, view: TextView, line: String) {
         val old = view.text ?: ""
-        val plot = plain(old, line.isNotEmpty())
+        if (elevateOwns(old)) return
+        val plot = plain(old)
         val target = if (line.isEmpty()) plot.toString()
             else MARK.toString() + line + if (plot.isEmpty()) "" else "\n" + plot
         if (old.toString() == target) return

@@ -279,13 +279,15 @@ internal class RatingPlotImageHook(
     private var heroScoreVisibility = View.VISIBLE
     private var phoneRatingLabel: TextView? = null
 
-    private fun clearHomeRatings() {
+    private fun clearHomeRatings(restoreScore: Boolean = true) {
         heroPlot?.let {
             StremioCriticRatings.render(resources, it, "")
             if (it.text.isNullOrBlank()) it.visibility = View.GONE
         }
         heroPlot = null
-        heroScore?.let { it.visibility = if (it.text.isNullOrBlank()) View.GONE else heroScoreVisibility }
+        if (restoreScore) heroScore?.let {
+            it.visibility = if (it.text.isNullOrBlank()) View.GONE else heroScoreVisibility
+        }
         heroScore = null
         (phoneRatingLabel?.parent as? ViewGroup)?.removeView(phoneRatingLabel)
         phoneRatingLabel = null
@@ -303,6 +305,10 @@ internal class RatingPlotImageHook(
         if (line.isEmpty() || pager == null) { clearHomeRatings(); return }
         val plot = master.findViewById<TextView>(R.id.home_preview_description)
         if (plot != null) {
+            if (StremioCriticRatings.elevateOwns(plot.text)) {
+                clearHomeRatings(restoreScore = false)
+                return
+            }
             val score = master.findViewById<TextView>(R.id.home_preview_score)
             if (heroPlot !== plot || heroScore !== score) {
                 clearHomeRatings()
@@ -321,6 +327,11 @@ internal class RatingPlotImageHook(
         } ?: return
         val tags = page.findViewById<TextView>(R.id.home_scroll_preview_tags) ?: return
         val holder = tags.parent as? LinearLayout ?: return
+        if ((0 until holder.childCount).asSequence().map(holder::getChildAt)
+                .filterIsInstance<TextView>().any { StremioCriticRatings.elevateOwns(it.text) }) {
+            clearHomeRatings(restoreScore = false)
+            return
+        }
         val fallback = (0 until holder.childCount).asSequence().map(holder::getChildAt)
             .filterIsInstance<TextView>().firstOrNull {
                 it !== tags && it !== phoneRatingLabel && it.text?.toString()?.trimStart()?.startsWith("★ ") == true
@@ -367,6 +378,7 @@ internal class RatingPlotImageHook(
                 }.getOrNull()?.takeIf { it.isShowing } ?: return@post
                 val id = activity.resources.getIdentifier("resultview_preview_description", "id", activity.packageName)
                 val view = dialog.findViewById<TextView>(id) ?: return@post
+                if (StremioCriticRatings.elevateOwns(view.text)) return@post
                 StremioCriticRatings.render(resources, view, line)
                 view.setOnClickListener {
                     AlertDialog.Builder(view.context, R.style.AlertDialogCustom)
@@ -615,7 +627,8 @@ internal class RatingPlotImageHook(
         private var ratingHidden = false
         private var popupBound = false
         private val ratingPopup = Runnable {
-            if (fragment.view !== root || ratingLine.isEmpty()) return@Runnable
+            if (fragment.view !== root || ratingLine.isEmpty() ||
+                StremioCriticRatings.elevateOwns(view.text)) return@Runnable
             view.setOnClickListener {
                 val data = ratingPage ?: return@setOnClickListener
                 AlertDialog.Builder(view.context, R.style.AlertDialogCustom)
@@ -628,6 +641,10 @@ internal class RatingPlotImageHook(
 
         private fun renderRatings() {
             if (!isNative || renderingRatings) return
+            if (StremioCriticRatings.elevateOwns(view.text)) {
+                ratingHidden = false
+                return
+            }
             renderingRatings = true
             try { StremioCriticRatings.render(resources, view, ratingLine) }
             finally { renderingRatings = false }
@@ -644,6 +661,10 @@ internal class RatingPlotImageHook(
         private fun refreshRatingPopup() {
             if (fragment.javaClass.name != "com.lagradost.cloudstream3.ui.result.ResultFragmentTv") return
             view.removeCallbacks(ratingPopup)
+            if (StremioCriticRatings.elevateOwns(view.text)) {
+                popupBound = false
+                return
+            }
             if (ratingLine.isNotEmpty()) view.post(ratingPopup)
             else if (popupBound) {
                 view.setOnClickListener {
