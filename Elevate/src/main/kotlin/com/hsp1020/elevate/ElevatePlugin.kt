@@ -277,11 +277,16 @@ class ElevatePlugin : Plugin() {
         }
         val autoMarkEnabled = enabled(ElevateFeature.AUTO_MARK_WATCHED)
         val openingSkipEnabled = enabled(ElevateFeature.OPENING_SKIP_BUTTON)
-        // Runtime protection also covers native episode sync when both optional features are off.
-        val positionHook = autoWatched ?: ElevateAutoWatchedHook(application).also { autoWatched = it }
-        positionHook.configure(autoMarkEnabled, openingSkipEnabled)
-        positionHook.start()
-        if (enabled(ElevateFeature.WATCH_PROGRESS_SYNC)) {
+        val progressSyncEnabled = enabled(ElevateFeature.WATCH_PROGRESS_SYNC)
+        if (autoMarkEnabled || openingSkipEnabled || progressSyncEnabled) {
+            val positionHook = autoWatched ?: ElevateAutoWatchedHook(application).also { autoWatched = it }
+            positionHook.configure(autoMarkEnabled, openingSkipEnabled, progressSyncEnabled)
+            positionHook.start()
+        } else {
+            autoWatched?.stop()
+            autoWatched = null
+        }
+        if (progressSyncEnabled) {
             if (watchProgressReporter == null) {
                 watchProgressReporter = ElevateWatchProgressReporter(application).also { it.start() }
             }

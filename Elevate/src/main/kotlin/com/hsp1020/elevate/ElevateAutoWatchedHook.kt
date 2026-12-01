@@ -32,6 +32,7 @@ internal class ElevateAutoWatchedHook(private val application: Application) :
     Application.ActivityLifecycleCallbacks {
     private var started = false
     private var autoMarkEnabled = false
+    private var progressSyncEnabled = false
     private var openingSkipEnabled = false
     private val owners = LinkedHashSet<FragmentActivity>()
     private val sessions = LinkedHashMap<GeneratorPlayer, Session>()
@@ -57,11 +58,12 @@ internal class ElevateAutoWatchedHook(private val application: Application) :
         }
     }
 
-    fun configure(autoMark: Boolean, openingSkip: Boolean) {
+    fun configure(autoMark: Boolean, openingSkip: Boolean, progressSync: Boolean) {
         if (autoMarkEnabled && !autoMark) sessions.values.forEach { it.finish() }
         val resetWatch = autoMarkEnabled != autoMark
         autoMarkEnabled = autoMark
         openingSkipEnabled = openingSkip
+        progressSyncEnabled = progressSync
         sessions.values.forEach {
             if (resetWatch) it.resetWatch()
             it.refreshOpeningSkip()
@@ -151,7 +153,8 @@ internal class ElevateAutoWatchedHook(private val application: Application) :
             val file = generator?.meta as? ExtractorUri
             val type = episode?.tvType ?: file?.tvType
             val movie = type == TvType.Movie || type == TvType.AnimeMovie
-            if (!detached && (movie || type?.isEpisodeBased() == true)) {
+            if (!detached && (autoMarkEnabled || progressSyncEnabled) &&
+                (movie || type?.isEpisodeBased() == true)) {
                 val expected = ElevateWatchProgressRules.expectedDurationMs(
                     if (movie) (generator?.response as? MovieLoadResponse)?.duration ?: episode?.runTime
                     else episode?.runTime
@@ -245,7 +248,7 @@ internal class ElevateAutoWatchedHook(private val application: Application) :
 
     fun stop() {
         if (!started) return
-        configure(false, false)
+        configure(false, false, false)
         started = false
         owners.forEach { activity ->
             activity.supportFragmentManager.unregisterFragmentLifecycleCallbacks(fragments)
