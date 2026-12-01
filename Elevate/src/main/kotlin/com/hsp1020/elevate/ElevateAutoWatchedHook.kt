@@ -150,24 +150,26 @@ internal class ElevateAutoWatchedHook(private val application: Application) :
             val state = model.state
             val generator = state.generatorState
             val episode = generator?.meta as? ResultEpisode
-            val file = generator?.meta as? ExtractorUri
-            val type = episode?.tvType ?: file?.tvType
-            val movie = type == TvType.Movie || type == TvType.AnimeMovie
-            if (!detached && (autoMarkEnabled || progressSyncEnabled) &&
-                (movie || type?.isEpisodeBased() == true)) {
-                val expected = ElevateWatchProgressRules.expectedDurationMs(
-                    if (movie) (generator?.response as? MovieLoadResponse)?.duration ?: episode?.runTime
-                    else episode?.runTime
+            val expected = if (!detached && (progressSyncEnabled || autoMarkEnabled)) {
+                ElevateWatchProgressRules.expectedDurationMs(
+                    (generator?.response as? MovieLoadResponse)?.duration ?: episode?.runTime
                 )
-                if (!ElevateWatchProgressRules.approvedRuntime(duration, expected)) {
-                    // Native position callbacks save resume state and sync trackers directly.
-                    // Do not pass invalid streams through or advance a previously reached episode.
-                    resetWatch()
-                    return
+            } else null
+
+            // Suppress only native Episode Sync, not the native position callback.
+            // maxEpisodeSet is the native synchronous guard before modifyMaxEpisode().
+            if (!detached && progressSyncEnabled && episode != null &&
+                !ElevateWatchProgressRules.approvedRuntime(duration, expected)) {
+                val previous = fragment.maxEpisodeSet
+                fragment.maxEpisodeSet = Int.MAX_VALUE
+                try {
+                    delegate.playerPositionChanged(position, duration)
+                } finally {
+                    fragment.maxEpisodeSet = previous
                 }
+            } else {
+                delegate.playerPositionChanged(position, duration)
             }
-            // Preserve native progress, sync, skip and preloading for accepted streams.
-            delegate.playerPositionChanged(position, duration)
             if (detached || duration <= 0L || position < 0L || generator == null) return
             // Native has just set both buttons. Extend only its TvSeries visibility rule.
             if (openingSkipEnabled || openingOverride) {
@@ -177,10 +179,15 @@ internal class ElevateAutoWatchedHook(private val application: Application) :
                 refreshOpeningSkip()
             }
             if (!autoMarkEnabled) return
+            val file = generator.meta as? ExtractorUri
             val currentId = episode?.id ?: file?.id ?: return
             val currentParent = episode?.parentId ?: file?.parentId ?: return
             if (episode?.tvType?.isEpisodeBased() != true &&
                 file?.tvType?.isEpisodeBased() != true) return
+            if (!ElevateWatchProgressRules.approvedRuntime(duration, expected)) {
+                resetWatch()
+                return
+            }
             if (instance != state.instance || id != currentId) {
                 instance = state.instance
                 id = currentId
