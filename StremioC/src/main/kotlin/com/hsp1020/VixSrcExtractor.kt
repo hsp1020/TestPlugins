@@ -427,6 +427,79 @@ object VixSrcExtractor {
             ?.takeIf { it.matches(Regex("[A-Za-z0-9.+_-]+/[A-Za-z0-9.+_-]+")) }
             ?: "(missing)"
 
+    private fun blockMarkers(text: String): String {
+        val markers = listOf(
+            "CF_CHALLENGE" to listOf("cf-chl-", "/cdn-cgi/challenge-platform", "window._cf_chl_opt"),
+            "CF_JUST_A_MOMENT" to listOf("just a moment"),
+            "CF_BLOCK" to listOf("sorry, you have been blocked", "cloudflare ray id"),
+            "CF_ERROR_1020" to listOf("error 1020", "error code: 1020"),
+            "CF_ERROR_1015" to listOf("error 1015", "error code: 1015"),
+            "ACCESS_DENIED" to listOf("access denied", "request blocked", "forbidden"),
+            "GEO_RESTRICTION" to listOf("geo-restricted", "not available in your country", "region blocked", "geo blocked"),
+            "TOKEN_ERROR" to listOf("invalid token", "token expired", "expired token", "invalid signature", "signature mismatch", "invalid or expired token"),
+            "IP_RESTRICTION" to listOf("ip mismatch", "invalid ip", "ip address has been blocked"),
+            "REFERER_ERROR" to listOf("invalid referer", "invalid referrer", "missing referer", "hotlink"),
+            "ORIGIN_ERROR" to listOf("invalid origin", "missing origin", "origin not allowed"),
+            "RATE_LIMIT" to listOf("rate limit", "too many requests"),
+            "CAPTCHA" to listOf("captcha", "turnstile"),
+            "NGINX" to listOf("<center>nginx", "<hr><center>nginx")
+        )
+        return markers.filter { (_, terms) -> terms.any { text.contains(it, ignoreCase = true) } }
+            .joinToString(",") { it.first }.ifEmpty { "UNIDENTIFIED" }
+    }
+
+    private fun expirySeconds(url: String): Long? = runCatching {
+        URI(url).rawQuery.orEmpty().split('&')
+            .firstOrNull { it.startsWith("expires=") }
+            ?.substringAfter('=')?.toLongOrNull()
+            ?.let { it - System.currentTimeMillis() / 1000 }
+    }.getOrNull()
+
+    // Inspect actual requests, including redirect hops, without modifying traffic or reading bodies.
+    internal fun networkTraceInterceptor() = Interceptor { chain ->
+        val request = chain.request()
+        if (!chain.call().request().url.host.equals("vixsrc.to", true)) {
+            return@Interceptor chain.proceed(request)
+        }
+        val start = android.os.SystemClock.elapsedRealtime()
+        val traceId = System.identityHashCode(chain.call())
+        val safeHeaders = listOf("Accept", "Accept-Language", "Accept-Encoding", "User-Agent",
+            "Sec-Ch-Ua", "Sec-Ch-Ua-Mobile", "Sec-Ch-Ua-Platform", "Sec-Fetch-Dest",
+            "Sec-Fetch-Mode", "Sec-Fetch-Site", "Range", "Connection")
+        val requestHeaders = safeHeaders.joinToString(" ") { name ->
+            val value = request.header(name)
+            val display = when {
+                value == null -> "(missing)"
+                name == "User-Agent" && value != USER_AGENT -> "(different UA)"
+                value.length > 250 -> "(present)"
+                else -> value.replace(Regex("[\\r\\n]"), " ")
+            }
+            "$name=$display"
+        }
+        trace("WIRE_REQUEST id=$traceId method=${request.method} url=${maskedUrl(request.url.toString())} referer=${maskedUrl(request.header("Referer"))} origin=${maskedUrl(request.header("Origin"))} cookiePresent=${request.header("Cookie") != null} authorizationPresent=${request.header("Authorization") != null} expiresInSec=${expirySeconds(request.url.toString())} $requestHeaders")
+        try {
+            val response = chain.proceed(request)
+            val serverHeaders = listOf("Server", "CF-Ray", "CF-Mitigated", "CF-Cache-Status",
+                "Content-Type", "Content-Encoding", "Content-Length", "Date", "Age",
+                "Retry-After", "Via", "X-Cache", "Access-Control-Allow-Origin")
+            val details = serverHeaders.joinToString(" ") { name ->
+                val value = response.header(name)
+                val display = when {
+                    value == null -> "(missing)"
+                    name == "Access-Control-Allow-Origin" && value != "*" -> maskedUrl(value)
+                    value.length > 200 || value.contains("://") || value.contains('?') -> "(present)"
+                    else -> value.replace(Regex("[\\r\\n]"), " ")
+                }
+                "$name=$display"
+            }
+            trace("WIRE_RESPONSE id=$traceId http=${response.code} protocol=${response.protocol} tls=${response.handshake?.tlsVersion} elapsedMs=${android.os.SystemClock.elapsedRealtime() - start} location=${maskedUrl(response.header("Location"))} setCookieCount=${response.headers("Set-Cookie").size} $details")
+            response
+        } catch (e: Exception) {
+            trace("WIRE_ERROR id=$traceId exception=${e.javaClass.simpleName} elapsedMs=${android.os.SystemClock.elapsedRealtime() - start}")
+            throw e
+        }
+    }
+
     private suspend fun fetchMasterText(masterUrl: String, headers: Map<String, String>, attempt: Int): String? {
         trace("MASTER_REQUEST attempt=$attempt url=${maskedUrl(masterUrl)} referer=${maskedUrl(headers["Referer"])} originPresent=${headers.containsKey("Origin")} cookiePresent=${headers.containsKey("Cookie")}")
         return try {
@@ -441,7 +514,7 @@ object VixSrcExtractor {
                 trimmed.startsWith("{") || trimmed.startsWith("[") -> "JSON_LIKE"
                 else -> "OTHER"
             }
-            trace("MASTER_RESPONSE attempt=$attempt http=${response.code} contentType=${contentType(response.headers)} bodyType=$bodyType chars=${text.length} m3u8Valid=$valid")
+            trace("MASTER_RESPONSE attempt=$attempt http=${response.code} contentType=${contentType(response.headers)} bodyType=$bodyType chars=${text.length} m3u8Valid=$valid markers=${if (valid) "NONE" else blockMarkers(text)} expiresInSec=${expirySeconds(masterUrl)}")
             text.takeIf { valid }
         } catch (e: Exception) {
             trace("MASTER_ERROR attempt=$attempt exception=${e.javaClass.simpleName}")
@@ -534,7 +607,7 @@ object VixSrcExtractor {
 
             trace("START type=${if (isMovie) "movie" else "tv"} api=${maskedUrl(apiUrl)}")
             val apiResponse = StremioC.customSession.get(apiUrl, headers = apiHeaders(requestUrl))
-            trace("API_RESPONSE http=${apiResponse.code} contentType=${contentType(apiResponse.headers)}")
+            trace("API_RESPONSE http=${apiResponse.code} contentType=${contentType(apiResponse.headers)} chars=${apiResponse.text.length} markers=${if (apiResponse.code in 200..299) "NONE" else blockMarkers(apiResponse.text)}")
             val embed = EMBED_REGEX.find(apiResponse.text.replace("\\/", "/")) ?: run {
                 trace("ABORT reason=EMBED_NOT_FOUND")
                 return
@@ -546,14 +619,14 @@ object VixSrcExtractor {
                 embedUrl,
                 headers = embedHeaders(requestUrl)
             )
-            trace("EMBED_RESPONSE http=${embedResponse.code} contentType=${contentType(embedResponse.headers)} url=${maskedUrl(embedUrl)}")
+            trace("EMBED_RESPONSE http=${embedResponse.code} contentType=${contentType(embedResponse.headers)} url=${maskedUrl(embedUrl)} chars=${embedResponse.text.length} expiresInSec=${expirySeconds(embedUrl)} masterPlaylistPresent=${embedResponse.text.contains("masterPlaylist")} markers=${if (embedResponse.code in 200..299) "NONE" else blockMarkers(embedResponse.text)}")
             val playlistData = parsePlaylistData(embedResponse.text) ?: run {
                 trace("ABORT reason=PLAYLIST_DATA_NOT_FOUND")
                 return
             }
             val masterUrl = buildMasterUrl(vid, playlistData, isMovie)
             val cookie = collectCookies(apiResponse.headers, embedResponse.headers)
-            trace("PLAYLIST original=${maskedUrl(playlistData.url)} generated=${maskedUrl(masterUrl)} bPresent=${!playlistData.b.isNullOrBlank()} asnPresent=${!playlistData.asn.isNullOrBlank()} cookiePresent=${cookie.isNotEmpty()}")
+            trace("PLAYLIST original=${maskedUrl(playlistData.url)} generated=${maskedUrl(masterUrl)} bPresent=${!playlistData.b.isNullOrBlank()} asnPresent=${!playlistData.asn.isNullOrBlank()} cookiePresent=${cookie.isNotEmpty()} playlistExpiresInSec=${expirySeconds(masterUrl)} tokenLength=${playlistData.token.length}")
             val masterResult = fetchMaster(isMovie, apiUrl, embedUrl, masterUrl, cookie) ?: return
             val master = masterResult.text
 

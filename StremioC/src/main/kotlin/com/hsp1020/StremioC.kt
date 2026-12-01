@@ -1621,6 +1621,7 @@ open class StremioC(
                     maxRequestsPerHost = 40
                 })
                 .connectionPool(ConnectionPool(45, 15, TimeUnit.SECONDS))
+                .addNetworkInterceptor(VixSrcExtractor.networkTraceInterceptor())
                 .build()
 
             Requests(newClient).apply {
