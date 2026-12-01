@@ -1446,13 +1446,19 @@ internal object ElevateActorInformation {
                                         }
                                         val card = column().apply {
                                             tag = credit
-                                            isClickable = true
-                                            isFocusable = true
-                                            setBackgroundResource(R.drawable.outline_drawable)
                                             setPadding(dp(5), dp(3), dp(5), dp(8))
-                                            val focusKey = "${title}:${credit.media}:${credit.id}"
-                                            if (isLayout(TV) && focusedCreditKey == focusKey)
-                                                focusedCreditView = this
+                                        }
+
+                                        val focusKey = "${title}:${credit.media}:${credit.id}"
+                                        val posterHolder = CardView(activity).apply {
+                                            radius = activity.resources.getDimension(R.dimen.rounded_image_radius)
+                                            cardElevation = 0f
+                                            setCardBackgroundColor(activity.colorFromAttribute(R.attr.primaryGrayBackground))
+                                            isFocusable = true
+                                            if (isLayout(TV)) {
+                                                foreground = elevateActorOutlinedForeground(this, null)
+                                                if (focusedCreditKey == focusKey) focusedCreditView = this
+                                            }
                                             setOnClickListener {
                                                 if (isLayout(TV)) {
                                                     focusedCreditKey = focusKey
@@ -1466,18 +1472,11 @@ internal object ElevateActorInformation {
                                             }
                                             if (isLayout(TV)) setOnFocusChangeListener { focusedView, focused ->
                                                 val threshold = shown - if (shown < entries.size) 4 else 1
-                                                if (focused && row.indexOfChild(focusedView) >= threshold) focusedView.post {
+                                                if (focused && row.indexOfChild(card) >= threshold) focusedView.post {
                                                     if (isCurrent() && focusedView.isAttachedToWindow && focusedView.hasFocus())
                                                         requestMore()
                                                 }
                                             }
-                                        }
-
-                                        val posterHolder = CardView(activity).apply {
-                                            radius = activity.resources.getDimension(R.dimen.rounded_image_radius)
-                                            cardElevation = 0f
-                                            setCardBackgroundColor(activity.colorFromAttribute(R.attr.primaryGrayBackground))
-                                            isDuplicateParentStateEnabled = true
                                             addView(ImageView(activity).apply {
                                                 scaleType = ImageView.ScaleType.CENTER_CROP
                                                 isDuplicateParentStateEnabled = true
@@ -1526,7 +1525,7 @@ internal object ElevateActorInformation {
                                                             override fun onClick(widget: View) {
                                                                 if (!isCurrent()) return
                                                                 focusedCreditKey = "${title}:${credit.media}:${credit.id}"
-                                                                focusedCreditView = card
+                                                                focusedCreditView = posterHolder
                                                                 openAniListLink(Uri.parse("https://anilist.co/$kind/$id"), widget,
                                                                     voice = kind == "staff", knownName = name)
                                                             }
