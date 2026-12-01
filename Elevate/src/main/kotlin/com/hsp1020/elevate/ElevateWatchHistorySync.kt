@@ -1292,8 +1292,10 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
                 val checkSimkl = speculative || initialIds.simkl != null &&
                     (!initialAnime || initialIds.imdb == null) ||
                     !initialAnime && (initialIds.imdb != null || initialIds.tmdb != null)
+                val historyKey = "${url.hashCode()}:$sn:$gen"
+                MetaTrace.log("HISTORY", "key=$historyKey event=START")
                 val simkl = if (checkSimkl) try { withContext(Dispatchers.IO) {
-                    ElevateMediaIdentity.simklMapping(initialIds, movie)
+                    MetaTrace.timed("HISTORY_SIMKL_ID", historyKey) { ElevateMediaIdentity.simklMapping(initialIds, movie) }
                 } } catch (e: CancellationException) { throw e }
                   catch (_: Exception) { null } else null
                 if (!valid(gen, sn)) return@launch
@@ -1548,6 +1550,7 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
                 Log.i("ElevateSeasonAudit", "feature=HISTORY phase=TARGET season=$sn" +
                     " providers=${ids.keys.sorted().joinToString(",")}" +
                     " source=${if (originalLocalIds.isNotEmpty()) "EPISODE" else "MAPPED_OR_PAGE"}")
+                MetaTrace.log("HISTORY", "key=$historyKey event=IDS_READY providers=${ids.keys}")
                 val matched = AccountManager.syncApis.filter { ids.containsKey(it.idPrefix) }
                     .filter { it.authUser() != null }
                 if (episodeBased && seasonNumbers.isEmpty() &&
@@ -1575,18 +1578,18 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
                 val replies = matched.map { repo ->
                     async(Dispatchers.IO) {
                         val id = ids.getValue(repo.idPrefix)
-                        val state = repo.status(id)
+                        val state = MetaTrace.timed("HISTORY_STATUS", "$historyKey:${repo.idPrefix}") { repo.status(id) }
 
                         val meta = if (repo.idPrefix == "mal" || repo.idPrefix == "kitsu")
-                            null else repo.load(id)
+                            null else MetaTrace.timed("HISTORY_METADATA", "$historyKey:${repo.idPrefix}") { repo.load(id) }
                         val remote = state.getOrNull()
                         val simklExact = if (generalSimkl && repo.idPrefix == "simkl")
-                            simklSeasonRead(repo, id, sn) else null
+                            MetaTrace.timed("HISTORY_SIMKL_SEASON", historyKey) { simklSeasonRead(repo, id, sn) } else null
                         if (generalSimkl && repo.idPrefix == "simkl" && simklExact != null)
                             simklSeasonReplies["simkl"] = simklExact
                         val animeExact = if (seasonAwareAnime &&
                             repo.idPrefix == "simkl" && mappedSeason != null) {
-                            simklAnimeRead(repo, mappedSeason!!, sn)
+                            MetaTrace.timed("HISTORY_SIMKL_ANIME", historyKey) { simklAnimeRead(repo, mappedSeason!!, sn) }
                         } else null
                         if (seasonAwareAnime && repo.idPrefix == "simkl" &&
                             animeExact != null) simklAnimeReplies["simkl"] = animeExact
@@ -1642,7 +1645,7 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
                             val targets=it.sourceIds.map { source ->
                                 JSONObject().put("simkl",source)
                             }
-                            val scores=simklScores(repo,targets,true)
+                            val scores=MetaTrace.timed("HISTORY_SIMKL_RATING", historyKey) { simklScores(repo,targets,true) }
                             ratingLoaded["simkl"]=scores!=null
                             val score=scores?.distinctBy { value -> value?.toInt(10) }
                                 ?.singleOrNull()
@@ -1657,6 +1660,7 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
                         Triple(repo.idPrefix, fields, Pair(total, origin))
                     }
                 }.awaitAll()
+                MetaTrace.log("HISTORY", "key=$historyKey event=REPLIES count=${replies.size}")
                 if (!valid(gen, sn)) { return@launch }
                 statuses["simkl"]?.let { simkl ->
                     simkl.simklSeason = simklSeasonReplies["simkl"]
@@ -1689,7 +1693,7 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
                     }
                 }
                 updateOptions()
-                render()
+                MetaTrace.timed("HISTORY_RENDER", historyKey) { render() }
             }
         }
 

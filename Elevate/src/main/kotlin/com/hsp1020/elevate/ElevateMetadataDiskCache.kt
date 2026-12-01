@@ -35,7 +35,7 @@ internal object ElevateMetadataDiskCache {
         return File(dir, kind + "_" + hash + ".gz")
     }
 
-    suspend fun read(kind: String, key: String): Entry? = withContext(Dispatchers.IO) {
+    suspend fun read(kind: String, key: String): Entry? = MetaTrace.timed("ELEVATE_DISK_READ_$kind", key.hashCode().toString()) { withContext(Dispatchers.IO) {
         val target = directory()?.takeIf { it.isDirectory }?.let { file(it, kind, key) }
             ?: return@withContext null
         if (!target.isFile || target.length() > MAX_FILE_BYTES) return@withContext null
@@ -60,12 +60,12 @@ internal object ElevateMetadataDiskCache {
                 Entry(value, at, ttl)
             }
         } catch (_: Exception) { null }
-    }
+    } }
 
     suspend fun write(kind: String, key: String, body: String, ttlMs: Long) {
         if (ttlMs <= 0L || body.contains("data:image/", true) ||
             body.toByteArray(Charsets.UTF_8).size > MAX_RAW_BYTES) return
-        withContext(Dispatchers.IO) {
+        MetaTrace.timed("ELEVATE_DISK_WRITE_$kind", key.hashCode().toString()) { withContext(Dispatchers.IO) {
             val dir = directory()?.apply { mkdirs() }?.takeIf { it.isDirectory }
                 ?: return@withContext
             val temp = runCatching { File.createTempFile("elevate_", ".tmp", dir) }
@@ -120,7 +120,7 @@ internal object ElevateMetadataDiskCache {
             } catch (_: Exception) {
                 // Cache failures never break metadata display.
             } finally { temp.delete() }
-        }
+        } }
     }
 }
 

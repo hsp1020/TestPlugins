@@ -144,7 +144,7 @@ internal object ElevateTmdbMetadata {
             }
         }
         task.start()
-        return task.await()
+        return MetaTrace.timed("TMDB_LOGO_AWAIT", key) { task.await() }
     }
 
     /** Shared season response, cached by title, season and locale. */
@@ -270,9 +270,11 @@ internal object ElevateTmdbMetadata {
                 val hasFullDetails = previous?.detailLocale == normalizedLocale && previous?.details != null
                 if (hasDetails && (!needsCredits || hasCredits) &&
                     (!needsDetails || hasFullDetails)) {
+                    MetaTrace.log("TMDB_DETAIL_CACHE", "key=$key state=RAM details=$needsDetails credits=$needsCredits")
                     return previous
                 }
                 val active = flights[key]
+                MetaTrace.log("TMDB_DETAIL_CACHE", "key=$key state=${if (active != null) "JOIN" else "MISS"} details=$needsDetails credits=$needsCredits")
                 if (active != null) active to true
                 else {
                     val fetchDetails = !hasDetails || needsDetails && !hasFullDetails
@@ -300,7 +302,7 @@ internal object ElevateTmdbMetadata {
                             val response = app.get(endpoint, params = params,
                                  timeout = 12L)
                             if (response.code !in 200..299) return@async null
-                            val json = JSONObject(response.text)
+                            val json = MetaTrace.timed("TMDB_DETAIL_JSON", key) { JSONObject(response.text) }
                             val original = if (fetchDetails) language(json.optString("original_language"))
                                 else null
                             // Keep only display fields; don't retain the full appended credits tree twice.
@@ -349,7 +351,7 @@ internal object ElevateTmdbMetadata {
                 }
             }
             job.start()
-            val result = job.await()
+            val result = MetaTrace.timed("TMDB_DETAIL_AWAIT", key) { job.await() }
             if (!joining || result == null) return result
             // A concurrent request may have fetched only the language; fetch missing credits.
         }

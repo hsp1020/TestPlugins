@@ -1053,10 +1053,10 @@ internal class ElevateMetadataSwap(private val application: Application) :
                                 " imdb=${aioIds.imdb} tmdb=${aioIds.tmdb}" +
                                 " mal=${aioIds.mal} anilist=${aioIds.anilist}" +
                                 " kitsu=${aioIds.kitsu}")
-                        val aioRaw = if (provider == "AIO") Addon.load(
-                            manifest, movie, aioIds, page.url, locale, policy == "true", traceKey)
+                        val aioRaw = if (provider == "AIO") MetaTrace.timed("SWAP_AIO_LOAD", traceKey.toString()) { Addon.load(
+                            manifest, movie, aioIds, page.url, locale, policy == "true", traceKey) }
                         else null
-                        val aio = aioRaw?.let { metadataFromAddon(it, includeActors, locale) }
+                        val aio = MetaTrace.timed("SWAP_AIO_PARSE", traceKey.toString()) { aioRaw?.let { metadataFromAddon(it, includeActors, locale) } }
                         if (provider == "AIO") Log.i("ElevateAioTrace",
                             "phase=PARSE key=$traceKey response=${aioRaw != null}" +
                                 " parsed=${aio != null} plotChars=${aio?.overview?.length ?: 0}" +
@@ -1137,9 +1137,9 @@ internal class ElevateMetadataSwap(private val application: Application) :
                 metadata = current
                 detailId = resolved.second
                 detailLocale = locale
-                swapped = current.toPage(page, movie, includeActors)
+                swapped = MetaTrace.timed("SWAP_BUILD_PAGE", traceKey.toString()) { current.toPage(page, movie, includeActors) }
                 pendingPage = null
-                swapped?.let(::publishSwap)
+                MetaTrace.timed("SWAP_PUBLISH_PAGE", traceKey.toString()) { swapped?.let(::publishSwap) }
                 if (provider == "AIO") Log.i("ElevateAioTrace",
                     "phase=PAGE key=$traceKey source=${current.source}" +
                         " plotChars=${current.overview?.length ?: 0}" +
@@ -1950,12 +1950,12 @@ internal class ElevateMetadataSwap(private val application: Application) :
                     val response = nativeSeries
                         ?: (runCatching { responseField?.get(model) as? TvSeriesLoadResponse }.getOrNull())
                     if (response != null && response.url == original?.url) {
-                        val rebuilt = buildAioSeries(response, source, tmdbEpisodes)
+                        val rebuilt = MetaTrace.timed("SWAP_BUILD_SERIES", traceKey.toString()) { buildAioSeries(response, source, tmdbEpisodes) }
                         if (nativeSeries == null) nativeSeries = response
                             rebuildingHost = true
                             rebuiltSeries = rebuilt
                             responseField?.set(model, rebuilt)
-                            val published = rebuildHostEpisodes(model, rebuilt)
+                            val published = MetaTrace.timed("SWAP_NATIVE_REBUILD", traceKey.toString()) { rebuildHostEpisodes(model, rebuilt) }
                             if (published) {
                                 aioRebuilt = true
                             } else {
@@ -2023,7 +2023,7 @@ internal class ElevateMetadataSwap(private val application: Application) :
                 pendingHostBase = null
                 resolvedHostBase = base
                 resolvedHostResult = indexedResult
-                publishHostEpisodes(indexedResult)
+                MetaTrace.timed("SWAP_EPISODE_PUBLISH", traceKey.toString()) { publishHostEpisodes(indexedResult) }
                 if (source.source == "AIO") Log.i("ElevateAioTrace",
                     "phase=EP_PUBLISHED key=$traceKey total=${result.size}" +
                         " aio=$appliedAio tmdb=$appliedTmdb native=$keptNative" +
