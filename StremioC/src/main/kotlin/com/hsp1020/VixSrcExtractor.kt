@@ -1,6 +1,7 @@
 
 package com.hsp1020
 
+import android.util.Log
 import com.lagradost.cloudstream3.SubtitleFile
 import com.lagradost.cloudstream3.newSubtitleFile
 import com.lagradost.cloudstream3.utils.ExtractorLink
@@ -28,6 +29,7 @@ object VixSrcExtractor {
     private const val ACCEPT_LANGUAGE = "ko-KR,ko;q=0.9,en-US;q=0.8,en;q=0.7"
     private const val MASTER_BLOCK_LEN = 2500
     private const val SOURCE = "StremioC"
+    private const val TRACE_TAG = "VixSrcTrace"
     private const val SYNTHETIC_PREFIX = "VIXSRC_SYNTHETIC_MASTER_V1\n"
     private const val SYNTHETIC_PATH = "/__cs3_vixsrc__/"
 
@@ -395,6 +397,58 @@ object VixSrcExtractor {
         if (cookie.isNotEmpty()) put("Cookie", cookie)
     }
 
+    // Temporary diagnostics: never log raw URLs, cookies, response bodies or exception messages.
+    private fun trace(message: String) = Log.i(TRACE_TAG, message)
+
+    private fun maskedUrl(value: String?): String {
+        if (value.isNullOrBlank()) return "(missing)"
+        return try {
+            val uri = URI(absoluteVixUrl(value))
+            val path = uri.path.orEmpty().split('/').joinToString("/") { segment ->
+                if (segment.isEmpty() || segment.matches(Regex("(?:api|movie|tv|embed|playlist|\\d+|tt\\d+)"))) {
+                    segment
+                } else "*"
+            }
+            val query = uri.rawQuery.orEmpty().split('&').filter(String::isNotBlank).joinToString("&") {
+                val key = it.substringBefore('=')
+                val safeKey = if (key in setOf("b", "token", "expires", "asn", "h", "lang")) key else "*"
+                "$safeKey=***"
+            }
+            val host = uri.host?.takeIf { it.equals("vixsrc.to", true) } ?: "(other-host)"
+            "${uri.scheme}://$host$path" + if (query.isEmpty()) "" else "?$query"
+        } catch (_: Exception) {
+            "(unparseable URL)"
+        }
+    }
+
+    private fun contentType(headers: Iterable<Pair<String, String>>): String =
+        headers.firstOrNull { it.first.equals("Content-Type", true) }?.second
+            ?.substringBefore(';')?.trim()
+            ?.takeIf { it.matches(Regex("[A-Za-z0-9.+_-]+/[A-Za-z0-9.+_-]+")) }
+            ?: "(missing)"
+
+    private suspend fun fetchMasterText(masterUrl: String, headers: Map<String, String>, attempt: Int): String? {
+        trace("MASTER_REQUEST attempt=$attempt url=${maskedUrl(masterUrl)} referer=${maskedUrl(headers["Referer"])} originPresent=${headers.containsKey("Origin")} cookiePresent=${headers.containsKey("Cookie")}")
+        return try {
+            val response = StremioC.customSession.get(masterUrl, headers = headers)
+            val text = response.text
+            val trimmed = text.trimStart()
+            val valid = trimmed.startsWith("#EXTM3U")
+            val bodyType = when {
+                valid -> "M3U8"
+                trimmed.isEmpty() -> "EMPTY"
+                trimmed.startsWith("<") -> "HTML_OR_XML"
+                trimmed.startsWith("{") || trimmed.startsWith("[") -> "JSON_LIKE"
+                else -> "OTHER"
+            }
+            trace("MASTER_RESPONSE attempt=$attempt http=${response.code} contentType=${contentType(response.headers)} bodyType=$bodyType chars=${text.length} m3u8Valid=$valid")
+            text.takeIf { valid }
+        } catch (e: Exception) {
+            trace("MASTER_ERROR attempt=$attempt exception=${e.javaClass.simpleName}")
+            null
+        }
+    }
+
     private suspend fun fetchMaster(
         isMovie: Boolean,
         apiUrl: String,
@@ -404,12 +458,7 @@ object VixSrcExtractor {
     ): MasterResult? {
         if (!isMovie) {
             val headers = playerHeaders(embedUrl, cookie, includeOrigin = false)
-            val text = try {
-                StremioC.customSession.get(masterUrl, headers = headers).text
-                    .takeIf { it.trimStart().startsWith("#EXTM3U") }
-            } catch (_: Exception) {
-                null
-            }
+            val text = fetchMasterText(masterUrl, headers, 1)
             return MasterResult(text, headers)
         }
 
@@ -419,16 +468,13 @@ object VixSrcExtractor {
             playerHeaders(embedUrl, cookie, includeOrigin = true)
         )
 
-        for (headers in candidates) {
-            val text = try {
-                StremioC.customSession.get(masterUrl, headers = headers).text
-            } catch (_: Exception) {
-                null
-            }
-            if (text?.trimStart()?.startsWith("#EXTM3U") == true) {
+        for ((index, headers) in candidates.withIndex()) {
+            val text = fetchMasterText(masterUrl, headers, index + 1)
+            if (text != null) {
                 return MasterResult(text, headers)
             }
         }
+        trace("MASTER_ABORT reason=ALL_CANDIDATES_FAILED")
         return null
     }
 
@@ -486,8 +532,13 @@ object VixSrcExtractor {
             val requestUrl = "$BASE_URL/$suffix"
             val apiUrl = "$BASE_URL/api/$suffix"
 
+            trace("START type=${if (isMovie) "movie" else "tv"} api=${maskedUrl(apiUrl)}")
             val apiResponse = StremioC.customSession.get(apiUrl, headers = apiHeaders(requestUrl))
-            val embed = EMBED_REGEX.find(apiResponse.text.replace("\\/", "/")) ?: return
+            trace("API_RESPONSE http=${apiResponse.code} contentType=${contentType(apiResponse.headers)}")
+            val embed = EMBED_REGEX.find(apiResponse.text.replace("\\/", "/")) ?: run {
+                trace("ABORT reason=EMBED_NOT_FOUND")
+                return
+            }
             val vid = embed.groupValues[2]
             val embedUrl = BASE_URL + embed.groupValues[1]
 
@@ -495,13 +546,19 @@ object VixSrcExtractor {
                 embedUrl,
                 headers = embedHeaders(requestUrl)
             )
-            val playlistData = parsePlaylistData(embedResponse.text) ?: return
+            trace("EMBED_RESPONSE http=${embedResponse.code} contentType=${contentType(embedResponse.headers)} url=${maskedUrl(embedUrl)}")
+            val playlistData = parsePlaylistData(embedResponse.text) ?: run {
+                trace("ABORT reason=PLAYLIST_DATA_NOT_FOUND")
+                return
+            }
             val masterUrl = buildMasterUrl(vid, playlistData, isMovie)
             val cookie = collectCookies(apiResponse.headers, embedResponse.headers)
+            trace("PLAYLIST original=${maskedUrl(playlistData.url)} generated=${maskedUrl(masterUrl)} bPresent=${!playlistData.b.isNullOrBlank()} asnPresent=${!playlistData.asn.isNullOrBlank()} cookiePresent=${cookie.isNotEmpty()}")
             val masterResult = fetchMaster(isMovie, apiUrl, embedUrl, masterUrl, cookie) ?: return
             val master = masterResult.text
 
             if (master == null) {
+                trace("FALLBACK reason=MASTER_FETCH_OR_VALIDATION_FAILED quality=1080")
                 emitFallback(masterUrl, masterResult.headers, callback)
                 return
             }
@@ -511,6 +568,7 @@ object VixSrcExtractor {
             val variants = parseVariants(masterUrl, master)
             val audioTracks = parseAudioTracks(masterUrl, master)
             var emitted = false
+            trace("MASTER_PARSED variants=${variants.size} audioTracks=${audioTracks.size}")
 
             for (variant in variants) {
                 val syntheticMaster = buildSyntheticMaster(variant, audioTracks) ?: continue
@@ -529,11 +587,16 @@ object VixSrcExtractor {
                 emitted = true
             }
 
-            if (!emitted) emitFallback(masterUrl, masterResult.headers, callback)
+            if (!emitted) {
+                trace("FALLBACK reason=${if (variants.isEmpty()) "NO_VARIANTS" else "NO_SYNTHETIC_MASTER"} quality=1080")
+                emitFallback(masterUrl, masterResult.headers, callback)
+            } else {
+                trace("COMPLETE syntheticLinksEmitted=true")
+            }
         } catch (c: CancellationException) {
             throw c
-        } catch (_: Exception) {
-
+        } catch (e: Exception) {
+            trace("ABORT reason=EXCEPTION exception=${e.javaClass.simpleName}")
         }
     }
 }
