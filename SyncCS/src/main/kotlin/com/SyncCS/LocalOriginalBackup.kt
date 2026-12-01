@@ -49,10 +49,14 @@ internal object LocalOriginalBackup {
         for (key in addonKeys) if (preferences.contains(key)) {
             result.put(key, preferences.getString(key, null) ?: JSONObject.NULL)
         }
+        // Explicit null distinguishes a missing mirror from legacy backups.
+        result.put(SyncData.ULTIMA_BACKUP,
+            preferences.getString(SyncData.ULTIMA_BACKUP, null) ?: JSONObject.NULL)
         return result
     }
 
     fun restoreNativeAddons(context: Context, old: JSONObject?) {
+        SyncData.restoreUltimaNativeBackup(context, old)
         if (old == null) return // Original format-2 backups never captured these independently.
         val prefs = with(DataStore) { context.getSharedPrefs() }
         val editor = prefs.edit()
@@ -155,6 +159,7 @@ internal object LocalOriginalBackup {
         val values = parsed.getJSONObject("nativeValues")
         val map = linkedMapOf<String, String>()
         for (key in values.keys()) {
+            if (SyncData.legacyUltimaDerivedPath(key)) continue
             check(SyncData.isTracked(key)) { "Unsafe key in original backup: $key" }
             map[key] = values.getString(key)
         }

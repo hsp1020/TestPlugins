@@ -18,6 +18,22 @@ import org.json.JSONObject
 import java.io.File
 
 internal object SyncData {
+    internal const val ULTIMA_PREFS = "ultima_evo_settings"
+    internal const val ULTIMA_BACKUP = "native_backup_ultimaevo"
+    private const val ULTIMA_COMPLETE = "ultima_evo_restore_complete"
+    private const val ULTIMA_HASH = "ultima_evo_last_applied_backup_hash"
+
+    private fun ultimaDerivedPreference(key: String): Boolean =
+        key == ULTIMA_COMPLETE || key == ULTIMA_HASH ||
+            key == "evo_last_sync_time" || key.startsWith("dynamic_catalogs_")
+
+    // Old local checkpoints can contain these previously tracked generated keys.
+    internal fun legacyUltimaDerivedPath(path: String): Boolean =
+        (path.startsWith("p/$ULTIMA_PREFS/") &&
+            ultimaDerivedPreference(path.removePrefix("p/$ULTIMA_PREFS/"))) ||
+            (path.startsWith("d/") &&
+                path.removePrefix("d/").substringAfterLast('/') == ULTIMA_BACKUP)
+
     private val dataPrefixes = listOf(
         "result_resume_watching_2/", "result_watch_state/",
         "result_watch_state_data/", "result_favorites_state_data/",
@@ -153,7 +169,8 @@ internal object SyncData {
         if (key.endsWith("/synccs_profile_uuid") ||
             key.endsWith("/native_backup_stremioc") ||
             key.endsWith("/native_backup_streamplay") ||
-            key == "native_backup_stremioc" || key == "native_backup_streamplay") return false
+            key == "native_backup_stremioc" || key == "native_backup_streamplay" ||
+            key == ULTIMA_BACKUP || key.endsWith("/$ULTIMA_BACKUP")) return false
         if (key in globallyShared || key in cineStreamDiscoveredKeys ||
             (cineStreamDomainKey(key) && cineStreamKeyAllowed(key))) return true
         val slash = key.indexOf('/')
@@ -178,6 +195,7 @@ internal object SyncData {
         if (key in setOf("stremio_c_restore_complete",
                 "stremio_c_last_applied_backup_hash", "streamplay_restore_complete",
                 "streamplay_last_applied_backup_hash")) return false
+        if (file == ULTIMA_PREFS && ultimaDerivedPreference(key)) return false
         // StreamPlay telemetry depends on the current device and isn't a setting.
         if (file.equals("StreamPlay", true) &&
             (key == "STREAMPLAY_TELEMETRY_V2" || key.startsWith("provider_stats_"))) return false
@@ -505,6 +523,7 @@ internal object SyncData {
         val prefs = context.getSharedPreferences(file, Context.MODE_PRIVATE)
         val payload = JSONObject()
         for ((key, value) in prefs.all) {
+            if (file == ULTIMA_PREFS && ultimaDerivedPreference(key)) continue
             if (value is Set<*>) {
                 payload.put(key, JSONArray(value.toList()))
             } else if (value != null) {
@@ -512,9 +531,45 @@ internal object SyncData {
             }
         }
         val json = payload.toString()
-        check(prefs.edit().putBoolean(completeKey, true)
-            .putString(hashKey, json.hashCode().toString()).commit())
-        with(DataStore) { context.setKey(backupKey, json) }
+        if (file == ULTIMA_PREFS) {
+            // Store the same JSON-string representation as DataStore.setKey,
+            // synchronously, so a failed write cannot pass restore verification.
+            val native = with(DataStore) { context.getSharedPrefs() }
+            check(native.edit().putString(backupKey, JSONObject.quote(json)).commit())
+            check(prefs.edit().putBoolean(completeKey, true)
+                .putString(hashKey, json.hashCode().toString())
+                .putLong("evo_last_sync_time", 0L).commit())
+        } else {
+            check(prefs.edit().putBoolean(completeKey, true)
+                .putString(hashKey, json.hashCode().toString()).commit())
+            with(DataStore) { context.setKey(backupKey, json) }
+        }
+    }
+
+    /** A missing entry in an old checkpoint means the mirror was never captured,
+     * not that it was absent. Rebuild it from the restored settings instead. */
+    internal fun restoreUltimaNativeBackup(context: Context, old: JSONObject?) {
+        val prefs = context.getSharedPreferences(ULTIMA_PREFS, Context.MODE_PRIVATE)
+        val native = with(DataStore) { context.getSharedPrefs() }
+        if (old?.has(ULTIMA_BACKUP) != true &&
+            prefs.all.keys.any { pluginPreferenceAllowed(ULTIMA_PREFS, it) &&
+                !it.contains("cache", true) && !it.contains("logcat", true) }) {
+            refreshNativeBackup(context, ULTIMA_PREFS, ULTIMA_BACKUP, ULTIMA_COMPLETE, ULTIMA_HASH)
+            return
+        }
+        val raw = old?.takeIf { it.has(ULTIMA_BACKUP) && !it.isNull(ULTIMA_BACKUP) }
+            ?.getString(ULTIMA_BACKUP)
+        val edit = native.edit()
+        if (raw == null) edit.remove(ULTIMA_BACKUP) else edit.putString(ULTIMA_BACKUP, raw)
+        check(edit.commit() && native.getString(ULTIMA_BACKUP, null) == raw)
+        val json = with(DataStore) { context.getKey<String>(ULTIMA_BACKUP) }
+        val flags = prefs.edit()
+        if (json == null) flags.remove(ULTIMA_COMPLETE).remove(ULTIMA_HASH)
+        else flags.putBoolean(ULTIMA_COMPLETE, true)
+            .putString(ULTIMA_HASH, json.hashCode().toString())
+        if (json != null || prefs.contains("evo_last_sync_time"))
+            flags.putLong("evo_last_sync_time", 0L)
+        check(flags.commit())
     }
 
     fun apply(context: Context, changes: Map<String, String?>,
@@ -576,6 +631,9 @@ internal object SyncData {
         if (refreshNativeSnapshots && changes.keys.any { it.startsWith("p/StreamPlay/") }) {
             refreshNativeBackup(context, "StreamPlay", "native_backup_streamplay",
                 "streamplay_restore_complete", "streamplay_last_applied_backup_hash")
+        }
+        if (refreshNativeSnapshots && pluginEditors.containsKey(ULTIMA_PREFS)) {
+            refreshNativeBackup(context, ULTIMA_PREFS, ULTIMA_BACKUP, ULTIMA_COMPLETE, ULTIMA_HASH)
         }
         if (priorityChanged && !invalidatePriorityCaches()) {
             android.util.Log.w("SyncCS", "Priority cache APIs unavailable; restart CloudStream to reload priorities.")

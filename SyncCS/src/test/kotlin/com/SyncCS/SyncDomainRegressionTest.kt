@@ -14,6 +14,48 @@ import org.robolectric.annotation.Config
 @Config(sdk = [28])
 class SyncDomainRegressionTest {
 
+    @Test fun ultimaEvoSettingsRestoreRefreshesMirrorAndExcludesDerivedKeys() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val file = SyncData.ULTIMA_PREFS
+        val prefix = "p/$file/"
+        val prefs = context.getSharedPreferences(file, Context.MODE_PRIVATE)
+        prefs.edit().clear().putString("evo_name_1", "Old")
+            .putString("dynamic_catalogs_1", "device cache")
+            .putBoolean("ultima_evo_restore_complete", false)
+            .putString("ultima_evo_last_applied_backup_hash", "stale")
+            .putLong("evo_last_sync_time", 123L).commit()
+        for (key in listOf("dynamic_catalogs_1", "ultima_evo_restore_complete",
+            "ultima_evo_last_applied_backup_hash", "evo_last_sync_time")) {
+            assertFalse(SyncData.isTracked(prefix + key))
+            assertTrue(SyncData.legacyUltimaDerivedPath(prefix + key))
+        }
+        assertFalse(SyncData.isTracked("d/" + SyncData.ULTIMA_BACKUP))
+        assertTrue(SyncData.isTracked(prefix + "evo_name_1"))
+        assertTrue(SyncData.isTracked(prefix + "cat_order_1_Provider_Catalog"))
+        assertTrue(SyncData.isTracked(prefix + "auto_add_1_Provider"))
+        SyncData.apply(context, mapOf(prefix + "evo_name_1" to
+            JSONObject().put("type", "string").put("value", "Restored").toString()))
+        val native = with(com.lagradost.cloudstream3.utils.DataStore) {
+            context.getKey<String>(SyncData.ULTIMA_BACKUP)
+        }!!
+        val payload = JSONObject(native)
+        assertEquals("Restored", payload.getString("evo_name_1"))
+        assertFalse(payload.has("dynamic_catalogs_1"))
+        assertFalse(payload.has("ultima_evo_restore_complete"))
+        assertFalse(payload.has("ultima_evo_last_applied_backup_hash"))
+        assertFalse(payload.has("evo_last_sync_time"))
+        assertTrue(prefs.getBoolean("ultima_evo_restore_complete", false))
+        assertEquals(native.hashCode().toString(),
+            prefs.getString("ultima_evo_last_applied_backup_hash", null))
+        assertEquals(0L, prefs.getLong("evo_last_sync_time", -1L))
+        assertEquals("device cache", prefs.getString("dynamic_catalogs_1", null))
+        SyncData.restoreUltimaNativeBackup(context, JSONObject())
+        val rebuilt = with(com.lagradost.cloudstream3.utils.DataStore) {
+            context.getKey<String>(SyncData.ULTIMA_BACKUP)
+        }!!
+        assertEquals("Restored", JSONObject(rebuilt).getString("evo_name_1"))
+    }
+
     @Test fun collectionPrefilterMatchesExistingParserForAllTypesAndEscapes() {
         // The existing parser is the behavioral oracle; only its allocation-heavy
         // isCollection() caller changes. No list classification may regress.

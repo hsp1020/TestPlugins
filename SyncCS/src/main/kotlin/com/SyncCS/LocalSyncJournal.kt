@@ -105,10 +105,13 @@ internal object LocalSyncJournal {
         for (key in addonBackups) {
             if (prefs.contains(key)) values.put(key, prefs.getString(key, null) ?: JSONObject.NULL)
         }
+        values.put(SyncData.ULTIMA_BACKUP,
+            prefs.getString(SyncData.ULTIMA_BACKUP, null) ?: JSONObject.NULL)
         return values
     }
 
     private fun restoreNativeBackups(context: Context, old: JSONObject) {
+        SyncData.restoreUltimaNativeBackup(context, old)
         val prefs = with(DataStore) { context.getSharedPrefs() }
         val writer = prefs.edit()
         for (key in addonBackups) {
@@ -242,14 +245,16 @@ internal object LocalSyncJournal {
                 if (key.startsWith("p/")) postJournalEdits[key] = value
             }
             for (key in metadata.getJSONObject("values").keys()) {
-                if (key.startsWith("p/") && key !in nativeBefore) {
+                if (key.startsWith("p/") && key !in nativeBefore &&
+                    !SyncData.legacyUltimaDerivedPath(key)) {
                     postJournalEdits[key] = null
                 }
             }
         }
         val preserveNativeBackups = preserveCurrentPlugins ||
             postJournalEdits.keys.any {
-                it.startsWith("p/StremioC/") || it.startsWith("p/StreamPlay/")
+                it.startsWith("p/StremioC/") || it.startsWith("p/StreamPlay/") ||
+                    it.startsWith("p/${SyncData.ULTIMA_PREFS}/")
             }
         val recentNativeBackups = if (preserveNativeBackups) {
             nativeBackupValues(context)
@@ -257,7 +262,9 @@ internal object LocalSyncJournal {
 
         val original = metadata.getJSONObject("values")
         val backup = linkedMapOf<String, String>()
-        for (key in original.keys()) backup[key] = original.getString(key)
+        for (key in original.keys()) {
+            if (!SyncData.legacyUltimaDerivedPath(key)) backup[key] = original.getString(key)
+        }
         // The prior roster is applied before attempting to restore its data.
         ProfileSync.apply(context, ProfileSync.decode(metadata.getString("profiles")))
         val now = SyncData.snapshot(context)
