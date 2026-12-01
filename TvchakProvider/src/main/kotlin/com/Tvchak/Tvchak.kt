@@ -303,6 +303,31 @@ class TvchakProvider : MainAPI() {
         }
     }
 
+    private val episodeDatePatterns = listOf(
+        Regex("""(?:(\d{4}|\d{2})\s*[/.-]\s*)?(\d{1,2})\s*[/.-]\s*(\d{1,2})\.?"""),
+        Regex("""(?:(\d{4}|\d{2})\s*년\s*)?(\d{1,2})\s*월\s*(\d{1,2})\s*일"""),
+        Regex("""(\d{4}|\d{2})(\d{2})(\d{2})""")
+    )
+
+    private fun episodeDateKey(title: String): Int? {
+        val match = episodeDatePatterns.firstNotNullOfOrNull { it.matchEntire(title) } ?: return null
+        val (yearText, monthText, dayText) = match.destructured
+        val year = if (yearText.isEmpty()) 0 else
+            yearText.toInt() + if (yearText.length == 2) 2000 else 0
+        if (yearText.isNotEmpty() && year == 0) return null
+        val month = monthText.toInt()
+        val day = dayText.toInt()
+        val leapYear = year == 0 || year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
+        val maxDay = when (month) {
+            2 -> if (leapYear) 29 else 28
+            4, 6, 9, 11 -> 30
+            in 1..12 -> 31
+            else -> return null
+        }
+        if (day !in 1..maxDay) return null
+        return year * 10_000 + month * 100 + day
+    }
+
     override suspend fun load(url: String): LoadResponse {
         checkAndUpdateDomain()
         
@@ -318,9 +343,17 @@ class TvchakProvider : MainAPI() {
         val poster = passedPoster ?: document.selectFirst(".poster img")?.attr("src") ?: ""
         
         val episodeRegex = Regex("""^\s*(?:제\s*)?(\d+)\s*(?:화|회|작|부)(?![가-힣\d])""")
-        val episodes = document.select(".content_playlist li a").mapIndexedNotNull { index, element ->
-            val epTitle = element.text().trim()
-            val epHref = fixUrlNull(element.attr("href")) ?: return@mapIndexedNotNull null
+        val entries = document.select(".content_playlist li a").mapNotNull { element ->
+            val href = fixUrlNull(element.attr("href")) ?: return@mapNotNull null
+            element.text().trim() to href
+        }
+        val dated = entries.map { it to episodeDateKey(it.first) }
+        val ordered = if (dated.all { it.second != null }) {
+            // Yearless dates cannot be compared across years. TVChak supplies newest first.
+            if (dated.any { it.second!! < 10_000 }) entries.reversed()
+            else dated.sortedBy { it.second }.map { it.first }
+        } else entries
+        val episodes = ordered.mapIndexed { index, (epTitle, epHref) ->
             val epNumber = episodeRegex.find(epTitle)?.groupValues?.get(1)?.toIntOrNull() ?: index + 1
 
             newEpisode(epHref) {
