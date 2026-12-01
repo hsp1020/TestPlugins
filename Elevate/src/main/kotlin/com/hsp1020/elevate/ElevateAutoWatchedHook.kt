@@ -16,6 +16,7 @@ import androidx.fragment.app.FragmentManager
 import androidx.lifecycle.ViewModelProvider
 import com.lagradost.cloudstream3.CommonActivity
 import com.lagradost.cloudstream3.MainActivity
+import com.lagradost.cloudstream3.MovieLoadResponse
 import com.lagradost.cloudstream3.isEpisodeBased
 import com.lagradost.cloudstream3.ui.player.AbstractPlayerFragment
 import com.lagradost.cloudstream3.ui.player.ExtractorUri
@@ -144,12 +145,27 @@ internal class ElevateAutoWatchedHook(private val application: Application) :
         }
 
         override fun playerPositionChanged(position: Long, duration: Long) {
-            // Keep CloudStream's progress updates, sync and preloading intact.
-            delegate.playerPositionChanged(position, duration)
-            if (detached || duration <= 0L || position < 0L) return
             val state = model.state
-            val generator = state.generatorState ?: return
-            val episode = generator.meta as? ResultEpisode
+            val generator = state.generatorState
+            val episode = generator?.meta as? ResultEpisode
+            val file = generator?.meta as? ExtractorUri
+            val type = episode?.tvType ?: file?.tvType
+            val movie = type == TvType.Movie || type == TvType.AnimeMovie
+            if (!detached && (movie || type?.isEpisodeBased() == true)) {
+                val expected = ElevateWatchProgressRules.expectedDurationMs(
+                    if (movie) (generator?.response as? MovieLoadResponse)?.duration ?: episode?.runTime
+                    else episode?.runTime
+                )
+                if (!ElevateWatchProgressRules.approvedRuntime(duration, expected)) {
+                    // Native position callbacks save resume state and sync trackers directly.
+                    // Do not pass invalid streams through or advance a previously reached episode.
+                    resetWatch()
+                    return
+                }
+            }
+            // Preserve native progress, sync, skip and preloading for accepted streams.
+            delegate.playerPositionChanged(position, duration)
+            if (detached || duration <= 0L || position < 0L || generator == null) return
             // Native has just set both buttons. Extend only its TvSeries visibility rule.
             if (openingSkipEnabled || openingOverride) {
                 openingEpisode = episode
@@ -158,7 +174,6 @@ internal class ElevateAutoWatchedHook(private val application: Application) :
                 refreshOpeningSkip()
             }
             if (!autoMarkEnabled) return
-            val file = generator.meta as? ExtractorUri
             val currentId = episode?.id ?: file?.id ?: return
             val currentParent = episode?.parentId ?: file?.parentId ?: return
             if (episode?.tvType?.isEpisodeBased() != true &&

@@ -151,7 +151,7 @@ internal class ElevateWatchProgressReporter(private val application: Application
             if (movie) null else episode.season, if (movie) null else episode.episode,
             ElevateMediaIdentity.anime(response, episode, collected),
             policy.first, policy.second, originalAnimeId(episode.data, collected), ids, imdbNumbers, urlId,
-            expectedMinutes?.takeIf { it in 1 until 1_440 }?.toLong()?.times(60_000L))
+            ElevateWatchProgressRules.expectedDurationMs(expectedMinutes))
     }
 
     private fun progressEndpointBase(): String? {
@@ -181,10 +181,7 @@ internal class ElevateWatchProgressReporter(private val application: Application
     private fun approvedRuntime(item: Item, current: Media3Player?): Boolean {
         val actual = current?.duration?.takeIf { it > 0L }
         if (actual != null) {
-            val minimum = item.expectedDurationMs?.let { (it + 1L) / 2L } ?: 300_000L
-            val passed = actual >= minimum && (item.expectedDurationMs?.let {
-                it > Long.MAX_VALUE - it / 2L || actual <= it + it / 2L
-            } ?: true)
+            val passed = ElevateWatchProgressRules.approvedRuntime(actual, item.expectedDurationMs)
             if (active?.key == item.key && current === player)
                 approvedDurationMs = if (passed) actual else 0L
             return passed
@@ -645,10 +642,10 @@ internal class ElevateWatchProgressReporter(private val application: Application
             anime = anime, progressAllowed = policy.first, preferKitsu = policy.second,
             originalAnimeId = originalAnimeId(episodeData, collected),
             ids = ids, imdbNumbers = imdbNumbers, urlId = urlId,
-            expectedDurationMs = item.expectedDurationMs ?: (
+            expectedDurationMs = item.expectedDurationMs ?: ElevateWatchProgressRules.expectedDurationMs(
                 if (movie) (detail as? MovieLoadResponse)?.duration
                 else matchedEpisode?.runTime
-            )?.takeIf { it in 1 until 1_440 }?.toLong()?.times(60_000L)
+            )
         )
         Log.i("ElevateSeasonAudit", "feature=PROGRESS phase=DOWNLOAD_ID" +
             " app=S${file.season}:E${file.episode} imdb=${ids["imdb"]}" +
@@ -670,6 +667,11 @@ internal class ElevateWatchProgressReporter(private val application: Application
             Log.i("ElevateSeasonAudit", "feature=PROGRESS phase=BLOCK reason=DOWNLOAD_ID_UNVERIFIED")
             return
         } } ?: report.item
+        if (!ElevateWatchProgressRules.approvedRuntime(report.duration, item.expectedDurationMs)) {
+            Log.i("ElevateSeasonAudit", "feature=PROGRESS phase=BLOCK reason=RUNTIME" +
+                " event=${report.event} expectedMs=${item.expectedDurationMs} actualMs=${report.duration}")
+            return
+        }
         if (item.progressAllowed == false) {
             Log.i("ElevateSeasonAudit", "feature=PROGRESS phase=BLOCK reason=CATALOG_OFF")
             return
