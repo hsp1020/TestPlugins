@@ -158,7 +158,6 @@ object VixSrcExtractor {
         url = appendQuery(url, "b", data.b)
         url = appendQuery(url, "token", data.token)
         url = appendQuery(url, "expires", data.expires)
-        url = appendQuery(url, "h", "1")
         if (isMovie) url = appendQuery(url, "asn", data.asn)
         return appendQuery(url, "lang", "en")
     }
