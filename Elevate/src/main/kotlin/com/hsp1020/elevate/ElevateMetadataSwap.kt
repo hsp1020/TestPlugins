@@ -1627,7 +1627,6 @@ internal class ElevateMetadataSwap(private val application: Application) :
                                 else -> this.fromEpisode
                             }
                         } ?: 1
-                        if (mappedTmdbSeason != null)
                         val targets = responses.filter {
                             it.first == appSeason && it.second.first == targetId
                         }.associate { it.second.second to it.third }
