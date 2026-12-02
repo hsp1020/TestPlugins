@@ -12,6 +12,7 @@ import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
+import org.json.JSONArray
 
 /** Shared AIOStreams title ID mapping; no dependency on the StremioC plugin. */
 internal object ElevateAnimeIdResolver {
@@ -345,7 +346,55 @@ internal object ElevateAnimeIdResolver {
         return null
     }
 
-    /** Cache the verified source response, not the season-specific mapping. */
+    /** Keep only fields read by the episode and franchise mapping paths. */
+    private fun compactKitsu(root: JSONObject, imdb: Boolean): JSONObject {
+        val result = JSONObject()
+        if (root.optString("err") == "not found") result.put("err", "not found")
+        val meta = root.optJSONObject("meta") ?: return result
+        val compact = JSONObject()
+        fun copyFields(from: JSONObject, to: JSONObject, fields: List<String>) {
+            for (field in fields) {
+                val value = from.opt(field)
+                if (value is String || value is Number) to.put(field, value)
+            }
+        }
+        if (!imdb) copyFields(meta, compact, listOf("id", "kitsu_id"))
+        val fields = if (imdb)
+            listOf("season", "episode", "number", "kitsu_id", "kitsuEpisode", "absoluteEpisode")
+        else listOf("id", "season", "episode", "number", "absoluteEpisode")
+        val videos = meta.optJSONArray("videos")
+        if (videos != null) {
+            val rows = JSONArray()
+            for (i in 0 until videos.length()) {
+                val video = videos.optJSONObject(i) ?: continue
+                rows.put(JSONObject().also { copyFields(video, it, fields) })
+            }
+            compact.put("videos", rows)
+        }
+        if (!imdb) {
+            val links = meta.optJSONArray("links")
+            val related = JSONArray()
+            for (i in 0 until (links?.length() ?: 0)) {
+                val link = links?.optJSONObject(i) ?: continue
+                if (!link.optString("category").equals("Franchise", true)) continue
+                val relation = when {
+                    link.optString("name").startsWith("Sequel:", true) -> "Sequel:"
+                    link.optString("name").startsWith("Prequel:", true) -> "Prequel:"
+                    else -> continue
+                }
+                val url = link.optString("url")
+                val prefix = "stremio:///detail/series/kitsu:"
+                if (!url.startsWith(prefix) ||
+                    url.removePrefix(prefix).toLongOrNull()?.let { it > 0 } != true) continue
+                related.put(JSONObject().put("category", "Franchise")
+                    .put("name", relation).put("url", url))
+            }
+            if (related.length() > 0) compact.put("links", related)
+        }
+        return result.put("meta", compact)
+    }
+
+    /** Cache only mapping fields, not the full source metadata. */
     private suspend fun kitsuRoot(key: String): JSONObject? {
         val imdb = key.matches(Regex("tt[0-9]+"))
         if (!imdb && key.toLongOrNull()?.let { it > 0 } != true) return null
@@ -356,7 +405,10 @@ internal object ElevateAnimeIdResolver {
             }
             kitsuFlights[key] ?: scope.async(start = CoroutineStart.LAZY) {
                 ElevateMetadataDiskCache.read("kitsu", key)?.let { disk ->
-                    runCatching { JSONObject(disk.body) }.getOrNull()?.let { root ->
+                    runCatching { compactKitsu(JSONObject(disk.body), imdb) }.getOrNull()?.let { root ->
+                        val body = root.toString()
+                        if (body != disk.body)
+                            ElevateMetadataDiskCache.write("kitsu", key, body, disk.ttlMs, disk.at)
                         synchronized(kitsuCache) {
                             kitsuCache[key] = KitsuEntry(root, disk.at, disk.ttlMs)
                         }
@@ -370,8 +422,8 @@ internal object ElevateAnimeIdResolver {
                         val response = limiter.withPermit {
                             app.get("https://anime-kitsu.strem.fun/meta/series/$source.json", timeout = 8L)
                         }
-                        val body = response.text
-                        val root = JSONObject(body)
+                        val root = compactKitsu(JSONObject(response.text), imdb)
+                        val body = root.toString()
                         val missing = response.code in setOf(200, 404) && root.optString("err") == "not found"
                         MetaTrace.log("KITSU_RESPONSE", "key=$key code=${response.code} noMapping=$missing")
                         if (response.code != 200 && !missing) {

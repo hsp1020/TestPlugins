@@ -64,7 +64,8 @@ internal object ElevateMetadataDiskCache {
         } catch (_: Exception) { null }
     } }
 
-    suspend fun write(kind: String, key: String, body: String, ttlMs: Long) {
+    suspend fun write(kind: String, key: String, body: String, ttlMs: Long,
+        at: Long = System.currentTimeMillis()) {
         if (ttlMs <= 0L || body.contains("data:image/", true) ||
             body.toByteArray(Charsets.UTF_8).size > MAX_RAW_BYTES) return
         MetaTrace.timed("ELEVATE_DISK_WRITE_$kind", key.hashCode().toString()) { withContext(Dispatchers.IO) {
@@ -74,7 +75,7 @@ internal object ElevateMetadataDiskCache {
                 .getOrNull() ?: return@withContext
             try {
                 GZIPOutputStream(temp.outputStream()).bufferedWriter(Charsets.UTF_8).use {
-                    it.write(System.currentTimeMillis().toString())
+                    it.write(at.toString())
                     it.newLine()
                     it.write(ttlMs.toString())
                     it.newLine()
