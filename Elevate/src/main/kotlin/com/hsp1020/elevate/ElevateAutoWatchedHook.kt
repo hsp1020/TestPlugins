@@ -158,8 +158,7 @@ internal class ElevateAutoWatchedHook(private val application: Application) :
 
             // Suppress only native Episode Sync, not the native position callback.
             // maxEpisodeSet is the native synchronous guard before modifyMaxEpisode().
-            if (!detached && progressSyncEnabled && episode != null &&
-                !ElevateWatchProgressRules.approvedRuntime(duration, expected)) {
+            if (!detached && progressSyncEnabled && episode != null) {
                 val previous = fragment.maxEpisodeSet
                 fragment.maxEpisodeSet = Int.MAX_VALUE
                 try {
