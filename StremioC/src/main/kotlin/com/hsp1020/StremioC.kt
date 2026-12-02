@@ -200,7 +200,8 @@ private object MetadataDiskCache {
 
     suspend fun invalidate(kind: String, key: String) = withContext(Dispatchers.IO) {
         val dir = directory() ?: return@withContext
-        synchronized(lock) { target(dir, kind, key).delete() }
+        val file = target(dir, kind, key)
+        synchronized(lock) { file.delete() }
     }
 
     suspend fun read(kind: String, key: String): Pair<String, Long>? =
@@ -288,36 +289,46 @@ private object MetadataDiskCache {
                 if (temp.length() > MAX_ENTRY_BYTES) {
                     return@withContext
                 }
-                synchronized(lock) {
-                    val acquired = android.os.SystemClock.elapsedRealtime()
-                    if (!cleanedOldTemps) {
-                        cleanedOldTemps = true
-                        val cutoff = System.currentTimeMillis() - 10L * 60 * 1000
-                        dir.listFiles()?.filter { it.isFile && it.name.endsWith(".tmp") &&
-                            it != temp && it.lastModified() < cutoff }?.forEach { it.delete() }
-                    }
-                    val file = target(dir, kind, key)
-                    if (temp.renameTo(file)) {
-                        writesSinceQuotaCheck++
-                        val due = !quotaChecked ||
-                            writesSinceQuotaCheck >= QUOTA_CHECK_WRITES ||
-                            acquired - lastQuotaCheckAtMs >= QUOTA_CHECK_MS
-                        if (due) {
-                            val files = dir.listFiles()?.filter {
-                                it.isFile && it.name.endsWith(".gz")
-                            }.orEmpty()
-                            val totalBytes = files.sumOf { it.length() }
-                            val kindCount = files.count { it.name.startsWith("${kind}_") }
-                            val trimNeeded = totalBytes > MAX_BYTES ||
-                                kindCount > (entryLimits[kind] ?: Int.MAX_VALUE)
-                            if (trimNeeded) trim(files)
-                            quotaChecked = true
-                            writesSinceQuotaCheck = 0
-                            lastQuotaCheckAtMs = android.os.SystemClock.elapsedRealtime()
-
+                val file = target(dir, kind, key)
+                val queued = android.os.SystemClock.elapsedRealtime()
+                var acquired = queued
+                try {
+                    synchronized(lock) {
+                        acquired = android.os.SystemClock.elapsedRealtime()
+                        if (!cleanedOldTemps) {
+                            cleanedOldTemps = true
+                            val cutoff = System.currentTimeMillis() - 10L * 60 * 1000
+                            dir.listFiles()?.filter { it.isFile && it.name.endsWith(".tmp") &&
+                                it != temp && it.lastModified() < cutoff }?.forEach { it.delete() }
                         }
-                    }
+                        if (temp.renameTo(file)) {
+                            writesSinceQuotaCheck++
+                            val due = !quotaChecked ||
+                                writesSinceQuotaCheck >= QUOTA_CHECK_WRITES ||
+                                acquired - lastQuotaCheckAtMs >= QUOTA_CHECK_MS
+                            if (due) {
+                                val files = dir.listFiles()?.filter {
+                                    it.isFile && it.name.endsWith(".gz")
+                                }.orEmpty()
+                                var totalBytes = 0L
+                                var kindCount = 0
+                                for (entry in files) {
+                                    totalBytes += entry.length()
+                                    if (entry.name.startsWith("${kind}_")) kindCount++
+                                }
+                                val trimNeeded = totalBytes > MAX_BYTES ||
+                                    kindCount > (entryLimits[kind] ?: Int.MAX_VALUE)
+                                if (trimNeeded) trim(files)
+                                quotaChecked = true
+                                writesSinceQuotaCheck = 0
+                                lastQuotaCheckAtMs = android.os.SystemClock.elapsedRealtime()
 
+                            }
+                        }
+
+                    }
+                } finally {
+                    MetaTrace.log("STREMIO_DISK_LOCK", "kind=$kind key=${key.hashCode()} waitMs=${acquired - queued} holdMs=${android.os.SystemClock.elapsedRealtime() - acquired}")
                 }
             } catch (error: Exception) {
             } finally {
@@ -331,18 +342,18 @@ private object MetadataDiskCache {
             entryLimits.keys.firstOrNull { kind -> file.name.startsWith("${kind}_") }
         }
         for ((kind, limit) in entryLimits) {
-            byKind[kind].orEmpty().sortedByDescending { it.lastModified() }.drop(limit).forEach {
-                it.delete()
-            }
+            val entries = byKind[kind].orEmpty()
+            if (entries.size > limit) entries.map { it to it.lastModified() }
+                .sortedByDescending { it.second }.drop(limit).forEach { it.first.delete() }
         }
-        val remaining = files.filter { it.exists() }.sortedBy { it.lastModified() }
-        var total = remaining.sumOf { it.length() }
-        for (file in remaining) {
+        val remaining = files.filter { it.exists() }.map { it to it.length() }
+        var total = remaining.sumOf { it.second }
+        if (total <= limitBytes) return
+        // Snapshot the access time once per entry instead of stat calls during sorting.
+        for ((file, length) in remaining.map { it to it.first.lastModified() }
+            .sortedBy { it.second }.map { it.first }) {
             if (total <= limitBytes) break
-            val length = file.length()
-            if (file.delete()) {
-                total -= length
-            }
+            if (file.delete()) total -= length
         }
     }
 }

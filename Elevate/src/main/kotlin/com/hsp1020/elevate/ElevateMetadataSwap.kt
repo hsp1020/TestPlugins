@@ -631,6 +631,89 @@ internal class ElevateMetadataSwap(private val application: Application) :
             people.takeIf { it.length() > 0 }?.toString()
     }
 
+    private fun directAnimeLookup(ids: ElevateMediaIdentity.Ids): Pair<String, String>? {
+        val direct = ids.original?.let { raw ->
+            val kind = raw.substringBefore(':')
+            if (kind in setOf("anilist", "mal", "kitsu"))
+                kind to raw.substringAfter(':').substringBefore(':')
+            else null
+        }
+        return direct ?: listOfNotNull(
+            ids.anilist?.let { "anilist" to it },
+            ids.mal?.let { "mal" to it },
+            ids.kitsu?.let { "kitsu" to it }
+        ).firstOrNull()
+    }
+
+    private data class SeasonMappingPlan(
+        val imdb: String,
+        val seasons: List<Int>,
+        val numbers: Map<Int, List<Int>>,
+        val absolutes: Map<Pair<Int, Int>, Int>,
+        val skipped: Set<Int>
+    )
+
+    private suspend fun initialMappings(plan: SeasonMappingPlan, traceKey: Int?): Map<Int, ElevateAnimeIdResolver.Mapping?> =
+        withContext(Dispatchers.IO) {
+            val firstSeason = plan.seasons.firstOrNull { it !in plan.skipped }
+            val first = firstSeason?.let { season ->
+                MetaTrace.timed("SWAP_FIRST_MAPPING", "$traceKey:$season") {
+                    ElevateAnimeIdResolver.resolveImdbSeason(plan.imdb, season)
+                }
+            }
+            plan.seasons.map { season ->
+                async {
+                    val value = if (season == firstSeason) first else first?.takeIf { item ->
+                        val absolute = plan.numbers[season].orEmpty()
+                            .mapNotNull { plan.absolutes[season to it] }
+                        absolute.isNotEmpty() && absolute.size == plan.numbers[season]?.size &&
+                            absolute.all { n -> item.tmdbRanges.any { r ->
+                                n >= r.start && (r.end == null || n <= r.end)
+                            } }
+                    } ?: if (season in plan.skipped) {
+                        ElevateAnimeIdResolver.cachedImdbSeason(plan.imdb, season).also { cached ->
+                            MetaTrace.log("SWAP_BASIC_MAPPING_SKIP", "key=$traceKey season=$season cached=${cached != null} reason=SOURCE_UNAVAILABLE")
+                        }
+                    } else MetaTrace.timed("SWAP_OTHER_MAPPING", "$traceKey:$season") {
+                        ElevateAnimeIdResolver.resolveImdbSeason(plan.imdb, season)
+                    }
+                    season to value
+                }
+            }.awaitAll().toMap()
+        }
+
+    private fun logicalEpisodes(base: List<ResultEpisode>): List<ResultEpisode> =
+        base.sortedWith(compareBy<ResultEpisode> { it.seasonIndex ?: it.season ?: 0 }
+            .thenBy { it.episode }).distinctBy { Triple(it.seasonIndex, it.season, it.episode) }
+
+    private fun nativeSeasonNumbers(base: List<ResultEpisode>): Map<Int, List<Int>> =
+        base.mapNotNull { ep ->
+            val season = ep.seasonIndex?.takeIf { it in 0..99 && it == ep.season }
+                ?: return@mapNotNull null
+            ep.episode.takeIf { it > 0 }?.let { season to it }
+        }.groupBy({ it.first }, { it.second })
+
+    private fun fillAbsoluteNumbers(numbersBySeason: Map<Int, List<Int>>,
+        absoluteByEpisode: MutableMap<Pair<Int, Int>, Int>) {
+        var previous = 0
+        var expectedSeason = 1
+        for (season in numbersBySeason.keys.sorted()) {
+            val numbers = numbersBySeason[season].orEmpty().distinct().sorted()
+            if (season != expectedSeason || numbers.isEmpty() ||
+                numbers != (1..numbers.size).toList()) break
+            for (number in numbers)
+                absoluteByEpisode.putIfAbsent(season to number, previous + number)
+            previous += numbers.size
+            expectedSeason++
+        }
+    }
+
+    private fun unavailableSeasons(seasons: List<Int>, numbers: Map<Int, List<Int>>,
+        skipped: Set<Pair<Int, Int>>): Set<Int> = seasons.filter { season ->
+        val episodes = numbers[season].orEmpty()
+        episodes.isNotEmpty() && episodes.all { (season to it) in skipped }
+    }.toSet()
+
     private inner class Screen(private val fragment: Fragment) {
         private val model = ViewModelProvider(fragment)[ResultViewModel2::class.java]
         private var pendingPage: Resource.Loading? = null
@@ -655,6 +738,49 @@ internal class ElevateMetadataSwap(private val application: Application) :
         private var detailLocale: String = ""
         private var job: Job? = null
         private var episodeJob: Job? = null
+        private var directPrefetch: Pair<Pair<String, String>, Deferred<ElevateAnimeIdResolver.Mapping?>>? = null
+        private var seasonPrefetch: Pair<SeasonMappingPlan, Deferred<Map<Int, ElevateAnimeIdResolver.Mapping?>>>? = null
+
+        private fun resetMappingPrefetch() {
+            directPrefetch?.second?.cancel()
+            seasonPrefetch?.second?.cancel()
+            directPrefetch = null
+            seasonPrefetch = null
+        }
+
+        // Only prefetch when the host's logical episodes cover the native response.
+        // A later consumer must have exactly the same mapping plan.
+        private fun maybePrefetchSeasons() {
+            if (seasonPrefetch != null || pendingPage == null || metadata != null ||
+                prefs.getString(ElevateFeaturePrefs.METADATA_SWAP_PROVIDER, "TMDB") != "TMDB") return
+            val page = original ?: return
+            val response = nativeResponse as? TvSeriesLoadResponse ?: return
+            if (response.url != page.url || response.type !in setOf(TvType.Anime, TvType.OVA)) return
+            val visible = originalEpisodes ?: return
+            val ids = ElevateMediaIdentity.collect(response, extraSync = page.syncData, urls = listOf(page.url))
+            val imdb = ids.imdb?.takeIf { it.matches(Regex("tt[0-9]+")) } ?: return
+            val numbers = nativeSeasonNumbers(logicalEpisodes(allHostEpisodes(visible)))
+            val nativeKeys = response.episodes.mapNotNull { ep ->
+                val season = ep.season?.takeIf { it in 0..99 } ?: return@mapNotNull null
+                val number = ep.episode?.takeIf { it > 0 } ?: return@mapNotNull null
+                season to number
+            }.toSet()
+            val hostKeys = numbers.flatMap { (season, episodes) -> episodes.map { season to it } }.toSet()
+            if (nativeKeys.isEmpty() || nativeKeys != hostKeys) return
+            val seasons = numbers.keys.toList()
+            val regular = seasons.filter { it > 0 }
+            if (regular.isEmpty()) return
+            val skipped = unavailableSeasons(seasons, numbers, sourceFallbackSkips(page.syncData))
+            if (regular.all { it in skipped }) return
+            val absolutes = mutableMapOf<Pair<Int, Int>, Int>()
+            fillAbsoluteNumbers(numbers, absolutes)
+            val plan = SeasonMappingPlan(imdb, regular, numbers, absolutes.toMap(), skipped)
+            seasonPrefetch = plan to scope.async(Dispatchers.IO) {
+                MetaTrace.timed("SWAP_SEASON_PREFETCH", page.url.hashCode().toString()) {
+                    initialMappings(plan, page.url.hashCode())
+                }
+            }
+        }
         private val relationChips = mutableListOf<Chip>()
         private var linksWatching = false
         private val linksLayoutListener = ViewTreeObserver.OnGlobalLayoutListener { bindLinks() }
@@ -769,6 +895,7 @@ internal class ElevateMetadataSwap(private val application: Application) :
             when (state) {
                 is Resource.Loading -> if (state !== pendingPage) {
                     job?.cancel()
+                    resetMappingPrefetch()
                     episodeJob?.cancel()
                     serial++
                     restoreHostEpisodePresentation()
@@ -842,6 +969,7 @@ internal class ElevateMetadataSwap(private val application: Application) :
                         swappedEpisodes = masked
                         nativeEpisodes(masked)
                     }
+                    maybePrefetchSeasons()
                     updateEpisodes()
                 }
                 else -> Unit
@@ -1002,6 +1130,7 @@ internal class ElevateMetadataSwap(private val application: Application) :
             nativeResponse = runCatching { responseField?.get(model) as? LoadResponse }.getOrNull()
             pendingPage = null
             job?.cancel()
+            resetMappingPrefetch()
             episodeJob?.cancel()
             val generation = ++serial
             val featureOn = prefs.getBoolean(ElevateFeature.METADATA_SWAP.name, false)
@@ -1046,6 +1175,16 @@ internal class ElevateMetadataSwap(private val application: Application) :
                 val movie = response?.type in setOf(TvType.Movie, TvType.AnimeMovie) ||
                     runCatching { JSONObject(page.url).optString("type") == "movie" }.getOrDefault(false)
                 val locale = tmdbAppLocale(fragment.requireContext())
+                if (provider == "TMDB" && !movie && response?.type in setOf(TvType.Anime, TvType.OVA)) {
+                    directAnimeLookup(ids)?.let { key ->
+                        directPrefetch = key to scope.async(Dispatchers.IO) {
+                            MetaTrace.timed("SWAP_DIRECT_PREFETCH", "$traceKey:${key.first}:${key.second}") {
+                                ElevateAnimeIdResolver.resolve(key.first, key.second)
+                            }
+                        }
+                    }
+                    maybePrefetchSeasons()
+                }
                 // For native episode presentation, the first verified IMDb season
                 // mapping is independent of work-level metadata. The resolver's
                 // existing flight/cache joins the later episode mapping request.
@@ -1055,7 +1194,7 @@ internal class ElevateMetadataSwap(private val application: Application) :
                         (it to (ep.episode ?: 0)) !in unavailable } }
 
                     ?.minOrNull()
-                if (!movie && (provider == "TMDB" || policy != "true") &&
+                if (seasonPrefetch == null && !movie && (provider == "TMDB" || policy != "true") &&
                     firstNativeSeason != null && ids.imdb != null &&
                     ElevateMediaIdentity.anime(response, originalEpisodes?.firstOrNull(), ids) &&
                     !ElevateMediaIdentity.confirmedNonAnimation(response, page.syncData,
@@ -1163,6 +1302,7 @@ internal class ElevateMetadataSwap(private val application: Application) :
                     "phase=SWAP_RESOLVED key=$traceKey elapsedMs=${SystemClock.elapsedRealtime() - swapStarted} success=${resolved.first != null}")
                 val current = resolved.first
                 if (current == null) {
+                    if (generation == serial && original === page) resetMappingPrefetch()
                     if (generation != serial || original !== page || !fragment.isAdded) {
                         return@launch
                     }
@@ -1181,6 +1321,7 @@ internal class ElevateMetadataSwap(private val application: Application) :
                     ElevateFeaturePrefs.METADATA_SWAP_ADDON_URL, "") == manifest
                 if (!generationMatches || !originalMatches || !fragmentReady ||
                     !featureStillOn || !providerMatches || !manifestMatches) {
+                    if (generationMatches && originalMatches) resetMappingPrefetch()
                     if (provider == "AIO") Log.i("ElevateAioTrace",
                         "phase=PUBLISH_SKIP key=$traceKey generation=$generationMatches" +
                             " original=$originalMatches fragment=$fragmentReady" +
@@ -1461,16 +1602,16 @@ internal class ElevateMetadataSwap(private val application: Application) :
                 resolvedHostResult = null
                 pendingHostBase = base
             }
-            // Map each logical episode once even when sub/dub variants share a season.
-            val mappingBase = if (completeAio) base else base
-                .sortedWith(compareBy<ResultEpisode> { it.seasonIndex ?: it.season ?: 0 }
-                    .thenBy { it.episode })
-                .distinctBy { Triple(it.seasonIndex, it.season, it.episode) }
             val generation = serial
             episodeJob?.cancel()
             episodeJob = scope.launch {
                 val episodeStarted = SystemClock.elapsedRealtime()
                 val traceKey = original?.url?.hashCode()
+                // Pure sorting/deduplication, with the original stable selection order.
+                val mappingBase = if (completeAio) base else withContext(Dispatchers.Default) {
+                    logicalEpisodes(base)
+                }
+                if (generation != serial || metadata !== source) return@launch
                 MetaTrace.log("SWAP_EP_JOB", "key=$traceKey event=START generation=$generation count=${base.size}")
                 val ids = ElevateMediaIdentity.collect(nativeResponse,
                     extraSync = original?.syncData, urls = listOfNotNull(original?.url))
@@ -1488,21 +1629,16 @@ internal class ElevateMetadataSwap(private val application: Application) :
                         " aioDated=${source.videos.count { !it.meta.date.isNullOrBlank() }}" +
                         " nativeSeasons=${base.mapNotNull { it.seasonIndex }.distinct().take(8)}" +
                         " aioSeasons=${source.videos.mapNotNull { it.season }.distinct().take(8)}")
-                val animeLookup = if (anime) {
-                    val direct = ids.original?.let { raw ->
-                        val kind = raw.substringBefore(':')
-                        if (kind in setOf("anilist", "mal", "kitsu"))
-                            kind to raw.substringAfter(':').substringBefore(':')
-                        else null
+                val animeLookup = if (anime) directAnimeLookup(ids) else null
+                val directMapping = animeLookup?.let { key ->
+                    val prefetched = directPrefetch?.takeIf { it.first == key }?.second
+                    if (prefetched != null) {
+                        MetaTrace.timed("SWAP_DIRECT_PREFETCH_WAIT", "$traceKey:${key.first}:${key.second}") {
+                            prefetched.await()
+                        }
+                    } else MetaTrace.timed("SWAP_DIRECT_MAPPING", "$traceKey:${key.first}:${key.second}") {
+                        ElevateAnimeIdResolver.resolve(key.first, key.second)
                     }
-                    direct ?: listOfNotNull(
-                        ids.anilist?.let { "anilist" to it },
-                        ids.mal?.let { "mal" to it },
-                        ids.kitsu?.let { "kitsu" to it }
-                    ).firstOrNull()
-                } else null
-                val directMapping = animeLookup?.let { (kind, id) ->
-                    MetaTrace.timed("SWAP_DIRECT_MAPPING", "$traceKey:$kind:$id") { ElevateAnimeIdResolver.resolve(kind, id) }
                 }
                 val aioBySeason = if (completeAio)
                     source.episodes.entries.groupBy { it.key.first } else emptyMap()
@@ -1531,11 +1667,7 @@ internal class ElevateMetadataSwap(private val application: Application) :
                         val number = v.number?.takeIf { it > 0 } ?: return@mapNotNull null
                         season to number
                     }.groupBy({ it.first }, { it.second })
-                else mappingBase.mapNotNull { ep ->
-                    val season = ep.seasonIndex?.takeIf { it in 0..99 && it == ep.season }
-                        ?: return@mapNotNull null
-                    ep.episode.takeIf { it > 0 }?.let { season to it }
-                }.groupBy({ it.first }, { it.second })
+                else nativeSeasonNumbers(mappingBase)
                 val absoluteByEpisode = mutableMapOf<Pair<Int, Int>, Int>()
                 if (completeAio) source.videos.forEach { video ->
                     val season = video.season
@@ -1544,51 +1676,45 @@ internal class ElevateMetadataSwap(private val application: Application) :
                     if (season != null && number != null && absolute != null && absolute > 0)
                         absoluteByEpisode[season to number] = absolute
                 }
-                var previous = 0
-                var expectedSeason = 1
-                for (season in numbersBySeason.keys.sorted()) {
-                    val numbers = numbersBySeason[season].orEmpty().distinct().sorted()
-                    if (season != expectedSeason || numbers.isEmpty() ||
-                        numbers != (1..numbers.size).toList()) break
-                    for (number in numbers)
-                        absoluteByEpisode.putIfAbsent(season to number, previous + number)
-                    previous += numbers.size
-                    expectedSeason++
-                }
+                fillAbsoluteNumbers(numbersBySeason, absoluteByEpisode)
                 val skipFallback = if (!completeAio && anime && source.source == "TMDB")
                     sourceFallbackSkips(original?.syncData) else emptySet()
-                val skipSeasons = seasons.filter { season ->
-                    val numbers = numbersBySeason[season].orEmpty()
-                    numbers.isNotEmpty() && numbers.all { (season to it) in skipFallback }
-                }.toSet()
+                val skipSeasons = unavailableSeasons(seasons, numbersBySeason, skipFallback)
                 if (skipFallback.isNotEmpty()) MetaTrace.log("SWAP_FALLBACK_SKIP",
                     "key=$traceKey episodes=${skipFallback.size} seasons=$skipSeasons")
                 val mappingStarted = SystemClock.elapsedRealtime()
-                val regularSeasons = seasons.filter { it > 0 }
-                val initialSeasonMappings = if (imdb != null && regularSeasons.isNotEmpty())
-                    withContext(Dispatchers.IO) {
-                        val firstSeason = regularSeasons.firstOrNull { it !in skipSeasons }
-                        val first = firstSeason?.let { season ->
-                            MetaTrace.timed("SWAP_FIRST_MAPPING", "$traceKey:$season") { ElevateAnimeIdResolver.resolveImdbSeason(imdb, season) }
+                val activeSeasonRequests = java.util.concurrent.atomic.AtomicInteger(0)
+                // Specials always request the work's exact TMDB season 0, independent of anime mappings.
+                // Use the same request filter as the final batch and never query a known empty skipped season.
+                val specialTarget = detailId?.takeIf {
+                    source.source == "TMDB" && !completeAio && specialSeason != null && specialSeason in seasons &&
+                        (if (specialSeason in skipSeasons) source.tmdbSeasons
+                         else source.tmdbSeasons.filterValues { count -> count > 0 }).let { known ->
+                            known.isEmpty() || (0 in known && (known[0] != 0 || specialSeason !in skipSeasons))
                         }
-                        regularSeasons.map { season ->
-                            async {
-                                val value = if (season == firstSeason) first else first?.takeIf { item ->
-                                    val absolute = numbersBySeason[season].orEmpty()
-                                        .mapNotNull { absoluteByEpisode[season to it] }
-                                    absolute.isNotEmpty() && absolute.size == numbersBySeason[season]?.size &&
-                                        absolute.all { n -> item.tmdbRanges.any { r ->
-                                            n >= r.start && (r.end == null || n <= r.end)
-                                        } }
-                                } ?: if (season in skipSeasons) {
-                                    ElevateAnimeIdResolver.cachedImdbSeason(imdb, season).also { cached ->
-                                        MetaTrace.log("SWAP_BASIC_MAPPING_SKIP", "key=$traceKey season=$season cached=${cached != null} reason=SOURCE_UNAVAILABLE")
-                                    }
-                                } else MetaTrace.timed("SWAP_OTHER_MAPPING", "$traceKey:$season") { ElevateAnimeIdResolver.resolveImdbSeason(imdb, season) }
-                                season to value
+                }
+                val specialPrefetch = specialTarget?.let { id ->
+                    val locale = detailLocale
+                    async(Dispatchers.IO) {
+                        MetaTrace.timed("SWAP_TMDB_SPECIAL_PREFETCH", "$traceKey:$id:0") {
+                            seasonRequests.withPermit {
+                                activeSeasonRequests.incrementAndGet()
+                                try {
+                                    withTimeoutOrNull(10_000L) { ElevateTmdbMetadata.season(id, 0, locale) }
+                                } finally { activeSeasonRequests.decrementAndGet() }
                             }
-                        }.awaitAll().toMap()
-                    } else emptyMap()
+                        }
+                    }
+                }
+                val regularSeasons = seasons.filter { it > 0 }
+                val initialSeasonMappings = if (imdb != null && regularSeasons.isNotEmpty()) {
+                    val plan = SeasonMappingPlan(imdb, regularSeasons, numbersBySeason,
+                        absoluteByEpisode.toMap(), skipSeasons)
+                    val prefetched = seasonPrefetch?.takeIf { it.first == plan }?.second
+                    if (prefetched != null) MetaTrace.timed("SWAP_SEASON_PREFETCH_WAIT", traceKey.toString()) {
+                        prefetched.await()
+                    } else initialMappings(plan, traceKey)
+                } else emptyMap()
                 // A paged S1 feed may carry absolute numbers without E1 in the page.
                 // Only trust them when AIOStreams identifies the exact range.
                 if (source.source == "TMDB" && !completeAio && anime &&
@@ -1653,7 +1779,6 @@ internal class ElevateMetadataSwap(private val application: Application) :
                         " mappedSeasons=${seasonMappings.values.count { it != null }}" +
                         " matched=${verifiedAddon.size}")
                 val seasonStarted = SystemClock.elapsedRealtime()
-                val activeSeasonRequests = java.util.concurrent.atomic.AtomicInteger(0)
                 val tmdbEpisodes = withContext(Dispatchers.IO) {
                     val dateParser = java.text.SimpleDateFormat("yyyy-MM-dd", Locale.ROOT).apply {
                         isLenient = false
@@ -1779,7 +1904,11 @@ internal class ElevateMetadataSwap(private val application: Application) :
                             val queuedAt = SystemClock.elapsedRealtime()
                             var queueMs = -1L
                             var concurrency = 0
-                            val response = seasonRequests.withPermit {
+                            val response = if (specialPrefetch != null && appSeason == specialSeason &&
+                                targetSeason == 0 && id == specialTarget) {
+                                queueMs = 0
+                                MetaTrace.timed("SWAP_TMDB_SPECIAL_WAIT", "$traceKey:$id:0") { specialPrefetch.await() }
+                            } else seasonRequests.withPermit {
                                 queueMs = SystemClock.elapsedRealtime() - queuedAt
                                 concurrency = activeSeasonRequests.incrementAndGet()
                                 try {
@@ -1809,6 +1938,14 @@ internal class ElevateMetadataSwap(private val application: Application) :
                         }
                     }.awaitAll()
                     MetaTrace.log("SWAP_SEASON_BATCH", "key=$traceKey event=END ms=${MetaTrace.now() - seasonBatchStarted} results=${responses.size}")
+                    val nativeByEpisode = buildMap<Triple<Int?, Int?, Int>, ResultEpisode> {
+                        for (episode in mappingBase) {
+                            putIfAbsent(Triple(episode.seasonIndex, episode.season, episode.episode), episode)
+                        }
+                    }
+                    val aioByEpisode = buildMap<Pair<Int?, Int?>, AioVideo> {
+                        for (video in source.videos) putIfAbsent(video.season to video.number, video)
+                    }
                     val result = LinkedHashMap<Pair<Int, Int>, EpisodeMeta>()
                     val used = mutableSetOf<Triple<String, Int, Int>>()
                     var imdbKitsuLoaded = false
@@ -1864,10 +2001,8 @@ internal class ElevateMetadataSwap(private val application: Application) :
                         for (number in numbersBySeason[appSeason].orEmpty().distinct().sorted()) {
                             val key = appSeason to number
                             val sourceDate = if (completeAio)
-                                source.videos.firstOrNull { it.season == appSeason &&
-                                    it.number == number }?.meta?.date
-                            else mappingBase.firstOrNull { it.seasonIndex == appSeason &&
-                                it.season == appSeason && it.episode == number }
+                                aioByEpisode[appSeason to number]?.meta?.date
+                            else nativeByEpisode[Triple(appSeason, appSeason, number)]
                                 ?.airDate?.let { nativeDate.format(java.util.Date(it)) }
                             val originalDay = dayOf(sourceDate)
                             val absolute = absoluteByEpisode[key]
@@ -2011,10 +2146,8 @@ internal class ElevateMetadataSwap(private val application: Application) :
                                 }
                                 val candidate = episodes[mappedEpisode.toInt()] ?: continue
                                 val sourceDate = if (completeAio)
-                                    source.videos.firstOrNull { it.season == appSeason &&
-                                        it.number == number }?.meta?.date
-                                else mappingBase.firstOrNull { it.seasonIndex == appSeason &&
-                                    it.season == appSeason && it.episode == number }
+                                    aioByEpisode[appSeason to number]?.meta?.date
+                            else nativeByEpisode[Triple(appSeason, appSeason, number)]
                                     ?.airDate?.let { nativeDate.format(java.util.Date(it)) }
                                 val sourceDay = dayOf(sourceDate)
                                 val candidateDay = dayOf(candidate.date)
@@ -2077,61 +2210,66 @@ internal class ElevateMetadataSwap(private val application: Application) :
                 var appliedTmdb = 0
                 var keptNative = 0
                 var changedPlots = 0
-                val result = base.map { episode ->
-                    val season = episode.seasonIndex?.takeIf {
-                        it == episode.season && it in 0..99 && episode.episode > 0
-                    }
-                    val key = season?.let { it to episode.episode }
-                    val addon = key?.let { verifiedAddon[it] }
-                    val tmdb = key?.let { tmdbEpisodes[it] }
-                    val info = (if (source.source == "AIO") addon?.withFallback(tmdb) ?: tmdb
-                        else tmdb)
-                    if (source.source == "AIO") {
-                        when {
-                            addon != null -> appliedAio++
-                            tmdb != null -> appliedTmdb++
-                            else -> keptNative++
+                val indexedResult = withContext(Dispatchers.Default) {
+                    val result = base.map { episode ->
+                        val season = episode.seasonIndex?.takeIf {
+                            it == episode.season && it in 0..99 && episode.episode > 0
                         }
-                        if (info?.description != null &&
-                            info.description != episode.description) changedPlots++
+                        val key = season?.let { it to episode.episode }
+                        val addon = key?.let { verifiedAddon[it] }
+                        val tmdb = key?.let { tmdbEpisodes[it] }
+                        val info = (if (source.source == "AIO") addon?.withFallback(tmdb) ?: tmdb
+                            else tmdb)
+                        if (source.source == "AIO") {
+                            when {
+                                addon != null -> appliedAio++
+                                tmdb != null -> appliedTmdb++
+                                else -> keptNative++
+                            }
+                            if (info?.description != null &&
+                                info.description != episode.description) changedPlots++
+                        }
+                        if ((season ?: -1) >= 21) Log.i("MetaEpisodeMap",
+                            "phase=TMDB_APPLY app=S$season:E${episode.episode} found=${info != null}" +
+                                " beforeThumb=${!episode.poster.isNullOrBlank()} beforePlot=${!episode.description.isNullOrBlank()}" +
+                                " beforeRating=${episode.score != null} beforeAirDate=${episode.airDate != null}" +
+                                " tmdbThumb=${!tmdb?.poster.isNullOrBlank()} tmdbPlot=${!tmdb?.description.isNullOrBlank()}" +
+                                " tmdbRating=${tmdb?.rating} tmdbAirDate=${tmdb?.date}" +
+                                " finalThumb=${!info?.poster.isNullOrBlank() || !episode.poster.isNullOrBlank()}" +
+                                " finalPlot=${!info?.description.isNullOrBlank() || !episode.description.isNullOrBlank()}" +
+                                " finalRating=${info?.rating ?: episode.score} finalAirDate=${info?.date ?: episode.airDate}")
+                        if (info == null) return@map episode
+                        // Keep the original field whenever the TMDB value is missing.
+                        episode.copy(
+                            name = info.name ?: episode.name,
+                            description = info.description ?: episode.description,
+                            poster = info.poster ?: episode.poster,
+                            score = info.rating?.let { Score.from10(it) } ?: episode.score,
+                            airDate = date(info.date) ?: episode.airDate,
+                            runTime = info.runTime ?: episode.runTime
+                        )
                     }
-                    if ((season ?: -1) >= 21) Log.i("MetaEpisodeMap",
-                        "phase=TMDB_APPLY app=S$season:E${episode.episode} found=${info != null}" +
-                            " beforeThumb=${!episode.poster.isNullOrBlank()} beforePlot=${!episode.description.isNullOrBlank()}" +
-                            " beforeRating=${episode.score != null} beforeAirDate=${episode.airDate != null}" +
-                            " tmdbThumb=${!tmdb?.poster.isNullOrBlank()} tmdbPlot=${!tmdb?.description.isNullOrBlank()}" +
-                            " tmdbRating=${tmdb?.rating} tmdbAirDate=${tmdb?.date}" +
-                            " finalThumb=${!info?.poster.isNullOrBlank() || !episode.poster.isNullOrBlank()}" +
-                            " finalPlot=${!info?.description.isNullOrBlank() || !episode.description.isNullOrBlank()}" +
-                            " finalRating=${info?.rating ?: episode.score} finalAirDate=${info?.date ?: episode.airDate}")
-                    if (info == null) return@map episode
-                    // Keep the original field whenever the TMDB value is missing.
-                    episode.copy(
-                        name = info.name ?: episode.name,
-                        description = info.description ?: episode.description,
-                        poster = info.poster ?: episode.poster,
-                        score = info.rating?.let { Score.from10(it) } ?: episode.score,
-                        airDate = date(info.date) ?: episode.airDate,
-                        runTime = info.runTime ?: episode.runTime
-                    )
+                    result.associateBy { it.id to it.data }
                 }
-                val indexedResult = result.associateBy { it.id to it.data }
+                if (generation != serial || metadata !== source || !fragment.isAdded ||
+                    pendingHostBase != base) return@launch
                 pendingHostBase = null
                 resolvedHostBase = base
                 resolvedHostResult = indexedResult
                 MetaTrace.timed("SWAP_EPISODE_PUBLISH", traceKey.toString()) { publishHostEpisodes(indexedResult) }
                 if (source.source == "AIO") Log.i("ElevateAioTrace",
-                    "phase=EP_PUBLISHED key=$traceKey total=${result.size}" +
+                    "phase=EP_PUBLISHED key=$traceKey total=${base.size}" +
                         " aio=$appliedAio tmdb=$appliedTmdb native=$keptNative" +
                         " changedPlots=$changedPlots")
                 Log.i("ElevateMetaTiming",
-                    "phase=EPISODES_DONE key=$traceKey mode=TMDB episodes=${result.size} tmdbEpisodes=${tmdbEpisodes.size} totalMs=${SystemClock.elapsedRealtime() - episodeStarted}")
+                    "phase=EPISODES_DONE key=$traceKey mode=TMDB episodes=${base.size} tmdbEpisodes=${tmdbEpisodes.size} totalMs=${SystemClock.elapsedRealtime() - episodeStarted}")
             }
         }
 
         fun refresh() {
             val current = original ?: return
             job?.cancel()
+            resetMappingPrefetch()
             episodeJob?.cancel()
             serial++
             metadata = null
@@ -2148,6 +2286,7 @@ internal class ElevateMetadataSwap(private val application: Application) :
         fun stop(restoreOriginal: Boolean = false) {
             clearLinks()
             job?.cancel()
+            resetMappingPrefetch()
             episodeJob?.cancel()
             serial++
             model.page.removeObserver(observer)
