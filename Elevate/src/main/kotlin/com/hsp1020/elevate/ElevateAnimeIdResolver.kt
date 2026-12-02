@@ -106,6 +106,13 @@ internal object ElevateAnimeIdResolver {
         return resolveByField("imdbId", id, season, allowSplitSeasons = true)
     }
 
+    /** Optional reuse for source-unavailable seasons; never starts a network request. */
+    fun cachedImdbSeason(imdb: String, season: Int): Mapping? = synchronized(cache) {
+        cache["imdbId:$imdb:$season:episode-mapping"]?.takeIf {
+            System.currentTimeMillis() - it.first in 0 until POSITIVE_TTL
+        }?.second
+    }
+
     /** Resolve a specific TVDB episode without confusing split anime cours. */
     suspend fun resolveTvdbEpisode(rawId: String, season: Int, episode: Int): Mapping? {
         val id = rawId.toLongOrNull()?.takeIf { it > 0 }?.toString() ?: return null
@@ -174,14 +181,10 @@ internal object ElevateAnimeIdResolver {
         val flight = synchronized(verifiedCache) {
             verifiedCache[key]?.takeIf { now - it.first < if (it.second == null) 120_000L else 3_600_000L }
                 ?.let {
-                    audit(feature, "CACHE", "S$season E$episode result=${it.second?.via ?: "MISS"}")
                     return it.second
                 }
-            verifiedFlights[key]?.also {
-                audit(feature, "CACHE", "S$season E$episode result=JOIN")
-            } ?: scope.async(start = CoroutineStart.LAZY) {
+            verifiedFlights[key] ?: scope.async(start = CoroutineStart.LAZY) {
                 val source = original?.let { Regex("^(kitsu|mal|anilist):([0-9]+)$").matchEntire(it) }
-                audit(feature, "INPUT", "imdb=$imdb S$season E$episode original=$original")
                 val resolved = withTimeoutOrNull(20_000L) {
                     if (source != null) {
                         val kind = source.groupValues[1]
@@ -211,7 +214,6 @@ internal object ElevateAnimeIdResolver {
                             }.distinct().singleOrNull()
                         } catch (cancelled: CancellationException) { throw cancelled }
                           catch (_: Exception) { null }
-                        audit(feature, "EXACT", "S$season E$episode status=${if (exact == null) "MISS_OR_AMBIGUOUS" else "MATCH"} kitsu=${exact?.first} local=${exact?.second}")
                         if (exact != null) {
                             val m = resolve("kitsu", exact.first)
                             if (m != null && m.kitsu == exact.first)
@@ -233,13 +235,11 @@ internal object ElevateAnimeIdResolver {
                             kitsuEpisodeExists(mapped.kitsu, rangeCandidates.single()))
                             return@withTimeoutOrNull VerifiedEpisode(mapped, rangeCandidates.single(), "AIO_TVDB_RANGE")
                         val tvdbId = mapped?.tvdb
-                        audit(feature, "TVDB_INPUT", "S$season E$episode tvdb=$tvdbId ranges=${rangeCandidates.size}")
                         if (tvdbId != null) {
                             val tvdb = resolveTvdbEpisode(tvdbId, season, episode)
                             val local = if (tvdb != null && tvdb.tvdb == tvdbId &&
                                 tvdb.tvdbSeason == season && tvdb.tvdbAbsoluteOrder == false)
                                 (episode - (tvdb.tvdbFromEpisode ?: 1) + 1).takeIf { it > 0 } else null
-                            audit(feature, "TVDB_VERIFY", "wanted=$tvdbId:S$season E$episode actual=${tvdb?.tvdb}:S${tvdb?.tvdbSeason} local=$local")
                             if (local != null && tvdb != null && tvdb.kitsu != null &&
                                 kitsuEpisodeExists(tvdb.kitsu, local)) {
                                 val checked = resolve("kitsu", tvdb.kitsu)
@@ -271,7 +271,6 @@ internal object ElevateAnimeIdResolver {
                 if (resolved != null || confirmedMissing) synchronized(verifiedCache) {
                     verifiedCache[key] = System.currentTimeMillis() to resolved
                 }
-                audit(feature, "RESULT", "status=${if (resolved == null) "UNVERIFIED" else "MATCH"} via=${resolved?.via} kitsu=${resolved?.mapping?.kitsu} mal=${resolved?.mapping?.mal} anilist=${resolved?.mapping?.anilist} local=${resolved?.localEpisode} confirmedMissing=$confirmedMissing")
                 resolved
             }.also { task ->
                 verifiedFlights[key] = task
@@ -287,10 +286,6 @@ internal object ElevateAnimeIdResolver {
     private fun knownMissingMapping(key: String): Boolean = synchronized(cache) {
         cache[key]?.let { it.second == null &&
             System.currentTimeMillis() - it.first in 0 until MISSING_TTL } == true
-    }
-
-    private fun audit(feature: String, phase: String, message: String) {
-        android.util.Log.i("ElevateSeasonAudit", "feature=$feature phase=$phase $message")
     }
 
     private suspend fun kitsuMeta(kitsu: String): JSONObject? = try {
@@ -336,7 +331,6 @@ internal object ElevateAnimeIdResolver {
                         else null
                     if (local != null && hasLocal(meta, id, local))
                         matches.add(VerifiedEpisode(candidate!!, local, "KITSU_FRANCHISE"))
-                    audit(feature, "FRANCHISE_CHECK", "depth=$depth kitsu=$id tvdb=${candidate?.tvdb} season=${candidate?.tvdbSeason} local=$local valid=${local != null && hasLocal(meta, id, local)}")
                 }
                 if (depth == 5) continue
                 val array = meta.optJSONArray("links") ?: continue
@@ -355,19 +349,15 @@ internal object ElevateAnimeIdResolver {
                 }
             }
             if (matches.size > 1) {
-                audit(feature, "FRANCHISE_RESULT", "status=AMBIGUOUS depth=$depth count=${matches.size}")
                 return null
             }
-            if (matches.size == 1) return matches.single().also {
-                audit(feature, "FRANCHISE_RESULT", "status=MATCH depth=$depth kitsu=${it.mapping.kitsu} local=${it.localEpisode}")
-            }
+            if (matches.size == 1) return matches.single()
             if (depth == 5) break
             val next = mutableListOf<String>()
             for ((id, _) in (if (preferred == null) links else
                 links.sortedBy { if (it.second == preferred) 0 else 1 })) {
                 if (id in visited) continue
                 if (visited.size >= 12) {
-                    audit(feature, "FRANCHISE_RESULT", "status=LIMIT visited=${visited.size}")
                     return null
                 }
                 visited.add(id)
@@ -376,7 +366,6 @@ internal object ElevateAnimeIdResolver {
             if (next.isEmpty()) break
             frontier = next
         }
-        audit(feature, "FRANCHISE_RESULT", "status=MISS visited=${visited.size}")
         return null
     }
 
@@ -434,7 +423,6 @@ internal object ElevateAnimeIdResolver {
         if (!imdb && key.toLongOrNull()?.let { it > 0 } != true) return null
         val flight = synchronized(kitsuCache) {
             kitsuCache[key]?.takeIf { System.currentTimeMillis() - it.at in 0 until it.ttl }?.let {
-                MetaTrace.log("KITSU_CACHE", "key=$key state=RAM empty=${it.ttl == MISSING_TTL}")
                 return it.root
             }
             kitsuFlights[key] ?: scope.async(start = CoroutineStart.LAZY) {
@@ -446,7 +434,6 @@ internal object ElevateAnimeIdResolver {
                         synchronized(kitsuCache) {
                             kitsuCache[key] = KitsuEntry(root, disk.at, disk.ttlMs)
                         }
-                        MetaTrace.log("KITSU_CACHE", "key=$key state=DISK empty=${disk.ttlMs == MISSING_TTL}")
                         return@async root
                     }
                 }
@@ -459,9 +446,7 @@ internal object ElevateAnimeIdResolver {
                         val root = compactKitsu(JSONObject(response.text), imdb)
                         val body = root.toString()
                         val missing = response.code in setOf(200, 404) && root.optString("err") == "not found"
-                        MetaTrace.log("KITSU_RESPONSE", "key=$key code=${response.code} noMapping=$missing")
                         if (response.code != 200 && !missing) {
-                            MetaTrace.log("KITSU_CACHE", "key=$key state=SKIP_UNVERIFIED")
                             return@withTimeoutOrNull null
                         }
                         val meta = root.optJSONObject("meta")
@@ -491,14 +476,12 @@ internal object ElevateAnimeIdResolver {
                                     kitsuCache[key] = KitsuEntry(root, System.currentTimeMillis(), ttl)
                                 }
                                 ElevateMetadataDiskCache.write("kitsu", key, body, ttl)
-                                MetaTrace.log("KITSU_CACHE", "key=$key state=WRITE ttl=${if (ttl == MISSING_TTL) "15m" else "24h"}")
-                            } else MetaTrace.log("KITSU_CACHE", "key=$key state=SKIP_UNVERIFIED")
-                        } else MetaTrace.log("KITSU_CACHE", "key=$key state=SKIP_UNVERIFIED")
+                            }
+                        }
                         root
                     }
                 } catch (e: CancellationException) { throw e }
                   catch (_: Exception) {
-                      MetaTrace.log("KITSU_CACHE", "key=$key state=SKIP_UNVERIFIED")
                       null
                   }
             }.also { task ->
@@ -563,7 +546,6 @@ internal object ElevateAnimeIdResolver {
                  now - it.first in 0 until (if (it.second == null) MISSING_TTL else POSITIVE_TTL)
             }?.let {
 
-                MetaTrace.log("AIO_CACHE", "key=$key state=RAM noMapping=${it.second == null}")
                 return it.second
             }
         }
@@ -580,7 +562,6 @@ internal object ElevateAnimeIdResolver {
                 val disk = ElevateMetadataDiskCache.read("anime_mapping", key)
                 if (disk?.body == "null") {
                     synchronized(cache) { cache[key] = disk.at to null }
-                    MetaTrace.log("AIO_CACHE", "key=$key state=DISK_NO_MAPPING")
                     return@async null
                 }
                 val diskRoot = disk?.let { runCatching { JSONObject(it.body) }.getOrNull() }
@@ -596,40 +577,25 @@ internal object ElevateAnimeIdResolver {
                             "&idValue=" + id + (season?.let { "&season=$it" } ?: "") +
                             (episode?.let { "&episode=$it" } ?: "")
 
-                        val requestedAt = android.os.SystemClock.elapsedRealtime()
                         val root = if (host == "DISK" && diskRoot != null) diskRoot else try {
                             val response = app.get(url, timeout = 5L)
                             val body = response.text
-                            MetaTrace.log("AIO_RESPONSE_HTTP", "host=$host field=$field id=$id season=$season episode=$episode code=${response.code} bytes=${body.toByteArray(Charsets.UTF_8).size}")
                             if (response.code !in 200..299) {
-                                MetaTrace.log("AIO_HTTP_RETRY", "host=$host field=$field id=$id season=$season episode=$episode code=${response.code}")
                                 continue
                             }
                             JSONObject(body)
                         } catch (e: CancellationException) { throw e }
                           catch (ex: Exception) {
-                              if (allowSplitSeasons) android.util.Log.i("MetaEpisodeMap",
-                                  "phase=AIO_RETRY season=$season host=$host reason=HTTP_OR_PARSE_ERROR elapsedMs=${android.os.SystemClock.elapsedRealtime() - requestedAt}")
                               continue
                           }
-                        val probeData = root.optJSONObject("data")
-                        val probeMappings = probeData?.optJSONObject("mappings")
-                        MetaTrace.log("AIO_RESPONSE_FIELDS", "host=$host field=$field id=$id season=$season episode=$episode" +
-                            " success=${root.opt("success")} detail=${root.optString("detail").take(160)}" +
-                            " dataPresent=${root.has("data")} dataNull=${root.isNull("data")}" +
-                            " mappingsPresent=${probeData?.has("mappings")} count=${probeMappings?.length() ?: 0}" +
-                            if (probeData == null && root.toString().length <= 256) " body=$root" else "")
                         if (!root.optBoolean("success") ||
                             root.optString("detail") != "OK") {
-                            if (allowSplitSeasons) android.util.Log.i("MetaEpisodeMap",
-                                "phase=AIO_RETRY season=$season host=$host reason=API_UNSUCCESSFUL elapsedMs=${android.os.SystemClock.elapsedRealtime() - requestedAt}")
                             continue
                         }
                         if (root.opt("success") == true && root.has("data") && root.isNull("data") &&
                             root.has("error") && root.isNull("error")) {
                             if (host == "DISK") continue
                             noMapping = true
-                            MetaTrace.log("AIO_NO_MAPPING", "host=$host field=$field id=$id season=$season episode=$episode retry=false cache=15m")
                             break
                         }
                         val data = root.optJSONObject("data")
@@ -643,8 +609,6 @@ internal object ElevateAnimeIdResolver {
                         }
                         // An OK response ends host retries; mismatched IDs cannot be used.
                         if (ids.optString(field) != id) {
-                            if (allowSplitSeasons) android.util.Log.i("MetaEpisodeMap",
-                                "phase=AIO_ACCEPT_UNUSABLE season=$season host=$host reason=ID_MISMATCH")
                             if (host == "DISK") continue
                             break
                         }
@@ -685,8 +649,6 @@ internal object ElevateAnimeIdResolver {
                                 if (host == "DISK") continue
                                 break
                             }
-                            android.util.Log.i("MetaEpisodeMap",
-                                "phase=AIO_SEASON_UNRESOLVED season=$season mappedSeason=$mappedSeason ranges=${ranges.size} host=$host")
                         }
                         fun positive(name: String): String? = ids.optString(name)
                             .toLongOrNull()?.takeIf { it > 0L }?.toString()
@@ -697,8 +659,6 @@ internal object ElevateAnimeIdResolver {
                         val hasTrackingIds = positive("simklId") != null ||
                             positive("thetvdbId") != null
                         if (!hasAnimeIds && !(allowTrackerOnly && hasTrackingIds)) {
-                            if (allowSplitSeasons) android.util.Log.i("MetaEpisodeMap",
-                                "phase=AIO_ACCEPT_UNUSABLE season=$season host=$host reason=NO_ANIME_IDS")
                             if (host == "DISK") continue
                             break
                         }
@@ -734,9 +694,6 @@ internal object ElevateAnimeIdResolver {
                         )
                         acceptedAt = if (host == "DISK") disk?.at ?: System.currentTimeMillis() else System.currentTimeMillis()
                         if (host != "DISK") acceptedBody = root.toString()
-                        else MetaTrace.log("AIO_CACHE", "key=$key state=DISK")
-                        if (allowSplitSeasons) android.util.Log.i("MetaEpisodeMap",
-                            "phase=AIO_ACCEPT season=$season host=$host ranges=${ranges.size} kitsu=$kitsu elapsedMs=${android.os.SystemClock.elapsedRealtime() - requestedAt}")
                         break
                     }
                     result
@@ -750,8 +707,7 @@ internal object ElevateAnimeIdResolver {
                     }
                     if (noMapping) ElevateMetadataDiskCache.write("anime_mapping", key, "null", MISSING_TTL)
                     else acceptedBody?.let { ElevateMetadataDiskCache.write("anime_mapping", key, it, POSITIVE_TTL) }
-                    MetaTrace.log("AIO_CACHE", "key=$key state=STORE noMapping=$noMapping")
-                } else MetaTrace.log("AIO_CACHE", "key=$key state=SKIP_UNVERIFIED")
+                }
                 found
             }.also { task ->
                 flights[key] = task

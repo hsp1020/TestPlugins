@@ -298,7 +298,7 @@ internal class TrailerChooser(
     fun refresh() {
         if (!fragment.isAdded) return
         val context = root.context
-        val next = MetaTrace.timed("TRAILER_CHOICES", detailUrl.hashCode().toString()) { choices() }
+        val next = choices()
         if (next == items && (isTv || button != null || next.isEmpty())) {
             if (!isTv && button != null) updatePhoneLabel()
             reopenPickerIfReady()
@@ -532,7 +532,7 @@ internal class TrailerChooser(
         extractionProgress?.visibility = View.VISIBLE
         extractionJob = scope.launch {
             try {
-                val (playable, subtitles) = MetaTrace.timed("TRAILER_EXTRACT", entry.url.hashCode().toString()) { extractTrailerMedia(entry) }
+                val (playable, subtitles) = extractTrailerMedia(entry)
                 if (!fragment.isResumed || fragment.view !== root || dialog !== picker || !picker.isShowing)
                     return@launch
                 if (playable.isEmpty()) {

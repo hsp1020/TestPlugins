@@ -237,28 +237,15 @@ internal class ElevateActorHook(
         val seasonKitsu = episodeIds.mapNotNull { it.kitsu }.distinct().singleOrNull()
         val seasonAnime = nativeAnime || simklMapping?.segment == "anime" ||
             aioMapping != null || ids.anilist != null || ids.mal != null || ids.kitsu != null
-        android.util.Log.i("ElevateSeasonAudit", "feature=ACTOR phase=INPUT" +
-            " season=$selectedSeason multi=$multiSeason anime=$seasonAnime" +
-            " imdb=${ids.imdb} pageAl=${ids.anilist} episodeAl=$seasonAnilist" +
-            " episodeMal=$seasonMal episodeKitsu=$seasonKitsu episodes=${selectedEpisodes.size}")
         if (seasonAnime && selectedSeason != null && selectedEpisodes.isNotEmpty()) {
             // These IDs were found in the chosen season's own episodes, never the page-wide metadata.
             seasonAnilist?.let { id -> anilist(id)?.let {
-                android.util.Log.i("ElevateSeasonAudit",
-                    "feature=ACTOR phase=RESULT status=MATCH via=SEASON_EPISODE" +
-                    " season=$selectedSeason al=$id cast=${it.actors.size}")
                 return it
             } }
             seasonMal?.let { id -> animeMapped("mal", id)?.let {
-                android.util.Log.i("ElevateSeasonAudit",
-                    "feature=ACTOR phase=RESULT status=MATCH via=SEASON_MAL" +
-                    " season=$selectedSeason mal=$id cast=${it.actors.size}")
                 return it
             } }
             seasonKitsu?.let { id -> animeMapped("kitsu", id)?.let {
-                android.util.Log.i("ElevateSeasonAudit",
-                    "feature=ACTOR phase=RESULT status=MATCH via=SEASON_KITSU" +
-                    " season=$selectedSeason kitsu=$id cast=${it.actors.size}")
                 return it
             } }
             val first = selectedEpisodes.first()
@@ -274,11 +261,6 @@ internal class ElevateActorHook(
                 }, "ACTOR")
             val resolvedCast = verified?.mapping?.anilist?.let { anilist(it) }
                 ?: verified?.mapping?.mal?.let { animeMapped("mal", it) }
-            android.util.Log.i("ElevateSeasonAudit", "feature=ACTOR phase=ROUTE" +
-                " season=$selectedSeason lookup=S${firstIds.imdbSeason ?: selectedSeason}:" +
-                "E${firstIds.imdbEpisode ?: first.episode} status=${if (resolvedCast != null) "MATCH" else "UNVERIFIED"}" +
-                " via=${verified?.via} al=${verified?.mapping?.anilist}" +
-                " cast=${resolvedCast?.actors?.size ?: 0}")
             if (resolvedCast != null) return resolvedCast
         }
         if (simklMapping?.segment == "anime" || aioMapping != null) {
@@ -593,8 +575,8 @@ internal class ElevateActorHook(
             }
             loadJob = main.launch {
                 val loaded = try {
-                    MetaTrace.timed("CAST_RESOLVE", "${page.url.hashCode()}:$season") { resolve(page, response, ids, season, multiSeason,
-                        tmdbAppLocale(fragment.requireContext())) }
+                    resolve(page, response, ids, season, multiSeason,
+                        tmdbAppLocale(fragment.requireContext()))
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (error: Exception) {
@@ -604,10 +586,6 @@ internal class ElevateActorHook(
                 val fallback = page.actors?.takeIf { it.isNotEmpty() }
                     ?: response?.actors.orEmpty()
                 val resolved = loaded ?: CastResult(fallback, null)
-                android.util.Log.i("ElevateSeasonAudit", "feature=ACTOR phase=APPLY" +
-                    " season=$season multi=$multiSeason" +
-                    " status=${if (loaded != null) "MAPPED" else if (fallback.isNotEmpty()) "PAGE_FALLBACK" else "EMPTY"}" +
-                    " count=${resolved.actors.size}")
                 val actors = resolved.actors.map { row ->
                     val actor = row.actor.takeIf { !it.image.isNullOrBlank() }
                         ?: row.actor.copy(image = noActorImage)
@@ -639,7 +617,7 @@ internal class ElevateActorHook(
                 castText?.visibility = if (castEnabled() && loaded == null &&
                     actors.isEmpty() && page.actorsText != null)
                     View.VISIBLE else View.GONE
-                list.post { attachClicks(); MetaTrace.log("CAST_UI_POST", "key=${page.url.hashCode()} count=${actors.size}") }
+                list.post { attachClicks() }
             }
         }
         fun render() = attachClicks()

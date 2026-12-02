@@ -3,7 +3,6 @@ package com.hsp1020.elevate
 import android.app.Activity
 import android.app.Application
 import android.os.Bundle
-import android.os.SystemClock
 import android.util.Log
 import android.view.View
 import android.view.ViewGroup
@@ -1177,7 +1176,6 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
 
 
         private fun updateMetadata(page: ResultData) {
-            val started = SystemClock.elapsedRealtime()
             val response = runCatching { responseField?.get(resultModel) as? LoadResponse }
                 .getOrNull()?.takeIf { it.url == page.url }
             speculativeAnimeIds = ElevateMediaIdentity.ignoreNativeAnimeIds(response)
@@ -1220,8 +1218,6 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
                     }
                 }
             }
-            Log.i("ElevateMetaTiming",
-                "phase=HISTORY_IDS key=${page.url.hashCode()} episodes=${episodes.size} seasons=${seasonEpisodeIds.size} elapsedMs=${SystemClock.elapsedRealtime() - started}")
         }
 
         private fun isSpecialSeason(season: Int): Boolean =
@@ -1251,7 +1247,6 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
                 rawSyncs.filterKeys { it in allowed }, mediaIds,
                 seasonEpisodeIds[chosen].orEmpty(), accounts)
             if (inputs == resolvedSeasonInputs) {
-                MetaTrace.log("HISTORY_REUSE", "key=${url.hashCode()} season=$chosen active=${fetchJob?.isActive == true}")
                 return
             }
             resolvedSeasonInputs = inputs
@@ -1281,8 +1276,6 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
                 .getOrNull())?.episodes?.firstOrNull {
                     it.season == sn && (it.episode ?: 0) > 0
                 }?.episode
-            Log.i("ElevateSeasonAudit", "feature=HISTORY phase=INPUT season=$sn multi=$multi probe=$probeEpisode" +
-                " imdb=${mediaIds.imdb} localIds=${seasonEpisodeIds[sn]?.keys}")
             // Explicit episode IDs or an independent single-season URL can
             // identify Kitsu/MAL/AniList even when IMDb is entirely absent.
             val originalLocalIds = ElevateWatchHistoryRules.seasonIdsFor(
@@ -1303,10 +1296,8 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
                 val checkSimkl = speculative || initialIds.simkl != null &&
                     (!initialAnime || initialIds.imdb == null) ||
                     !initialAnime && (initialIds.imdb != null || initialIds.tmdb != null)
-                val historyKey = "${url.hashCode()}:$sn:$gen"
-                MetaTrace.log("HISTORY", "key=$historyKey event=START")
                 val simkl = if (checkSimkl) try { withContext(Dispatchers.IO) {
-                    MetaTrace.timed("HISTORY_SIMKL_ID", historyKey) { ElevateMediaIdentity.simklMapping(initialIds, movie) }
+                    ElevateMediaIdentity.simklMapping(initialIds, movie)
                 } } catch (e: CancellationException) { throw e }
                   catch (_: Exception) { null } else null
                 if (!valid(gen, sn)) return@launch
@@ -1446,8 +1437,6 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
                     } } catch (e: CancellationException) { throw e }
                       catch (_: Exception) { null }
                     if (verifySeason && mapped == null) {
-                        Log.i("ElevateSeasonAudit",
-                            "feature=HISTORY phase=BLOCK season=$sn reason=SEASON_ID_UNVERIFIED")
                         teardownUi()
                         return@launch
                     }
@@ -1487,9 +1476,6 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
                                 ElevateAnimeIdResolver.verifiedEpisode(imdb, sn, probeEpisode,
                                     feature = "HISTORY") else null
                             if (byImdb != null) byImdb else if (verifiedEpisode != null) {
-                                Log.i("ElevateSeasonAudit",
-                                    "feature=HISTORY phase=ROUTE season=$sn via=${verifiedEpisode.via}" +
-                                    " kitsu=${verifiedEpisode.mapping.kitsu} local=${verifiedEpisode.localEpisode}")
                                 verifiedEpisode.mapping
                             } else {
                                 // A single source ID can be mapped only when the AIO
@@ -1509,10 +1495,6 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
                                         (effectiveIds.tmdb != null && effectiveIds.tmdb == mapped.tmdb)
                                     val accepted = localProof || (anchored &&
                                         ElevateWatchHistoryRules.verifiedSeason(sn, claims, multi))
-                                    Log.i("ElevateSeasonAudit",
-                                        "feature=HISTORY phase=CANDIDATE season=$sn source=$prefix" +
-                                        " id=$value localProof=$localProof anchored=$anchored claims=$claims" +
-                                        " status=${if (accepted) "MATCH" else "REJECT"}")
                                     if (accepted) {
                                         verified = mapped
                                         break
@@ -1523,11 +1505,6 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
                         } } catch (e: CancellationException) { throw e }
                           catch (_: Exception) { null }
                         val verified = mapping
-                        Log.i("ElevateSeasonAudit", "feature=HISTORY phase=RESULT season=$sn" +
-                            " status=${if (verified == null && localIds.isEmpty()) "UNVERIFIED" else "MATCH_OR_LOCAL"}" +
-                            " kitsu=${verified?.kitsu ?: localIds["kitsu"]}" +
-                            " mal=${verified?.mal ?: localIds["mal"]}" +
-                            " anilist=${verified?.anilist ?: localIds["anilist"]}")
                         mappedSeason = SeasonTrackerIds(
                             verified?.mal?.toIntOrNull() ?: localIds["mal"]?.toIntOrNull(),
                             verified?.anilist?.toIntOrNull() ?: localIds["anilist"]?.toIntOrNull(),
@@ -1558,10 +1535,6 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
                     }
                 }
                 if (!valid(gen, sn)) return@launch
-                Log.i("ElevateSeasonAudit", "feature=HISTORY phase=TARGET season=$sn" +
-                    " providers=${ids.keys.sorted().joinToString(",")}" +
-                    " source=${if (originalLocalIds.isNotEmpty()) "EPISODE" else "MAPPED_OR_PAGE"}")
-                MetaTrace.log("HISTORY", "key=$historyKey event=IDS_READY providers=${ids.keys}")
                 val matched = AccountManager.syncApis.filter { ids.containsKey(it.idPrefix) }
                     .filter { it.authUser() != null }
                 if (episodeBased && seasonNumbers.isEmpty() &&
@@ -1589,18 +1562,18 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
                 val replies = matched.map { repo ->
                     async(Dispatchers.IO) {
                         val id = ids.getValue(repo.idPrefix)
-                        val state = MetaTrace.timed("HISTORY_STATUS", "$historyKey:${repo.idPrefix}") { repo.status(id) }
+                        val state = repo.status(id)
 
                         val meta = if (repo.idPrefix == "mal" || repo.idPrefix == "kitsu")
-                            null else MetaTrace.timed("HISTORY_METADATA", "$historyKey:${repo.idPrefix}") { repo.load(id) }
+                            null else repo.load(id)
                         val remote = state.getOrNull()
                         val simklExact = if (generalSimkl && repo.idPrefix == "simkl")
-                            MetaTrace.timed("HISTORY_SIMKL_SEASON", historyKey) { simklSeasonRead(repo, id, sn) } else null
+                            simklSeasonRead(repo, id, sn) else null
                         if (generalSimkl && repo.idPrefix == "simkl" && simklExact != null)
                             simklSeasonReplies["simkl"] = simklExact
                         val animeExact = if (seasonAwareAnime &&
                             repo.idPrefix == "simkl" && mappedSeason != null) {
-                            MetaTrace.timed("HISTORY_SIMKL_ANIME", historyKey) { simklAnimeRead(repo, mappedSeason!!, sn) }
+                            simklAnimeRead(repo, mappedSeason!!, sn)
                         } else null
                         if (seasonAwareAnime && repo.idPrefix == "simkl" &&
                             animeExact != null) simklAnimeReplies["simkl"] = animeExact
@@ -1656,7 +1629,7 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
                             val targets=it.sourceIds.map { source ->
                                 JSONObject().put("simkl",source)
                             }
-                            val scores=MetaTrace.timed("HISTORY_SIMKL_RATING", historyKey) { simklScores(repo,targets,true) }
+                            val scores=simklScores(repo,targets,true)
                             ratingLoaded["simkl"]=scores!=null
                             val score=scores?.distinctBy { value -> value?.toInt(10) }
                                 ?.singleOrNull()
@@ -1671,7 +1644,6 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
                         Triple(repo.idPrefix, fields, Pair(total, origin))
                     }
                 }.awaitAll()
-                MetaTrace.log("HISTORY", "key=$historyKey event=REPLIES count=${replies.size}")
                 if (!valid(gen, sn)) { return@launch }
                 statuses["simkl"]?.let { simkl ->
                     simkl.simklSeason = simklSeasonReplies["simkl"]
@@ -1704,7 +1676,7 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
                     }
                 }
                 updateOptions()
-                MetaTrace.timed("HISTORY_RENDER", historyKey) { render() }
+                render()
             }
         }
 
@@ -2183,9 +2155,6 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
                 } catch(e:Exception) {
                     false
                 }
-                Log.i("ElevateSeasonAudit", "feature=HISTORY phase=WRITE_RESULT season=$sn" +
-                    " provider=$prefix id=$id status=${if (result) "VERIFIED" else if (writeAcceptedButUnconfirmed) "PENDING" else "FAILED"}" +
-                    " watched=${draft.watched} state=${draft.status}")
                 if(result || writeAcceptedButUnconfirmed) {
                     try {
                         withContext(Dispatchers.IO) { refreshAfterVerifiedWrite(tracker,prefix) }

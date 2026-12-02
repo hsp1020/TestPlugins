@@ -154,7 +154,7 @@ internal class ElevateMdbRatings(
                 return emptyList()
             }
             if (response.code !in 200..299) return emptyList()
-            val rows = MetaTrace.timed("PMDB_JSON", "$id:$page") { JSONObject(response.text).optJSONArray("items") } ?: return emptyList()
+            val rows = JSONObject(response.text).optJSONArray("items") ?: return emptyList()
             for (i in 0 until rows.length()) {
                 val row = rows.optJSONObject(i) ?: continue
                 val source = sources[row.optString("label").trim().uppercase(Locale.ROOT)] ?: continue
@@ -187,7 +187,7 @@ internal class ElevateMdbRatings(
         val flight = synchronized(inflight) {
             inflight[key] ?: io.async(start = CoroutineStart.LAZY) {
                 val result = try {
-                    MetaTrace.timed("PMDB_QUERY", key.id) { withTimeoutOrNull(32_000L) { semaphore.withPermit { MetaTrace.log("PMDB_QUEUE", "key=${key.id} event=ACQUIRED"); query(key) } } }
+                    withTimeoutOrNull(32_000L) { semaphore.withPermit { query(key) } }
                         ?: emptyList()
                 } catch (e: CancellationException) { throw e }
                   catch (_: Exception) { emptyList() }
@@ -204,7 +204,7 @@ internal class ElevateMdbRatings(
                 started.start()
             }
         }
-        return MetaTrace.timed("PMDB_AWAIT", key.id) { flight.await() }
+        return flight.await()
     }
 
     // Reuse one verified Simkl ID mapping across PMDB, history and poster features.
