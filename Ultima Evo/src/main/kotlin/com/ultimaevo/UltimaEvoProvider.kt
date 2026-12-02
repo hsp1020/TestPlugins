@@ -289,26 +289,14 @@ class UltimaEvoProvider(private val instanceId: Int, private val customName: Str
     }
 
     override suspend fun load(url: String): LoadResponse? {
-        val started = android.os.SystemClock.elapsedRealtime()
-        val key = url.hashCode()
-        android.util.Log.i("MetaTrace", "component=UltimaEvo t=$started stage=PROXY_LOAD key=$key event=START")
-        try {
-            applyAdBlockPatch()
-            android.util.Log.i("MetaTrace", "component=UltimaEvo t=${android.os.SystemClock.elapsedRealtime()} stage=PROXY_PATCH key=$key ms=${android.os.SystemClock.elapsedRealtime() - started}")
-            return withContext(Dispatchers.IO) {
+        applyAdBlockPatch() 
+        return withContext(Dispatchers.IO) {
             val allProviders = getSafeAllProviders().filter { it.hasMainPage && !it.mainUrl.startsWith("ultima_evo") }
             val exactProvider = allProviders.find { url.startsWith(it.mainUrl) }
             
             if (exactProvider != null) {
                 try {
-                    val providerStarted = android.os.SystemClock.elapsedRealtime()
-                    android.util.Log.i("MetaTrace", "component=UltimaEvo t=$providerStarted stage=PROXY_PROVIDER key=$key provider=${exactProvider.name} event=START")
-                    val res = try {
-                        exactProvider.load(url)
-                    } finally {
-                        val ended = android.os.SystemClock.elapsedRealtime()
-                        android.util.Log.i("MetaTrace", "component=UltimaEvo t=$ended stage=PROXY_PROVIDER key=$key provider=${exactProvider.name} event=END ms=${ended - providerStarted}")
-                    }
+                    val res = exactProvider.load(url)
                     if (res != null) return@withContext res
                 } catch (e: Exception) {
                     e.printStackTrace()
@@ -316,10 +304,6 @@ class UltimaEvoProvider(private val instanceId: Int, private val customName: Str
                 }
             }
             null
-            }
-        } finally {
-            val ended = android.os.SystemClock.elapsedRealtime()
-            android.util.Log.i("MetaTrace", "component=UltimaEvo t=$ended stage=PROXY_LOAD key=$key event=END ms=${ended - started}")
         }
     }
 

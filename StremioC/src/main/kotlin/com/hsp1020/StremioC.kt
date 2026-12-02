@@ -5257,7 +5257,8 @@ open class StremioC(
         val fetchedGenreIds: List<Int> = emptyList(),
         val fetchedBackdrop: String? = null,
         val fetchedPoster: String? = null,
-        val fetchedGenres: List<String> = emptyList()
+        val fetchedGenres: List<String> = emptyList(),
+        val verifiedTmdbId: String? = null
     )
 
     private data class ProviderArtInfo(
@@ -5830,7 +5831,10 @@ open class StremioC(
                     ?.let { "https://image.tmdb.org/t/p/w1280$it" },
                 detailRes.posterPath?.takeIf(String::isNotBlank)
                     ?.let { "https://image.tmdb.org/t/p/w780$it" },
-                detailRes.genres.orEmpty().mapNotNull { it.name?.takeIf(String::isNotBlank) }
+                detailRes.genres.orEmpty().mapNotNull { it.name?.takeIf(String::isNotBlank) },
+                detailRes.id?.toString()?.takeIf { it == tmdbIdStr &&
+                    finalImdbId?.let { imdb -> IMDB_ID_REGEX.matches(imdb) &&
+                        detailRes.external_ids?.imdb_id == imdb } == true }
             )
         }
 
@@ -5854,7 +5858,8 @@ open class StremioC(
             year: Int? = null, 
             originalAnimeId: String? = null,
             animeEpisodeSeasons: Map<Int, AnimeSeasonMapping> = emptyMap(),
-            kitsuEpisodes: Map<Int, Map<Int, Int>> = emptyMap()
+            kitsuEpisodes: Map<Int, Map<Int, Int>> = emptyMap(),
+            sourceStatuses: org.json.JSONArray? = null
         ): List<Episode> {
             val videos = targetVideos ?: emptyList()
 
@@ -6012,6 +6017,10 @@ open class StremioC(
                         originalAnimeId,
                         mappedKey, isAnime || mapping != null || kitsuEpisodes.containsKey(displaySeason)
                     )
+                    sourceStatuses?.put(org.json.JSONObject()
+                        .put("s", displaySeason).put("e", displayEpisode)
+                        .put("available", video.available ?: org.json.JSONObject.NULL)
+                        .put("released", video.released ?: org.json.JSONObject.NULL))
                     processedEpisodes.add(ep)
                 }
             }
@@ -6119,6 +6128,7 @@ open class StremioC(
             val relations = relatedTitles(provider, detailedEntry)
 
             var finalVideos = detailedEntry.videos ?: this@CatalogEntry.videos
+            val hasSourceVideos = !finalVideos.isNullOrEmpty()
             val finalTrailersSources = detailedEntry.trailersSources ?: this@CatalogEntry.trailersSources
             val finalTrailerStreams = detailedEntry.trailerStreams ?: this@CatalogEntry.trailerStreams
             val originalName = sequenceOf(detailedEntry.name, detailedEntry.title,
@@ -6290,6 +6300,20 @@ open class StremioC(
                     if (mapping != null) season to mapping else null
                 }.toMap()
             } else emptyMap()
+            // Missing range/season mapping already requires Kitsu, irrespective of TMDB season responses.
+            val earlyKitsuImdb = finalImdbId?.takeIf { IMDB_ID_REGEX.matches(it) }
+            val earlyKitsu = if (addonAnime && tmdbType == "tv" && earlyKitsuImdb != null &&
+                hasSourceVideos && !isSingleMovie(finalType, finalVideos) && finalVideos.orEmpty().any { video ->
+                    val season = video.seasonNumber
+                    season != null && !video.skipMetadataFallback() &&
+                        animeEpisodeSeasons[season]?.let { mapping ->
+                            mapping.tmdbSeason != null || video.absoluteEpisode?.let { n ->
+                                mapping.tmdbRanges.singleOrNull { n >= it.start && (it.end == null || n <= it.end) }
+                            } != null
+                        } != true
+                }) async(Dispatchers.IO) {
+                    MetaTrace.timed("STREMIO_KITSU_EARLY", traceKey) { provider.fetchKitsuImdbEpisodes(earlyKitsuImdb) }
+                } else null
             var tmdbData: FetchedTmdbData? = null
             if (tmdbType != null && tmdbIdStr != null &&
                 (!nonstandardType || eligibleNonstandardId)) {
@@ -6407,6 +6431,7 @@ open class StremioC(
             }
             val needsKitsu = !confirmedNonAnime && !finalVideos.isNullOrEmpty() &&
                 !isSingleMovie(finalType, finalVideos) && finalVideos.orEmpty().any { video ->
+                if (hasSourceVideos && video.skipMetadataFallback()) return@any false
                 val season = video.seasonNumber ?: return@any false
                 val mapping = animeEpisodeSeasons[season]
                 val absolute = video.absoluteEpisode
@@ -6431,7 +6456,7 @@ open class StremioC(
                         }.getOrDefault(false)
                 }
             }
-            val kitsuImdbDeferred = if (needsKitsu) async(Dispatchers.IO) {
+            val kitsuImdbDeferred = earlyKitsu ?: if (needsKitsu) async(Dispatchers.IO) {
                 MetaTrace.timed("STREMIO_KITSU_IMDB", traceKey) {
                     provider.fetchKitsuImdbEpisodes(finalImdbId)
                 }
@@ -6526,6 +6551,11 @@ open class StremioC(
                 val validImdb = cleanImdbId?.takeIf { it.startsWith("tt") }
                 validImdb?.let { addImdbId(it) }
                 if (validImdb == null) cleanTmdbId?.takeIf { it.isNotBlank() }?.let { addTMDbId(it) }
+                tmdbData?.verifiedTmdbId?.takeIf { it == cleanTmdbId }?.let { id ->
+                    syncData["metadata_tmdb_id"] = id
+                    tmdbType?.let { syncData["metadata_tmdb_type"] = it }
+                    MetaTrace.log("STREMIO_TMDB_ID_HINT", "id=$id type=$tmdbType imdb=$validImdb")
+                }
 
                 if (this@CatalogEntry.id?.let { IMDB_ID_REGEX.matches(it) } != true || canSyncAnimeTrackers) {
                     finalAniId?.let { addAniListId(it) }
@@ -6635,6 +6665,7 @@ open class StremioC(
                         fallbackId?.let { season to provider.fetchKitsuAbsoluteEpisodes(it) }
                     } else null
                 }.toMap()
+                val sourceStatuses = if (hasSourceVideos) org.json.JSONArray() else null
                 val finalEpisodes = MetaTrace.timed("STREMIO_EPISODE_MAP", traceKey) { processEpisodes(
                     provider, 
                     cleanImdbId, 
@@ -6654,7 +6685,7 @@ open class StremioC(
                     finalKitsuId?.toString() ?: this@CatalogEntry.kitsuIdExt,
                     finalYear, 
                     originalAnimeId,
-                    animeEpisodeSeasons, kitsuEpisodes
+                    animeEpisodeSeasons, kitsuEpisodes, sourceStatuses
                 ) }.onEach { episode ->
                     if (episode.runTime == null) episode.runTime = representativeRunTime
                 }
@@ -6681,6 +6712,9 @@ open class StremioC(
                 ) {
                     posterUrl = finalPoster; backgroundPosterUrl = finalBackground; score = Score.from10(finalRatingValue); year = finalYear
                     this.showStatus = finalShowStatus
+                    sourceStatuses?.takeIf { it.length() > 0 }?.let {
+                        syncData["metadata_episode_source_status"] = it.toString()
+                    }
                     if (specialsSeason != null) {
                         val seasonLabel = CloudStreamApp.context
                             ?.getString(com.lagradost.cloudstream3.R.string.season)
@@ -6712,6 +6746,7 @@ open class StremioC(
         @JsonProperty("description") val description: String? = null,
         @JsonProperty("firstAired") val firstAired: String? = null,
         @JsonProperty("released") val released: String? = null,
+        @JsonProperty("available") val available: Boolean? = null,
         @JsonProperty("runtime") val runtime: String? = null,
         @JsonProperty("rating") val rating: JsonNode? = null,
         @JsonProperty("tvdb_id") val tvdb_id: Int? = null,
@@ -6721,6 +6756,8 @@ open class StremioC(
         @JsonProperty("streams") val streams: JsonNode? = null,
         @JsonProperty("absoluteEpisode") val absoluteEpisode: Int? = null
     ) {
+        fun skipMetadataFallback(): Boolean = available == false || released == null
+
         fun embeddedStreamsJson(): String? = streams?.takeIf { it.isArray && it.size() > 0 }
             ?.let { runCatching { it.toString() }.getOrNull() }
 

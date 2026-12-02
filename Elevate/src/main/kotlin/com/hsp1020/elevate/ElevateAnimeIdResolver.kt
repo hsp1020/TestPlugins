@@ -58,6 +58,7 @@ internal object ElevateAnimeIdResolver {
     private val verifiedCache = object : LinkedHashMap<String, Pair<Long, VerifiedEpisode?>>(48, .75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Pair<Long, VerifiedEpisode?>>) = size > 96
     }
+    private val verifiedFlights = mutableMapOf<String, Deferred<VerifiedEpisode?>>()
     private val limiter = Semaphore(3)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val flights = mutableMapOf<String, Deferred<Mapping?>>()
@@ -167,92 +168,125 @@ internal object ElevateAnimeIdResolver {
     /** Verified episode-local identity. Never turn an unverified title-wide ID into a season ID. */
     suspend fun verifiedEpisode(imdb: String?, season: Int?, episode: Int,
         original: String? = null, feature: String = "UNKNOWN"): VerifiedEpisode? {
-        val source = original?.let { Regex("^(kitsu|mal|anilist):([0-9]+)$").matchEntire(it) }
         val key = listOf(imdb, season, episode, original).joinToString("|")
         val now = System.currentTimeMillis()
         if (episode <= 0) return null
-        synchronized(verifiedCache) {
+        val flight = synchronized(verifiedCache) {
             verifiedCache[key]?.takeIf { now - it.first < if (it.second == null) 120_000L else 3_600_000L }
                 ?.let {
                     audit(feature, "CACHE", "S$season E$episode result=${it.second?.via ?: "MISS"}")
                     return it.second
                 }
-        }
-        audit(feature, "INPUT", "imdb=$imdb S$season E$episode original=$original")
-        val resolved = withTimeoutOrNull(20_000L) {
-            if (source != null) {
-                val kind = source.groupValues[1]
-                val id = source.groupValues[2]
-                val mapped = resolve(kind, id)
-                if (mapped != null && when (kind) {
-                    "kitsu" -> mapped.kitsu == id
-                    "mal" -> mapped.mal == id
-                    else -> mapped.anilist == id
-                }) VerifiedEpisode(mapped, episode, "ORIGINAL_${kind.uppercase()}")
-                else null
-            } else if (imdb != null && imdb.matches(Regex("tt[0-9]+")) &&
-                season != null && season >= 0) {
-                // The IMDb-form Kitsu metadata carries exact S/E -> Kitsu local E pairs.
-                val exact = try {
-                    val meta = kitsuRoot(imdb)?.optJSONObject("meta")
-                    val videos = meta?.optJSONArray("videos")
-                    (0 until (videos?.length() ?: 0)).mapNotNull { index ->
-                        val v = videos?.optJSONObject(index) ?: return@mapNotNull null
-                        if (v.optInt("season", -1) != season ||
-                            v.optInt("episode", v.optInt("number", -1)) != episode) return@mapNotNull null
-                        val id = v.optString("kitsu_id").toLongOrNull()?.takeIf { it > 0 }
-                            ?.toString() ?: return@mapNotNull null
-                        val local = v.optInt("kitsuEpisode").takeIf { it > 0 }
-                            ?: return@mapNotNull null
-                        id to local
-                    }.distinct().singleOrNull()
-                } catch (cancelled: CancellationException) { throw cancelled }
-                  catch (_: Exception) { null }
-                audit(feature, "EXACT", "S$season E$episode status=${if (exact == null) "MISS_OR_AMBIGUOUS" else "MATCH"} kitsu=${exact?.first} local=${exact?.second}")
-                if (exact != null) {
-                    val m = resolve("kitsu", exact.first)
-                    if (m != null && m.kitsu == exact.first)
-                        return@withTimeoutOrNull VerifiedEpisode(m, exact.second, "KITSU_IMDB")
+            verifiedFlights[key]?.also {
+                audit(feature, "CACHE", "S$season E$episode result=JOIN")
+            } ?: scope.async(start = CoroutineStart.LAZY) {
+                val source = original?.let { Regex("^(kitsu|mal|anilist):([0-9]+)$").matchEntire(it) }
+                audit(feature, "INPUT", "imdb=$imdb S$season E$episode original=$original")
+                val resolved = withTimeoutOrNull(20_000L) {
+                    if (source != null) {
+                        val kind = source.groupValues[1]
+                        val id = source.groupValues[2]
+                        val mapped = resolve(kind, id)
+                        if (mapped != null && when (kind) {
+                            "kitsu" -> mapped.kitsu == id
+                            "mal" -> mapped.mal == id
+                            else -> mapped.anilist == id
+                        }) VerifiedEpisode(mapped, episode, "ORIGINAL_${kind.uppercase()}")
+                        else null
+                    } else if (imdb != null && imdb.matches(Regex("tt[0-9]+")) &&
+                        season != null && season >= 0) {
+                        // The IMDb-form Kitsu metadata carries exact S/E -> Kitsu local E pairs.
+                        val exact = try {
+                            val meta = kitsuRoot(imdb)?.optJSONObject("meta")
+                            val videos = meta?.optJSONArray("videos")
+                            (0 until (videos?.length() ?: 0)).mapNotNull { index ->
+                                val v = videos?.optJSONObject(index) ?: return@mapNotNull null
+                                if (v.optInt("season", -1) != season ||
+                                    v.optInt("episode", v.optInt("number", -1)) != episode) return@mapNotNull null
+                                val id = v.optString("kitsu_id").toLongOrNull()?.takeIf { it > 0 }
+                                    ?.toString() ?: return@mapNotNull null
+                                val local = v.optInt("kitsuEpisode").takeIf { it > 0 }
+                                    ?: return@mapNotNull null
+                                id to local
+                            }.distinct().singleOrNull()
+                        } catch (cancelled: CancellationException) { throw cancelled }
+                          catch (_: Exception) { null }
+                        audit(feature, "EXACT", "S$season E$episode status=${if (exact == null) "MISS_OR_AMBIGUOUS" else "MATCH"} kitsu=${exact?.first} local=${exact?.second}")
+                        if (exact != null) {
+                            val m = resolve("kitsu", exact.first)
+                            if (m != null && m.kitsu == exact.first)
+                                return@withTimeoutOrNull VerifiedEpisode(m, exact.second, "KITSU_IMDB")
+                        }
+                        if (season == 0) return@withTimeoutOrNull null
+                        val mapped = resolveByField("imdbId", imdb, season, allowSplitSeasons = true)
+                        val rangeCandidates = mapped?.let { candidate ->
+                            candidate.tvdbRanges.mapNotNull { r ->
+                                val absolute = episode.toLong() - r.offset
+                                if (r.season != season || absolute < r.start ||
+                                    r.end != null && absolute > r.end ||
+                                    absolute !in 1L..Int.MAX_VALUE.toLong()) null
+                                else (candidate.tvdbFromEpisode?.let { episode - it + 1 }
+                                    ?: absolute.toInt()).takeIf { it > 0 }
+                            }
+                        }?.distinct().orEmpty()
+                        if (rangeCandidates.size == 1 && mapped != null && mapped.kitsu != null &&
+                            kitsuEpisodeExists(mapped.kitsu, rangeCandidates.single()))
+                            return@withTimeoutOrNull VerifiedEpisode(mapped, rangeCandidates.single(), "AIO_TVDB_RANGE")
+                        val tvdbId = mapped?.tvdb
+                        audit(feature, "TVDB_INPUT", "S$season E$episode tvdb=$tvdbId ranges=${rangeCandidates.size}")
+                        if (tvdbId != null) {
+                            val tvdb = resolveTvdbEpisode(tvdbId, season, episode)
+                            val local = if (tvdb != null && tvdb.tvdb == tvdbId &&
+                                tvdb.tvdbSeason == season && tvdb.tvdbAbsoluteOrder == false)
+                                (episode - (tvdb.tvdbFromEpisode ?: 1) + 1).takeIf { it > 0 } else null
+                            audit(feature, "TVDB_VERIFY", "wanted=$tvdbId:S$season E$episode actual=${tvdb?.tvdb}:S${tvdb?.tvdbSeason} local=$local")
+                            if (local != null && tvdb != null && tvdb.kitsu != null &&
+                                kitsuEpisodeExists(tvdb.kitsu, local)) {
+                                val checked = resolve("kitsu", tvdb.kitsu)
+                                if (checked != null && checked.tvdb == tvdbId &&
+                                    checked.tvdbSeason == season)
+                                    return@withTimeoutOrNull VerifiedEpisode(checked, local, "AIO_TVDB")
+                            }
+                        }
+                        if (tvdbId != null && mapped != null && mapped.kitsu != null) {
+                            franchiseEpisode(mapped.kitsu, tvdbId, mapped.tvdbSeason, season, episode, feature)
+                        } else null
+                    } else null
                 }
-                if (season == 0) return@withTimeoutOrNull null
-                val mapped = resolveByField("imdbId", imdb, season, allowSplitSeasons = true)
-                val rangeCandidates = mapped?.let { candidate ->
-                    candidate.tvdbRanges.mapNotNull { r ->
-                        val absolute = episode.toLong() - r.offset
-                        if (r.season != season || absolute < r.start ||
-                            r.end != null && absolute > r.end ||
-                            absolute !in 1L..Int.MAX_VALUE.toLong()) null
-                        else (candidate.tvdbFromEpisode?.let { episode - it + 1 }
-                            ?: absolute.toInt()).takeIf { it > 0 }
+                // Only explicit cached no-mapping responses establish absence.
+                val confirmedMissing = resolved == null && if (source != null) {
+                    val field = when (source.groupValues[1]) {
+                        "kitsu" -> "kitsuId"
+                        "mal" -> "malId"
+                        else -> "anilistId"
                     }
-                }?.distinct().orEmpty()
-                if (rangeCandidates.size == 1 && mapped != null && mapped.kitsu != null &&
-                    kitsuEpisodeExists(mapped.kitsu, rangeCandidates.single()))
-                    return@withTimeoutOrNull VerifiedEpisode(mapped, rangeCandidates.single(), "AIO_TVDB_RANGE")
-                val tvdbId = mapped?.tvdb
-                audit(feature, "TVDB_INPUT", "S$season E$episode tvdb=$tvdbId ranges=${rangeCandidates.size}")
-                if (tvdbId != null) {
-                    val tvdb = resolveTvdbEpisode(tvdbId, season, episode)
-                    val local = if (tvdb != null && tvdb.tvdb == tvdbId &&
-                        tvdb.tvdbSeason == season && tvdb.tvdbAbsoluteOrder == false)
-                        (episode - (tvdb.tvdbFromEpisode ?: 1) + 1).takeIf { it > 0 } else null
-                    audit(feature, "TVDB_VERIFY", "wanted=$tvdbId:S$season E$episode actual=${tvdb?.tvdb}:S${tvdb?.tvdbSeason} local=$local")
-                    if (local != null && tvdb != null && tvdb.kitsu != null &&
-                        kitsuEpisodeExists(tvdb.kitsu, local)) {
-                        val checked = resolve("kitsu", tvdb.kitsu)
-                        if (checked != null && checked.tvdb == tvdbId &&
-                            checked.tvdbSeason == season)
-                            return@withTimeoutOrNull VerifiedEpisode(checked, local, "AIO_TVDB")
+                    knownMissingMapping("$field:${source.groupValues[2]}")
+                } else if (imdb != null && season != null && season >= 0) {
+                    val kitsuMissing = synchronized(kitsuCache) {
+                        kitsuCache[imdb]?.let { it.root.optString("err") == "not found" &&
+                            System.currentTimeMillis() - it.at in 0 until it.ttl } == true
                     }
+                    kitsuMissing && (season == 0 || knownMissingMapping("imdbId:$imdb:$season:episode-mapping"))
+                } else false
+                if (resolved != null || confirmedMissing) synchronized(verifiedCache) {
+                    verifiedCache[key] = System.currentTimeMillis() to resolved
                 }
-                if (tvdbId != null && mapped != null && mapped.kitsu != null) {
-                    franchiseEpisode(mapped.kitsu, tvdbId, mapped.tvdbSeason, season, episode, feature)
-                } else null
-            } else null
+                audit(feature, "RESULT", "status=${if (resolved == null) "UNVERIFIED" else "MATCH"} via=${resolved?.via} kitsu=${resolved?.mapping?.kitsu} mal=${resolved?.mapping?.mal} anilist=${resolved?.mapping?.anilist} local=${resolved?.localEpisode} confirmedMissing=$confirmedMissing")
+                resolved
+            }.also { task ->
+                verifiedFlights[key] = task
+                task.invokeOnCompletion { synchronized(verifiedCache) {
+                    if (verifiedFlights[key] === task) verifiedFlights.remove(key)
+                } }
+            }
         }
-        if (resolved != null) synchronized(verifiedCache) { verifiedCache[key] = System.currentTimeMillis() to resolved }
-        audit(feature, "RESULT", "status=${if (resolved == null) "UNVERIFIED" else "MATCH"} via=${resolved?.via} kitsu=${resolved?.mapping?.kitsu} mal=${resolved?.mapping?.mal} anilist=${resolved?.mapping?.anilist} local=${resolved?.localEpisode}")
-        return resolved
+        flight.start()
+        return flight.await()
+    }
+
+    private fun knownMissingMapping(key: String): Boolean = synchronized(cache) {
+        cache[key]?.let { it.second == null &&
+            System.currentTimeMillis() - it.first in 0 until MISSING_TTL } == true
     }
 
     private fun audit(feature: String, phase: String, message: String) {
