@@ -50,9 +50,9 @@ internal object ElevateAnimeIdResolver {
         "aio.atbphosting.com", "aiostreams.stremio.ru", "aiostreams.viren070.me"
     )
     private data class KitsuEntry(val root: JSONObject, val at: Long, val ttl: Long)
-    private val kitsuCache = object : LinkedHashMap<String, KitsuEntry>(16, .75f, true) {
+    private val kitsuCache = object : LinkedHashMap<String, KitsuEntry>(96, .75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, KitsuEntry>) =
-            size > 16
+            size > 96
     }
     private val kitsuFlights = mutableMapOf<String, Deferred<JSONObject?>>()
     private val verifiedCache = object : LinkedHashMap<String, Pair<Long, VerifiedEpisode?>>(48, .75f, true) {
