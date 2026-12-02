@@ -214,7 +214,8 @@ internal class ElevateActorHook(
                 ElevateMediaIdentity.Ids(imdb = ids.imdb, tmdb = ids.tmdb, simkl = ids.simkl), movie)
             else null
         val aioMapping = if (!nativeAnime && simklMapping == null && !movie &&
-            selectedSeason != null) {
+            selectedSeason != null && !ElevateMediaIdentity.confirmedNonAnimation(
+                response, page.syncData, ids.tmdb, ids.imdb, movie, locale)) {
             val imdb = ids.imdb ?: ids.tmdb?.let {
                 ElevateIdResolver.imdbForTmdb(it, false)
             }

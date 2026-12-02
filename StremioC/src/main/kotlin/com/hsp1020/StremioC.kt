@@ -178,7 +178,7 @@ private object MetadataDiskCache {
     private const val MAX_RAW_BYTES = 2 * 1024 * 1024
     private const val ANIME_EMPTY_TTL_MS = 15L * 60 * 1000
     private val entryLimits = mapOf("detail" to 700, "season" to 300, "find" to 5000,
-        "anime" to 5000, "missing_anime" to 1000, "missing_find" to 1000, "meta" to 200)
+        "anime" to 5000, "missing_anime" to 1000, "missing_find" to 1000, "meta" to 200, "kitsu" to 1000)
     private val lock = Any()
     private var quotaChecked = false
     private var cleanedOldTemps = false
@@ -226,24 +226,25 @@ private object MetadataDiskCache {
             val stamp = body.substringBefore('\n').toLongOrNull()
             val now = System.currentTimeMillis()
             val firstNewline = body.indexOf('\n')
-            val secondNewline = if (kind == "meta" && firstNewline >= 0)
+            val hasStoredTtl = kind == "meta" || kind == "kitsu"
+            val secondNewline = if (hasStoredTtl && firstNewline >= 0)
                 body.indexOf('\n', firstNewline + 1) else -1
             val ttl = when (kind) {
                 "season" -> SEASON_TTL_MS
                 "missing_anime", "missing_find" -> ANIME_EMPTY_TTL_MS
-                "meta" -> if (secondNewline > firstNewline)
+                "meta", "kitsu" -> if (secondNewline > firstNewline)
                     body.substring(firstNewline + 1, secondNewline).toLongOrNull() ?: 0L else 0L
                 else -> TTL_MS
             }
             if (stamp == null || stamp > now || ttl <= 0L ||
                 now - stamp >= ttl || firstNewline < 0 ||
-                (kind == "meta" && secondNewline < 0)) {
+                (hasStoredTtl && secondNewline < 0)) {
                 // Never delete here. A concurrent writer might have replaced this
                 // filename while the old inode was being read.
                 null
             } else {
                 file.setLastModified(now)
-                val json = body.substring(if (kind == "meta") secondNewline + 1
+                val json = body.substring(if (hasStoredTtl) secondNewline + 1
                     else firstNewline + 1)
                 if (json.toByteArray(Charsets.UTF_8).size > MAX_RAW_BYTES) null
                 else Entry(json, stamp, ttl)
@@ -258,7 +259,7 @@ private object MetadataDiskCache {
     }
 
     suspend fun write(kind: String, key: String, json: String, ttlMs: Long = TTL_MS) {
-        if (kind == "meta" && ttlMs <= 0L) {
+        if ((kind == "meta" || kind == "kitsu") && ttlMs <= 0L) {
             return
         }
         val rawBytes = json.toByteArray(Charsets.UTF_8).size
@@ -277,7 +278,7 @@ private object MetadataDiskCache {
                 GZIPOutputStream(temp.outputStream()).bufferedWriter(Charsets.UTF_8).use {
                     it.write(System.currentTimeMillis().toString())
                     it.newLine()
-                    if (kind == "meta") {
+                    if (kind == "meta" || kind == "kitsu") {
                         it.write(ttlMs.toString())
                         it.newLine()
                     }
@@ -3707,11 +3708,16 @@ open class StremioC(
                     return cached
                 }
         }
+        val disk = MetadataDiskCache.read("kitsu", id)?.takeIf { entry ->
+            runCatching { parseJson<JsonNode>(entry.first).isObject }.getOrDefault(false)
+        }
+        var body: String? = null
         var noMapping = false
         val episodes = runSuspendCatching {
-            val text = fetchSharedAnimeText("https://anime-kitsu.strem.fun/meta/series/kitsu:" +
+            val text = disk?.first ?: fetchSharedAnimeText("https://anime-kitsu.strem.fun/meta/series/kitsu:" +
                 id + ".json")
             val root = parseJson<JsonNode>(text)
+            body = text
             val videos = root.get("meta")?.get("videos")
             noMapping = root.get("err")?.asText() == "not found"
             if (videos == null || !videos.isArray) emptyMap() else
@@ -3722,8 +3728,13 @@ open class StremioC(
                 }.toMap()
         }.getOrNull()
         if (episodes != null && (episodes.isNotEmpty() || noMapping)) {
-            kitsuEpisodeCache[id] = episodes to System.currentTimeMillis()
-            MetaTrace.log("KITSU_CACHE", "key=$id state=WRITE ttl=${if (episodes.isEmpty()) "15m" else "24h"}")
+            kitsuEpisodeCache[id] = episodes to (disk?.second ?: System.currentTimeMillis())
+            if (disk != null) MetaTrace.log("KITSU_CACHE", "key=$id state=DISK empty=${episodes.isEmpty()}")
+            else {
+                body?.let { MetadataDiskCache.write("kitsu", id, it,
+                    if (episodes.isEmpty()) MISSING_MAPPING_TTL else METADATA_CACHE_TTL) }
+                MetaTrace.log("KITSU_CACHE", "key=$id state=WRITE ttl=${if (episodes.isEmpty()) "15m" else "24h"}")
+            }
         } else MetaTrace.log("KITSU_CACHE", "key=$id state=SKIP_UNVERIFIED")
         return episodes.orEmpty()
     }
@@ -3738,10 +3749,15 @@ open class StremioC(
                     return cached
                 }
         }
+        val disk = MetadataDiskCache.read("kitsu", imdb)?.takeIf { entry ->
+            runCatching { parseJson<JsonNode>(entry.first).isObject }.getOrDefault(false)
+        }
+        var body: String? = null
         var noMapping = false
         val episodes = runSuspendCatching {
-            val text = fetchSharedAnimeText("https://anime-kitsu.strem.fun/meta/series/$imdb.json")
+            val text = disk?.first ?: fetchSharedAnimeText("https://anime-kitsu.strem.fun/meta/series/$imdb.json")
             val root = parseJson<JsonNode>(text)
+            body = text
             val videos = root.get("meta")?.get("videos")
             noMapping = root.get("err")?.asText() == "not found"
             if (videos == null || !videos.isArray) emptyMap() else
@@ -3755,8 +3771,13 @@ open class StremioC(
                 }.toMap()
         }.getOrNull()
         if (episodes != null && (episodes.isNotEmpty() || noMapping)) {
-            kitsuImdbEpisodeCache[imdb] = episodes to System.currentTimeMillis()
-            MetaTrace.log("KITSU_CACHE", "key=$imdb state=WRITE ttl=${if (episodes.isEmpty()) "15m" else "24h"}")
+            kitsuImdbEpisodeCache[imdb] = episodes to (disk?.second ?: System.currentTimeMillis())
+            if (disk != null) MetaTrace.log("KITSU_CACHE", "key=$imdb state=DISK empty=${episodes.isEmpty()}")
+            else {
+                body?.let { MetadataDiskCache.write("kitsu", imdb, it,
+                    if (episodes.isEmpty()) MISSING_MAPPING_TTL else METADATA_CACHE_TTL) }
+                MetaTrace.log("KITSU_CACHE", "key=$imdb state=WRITE ttl=${if (episodes.isEmpty()) "15m" else "24h"}")
+            }
         } else MetaTrace.log("KITSU_CACHE", "key=$imdb state=SKIP_UNVERIFIED")
         return episodes.orEmpty()
     }
@@ -6520,6 +6541,7 @@ open class StremioC(
                     .mapNotNull { it?.trim()?.lowercase()?.takeIf { code ->
                         code.matches(Regex("[a-z]{2,3}")) && code != "und"
                     } }.firstOrNull()?.let { syncData["original_language"] = it }
+                if (genreIds.isNotEmpty()) syncData["tmdb_animation"] = (16 in genreIds).toString()
                 val metadataSwapAllowed = StremioC.isMetadataSwapAllowed(provider.mainUrl)
                 syncData["metadata_swap_allowed"] = metadataSwapAllowed.toString()
                 syncData["watch_progress_allowed"] = StremioC.isWatchProgressAllowed(provider.mainUrl).toString()

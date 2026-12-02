@@ -375,17 +375,25 @@ internal object ElevateAnimeIdResolver {
 
         val flight = synchronized(kitsuCache) {
             kitsuFlights[id] ?: scope.async(start = CoroutineStart.LAZY) {
+                val disk = ElevateMetadataDiskCache.read("kitsu", id)?.takeIf {
+                    runCatching { JSONObject(it.body) }.isSuccess
+                }
+                var body: String? = null
                 var noMapping = false
                 val result = try {
                     withTimeoutOrNull(10_000L) {
-                        limiter.withPermit {
-                            val response = app.get("https://anime-kitsu.strem.fun/meta/series/kitsu:$id.json", timeout = 8L)
-                            val root = JSONObject(response.text)
-                            noMapping = response.code in setOf(200, 404) && root.optString("err") == "not found"
-                            if (response.code != 200 && !noMapping)
+                        run {
+                            val response = if (disk == null) limiter.withPermit {
+                                app.get("https://anime-kitsu.strem.fun/meta/series/kitsu:$id.json", timeout = 8L)
+                            } else null
+                            val text = disk?.body ?: response?.text ?: error("Missing Kitsu response")
+                            val root = JSONObject(text)
+                            noMapping = (disk != null || response?.code == 200 || response?.code == 404) && root.optString("err") == "not found"
+                            if (response != null && response.code != 200 && !noMapping)
                                 throw IllegalStateException("Kitsu HTTP ${response.code}")
+                            body = text
                             val videos = root.optJSONObject("meta")?.optJSONArray("videos")
-                            MetaTrace.log("KITSU_RESPONSE", "key=$id code=${response.code} noMapping=$noMapping")
+                            if (response != null) MetaTrace.log("KITSU_RESPONSE", "key=$id code=${response.code} noMapping=$noMapping")
                             buildMap<Int, Int> {
                                 if (videos != null) for (n in 0 until videos.length()) {
                                     val video = videos.optJSONObject(n) ?: continue
@@ -405,9 +413,14 @@ internal object ElevateAnimeIdResolver {
 
                       emptyMap()
                   }
-                if (result.isNotEmpty() || noMapping) synchronized(kitsuCache) {
-                    kitsuCache[id] = System.currentTimeMillis() to result
-                    MetaTrace.log("KITSU_CACHE", "key=$id state=WRITE ttl=${if (result.isEmpty()) "15m" else "24h"}")
+                if (result.isNotEmpty() || noMapping) {
+                    synchronized(kitsuCache) { kitsuCache[id] = (disk?.at ?: System.currentTimeMillis()) to result }
+                    if (disk != null) MetaTrace.log("KITSU_CACHE", "key=$id state=DISK empty=${result.isEmpty()}")
+                    else {
+                        body?.let { ElevateMetadataDiskCache.write("kitsu", id, it,
+                            if (result.isEmpty()) MISSING_TTL else POSITIVE_TTL) }
+                        MetaTrace.log("KITSU_CACHE", "key=$id state=WRITE ttl=${if (result.isEmpty()) "15m" else "24h"}")
+                    }
                 } else MetaTrace.log("KITSU_CACHE", "key=$id state=SKIP_UNVERIFIED")
                 result
             }.also { task ->
@@ -437,17 +450,25 @@ internal object ElevateAnimeIdResolver {
         }
         val flight = synchronized(imdbKitsuCache) {
             imdbKitsuFlights[imdb] ?: scope.async(start = CoroutineStart.LAZY) {
+                val disk = ElevateMetadataDiskCache.read("kitsu", imdb)?.takeIf {
+                    runCatching { JSONObject(it.body) }.isSuccess
+                }
+                var body: String? = null
                 var noMapping = false
                 val result = try {
                     withTimeoutOrNull(10_000L) {
-                        limiter.withPermit {
-                            val response = app.get("https://anime-kitsu.strem.fun/meta/series/$imdb.json", timeout = 8L)
-                            val root = JSONObject(response.text)
-                            noMapping = response.code in setOf(200, 404) && root.optString("err") == "not found"
-                            if (response.code != 200 && !noMapping)
+                        run {
+                            val response = if (disk == null) limiter.withPermit {
+                                app.get("https://anime-kitsu.strem.fun/meta/series/$imdb.json", timeout = 8L)
+                            } else null
+                            val text = disk?.body ?: response?.text ?: error("Missing Kitsu response")
+                            val root = JSONObject(text)
+                            noMapping = (disk != null || response?.code == 200 || response?.code == 404) && root.optString("err") == "not found"
+                            if (response != null && response.code != 200 && !noMapping)
                                 throw IllegalStateException("Kitsu HTTP ${response.code}")
+                            body = text
                             val videos = root.optJSONObject("meta")?.optJSONArray("videos")
-                            MetaTrace.log("KITSU_RESPONSE", "key=$imdb code=${response.code} noMapping=$noMapping")
+                            if (response != null) MetaTrace.log("KITSU_RESPONSE", "key=$imdb code=${response.code} noMapping=$noMapping")
                             buildMap<Pair<Int, Int>, Int> {
                                 if (videos != null) for (i in 0 until videos.length()) {
                                     val video = videos.optJSONObject(i) ?: continue
@@ -463,9 +484,14 @@ internal object ElevateAnimeIdResolver {
                     } ?: emptyMap()
                 } catch (e: CancellationException) { throw e }
                   catch (_: Exception) { emptyMap() }
-                if (result.isNotEmpty() || noMapping) synchronized(imdbKitsuCache) {
-                    imdbKitsuCache[imdb] = System.currentTimeMillis() to result
-                    MetaTrace.log("KITSU_CACHE", "key=$imdb state=WRITE ttl=${if (result.isEmpty()) "15m" else "24h"}")
+                if (result.isNotEmpty() || noMapping) {
+                    synchronized(imdbKitsuCache) { imdbKitsuCache[imdb] = (disk?.at ?: System.currentTimeMillis()) to result }
+                    if (disk != null) MetaTrace.log("KITSU_CACHE", "key=$imdb state=DISK empty=${result.isEmpty()}")
+                    else {
+                        body?.let { ElevateMetadataDiskCache.write("kitsu", imdb, it,
+                            if (result.isEmpty()) MISSING_TTL else POSITIVE_TTL) }
+                        MetaTrace.log("KITSU_CACHE", "key=$imdb state=WRITE ttl=${if (result.isEmpty()) "15m" else "24h"}")
+                    }
                 } else MetaTrace.log("KITSU_CACHE", "key=$imdb state=SKIP_UNVERIFIED")
                 result
             }.also { task ->

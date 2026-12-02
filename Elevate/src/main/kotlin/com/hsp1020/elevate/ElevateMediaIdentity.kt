@@ -174,6 +174,18 @@ internal object ElevateMediaIdentity {
             (tags.contains("animation") && tags.contains("japanese")) ||
             ids.animeIds || ids.simklAnime
     }
+    // Provider metadata is an input, not a shared StremioC cache or API dependency.
+    suspend fun confirmedNonAnimation(response: LoadResponse?, sync: Map<String, String>?,
+        tmdb: String?, imdb: String?, movie: Boolean, locale: String): Boolean {
+        if (response?.type in setOf(TvType.Anime, TvType.AnimeMovie, TvType.OVA)) return false
+        val provided = response?.syncData?.get("tmdb_animation")?.toBooleanStrictOrNull()
+            ?: sync?.get("tmdb_animation")?.toBooleanStrictOrNull()
+        if (provided != null) return !provided
+        val id = tmdb ?: imdb?.let { ElevateIdResolver.cachedTmdbForImdb(it, movie) }
+        val known = id?.let { ElevateTmdbMetadata.cachedAnimation(it, movie, locale) }
+        return known == false
+    }
+
     /** Reuse Elevate's exact Simkl mapping, even when only IMDb or TMDB is available. */
     suspend fun simklMapping(ids: Ids, movie: Boolean): ElevateIdResolver.Mapping? {
         val found = ids.simkl?.let { ElevateIdResolver.simkl(it, movie) } ?: run {

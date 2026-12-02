@@ -100,6 +100,7 @@ internal class ElevateMetadataSwap(private val application: Application) :
         val videos: List<AioVideo> = emptyList(),
         val originalLanguage: String? = null,
         val tmdbAnimation: Boolean = false,
+        val tmdbNonAnimation: Boolean = false,
         val tmdbSeasons: Map<Int, Int> = emptyMap(),
         val links: List<AddonLink> = emptyList()
     ) {
@@ -124,6 +125,7 @@ internal class ElevateMetadataSwap(private val application: Application) :
                 englishTitle = englishTitle ?: other.englishTitle,
                 originalLanguage = originalLanguage ?: other.originalLanguage,
                 tmdbAnimation = tmdbAnimation || other.tmdbAnimation,
+                tmdbNonAnimation = tmdbNonAnimation || other.tmdbNonAnimation,
                 tmdbSeasons = tmdbSeasons.ifEmpty { other.tmdbSeasons },
                 links = links.ifEmpty { other.links }
             )
@@ -445,11 +447,8 @@ internal class ElevateMetadataSwap(private val application: Application) :
             emptyMap(), logoForeign = foreign,
             originalTitle = originalName, englishTitle = english ?: originalName,
             originalLanguage = json.string("original_language"),
-            tmdbAnimation = json.optJSONArray("genres")?.let { genres ->
-                (0 until genres.length()).any {
-                    genres.optJSONObject(it)?.optInt("id") == 16
-                }
-            } == true,
+            tmdbAnimation = ElevateTmdbMetadata.animationFromGenres(json.optJSONArray("genres")) == true,
+            tmdbNonAnimation = ElevateTmdbMetadata.animationFromGenres(json.optJSONArray("genres")) == false,
             tmdbSeasons = json.optJSONArray("seasons")?.let { seasons ->
                 (0 until seasons.length()).mapNotNull { index ->
                     seasons.optJSONObject(index)?.let { row ->
@@ -1042,7 +1041,9 @@ internal class ElevateMetadataSwap(private val application: Application) :
                     ?.minOrNull()
                 if (!movie && (provider == "TMDB" || policy != "true") &&
                     firstNativeSeason != null && ids.imdb != null &&
-                    ElevateMediaIdentity.anime(response, originalEpisodes?.firstOrNull(), ids)) {
+                    ElevateMediaIdentity.anime(response, originalEpisodes?.firstOrNull(), ids) &&
+                    !ElevateMediaIdentity.confirmedNonAnimation(response, page.syncData,
+                        ids.tmdb, ids.imdb, movie, locale)) {
                     val imdb = ids.imdb
                     launch(Dispatchers.IO) {
                         try {
@@ -1444,8 +1445,13 @@ internal class ElevateMetadataSwap(private val application: Application) :
                 val traceKey = original?.url?.hashCode()
                 val ids = ElevateMediaIdentity.collect(nativeResponse,
                     extraSync = original?.syncData, urls = listOfNotNull(original?.url))
-                val anime = ElevateMediaIdentity.anime(nativeResponse, base.firstOrNull(), ids) ||
-                    (source.originalLanguage.equals("ja", true) && source.tmdbAnimation)
+                val nativeAnime = nativeResponse?.type in setOf(TvType.Anime, TvType.AnimeMovie, TvType.OVA)
+                val confirmedNonAnimation = !nativeAnime && (source.tmdbNonAnimation ||
+                    (!source.tmdbAnimation && ElevateMediaIdentity.confirmedNonAnimation(nativeResponse,
+                        original?.syncData, ids.tmdb, ids.imdb, false,
+                        fragment.context?.let(::tmdbAppLocale).orEmpty())))
+                val anime = !confirmedNonAnimation && (ElevateMediaIdentity.anime(nativeResponse, base.firstOrNull(), ids) ||
+                    (source.originalLanguage.equals("ja", true) && source.tmdbAnimation))
                 if (source.source == "AIO") Log.i("ElevateAioTrace",
                     "phase=EP_INPUT key=$traceKey mode=${if (completeAio) "FULL" else "GENERAL"}" +
                         " native=${base.size} videos=${source.videos.size}" +

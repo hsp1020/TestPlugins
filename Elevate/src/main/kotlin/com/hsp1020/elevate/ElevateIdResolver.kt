@@ -33,7 +33,7 @@ internal object ElevateIdResolver {
     private val tmdbLimiter = Semaphore(6)
     private val simklCache = LinkedHashMap<String, Cached<Mapping?>>()
     private val simklFlights = mutableMapOf<String, Deferred<Mapping?>>()
-    private val redirectCache = LinkedHashMap<String, Cached<Pair<String, String>>>(48, .75f, true)
+    private val redirectCache = LinkedHashMap<String, Cached<Pair<String, String>?>>(48, .75f, true)
     private val redirectFlights = mutableMapOf<String, Deferred<Pair<String, String>?>>()
     private val tmdbCache = LinkedHashMap<String, Cached<String?>>()
     private val tmdbFlights = mutableMapOf<String, Deferred<String?>>()
@@ -83,7 +83,9 @@ internal object ElevateIdResolver {
         val label = "tmdb=$tmdbId type=$type"
         val flight = synchronized(redirectCache) {
             val now = System.currentTimeMillis()
-            redirectCache[key]?.takeIf { now - it.at in 0 until 3_600_000L }?.let {
+            redirectCache[key]?.takeIf {
+                now - it.at in 0 until (if (it.value == null) MISSING_TTL else 3_600_000L)
+            }?.let {
                 MetaTrace.log("SIMKL_REDIRECT_CACHE", "$label state=RAM")
                 return it.value
             }
@@ -123,6 +125,10 @@ internal object ElevateIdResolver {
                         }
                         if (reason != "INVALID_PATH" || destination == null)
                             return@withTimeoutOrNull null
+                        if (http == 301 && destination.encodedPath.isNullOrEmpty()) {
+                            reason = "NO_MAPPING"
+                            return@withTimeoutOrNull null
+                        }
                         val path = destination.pathSegments
                         val segment = path.getOrNull(0) ?: return@withTimeoutOrNull null
                         if (if (movie) segment != "movies" else segment !in setOf("tv", "anime")) {
@@ -144,14 +150,13 @@ internal object ElevateIdResolver {
                 MetaTrace.log("SIMKL_REDIRECT",
                     "$label http=$http locationHost=$locationHost locationPath=$locationPath" +
                         " result=${if (found == null) "EMPTY" else "MATCH"} reason=$reason")
-                if (found != null) {
+                if (found != null || reason == "NO_MAPPING") {
                     synchronized(redirectCache) {
                         redirectCache[key] = Cached(System.currentTimeMillis(), found)
                         if (redirectCache.size > 96) redirectCache.remove(redirectCache.keys.first())
                     }
-                    MetaTrace.log("SIMKL_REDIRECT_CACHE", "$label state=WRITE ttl=1h")
+                    MetaTrace.log("SIMKL_REDIRECT_CACHE", "$label state=WRITE ttl=${if (found == null) "15m" else "1h"}")
                 } else {
-                    // Until the actual absent-title redirect is verified, never negative-cache it.
                     MetaTrace.log("SIMKL_REDIRECT_CACHE", "$label state=SKIP_UNVERIFIED")
                 }
                 found
@@ -353,6 +358,12 @@ internal object ElevateIdResolver {
         return flight.await()
     }
 
+    fun cachedTmdbForImdb(imdb: String, movie: Boolean): String? = synchronized(imdbCache) {
+        imdbCache["${if (movie) "movie" else "tv"}:$imdb"]?.takeIf {
+            System.currentTimeMillis() - it.at in 0 until POSITIVE_TTL
+        }?.value
+    }
+
     /** Public Simkl ID lookup, independent of the user's Simkl login state. */
     suspend fun tmdbForImdb(rawImdb: String, movie: Boolean): String? {
         val imdb = rawImdb.takeIf(imdbPattern::matches) ?: return null
@@ -408,6 +419,8 @@ internal object ElevateIdResolver {
                             unique?.let { row ->
                                 ElevateTmdbMetadata.rememberOriginalLanguage(
                                     row.optInt("id").toString(), movie, row.optString("original_language"))
+                                ElevateTmdbMetadata.rememberAnimation(row.optInt("id").toString(), movie,
+                                    ElevateTmdbMetadata.animationFromGenres(row.optJSONArray("genre_ids"), false))
                                 row.optInt("id").toString()
                             }
                         }

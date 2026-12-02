@@ -55,6 +55,7 @@ internal object ElevateTmdbMetadata {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val cache = LinkedHashMap<String, Entry>(128, 0.75f, true)
     private val flights = mutableMapOf<String, Deferred<Entry?>>()
+    private val animationCache = LinkedHashMap<String, Pair<Long, Boolean>>(128, .75f, true)
     private val originLogoCache = LinkedHashMap<String, Pair<Long, JSONArray>>(128, 0.75f, true)
     private val originLogoFlights = mutableMapOf<String, Deferred<JSONArray?>>()
     private val seasonCache = LinkedHashMap<String, Pair<Long, JSONObject>>(128, 0.75f, true)
@@ -82,6 +83,41 @@ internal object ElevateTmdbMetadata {
                 previous?.creditsAt ?: 0L, previous?.detailAt ?: 0L)
             if (cache.size > 128) cache.remove(cache.keys.first())
         }
+    }
+
+    fun animationFromGenres(genres: JSONArray?, objects: Boolean = true): Boolean? {
+        if (genres == null) return null
+        val ids = (0 until genres.length()).mapNotNull { i ->
+            (if (objects) genres.optJSONObject(i)?.optInt("id") else genres.optInt(i))
+                ?.takeIf { it > 0 }
+        }
+        return if (ids.isEmpty()) null else 16 in ids
+    }
+
+    fun rememberAnimation(id: String, movie: Boolean, animation: Boolean?, at: Long = System.currentTimeMillis()) {
+        if (animation == null) return
+        val key = "${if (movie) "movie" else "tv"}:$id"
+        synchronized(cache) {
+            animationCache[key] = at to animation
+            if (animationCache.size > 128) animationCache.remove(animationCache.keys.first())
+        }
+    }
+
+    // Only reuse already fetched TMDB genres; never issue a classification request.
+    suspend fun cachedAnimation(id: String, movie: Boolean, locale: String): Boolean? {
+        val key = "${if (movie) "movie" else "tv"}:$id"
+        synchronized(cache) {
+            animationCache[key]?.takeIf { System.currentTimeMillis() - it.first in 0 until TTL }
+                ?.let { return it.second }
+            cache[key]?.fresh(System.currentTimeMillis())?.details?.let {
+                animationFromGenres(it.optJSONArray("genres"))?.let { return it }
+            }
+        }
+        val disk = ElevateMetadataDiskCache.read("tmdb_detail",
+            key + ":" + locale.lowercase(Locale.ROOT) + (if (movie) "" else ":seasons")) ?: return null
+        val value = runCatching { animationFromGenres(JSONObject(disk.body).optJSONArray("genres")) }.getOrNull()
+        rememberAnimation(id, movie, value, disk.at)
+        return value
     }
 
     suspend fun originalLanguage(
@@ -311,6 +347,7 @@ internal object ElevateTmdbMetadata {
                                  timeout = 12L)
                             if (response.code !in 200..299) return@async null
                             val json = MetaTrace.timed("TMDB_DETAIL_JSON", key) { JSONObject(response.text) }
+                            if (fetchDetails) rememberAnimation(id, movie, animationFromGenres(json.optJSONArray("genres")))
                             val original = if (fetchDetails) language(json.optString("original_language"))
                                 else null
                             // Keep only display fields; don't retain the full appended credits tree twice.
