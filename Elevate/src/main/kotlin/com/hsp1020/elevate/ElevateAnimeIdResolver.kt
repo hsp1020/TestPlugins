@@ -2,6 +2,7 @@ package com.hsp1020.elevate
 
 import com.lagradost.cloudstream3.app
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Deferred
@@ -62,6 +63,35 @@ internal object ElevateAnimeIdResolver {
     private val limiter = Semaphore(3)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val flights = mutableMapOf<String, Deferred<Mapping?>>()
+    // Only transport is shared; every caller still validates and caches its own mapping.
+    private val rawFlights = mutableMapOf<String, CompletableDeferred<Pair<Int, String>?>>()
+
+    private suspend fun mappingHttp(url: String): Pair<Int, String> {
+        val (flight, owner) = synchronized(rawFlights) {
+            rawFlights[url]?.let { it to false }
+                ?: (CompletableDeferred<Pair<Int, String>?>().also { rawFlights[url] = it } to true)
+        }
+        suspend fun request(): Pair<Int, String> {
+            val response = app.get(url, timeout = 5L)
+            return response.code to response.text
+        }
+        if (!owner) {
+            val shared = flight.await()
+            // Failed or malformed shared responses retain the independent host request.
+            if (shared != null && shared.first in 200..299 &&
+                runCatching { JSONObject(shared.second) }.isSuccess) return shared
+            return request()
+        }
+        var result: Pair<Int, String>? = null
+        try {
+            return request().also { result = it }
+        } finally {
+            synchronized(rawFlights) {
+                if (rawFlights[url] === flight) rawFlights.remove(url)
+            }
+            flight.complete(result)
+        }
+    }
     private val cache = object : LinkedHashMap<String, Pair<Long, Mapping?>>(48, .75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Pair<Long, Mapping?>>) =
             size > 96
@@ -605,11 +635,10 @@ internal object ElevateAnimeIdResolver {
 
                         val requestedAt = android.os.SystemClock.elapsedRealtime()
                         val root = if (host == "DISK" && diskRoot != null) diskRoot else try {
-                            val response = app.get(url, timeout = 5L)
-                            val body = response.text
-                            MetaTrace.log("AIO_RESPONSE_HTTP", "host=$host field=$field id=$id season=$season episode=$episode code=${response.code} bytes=${body.toByteArray(Charsets.UTF_8).size}")
-                            if (response.code !in 200..299) {
-                                MetaTrace.log("AIO_HTTP_RETRY", "host=$host field=$field id=$id season=$season episode=$episode code=${response.code}")
+                            val (code, body) = mappingHttp(url)
+                            MetaTrace.log("AIO_RESPONSE_HTTP", "host=$host field=$field id=$id season=$season episode=$episode code=$code bytes=${body.toByteArray(Charsets.UTF_8).size}")
+                            if (code !in 200..299) {
+                                MetaTrace.log("AIO_HTTP_RETRY", "host=$host field=$field id=$id season=$season episode=$episode code=$code")
                                 continue
                             }
                             JSONObject(body)

@@ -1785,8 +1785,12 @@ internal class ElevateMetadataSwap(private val application: Application) :
                         timeZone = TimeZone.getTimeZone("UTC")
                     }
                     val nativeDate = java.text.SimpleDateFormat("yyyy-MM-dd", Locale.ROOT)
-                    fun dayOf(raw: String?): Long? = raw?.take(10)?.let {
-                        runCatching { dateParser.parse(it)?.time?.div(86_400_000L) }.getOrNull()
+                    val parsedDays = HashMap<String, Long?>()
+                    fun dayOf(raw: String?): Long? {
+                        val date = raw?.take(10) ?: return null
+                        if (parsedDays.containsKey(date)) return parsedDays[date]
+                        return runCatching { dateParser.parse(date)?.time?.div(86_400_000L) }
+                            .getOrNull().also { parsedDays[date] = it }
                     }
                     val completeSourceSeasons = if (source.source == "AIO")
                         seasons.filter { appSeason ->
@@ -1946,6 +1950,7 @@ internal class ElevateMetadataSwap(private val application: Application) :
                     val aioByEpisode = buildMap<Pair<Int?, Int?>, AioVideo> {
                         for (video in source.videos) putIfAbsent(video.season to video.number, video)
                     }
+                    val responsesByTarget = responses.groupBy { it.first to it.second.first }
                     val result = LinkedHashMap<Pair<Int, Int>, EpisodeMeta>()
                     val used = mutableSetOf<Triple<String, Int, Int>>()
                     var imdbKitsuLoaded = false
@@ -1993,9 +1998,15 @@ internal class ElevateMetadataSwap(private val application: Application) :
                             Log.i("ElevateSeasonAudit", "feature=TMDB_SWAP phase=OFFSET" +
                                 " season=$appSeason tmdb=$targetId:S$mappedTmdbSeason" +
                                 " given=${mapping?.tmdbFromEpisode} previousEnd=$priorEnd start=$fromEpisode")
-                        val targets = responses.filter {
-                            it.first == appSeason && it.second.first == targetId
-                        }.associate { it.second.second to it.third }
+                        val targets = responsesByTarget[appSeason to targetId].orEmpty()
+                            .associate { it.second.second to it.third }
+                        val targetsByDay by lazy(LazyThreadSafetyMode.NONE) {
+                            targets.flatMap { (season, episodes) ->
+                                episodes.mapNotNull { (number, value) ->
+                                    dayOf(value.date)?.let { it to (season to number) }
+                                }
+                            }.groupBy({ it.first }, { it.second })
+                        }
                         var matches = 0
                         var misses = 0
                         for (number in numbersBySeason[appSeason].orEmpty().distinct().sorted()) {
@@ -2056,15 +2067,11 @@ internal class ElevateMetadataSwap(private val application: Application) :
                                 kitsuKey = candidates.singleOrNull()
                             }
                             val airDateCandidates = if (aioKey == null && kitsuKey == null &&
-                                originalDay != null && anime) targets.flatMap { (season, eps) ->
-                                eps.mapNotNull { (n, value) ->
-                                    val candidate = season to n
-                                    val tmdbDay = dayOf(value.date)
-                                    if (tmdbDay != null &&
-                                        kotlin.math.abs(originalDay - tmdbDay) <= 1L)
-                                        candidate else null
-                                }
-                            }.distinct() else emptyList()
+                                originalDay != null && anime) {
+                                (-1L..1L).flatMap { delta ->
+                                    targetsByDay[originalDay + delta].orEmpty()
+                                }.distinct()
+                            } else emptyList()
                             val airDateKey = airDateCandidates.singleOrNull()
                                 ?.takeUnless { Triple(targetId, it.first, it.second) in used }
                             val mapped = aioKey ?: kitsuKey ?: airDateKey

@@ -1057,6 +1057,30 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
         private var comboContainer: View? = null
         private var oldNames: TextView? = null
         private var syncModel: SyncViewModel? = null
+        private var panelOverride = false
+        private val syncPanel by lazy { root.findViewById<View>(R.id.result_overlapping_panels) }
+
+        // The native observer can lock the start panel when its own lookup fails.
+        // Elevate has independent, verified season-local providers.
+        private fun setSyncPanelLock(name: String): Boolean {
+            val panel = syncPanel ?: return false
+            return runCatching {
+                val method = panel.javaClass.methods.firstOrNull {
+                    it.name == "setStartPanelLockState" && it.parameterCount == 1 &&
+                        it.parameterTypes[0].isEnum
+                } ?: return false
+                val state = method.parameterTypes[0].enumConstants
+                    ?.firstOrNull { (it as? Enum<*>)?.name == name } ?: return false
+                method.invoke(panel, state)
+                true
+            }.getOrDefault(false)
+        }
+
+        private fun restoreSyncPanel() {
+            if (!panelOverride) return
+            val failed = syncModel?.userData?.value is Resource.Failure
+            if (setSyncPanelLock(if (failed) "CLOSE" else "UNLOCKED")) panelOverride = false
+        }
         private val isTv = fragment.javaClass.name.endsWith("ResultFragmentTv")
         // Native userData writes a new Editable to the shared field. While Elevate
         // owns the panel, keep that display update from feeding back into SYNCVM.
@@ -1163,6 +1187,8 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
                 // The native fragment observes these values first and writes to the same
                 // views. Restore the selected provider before the frame is drawn.
                 observe(model.userData, owner) {
+                    // The native observer has just applied its own lock state.
+                    panelOverride = false
                     if (combo != null) render()
                 }
                 observe(model.metadata, owner) {
@@ -1909,6 +1935,10 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
                 return
             }
             if (combo == null) return
+            if (statuses.isEmpty()) restoreSyncPanel()
+            else if (!panelOverride && syncModel?.userData?.value is Resource.Failure) {
+                panelOverride = setSyncPanelLock("UNLOCKED")
+            }
             if (target == null || target.loading || target.draft == null) {
 
                 applying = true
@@ -2340,6 +2370,7 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
                 tvUi?.available(false)
                 return
             }
+            restoreSyncPanel()
             val spinner = combo ?: return
             current?.let { input ->
                 input.filters = input.filters.filterNot { it === nativeProgressFilter }.toTypedArray()

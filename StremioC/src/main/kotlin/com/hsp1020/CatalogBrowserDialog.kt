@@ -1073,6 +1073,7 @@ internal class CatalogBrowserDialog(
         activity.currentFocus?.takeIf { it.id == R.id.home_child_more_info } else null
     private fun initialProgress(active: Boolean) {
         initialSkeleton = active
+        pageSkeletonSlots.visibility = View.INVISIBLE
         grid.visibility = if (active || inlineActive || collectionLevel?.rows == true) View.INVISIBLE else View.VISIBLE
         collectionRows.visibility = if (!active && !inlineActive && collectionLevel?.rows == true) View.VISIBLE else View.GONE
         pageSkeleton.visibility = if (active) View.VISIBLE else View.GONE
@@ -1085,14 +1086,17 @@ internal class CatalogBrowserDialog(
     }
     private fun pageProgress(active: Boolean) {
         initialSkeleton = false
+        pageSkeletonSlots.visibility = View.INVISIBLE
         pageSkeleton.visibility = if (active) View.VISIBLE else View.GONE
         if (active) pageSkeleton.startShimmer() else pageSkeleton.stopShimmer()
 
-        val last = grid.layoutManager?.findViewByPosition(items.lastIndex)
-        val extra = if (active && items.isNotEmpty() &&
-            items.size % grid.spanCount.coerceAtLeast(1) == 0) last?.height ?: dp(190) else 0
-        grid.setPadding(grid.paddingLeft, grid.paddingTop, grid.paddingRight, extra)
-        grid.clipToPadding = extra == 0
+        val count = if (grid.adapter === adapter) adapter.itemCount else 0
+        val last = grid.layoutManager?.findViewByPosition(count - 1)
+        val extra = if (active && count > 0 &&
+            count % grid.spanCount.coerceAtLeast(1) == 0) last?.height ?: dp(190) else 0
+        if (grid.paddingBottom != extra)
+            grid.setPadding(grid.paddingLeft, grid.paddingTop, grid.paddingRight, extra)
+        if (grid.clipToPadding != (extra == 0)) grid.clipToPadding = extra == 0
         if (active) grid.post {
             if (closed || !loading || pageSkeleton.visibility != View.VISIBLE) return@post
             updatePageSkeleton()
@@ -1105,7 +1109,10 @@ internal class CatalogBrowserDialog(
         if (initialSkeleton) {
 
             val cellWidth = grid.itemWidth
-            if (cellWidth <= dp(4) || grid.height <= 0) return
+            if (cellWidth <= dp(4) || grid.height <= 0) {
+                pageSkeletonSlots.visibility = View.INVISIBLE
+                return
+            }
             val posterHeight = stremioGridPosterHeight(cellWidth - dp(4), gridHorizontal)
             val rowHeight = posterHeight + dp(4)
             val rows = ((grid.height + rowHeight - 1) / rowHeight).coerceAtLeast(1)
@@ -1116,24 +1123,28 @@ internal class CatalogBrowserDialog(
                 val left = if (ViewCompat.getLayoutDirection(grid) == ViewCompat.LAYOUT_DIRECTION_RTL)
                     grid.width - (column + 1) * cellWidth + dp(2)
                 else column * cellWidth + dp(2)
-                pageSkeletonSlots.getChildAt(i).layoutParams =
-                    FrameLayout.LayoutParams(cellWidth - dp(4), posterHeight).apply {
-                        leftMargin = left
-                        topMargin = (i / columns) * rowHeight + dp(2)
-                    }
+                placeSkeletonSlot(i, cellWidth - dp(4), posterHeight,
+                    left, (i / columns) * rowHeight + dp(2))
             }
+            pageSkeletonSlots.visibility = View.VISIBLE
             return
         }
-        if (items.isEmpty()) return
-        val last = grid.layoutManager?.findViewByPosition(items.lastIndex) ?: return
-        val poster = last.findViewById<View>(R.id.background_card) ?: return
-        if (last.width <= 0 || last.height <= 0 || poster.width <= 0 || poster.height <= 0) return
+        val count = if (grid.adapter === adapter) adapter.itemCount else 0
+        val last = if (count > 0 && !grid.hasPendingAdapterUpdates())
+            grid.layoutManager?.findViewByPosition(count - 1) else null
+        val poster = last?.findViewById<View>(R.id.background_card)
+        if (last == null || poster == null || last.width <= 0 || last.height <= 0 ||
+            poster.width <= 0 || poster.height <= 0) {
+            // Never leave an overlay at the coordinates of a recycled item.
+            pageSkeletonSlots.visibility = View.INVISIBLE
+            return
+        }
         val posterBounds = Rect(0, 0, poster.width, poster.height)
         grid.offsetDescendantRectToMyCoords(poster, posterBounds)
-        val column = (items.size - 1) % columns
+        val column = (count - 1) % columns
         val rtl = ViewCompat.getLayoutDirection(grid) == ViewCompat.LAYOUT_DIRECTION_RTL
         val firstLeft = last.left + (if (rtl) column else -column) * last.width
-        val start = items.size % columns
+        val start = count % columns
         val number = columns - start
         val top = (if (start == 0) last.bottom else last.top) + posterBounds.top - last.top
         resizeSkeletonSlots(number)
@@ -1141,13 +1152,22 @@ internal class CatalogBrowserDialog(
             val columnIndex = start + index
             val left = firstLeft + (if (rtl) -columnIndex else columnIndex) * last.width +
                 posterBounds.left - last.left
-            pageSkeletonSlots.getChildAt(index).layoutParams =
-                FrameLayout.LayoutParams(poster.width, poster.height).apply {
-                    leftMargin = left
-                    topMargin = top
-                }
+            placeSkeletonSlot(index, poster.width, poster.height, left, top)
+        }
+        pageSkeletonSlots.visibility = View.VISIBLE
+    }
+
+    private fun placeSkeletonSlot(index: Int, width: Int, height: Int, left: Int, top: Int) {
+        val slot = pageSkeletonSlots.getChildAt(index)
+        val current = slot.layoutParams as? FrameLayout.LayoutParams
+        if (current?.width == width && current.height == height &&
+            current.leftMargin == left && current.topMargin == top) return
+        slot.layoutParams = FrameLayout.LayoutParams(width, height).apply {
+            leftMargin = left
+            topMargin = top
         }
     }
+
     private fun resizeSkeletonSlots(count: Int) {
         while (pageSkeletonSlots.childCount > count)
             pageSkeletonSlots.removeViewAt(pageSkeletonSlots.childCount - 1)
@@ -2008,10 +2028,10 @@ internal class CatalogBrowserDialog(
                 if (!closed) {
                     initialProgress(false)
                     updateCatalogResultState()
+                    autoFillIfShort(generation)
                 }
             }
             updateCatalogResultState()
-            autoFillIfShort(generation)
         } else {
             requestPage()
         }
@@ -2133,6 +2153,7 @@ internal class CatalogBrowserDialog(
         val selectedCatalog = catalog
         if (selectedProvider == null || selectedCatalog == null) return
         if (!chosen || loading || !hasNext || closed) return
+        if (grid.adapter === adapter && items.isNotEmpty() && adapter.itemCount != items.size) return
         if (collectionLevel != null) {
             requestCollectionContent()
             return
@@ -2166,15 +2187,19 @@ internal class CatalogBrowserDialog(
                 hasNext = selectedCatalog.supportsExtra("skip") && rawCount > 0 && !repeated && fresh.isNotEmpty()
                 prepareMediaGrid()
                 adapter.submitList(items.toList()) {
-                    if (ticket == generation && !closed) {
+                    if (ticket == generation && !closed && pageLoadId == pageLoadSequence) {
                         if (firstPage) initialProgress(false)
-                        else grid.post {
+                        else {
+                            pageSkeletonSlots.visibility = View.INVISIBLE
+                            grid.post {
                             // Keep the loading row until the new items have been committed.
                             // An older page must not hide a newer page's loading row.
                             if (!closed && ticket == generation && pageLoadId == pageLoadSequence)
                                 pageProgress(false)
+                            }
                         }
                         updateCatalogResultState()
+                        if (!loading) autoFillIfShort(ticket)
                     }
                 }
                 listSubmitted = true
@@ -2186,7 +2211,7 @@ internal class CatalogBrowserDialog(
                     }
                 }
                 retry.visibility = View.GONE
-                autoFillIfShort(ticket)
+                if (adapter.itemCount == items.size) autoFillIfShort(ticket)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {

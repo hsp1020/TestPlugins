@@ -308,17 +308,21 @@ private object MetadataDiskCache {
                                 acquired - lastQuotaCheckAtMs >= QUOTA_CHECK_MS
                             if (due) {
                                 val files = dir.listFiles()?.filter {
-                                    it.isFile && it.name.endsWith(".gz")
+                                    it.name.endsWith(".gz") && it.isFile
                                 }.orEmpty()
                                 var totalBytes = 0L
                                 var kindCount = 0
-                                for (entry in files) {
-                                    totalBytes += entry.length()
-                                    if (entry.name.startsWith("${kind}_")) kindCount++
+                                val lengths = LongArray(files.size)
+                                val prefix = "${kind}_"
+                                for ((index, entry) in files.withIndex()) {
+                                    val length = entry.length()
+                                    lengths[index] = length
+                                    totalBytes += length
+                                    if (entry.name.startsWith(prefix)) kindCount++
                                 }
                                 val trimNeeded = totalBytes > MAX_BYTES ||
                                     kindCount > (entryLimits[kind] ?: Int.MAX_VALUE)
-                                if (trimNeeded) trim(files)
+                                if (trimNeeded) trim(files, lengths)
                                 quotaChecked = true
                                 writesSinceQuotaCheck = 0
                                 lastQuotaCheckAtMs = android.os.SystemClock.elapsedRealtime()
@@ -337,16 +341,22 @@ private object MetadataDiskCache {
         }
     }
 
-    private fun trim(files: List<File>, limitBytes: Long = MAX_BYTES) {
+    private fun trim(files: List<File>, lengths: LongArray, limitBytes: Long = MAX_BYTES) {
+        val deleted = HashSet<File>()
         val byKind = files.groupBy { file ->
             entryLimits.keys.firstOrNull { kind -> file.name.startsWith("${kind}_") }
         }
         for ((kind, limit) in entryLimits) {
             val entries = byKind[kind].orEmpty()
             if (entries.size > limit) entries.map { it to it.lastModified() }
-                .sortedByDescending { it.second }.drop(limit).forEach { it.first.delete() }
+                .sortedByDescending { it.second }.drop(limit).forEach {
+                    if (it.first.delete()) deleted.add(it.first)
+                }
         }
-        val remaining = files.filter { it.exists() }.map { it to it.length() }
+        // Under the same writer lock, completed gzip files are immutable.
+        val remaining = files.mapIndexedNotNull { index, file ->
+            if (file !in deleted && file.exists()) file to lengths[index] else null
+        }
         var total = remaining.sumOf { it.second }
         if (total <= limitBytes) return
         // Snapshot the access time once per entry instead of stat calls during sorting.
