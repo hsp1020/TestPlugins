@@ -26,6 +26,8 @@ internal object ElevateIdResolver {
     )
     private data class Cached<T>(val at: Long, val value: T)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private const val POSITIVE_TTL = 86_400_000L
+    private const val MISSING_TTL = 900_000L
     private val imdbPattern = Regex("tt[0-9]{5,10}")
     private val simklLimiter = Semaphore(8)
     private val tmdbLimiter = Semaphore(6)
@@ -58,12 +60,21 @@ internal object ElevateIdResolver {
     }.getOrNull()?.takeIf(String::isNotBlank)
 
 
+    private fun traceSimkl(endpoint: String, code: Int, body: String) {
+        val shape = runCatching {
+            if (body.trimStart().startsWith("[")) "arraySize=${JSONArray(body).length()}"
+            else JSONObject(body).let { root ->
+                "error=${root.optString("error").take(80).filter { it.isLetterOrDigit() || it == '_' || it == '-' }} code=${root.optInt("code", -1)} ids=${root.optJSONObject("ids") != null} keys=${root.keys().asSequence().take(12).joinToString(",")}"
+            }
+        }.getOrDefault("nonJson")
+        MetaTrace.log("SIMKL_RESPONSE", "endpoint=$endpoint http=$code $shape")
+    }
+
     /** Resolve a TMDB credit ID through Simkl's exact-ID 301 redirect. */
     suspend fun simklForTmdb(tmdbId: Int, movie: Boolean): Pair<String, String>? {
         if (tmdbId <= 0) return null
-        val clientId = simklClientId() ?: AccountManager.syncApis
-            .firstOrNull { it.idPrefix == "simkl" }?.authData()
-            ?.let { SimklApi.getHeaders(it.token)["simkl-api-key"] }
+        val auth = AccountManager.syncApis.firstOrNull { it.idPrefix == "simkl" }?.authData()
+        val clientId = simklClientId() ?: auth?.let { SimklApi.getHeaders(it.token)["simkl-api-key"] }
             ?: return null
         return try {
             withTimeoutOrNull(9_000L) {
@@ -76,8 +87,10 @@ internal object ElevateIdResolver {
                         "app-name" to "elevate",
                         "app-version" to "1.0"
                     ),
-                    headers = mapOf("User-Agent" to "Elevate/1.0"),
+                    headers = (auth?.let { SimklApi.getHeaders(it.token) } ?: emptyMap()) +
+                        ("User-Agent" to "Elevate/1.0"),
                     timeout = 8L, allowRedirects = false)
+                traceSimkl("redirect", response.code, response.text)
                 if (response.code !in 300..399) return@withTimeoutOrNull null
                 val location = response.headers["Location"]
                     ?: response.headers["location"]
@@ -130,7 +143,7 @@ internal object ElevateIdResolver {
                 if (known.size == 1) return known.first()
             }
             simklCache[key]?.takeIf {
-                 now - it.at in 0 until if (it.value == null) 300_000L else 3_600_000L
+                 it.value != null && now - it.at in 0 until 3_600_000L
             }?.let { return it.value }
             simklFlights[key] ?: scope.async(start = CoroutineStart.LAZY) {
                 val found = try {
@@ -138,9 +151,11 @@ internal object ElevateIdResolver {
                     withTimeoutOrNull(16_000L) {
                         val params = mapOf("client_id" to clientId)
                         val resolvedSegment = segment ?: run {
-                            val result = JSONArray(app.get("https://api.simkl.com/search/id",
-                                params = params + ("simkl" to id), headers = headers,
-                                timeout = 7L).text)
+                            val response = app.get("https://api.simkl.com/search/id",
+                                params = params + ("simkl" to id), headers = headers, timeout = 7L)
+                            traceSimkl("search/id:simkl", response.code, response.text)
+                            if (response.code !in 200..299) return@withTimeoutOrNull null
+                            val result = JSONArray(response.text)
                             val match = (0 until result.length())
                                 .mapNotNull(result::optJSONObject).firstOrNull {
                                     it.optJSONObject("ids")?.optString("simkl") == id &&
@@ -158,9 +173,11 @@ internal object ElevateIdResolver {
                                 else -> return@withTimeoutOrNull null
                             }
                         }
-                        val detail = JSONObject(app.get("https://api.simkl.com/" +
-                            resolvedSegment + "/" + id, params = params, headers = headers,
-                            timeout = 7L).text)
+                        val response = app.get("https://api.simkl.com/" +
+                            resolvedSegment + "/" + id, params = params, headers = headers, timeout = 7L)
+                        traceSimkl("detail:$resolvedSegment", response.code, response.text)
+                        if (response.code !in 200..299) return@withTimeoutOrNull null
+                        val detail = JSONObject(response.text)
                         val ids = detail.optJSONObject("ids") ?: return@withTimeoutOrNull null
                         val actualMovie = when (resolvedSegment) {
                             "movies" -> true
@@ -186,10 +203,10 @@ internal object ElevateIdResolver {
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (e: Exception) { null }
-                synchronized(simklCache) {
-                    val entry = Cached(System.currentTimeMillis(), found)
+                if (found != null) synchronized(simklCache) {
+                    val entry: Cached<Mapping?> = Cached(System.currentTimeMillis(), found)
                     simklCache[key] = entry
-                    if (found != null) simklCache["$accountKey:$id:$movie:${found.segment}"] = entry
+                    simklCache["$accountKey:$id:$movie:${found.segment}"] = entry
                     if (simklCache.size > 96) simklCache.remove(simklCache.keys.first())
                 }
                 // Only unambiguous movie/TV identifiers can seed TMDB-to-IMDb.
@@ -201,6 +218,8 @@ internal object ElevateIdResolver {
                             Cached(System.currentTimeMillis(), found.imdb)
                         if (tmdbCache.size > 256) tmdbCache.remove(tmdbCache.keys.first())
                     }
+                    ElevateMetadataDiskCache.write("tmdb_imdb",
+                        "${if (found.movie) "movie" else "tv"}:${found.tmdb}", found.imdb, POSITIVE_TTL)
                 }
                 found
             }.also { task ->
@@ -222,9 +241,21 @@ internal object ElevateIdResolver {
         val now = System.currentTimeMillis()
         val flight = synchronized(tmdbCache) {
             tmdbCache[key]?.takeIf {
-                 now - it.at in 0 until if (it.value == null) 300_000L else 86_400_000L
-            }?.let { return it.value }
+                 now - it.at in 0 until (if (it.value == null) MISSING_TTL else POSITIVE_TTL)
+            }?.let { MetaTrace.log("ID_CACHE", "kind=tmdb_imdb key=$key state=RAM"); return it.value }
             tmdbFlights[key] ?: scope.async(start = CoroutineStart.LAZY) {
+                ElevateMetadataDiskCache.read("tmdb_imdb", key)?.let { disk ->
+                    if (disk.body == "null" || imdbPattern.matches(disk.body)) {
+                        val value = disk.body.takeUnless { it == "null" }
+                        synchronized(tmdbCache) {
+                            tmdbCache[key] = Cached(disk.at, value)
+                            if (tmdbCache.size > 256) tmdbCache.remove(tmdbCache.keys.first())
+                        }
+                        MetaTrace.log("ID_CACHE", "kind=tmdb_imdb key=$key state=DISK")
+                        return@async value
+                    }
+                }
+                var noMapping = false
                 val found = try {
                     val apiKey = tmdbApiKey()
                     if (apiKey == null) null else tmdbLimiter.withPermit {
@@ -233,17 +264,26 @@ internal object ElevateIdResolver {
                         val response = app.get("https://api.themoviedb.org/3/$type/$id/external_ids",
                             params = mapOf("api_key" to apiKey),
                              timeout = 7L)
-                        JSONObject(response.text).optString("imdb_id")
-                            .takeIf(imdbPattern::matches)
+                        val root = JSONObject(response.text)
+                        noMapping = response.code == 404 && root.optInt("status_code") == 34 ||
+                            response.code == 200 && root.optLong("id") == id.toLong() &&
+                            root.has("imdb_id") && root.isNull("imdb_id")
+                        if (response.code == 200 && root.optLong("id") == id.toLong())
+                            root.optString("imdb_id").takeIf(imdbPattern::matches) else null
                         }
                     }
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (_: Exception) { null }
-                synchronized(tmdbCache) {
-                    tmdbCache[key] = Cached(System.currentTimeMillis(), found)
-                    if (tmdbCache.size > 256) tmdbCache.remove(tmdbCache.keys.first())
-                }
+                if (found != null || noMapping) {
+                    synchronized(tmdbCache) {
+                        tmdbCache[key] = Cached(System.currentTimeMillis(), found)
+                        if (tmdbCache.size > 256) tmdbCache.remove(tmdbCache.keys.first())
+                    }
+                    ElevateMetadataDiskCache.write("tmdb_imdb", key, found ?: "null",
+                        if (found == null) MISSING_TTL else POSITIVE_TTL)
+                    MetaTrace.log("ID_CACHE", "kind=tmdb_imdb key=$key state=WRITE noMapping=$noMapping")
+                } else MetaTrace.log("ID_CACHE", "kind=tmdb_imdb key=$key state=SKIP_UNVERIFIED")
                 found
             }.also { task ->
                 tmdbFlights[key] = task
@@ -261,28 +301,52 @@ internal object ElevateIdResolver {
     /** Public Simkl ID lookup, independent of the user's Simkl login state. */
     suspend fun tmdbForImdb(rawImdb: String, movie: Boolean): String? {
         val imdb = rawImdb.takeIf(imdbPattern::matches) ?: return null
-        val clientId = simklClientId() ?: AccountManager.syncApis
-            .firstOrNull { it.idPrefix == "simkl" }?.authData()
-            ?.let { SimklApi.getHeaders(it.token)["simkl-api-key"] }
+        val auth = AccountManager.syncApis.firstOrNull { it.idPrefix == "simkl" }?.authData()
+        val clientId = simklClientId() ?: auth?.let { SimklApi.getHeaders(it.token)["simkl-api-key"] }
         val apiKey = tmdbApiKey()
-        if (clientId == null && apiKey == null) return null
         val key = "${if (movie) "movie" else "tv"}:$imdb"
         val now = System.currentTimeMillis()
         val task = synchronized(imdbCache) {
             imdbCache[key]?.takeIf {
-                 now - it.at in 0 until if (it.value == null) 300_000L else 86_400_000L
-            }?.let { return it.value }
+                 it.value != null && now - it.at in 0 until POSITIVE_TTL
+            }?.let { MetaTrace.log("ID_CACHE", "kind=imdb_tmdb key=$key state=RAM"); return it.value }
             imdbFlights[key] ?: scope.async(start = CoroutineStart.LAZY) {
-                // Prefer the direct TMDB find endpoint, then retain Simkl as fallback.
-                val direct = try {
+                ElevateMetadataDiskCache.read("imdb_tmdb", key)?.let { disk ->
+                    disk.body.toLongOrNull()?.takeIf { it > 0 }?.toString()?.let { value ->
+                        synchronized(imdbCache) {
+                            imdbCache[key] = Cached(disk.at, value)
+                            if (imdbCache.size > 256) imdbCache.remove(imdbCache.keys.first())
+                        }
+                        MetaTrace.log("ID_CACHE", "kind=imdb_tmdb key=$key state=DISK")
+                        return@async value
+                    }
+                }
+                if (clientId == null && apiKey == null) return@async null
+                // A confirmed TMDB miss does not suppress the independent Simkl fallback.
+                val missKey = "$key:tmdb-missing"
+                val ramMissing = synchronized(imdbCache) {
+                    imdbCache[missKey]?.let { it.value == null && System.currentTimeMillis() - it.at in 0 until MISSING_TTL } == true
+                }
+                val diskMissing = if (ramMissing) null else ElevateMetadataDiskCache.read("tmdb_find_missing", key)?.takeIf { it.body == "null" }
+                if (diskMissing != null) synchronized(imdbCache) {
+                    imdbCache[missKey] = Cached(diskMissing.at, null)
+                    if (imdbCache.size > 256) imdbCache.remove(imdbCache.keys.first())
+                }
+                var directMissing = false
+                val direct = if (ramMissing || diskMissing != null) {
+                    MetaTrace.log("ID_CACHE", "kind=tmdb_find key=$key state=NO_MAPPING_HIT")
+                    null
+                } else try {
                     if (apiKey == null) null else tmdbLimiter.withPermit {
                         withTimeoutOrNull(9_000L) {
                             val res = app.get("https://api.themoviedb.org/3/find/$imdb",
                                 params = mapOf("api_key" to apiKey,
                                     "external_source" to "imdb_id"),
                                  timeout = 8L)
+                            if (res.code != 200) return@withTimeoutOrNull null
                             val rows = JSONObject(res.text).optJSONArray(
                                 if (movie) "movie_results" else "tv_results")
+                            directMissing = rows?.length() == 0
                             val unique = (0 until (rows?.length() ?: 0)).mapNotNull {
                                 rows?.optJSONObject(it)?.takeIf { row -> row.optInt("id") > 0 }
                             }.distinctBy { it.optInt("id") }.singleOrNull()
@@ -297,12 +361,23 @@ internal object ElevateIdResolver {
                   catch (e: Exception) {
                     null
                 }
+                if (directMissing) {
+                    synchronized(imdbCache) {
+                        imdbCache[missKey] = Cached(System.currentTimeMillis(), null)
+                        if (imdbCache.size > 256) imdbCache.remove(imdbCache.keys.first())
+                    }
+                    ElevateMetadataDiskCache.write("tmdb_find_missing", key, "null", MISSING_TTL)
+                    MetaTrace.log("ID_CACHE", "kind=tmdb_find key=$key state=NO_MAPPING_WRITE")
+                }
                 val result = direct ?: try {
                     if (clientId == null) null else simklLimiter.withPermit {
                         withTimeoutOrNull(10_000L) {
                             val response = app.get("https://api.simkl.com/search/id",
                                 params = mapOf("client_id" to clientId, "imdb" to imdb),
-                                headers = mapOf("simkl-api-key" to clientId), timeout = 8L)
+                                headers = auth?.let { SimklApi.getHeaders(it.token) }
+                                    ?: mapOf("simkl-api-key" to clientId), timeout = 8L)
+                            traceSimkl("search/id:imdb", response.code, response.text)
+                            if (response.code !in 200..299) return@withTimeoutOrNull null
                             val rows = JSONArray(response.text)
                             (0 until rows.length()).mapNotNull(rows::optJSONObject)
                                 .firstNotNullOfOrNull { entry ->
@@ -319,10 +394,14 @@ internal object ElevateIdResolver {
                     }
                 } catch (cancelled: CancellationException) { throw cancelled }
                   catch (e: Exception) { null }
-                synchronized(imdbCache) {
-                    imdbCache[key] = Cached(System.currentTimeMillis(), result)
-                    if (imdbCache.size > 256) imdbCache.remove(imdbCache.keys.first())
-                }
+                if (result != null) {
+                    synchronized(imdbCache) {
+                        imdbCache[key] = Cached(System.currentTimeMillis(), result)
+                        if (imdbCache.size > 256) imdbCache.remove(imdbCache.keys.first())
+                    }
+                    ElevateMetadataDiskCache.write("imdb_tmdb", key, result, POSITIVE_TTL)
+                    MetaTrace.log("ID_CACHE", "kind=imdb_tmdb key=$key state=WRITE")
+                } else MetaTrace.log("ID_CACHE", "kind=imdb_tmdb key=$key state=SKIP_UNVERIFIED")
                 result
             }.also { flight ->
                 imdbFlights[key] = flight

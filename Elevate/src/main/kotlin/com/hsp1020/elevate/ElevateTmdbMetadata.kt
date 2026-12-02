@@ -40,10 +40,18 @@ internal object ElevateTmdbMetadata {
     private const val TTL = 24L * 60 * 60 * 1000
     private const val SEASON_TTL = 12L * 60 * 60 * 1000
     private data class Entry(
-        val at: Long, val detailLoaded: Boolean, val originalLanguage: String?,
+        val languageAt: Long, val detailLoaded: Boolean, val originalLanguage: String?,
         val creditsLocale: String?, val credits: JSONObject?,
-        val detailLocale: String?, val details: JSONObject?
-    )
+        val detailLocale: String?, val details: JSONObject?,
+        val creditsAt: Long = 0L, val detailAt: Long = 0L
+    ) {
+        fun fresh(now: Long): Entry = copy(
+            detailLoaded = detailLoaded && now - detailAt in 0 until TTL,
+            originalLanguage = originalLanguage?.takeIf { now - languageAt in 0 until TTL },
+            credits = credits?.takeIf { now - creditsAt in 0 until TTL },
+            details = details?.takeIf { now - detailAt in 0 until TTL }
+        )
+    }
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val cache = LinkedHashMap<String, Entry>(128, 0.75f, true)
     private val flights = mutableMapOf<String, Deferred<Entry?>>()
@@ -66,10 +74,12 @@ internal object ElevateTmdbMetadata {
         val original = language(value) ?: return
         val key = "${if (movie) "movie" else "tv"}:$number"
         synchronized(cache) {
-            val previous = cache[key]
-            cache[key] = Entry(System.currentTimeMillis(), previous?.detailLoaded == true,
+            val now = System.currentTimeMillis()
+            val previous = cache[key]?.fresh(now)
+            cache[key] = Entry(now, previous?.detailLoaded == true,
                 original, previous?.creditsLocale, previous?.credits,
-                previous?.detailLocale, previous?.details)
+                previous?.detailLocale, previous?.details,
+                previous?.creditsAt ?: 0L, previous?.detailAt ?: 0L)
             if (cache.size > 128) cache.remove(cache.keys.first())
         }
     }
@@ -237,22 +247,22 @@ internal object ElevateTmdbMetadata {
         val normalizedLocale = locale.lowercase(Locale.ROOT)
         val detailDiskKey = key + ":" + normalizedLocale + (if (movie) "" else ":seasons")
         if ( needsDetails && synchronized(cache) {
-                cache[key]?.takeIf { System.currentTimeMillis() - it.at in 0 until TTL }
+                cache[key]?.fresh(System.currentTimeMillis())
                     ?.let { it.detailLocale == normalizedLocale && it.details != null } != true
             }) {
             ElevateMetadataDiskCache.read("tmdb_detail", detailDiskKey)
                 ?.let { disk ->
                     runCatching { JSONObject(disk.body) }.getOrNull()?.let { detail ->
                         synchronized(cache) {
-                            val previous = cache[key]?.takeIf {
-                                System.currentTimeMillis() - it.at in 0 until TTL
-                            }
+                            val previous = cache[key]?.fresh(System.currentTimeMillis())
                             if (previous?.detailLocale != normalizedLocale || previous?.details == null) {
-                                cache[key] = Entry(disk.at, true,
-                                    language(detail.optString("original_language"))
-                                        ?: previous?.originalLanguage,
+                                val diskLanguage = language(detail.optString("original_language"))
+                                val useDiskLanguage = diskLanguage != null &&
+                                    (previous?.originalLanguage == null || disk.at >= (previous?.languageAt ?: 0L))
+                                cache[key] = Entry(if (useDiskLanguage) disk.at else previous?.languageAt ?: 0L, true,
+                                    if (useDiskLanguage) diskLanguage else previous?.originalLanguage,
                                     previous?.creditsLocale, previous?.credits,
-                                    normalizedLocale, detail)
+                                    normalizedLocale, detail, previous?.creditsAt ?: 0L, disk.at)
                                 if (cache.size > 128) cache.remove(cache.keys.first())
                             }
                         }
@@ -262,9 +272,7 @@ internal object ElevateTmdbMetadata {
         while (true) {
             val (job, joining) = synchronized(cache) {
                 val now = System.currentTimeMillis()
-                val previous = cache[key]?.takeIf {
-                     now - it.at in 0 until TTL
-                }
+                val previous = cache[key]?.fresh(now)
                 val hasDetails = previous?.detailLoaded == true || previous?.originalLanguage != null
                 val hasCredits = previous?.creditsLocale == normalizedLocale && previous?.credits != null
                 val hasFullDetails = previous?.detailLocale == normalizedLocale && previous?.details != null
@@ -324,17 +332,17 @@ internal object ElevateTmdbMetadata {
                                     detailDiskKey, foundDetail.toString(), TTL)
                             }
                             synchronized(cache) {
-                                val current = cache[key]?.takeIf {
-                                    
-                                        System.currentTimeMillis() - it.at in 0 until TTL
-                                }
-                                val entry = Entry(System.currentTimeMillis(),
+                                val now = System.currentTimeMillis()
+                                val current = cache[key]?.fresh(now)
+                                val entry = Entry(if (original != null) now else current?.languageAt ?: 0L,
                                     (fetchDetails && needsDetails) || current?.detailLoaded == true,
                                     original ?: current?.originalLanguage,
                                     if (fetchCredits) normalizedLocale else current?.creditsLocale,
                                     if (fetchCredits) foundCredits else current?.credits,
                                     if (fetchDetails && needsDetails) normalizedLocale else current?.detailLocale,
-                                    if (fetchDetails && needsDetails) foundDetail else current?.details)
+                                    if (fetchDetails && needsDetails) foundDetail else current?.details,
+                                    if (fetchCredits && foundCredits != null) now else current?.creditsAt ?: 0L,
+                                    if (foundDetail != null) now else current?.detailAt ?: 0L)
                                 cache[key] = entry
                                 if (cache.size > 128) cache.remove(cache.keys.first())
                                 entry

@@ -178,7 +178,7 @@ private object MetadataDiskCache {
     private const val MAX_RAW_BYTES = 2 * 1024 * 1024
     private const val ANIME_EMPTY_TTL_MS = 15L * 60 * 1000
     private val entryLimits = mapOf("detail" to 700, "season" to 300, "find" to 5000,
-        "anime" to 5000, "missing_anime" to 1000, "meta" to 200)
+        "anime" to 5000, "missing_anime" to 1000, "missing_find" to 1000, "meta" to 200)
     private val lock = Any()
     private var quotaChecked = false
     private var cleanedOldTemps = false
@@ -230,7 +230,7 @@ private object MetadataDiskCache {
                 body.indexOf('\n', firstNewline + 1) else -1
             val ttl = when (kind) {
                 "season" -> SEASON_TTL_MS
-                "missing_anime" -> ANIME_EMPTY_TTL_MS
+                "missing_anime", "missing_find" -> ANIME_EMPTY_TTL_MS
                 "meta" -> if (secondNewline > firstNewline)
                     body.substring(firstNewline + 1, secondNewline).toLongOrNull() ?: 0L else 0L
                 else -> TTL_MS
@@ -1301,6 +1301,8 @@ open class StremioC(
                     ?: addonMetaScope.async(start = CoroutineStart.LAZY) {
                     try {
                         val response = MetaTrace.timed("STREMIO_SHARED_HTTP", url.hashCode().toString()) { customSession.get(url) }
+                        if (url.contains("/find/") && response.code != 200)
+                            throw IllegalStateException("TMDB find HTTP ${response.code}")
                         val text = MetaTrace.timed("STREMIO_SHARED_BODY", url.hashCode().toString()) { response.text }
                         text
                     } catch (error: Throwable) {
@@ -1329,6 +1331,12 @@ open class StremioC(
                             MetaTrace.log("AIO_RESPONSE_HTTP",
                                 "host=${url.substringAfter("://").substringBefore('/')} query=${url.substringAfter('?')} code=${response.code} bytes=${text.toByteArray(Charsets.UTF_8).size}")
                             if (response.code !in 200..299) throw IllegalStateException("AIO HTTP ${response.code}")
+                        } else if (url.startsWith("https://anime-kitsu.strem.fun/")) {
+                            val notFound = response.code in setOf(200, 404) &&
+                                runCatching { parseJson<JsonNode>(text).get("err")?.asText() == "not found" }.getOrDefault(false)
+                            if (response.code != 200 && !notFound)
+                                throw IllegalStateException("Kitsu HTTP ${response.code}")
+                            MetaTrace.log("KITSU_RESPONSE", "key=${url.hashCode()} code=${response.code} noMapping=$notFound")
                         }
                         text
                     } catch (error: Throwable) {
@@ -1602,6 +1610,7 @@ open class StremioC(
         private val animeNoMappingCache = lruCacheMap<String, Long>(1000)
         private val detailLoadHints = lruCacheMap<String, DetailUrlHint>(2000)
         private const val METADATA_CACHE_TTL = 24 * 60 * 60 * 1000L
+        private const val MISSING_MAPPING_TTL = 15 * 60 * 1000L
 
         private const val SEASON_CACHE_TTL = 12 * 60 * 60 * 1000L
 
@@ -1914,7 +1923,13 @@ open class StremioC(
     ): Pair<String, String>? {
         if (mediaType != null && mediaType != "movie" && mediaType != "tv") return null
         val cacheKey = "${imdbId}|${mediaType ?: "any"}"
-        val fromRam = stremioCacheMemoryRead(tmdbFindCache[cacheKey], METADATA_CACHE_TTL)
+        val fromRam = tmdbFindCache[cacheKey]?.let {
+            stremioCacheMemoryRead(it, if (it.first == null) MISSING_MAPPING_TTL else METADATA_CACHE_TTL)
+        }
+        if (fromRam?.first == null && fromRam != null) {
+            MetaTrace.log("STREMIO_FIND_CACHE", "key=$imdbId state=RAM_NO_MAPPING")
+            return null
+        }
         val cachedFind = fromRam ?: MetadataDiskCache.read("find", cacheKey)?.let { (encoded, stamp) ->
             val parts = encoded.split('|')
             if (parts.size == 2 && parts[0].toIntOrNull() != null && parts[1] in listOf("tv", "movie")) {
@@ -1923,13 +1938,26 @@ open class StremioC(
                 }
             } else null
         }
+        if (cachedFind == null) MetadataDiskCache.read("missing_find", cacheKey)?.takeIf { it.first == "null" }?.let {
+            tmdbFindCache[cacheKey] = null to it.second
+            MetaTrace.log("STREMIO_FIND_CACHE", "key=$imdbId state=DISK_NO_MAPPING")
+            return null
+        }
         MetaTrace.log("STREMIO_FIND_CACHE", "key=$imdbId state=${if (fromRam != null) "RAM" else if (cachedFind != null) "DISK" else "MISS"}")
         val result: Pair<String, String>? = if (cachedFind != null) {
             cachedFind.first
         } else {
+            var noMapping = false
             val fetchedFind = runSuspendCatching {
                 val text = run {
                     fetchSharedMetadataText(buildTmdbUrl("/find/$imdbId", "external_source" to "imdb_id"))
+                }
+                val root = parseJson<JsonNode>(text)
+                fun emptyArray(field: String) = root.get(field)?.let { it.isArray && it.size() == 0 } == true
+                noMapping = when (mediaType) {
+                    "movie" -> emptyArray("movie_results")
+                    "tv" -> emptyArray("tv_results")
+                    else -> emptyArray("movie_results") && emptyArray("tv_results")
                 }
                 val findRes = MetaTrace.timed("STREMIO_FIND_JSON", imdbId) {
                     if (text.isNotBlank()) parseJson<TmdbFindResponse>(text) else null
@@ -1948,7 +1976,10 @@ open class StremioC(
             if (fetchedFind != null) {
                 tmdbFindCache[cacheKey] = Pair(fetchedFind, System.currentTimeMillis())
                 MetadataDiskCache.write("find", cacheKey, "${fetchedFind.first}|${fetchedFind.second}")
-            } else {
+            } else if (noMapping) {
+                tmdbFindCache[cacheKey] = null to System.currentTimeMillis()
+                MetadataDiskCache.write("missing_find", cacheKey, "null")
+                MetaTrace.log("STREMIO_FIND_CACHE", "key=$imdbId state=NO_MAPPING ttl=15m")
             }
             fetchedFind
         }
@@ -3669,31 +3700,50 @@ open class StremioC(
     private suspend fun fetchKitsuAbsoluteEpisodes(rawId: String?): Map<Int, Int> {
         val id = rawId?.removePrefix("kitsu:")?.substringBefore(':')
             ?.toLongOrNull()?.takeIf { it > 0 }?.toString() ?: return emptyMap()
-        stremioCacheMemoryRead(kitsuEpisodeCache[id], METADATA_CACHE_TTL)
-            ?.first?.let { return it }
+        kitsuEpisodeCache[id]?.let {
+            stremioCacheMemoryRead(it, if (it.first.isEmpty()) MISSING_MAPPING_TTL else METADATA_CACHE_TTL)
+                ?.first?.let { cached ->
+                    MetaTrace.log("KITSU_CACHE", "key=$id state=RAM empty=${cached.isEmpty()}")
+                    return cached
+                }
+        }
+        var noMapping = false
         val episodes = runSuspendCatching {
             val text = fetchSharedAnimeText("https://anime-kitsu.strem.fun/meta/series/kitsu:" +
                 id + ".json")
-            val videos = parseJson<JsonNode>(text).get("meta")?.get("videos")
+            val root = parseJson<JsonNode>(text)
+            val videos = root.get("meta")?.get("videos")
+            noMapping = root.get("err")?.asText() == "not found"
             if (videos == null || !videos.isArray) emptyMap() else
                 videos.mapNotNull { video ->
                     val local = video.get("episode").intOrNull()?.takeIf { it > 0 }
                     val absolute = video.get("absoluteEpisode").intOrNull()?.takeIf { it > 0 }
                     if (local != null && absolute != null) local to absolute else null
                 }.toMap()
-        }.getOrNull() ?: emptyMap()
-        kitsuEpisodeCache[id] = episodes to System.currentTimeMillis()
-        return episodes
+        }.getOrNull()
+        if (episodes != null && (episodes.isNotEmpty() || noMapping)) {
+            kitsuEpisodeCache[id] = episodes to System.currentTimeMillis()
+            MetaTrace.log("KITSU_CACHE", "key=$id state=WRITE ttl=${if (episodes.isEmpty()) "15m" else "24h"}")
+        } else MetaTrace.log("KITSU_CACHE", "key=$id state=SKIP_UNVERIFIED")
+        return episodes.orEmpty()
     }
 
     /** IMDb-form Kitsu metadata preserves the addon episode and its absolute number. */
     private suspend fun fetchKitsuImdbEpisodes(imdbId: String?): Map<Pair<Int, Int>, Int> {
         val imdb = imdbId?.takeIf { IMDB_ID_REGEX.matches(it) } ?: return emptyMap()
-        stremioCacheMemoryRead(kitsuImdbEpisodeCache[imdb], METADATA_CACHE_TTL)
-            ?.first?.let { return it }
+        kitsuImdbEpisodeCache[imdb]?.let {
+            stremioCacheMemoryRead(it, if (it.first.isEmpty()) MISSING_MAPPING_TTL else METADATA_CACHE_TTL)
+                ?.first?.let { cached ->
+                    MetaTrace.log("KITSU_CACHE", "key=$imdb state=RAM empty=${cached.isEmpty()}")
+                    return cached
+                }
+        }
+        var noMapping = false
         val episodes = runSuspendCatching {
             val text = fetchSharedAnimeText("https://anime-kitsu.strem.fun/meta/series/$imdb.json")
-            val videos = parseJson<JsonNode>(text).get("meta")?.get("videos")
+            val root = parseJson<JsonNode>(text)
+            val videos = root.get("meta")?.get("videos")
+            noMapping = root.get("err")?.asText() == "not found"
             if (videos == null || !videos.isArray) emptyMap() else
                 videos.mapNotNull { row ->
                     val season = row.get("season").intOrNull()?.takeIf { it >= 0 }
@@ -3703,9 +3753,12 @@ open class StremioC(
                     if (season != null && episode != null && absolute != null)
                         (season to episode) to absolute else null
                 }.toMap()
-        }.getOrNull() ?: emptyMap()
-        kitsuImdbEpisodeCache[imdb] = episodes to System.currentTimeMillis()
-        return episodes
+        }.getOrNull()
+        if (episodes != null && (episodes.isNotEmpty() || noMapping)) {
+            kitsuImdbEpisodeCache[imdb] = episodes to System.currentTimeMillis()
+            MetaTrace.log("KITSU_CACHE", "key=$imdb state=WRITE ttl=${if (episodes.isEmpty()) "15m" else "24h"}")
+        } else MetaTrace.log("KITSU_CACHE", "key=$imdb state=SKIP_UNVERIFIED")
+        return episodes.orEmpty()
     }
 
     private suspend fun fetchAnimeSeasonMapping(
