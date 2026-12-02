@@ -48,18 +48,12 @@ internal object ElevateAnimeIdResolver {
         "aiostreamsfortheweebsstable.midnightignite.me",
         "aio.atbphosting.com", "aiostreams.stremio.ru", "aiostreams.viren070.me"
     )
-    private val kitsuCache = object : LinkedHashMap<String, Pair<Long, Map<Int, Int>>>(24, .75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Pair<Long, Map<Int, Int>>>) =
-            size > 48
+    private data class KitsuEntry(val root: JSONObject, val at: Long, val ttl: Long)
+    private val kitsuCache = object : LinkedHashMap<String, KitsuEntry>(16, .75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, KitsuEntry>) =
+            size > 16
     }
-    private val kitsuFlights = mutableMapOf<String, Deferred<Map<Int, Int>>>()
-    private val imdbKitsuFlights = mutableMapOf<String, Deferred<Map<Pair<Int, Int>, Int>>>()
-    private val imdbKitsuCache =
-        object : LinkedHashMap<String, Pair<Long, Map<Pair<Int, Int>, Int>>>(24, .75f, true) {
-            override fun removeEldestEntry(
-                eldest: MutableMap.MutableEntry<String, Pair<Long, Map<Pair<Int, Int>, Int>>>
-            ) = size > 48
-        }
+    private val kitsuFlights = mutableMapOf<String, Deferred<JSONObject?>>()
     private val verifiedCache = object : LinkedHashMap<String, Pair<Long, VerifiedEpisode?>>(48, .75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Pair<Long, VerifiedEpisode?>>) = size > 96
     }
@@ -199,9 +193,7 @@ internal object ElevateAnimeIdResolver {
                 season != null && season >= 0) {
                 // The IMDb-form Kitsu metadata carries exact S/E -> Kitsu local E pairs.
                 val exact = try {
-                    val meta = JSONObject(app.get(
-                        "https://anime-kitsu.strem.fun/meta/series/$imdb.json", timeout = 8L
-                    ).text).optJSONObject("meta")
+                    val meta = kitsuRoot(imdb)?.optJSONObject("meta")
                     val videos = meta?.optJSONArray("videos")
                     (0 until (videos?.length() ?: 0)).mapNotNull { index ->
                         val v = videos?.optJSONObject(index) ?: return@mapNotNull null
@@ -267,8 +259,7 @@ internal object ElevateAnimeIdResolver {
     }
 
     private suspend fun kitsuMeta(kitsu: String): JSONObject? = try {
-        JSONObject(app.get("https://anime-kitsu.strem.fun/meta/series/kitsu:$kitsu.json",
-            timeout = 8L).text).optJSONObject("meta")?.takeIf {
+        kitsuRoot(kitsu)?.optJSONObject("meta")?.takeIf {
             it.optString("id") == "kitsu:$kitsu" || it.optString("kitsu_id") == kitsu
         }
     } catch (cancelled: CancellationException) { throw cancelled }
@@ -354,157 +345,122 @@ internal object ElevateAnimeIdResolver {
         return null
     }
 
-    /** Kitsu Stremio metadata exposes per-episode absoluteEpisode; never infer offsets. */
-    suspend fun kitsuAbsoluteEpisodes(
-        rawId: String?, trace: String? = null
-    ): Map<Int, Int> {
-        val id = rawId?.removePrefix("kitsu:")?.substringBefore(':')
-            ?.toLongOrNull()?.takeIf { it > 0 }?.toString() ?: run {
-
-                return emptyMap()
-            }
-        val now = System.currentTimeMillis()
-        synchronized(kitsuCache) {
-            kitsuCache[id]?.takeIf {
-                 now - it.first in 0 until (if (it.second.isEmpty()) MISSING_TTL else POSITIVE_TTL)
-            }?.let {
-
-                return it.second
-            }
-        }
-
+    /** Cache the verified source response, not the season-specific mapping. */
+    private suspend fun kitsuRoot(key: String): JSONObject? {
+        val imdb = key.matches(Regex("tt[0-9]+"))
+        if (!imdb && key.toLongOrNull()?.let { it > 0 } != true) return null
         val flight = synchronized(kitsuCache) {
-            kitsuFlights[id] ?: scope.async(start = CoroutineStart.LAZY) {
-                val disk = ElevateMetadataDiskCache.read("kitsu", id)?.takeIf {
-                    runCatching { JSONObject(it.body) }.isSuccess
-                }
-                var body: String? = null
-                var noMapping = false
-                val result = try {
-                    withTimeoutOrNull(10_000L) {
-                        run {
-                            val response = if (disk == null) limiter.withPermit {
-                                app.get("https://anime-kitsu.strem.fun/meta/series/kitsu:$id.json", timeout = 8L)
-                            } else null
-                            val text = disk?.body ?: response?.text ?: error("Missing Kitsu response")
-                            val root = JSONObject(text)
-                            noMapping = (disk != null || response?.code == 200 || response?.code == 404) && root.optString("err") == "not found"
-                            if (response != null && response.code != 200 && !noMapping)
-                                throw IllegalStateException("Kitsu HTTP ${response.code}")
-                            body = text
-                            val videos = root.optJSONObject("meta")?.optJSONArray("videos")
-                            if (response != null) MetaTrace.log("KITSU_RESPONSE", "key=$id code=${response.code} noMapping=$noMapping")
-                            buildMap<Int, Int> {
-                                if (videos != null) for (n in 0 until videos.length()) {
-                                    val video = videos.optJSONObject(n) ?: continue
-                                    val local = video.optInt("episode").takeIf { it > 0 } ?: continue
-                                    val absolute = video.optInt("absoluteEpisode").takeIf { it > 0 }
-                                        ?: continue
-                                    put(local, absolute)
-                                }
-                            }
+            kitsuCache[key]?.takeIf { System.currentTimeMillis() - it.at in 0 until it.ttl }?.let {
+                MetaTrace.log("KITSU_CACHE", "key=$key state=RAM empty=${it.ttl == MISSING_TTL}")
+                return it.root
+            }
+            kitsuFlights[key] ?: scope.async(start = CoroutineStart.LAZY) {
+                ElevateMetadataDiskCache.read("kitsu", key)?.let { disk ->
+                    runCatching { JSONObject(disk.body) }.getOrNull()?.let { root ->
+                        synchronized(kitsuCache) {
+                            kitsuCache[key] = KitsuEntry(root, disk.at, disk.ttlMs)
                         }
-                    } ?: run {
-
-                        emptyMap()
+                        MetaTrace.log("KITSU_CACHE", "key=$key state=DISK empty=${disk.ttlMs == MISSING_TTL}")
+                        return@async root
+                    }
+                }
+                try {
+                    withTimeoutOrNull(10_000L) {
+                        val source = if (imdb) key else "kitsu:$key"
+                        val response = limiter.withPermit {
+                            app.get("https://anime-kitsu.strem.fun/meta/series/$source.json", timeout = 8L)
+                        }
+                        val body = response.text
+                        val root = JSONObject(body)
+                        val missing = response.code in setOf(200, 404) && root.optString("err") == "not found"
+                        MetaTrace.log("KITSU_RESPONSE", "key=$key code=${response.code} noMapping=$missing")
+                        if (response.code != 200 && !missing) {
+                            MetaTrace.log("KITSU_CACHE", "key=$key state=SKIP_UNVERIFIED")
+                            return@withTimeoutOrNull null
+                        }
+                        val meta = root.optJSONObject("meta")
+                        val videos = meta?.optJSONArray("videos")
+                        val matchedId = meta?.optString("id") == "kitsu:$key" ||
+                            meta?.optString("kitsu_id") == key
+                        val useful = (0 until (videos?.length() ?: 0)).any { index ->
+                            val v = videos?.optJSONObject(index) ?: return@any false
+                            val number = v.optInt("episode", v.optInt("number"))
+                            number > 0 && if (imdb) {
+                                v.optInt("season", -1) >= 0 &&
+                                    (v.optInt("absoluteEpisode") > 0 ||
+                                        (v.optString("kitsu_id").toLongOrNull()?.let { it > 0 } == true &&
+                                            v.optInt("kitsuEpisode") > 0))
+                            } else v.optInt("absoluteEpisode") > 0 ||
+                                (matchedId && v.optString("id") == "kitsu:$key:$number" &&
+                                    v.optInt("season", 1) > 0)
+                        } || (!imdb && matchedId && (meta?.optJSONArray("links")?.length() ?: 0) > 0)
+                        val ttl = when {
+                            useful -> POSITIVE_TTL
+                            missing -> MISSING_TTL
+                            else -> 0L
+                        }
+                        if (ttl > 0L) {
+                            if (body.toByteArray(Charsets.UTF_8).size <= 2 * 1024 * 1024) {
+                                synchronized(kitsuCache) {
+                                    kitsuCache[key] = KitsuEntry(root, System.currentTimeMillis(), ttl)
+                                }
+                                ElevateMetadataDiskCache.write("kitsu", key, body, ttl)
+                                MetaTrace.log("KITSU_CACHE", "key=$key state=WRITE ttl=${if (ttl == MISSING_TTL) "15m" else "24h"}")
+                            } else MetaTrace.log("KITSU_CACHE", "key=$key state=SKIP_UNVERIFIED")
+                        } else MetaTrace.log("KITSU_CACHE", "key=$key state=SKIP_UNVERIFIED")
+                        root
                     }
                 } catch (e: CancellationException) { throw e }
-                  catch (ex: Exception) {
-
-                      emptyMap()
+                  catch (_: Exception) {
+                      MetaTrace.log("KITSU_CACHE", "key=$key state=SKIP_UNVERIFIED")
+                      null
                   }
-                if (result.isNotEmpty() || noMapping) {
-                    synchronized(kitsuCache) { kitsuCache[id] = (disk?.at ?: System.currentTimeMillis()) to result }
-                    if (disk != null) MetaTrace.log("KITSU_CACHE", "key=$id state=DISK empty=${result.isEmpty()}")
-                    else {
-                        body?.let { ElevateMetadataDiskCache.write("kitsu", id, it,
-                            if (result.isEmpty()) MISSING_TTL else POSITIVE_TTL) }
-                        MetaTrace.log("KITSU_CACHE", "key=$id state=WRITE ttl=${if (result.isEmpty()) "15m" else "24h"}")
-                    }
-                } else MetaTrace.log("KITSU_CACHE", "key=$id state=SKIP_UNVERIFIED")
-                result
             }.also { task ->
-                kitsuFlights[id] = task
+                kitsuFlights[key] = task
                 task.invokeOnCompletion {
                     synchronized(kitsuCache) {
-                        if (kitsuFlights[id] === task) kitsuFlights.remove(id)
-                    }
-                }
-            }
-        }
-        flight.start()
-        val result = flight.await()
-
-        return result
-    }
-
-    /** IMDb-form Kitsu metadata preserves the addon season/episode alongside absoluteEpisode. */
-    suspend fun kitsuImdbAbsolutes(imdb: String): Map<Pair<Int, Int>, Int> {
-        if (!imdb.matches(Regex("tt[0-9]+"))) return emptyMap()
-        val now = System.currentTimeMillis()
-        synchronized(imdbKitsuCache) {
-            imdbKitsuCache[imdb]?.takeIf {
-                
-                    now - it.first in 0 until (if (it.second.isEmpty()) MISSING_TTL else POSITIVE_TTL)
-            }?.let { return it.second }
-        }
-        val flight = synchronized(imdbKitsuCache) {
-            imdbKitsuFlights[imdb] ?: scope.async(start = CoroutineStart.LAZY) {
-                val disk = ElevateMetadataDiskCache.read("kitsu", imdb)?.takeIf {
-                    runCatching { JSONObject(it.body) }.isSuccess
-                }
-                var body: String? = null
-                var noMapping = false
-                val result = try {
-                    withTimeoutOrNull(10_000L) {
-                        run {
-                            val response = if (disk == null) limiter.withPermit {
-                                app.get("https://anime-kitsu.strem.fun/meta/series/$imdb.json", timeout = 8L)
-                            } else null
-                            val text = disk?.body ?: response?.text ?: error("Missing Kitsu response")
-                            val root = JSONObject(text)
-                            noMapping = (disk != null || response?.code == 200 || response?.code == 404) && root.optString("err") == "not found"
-                            if (response != null && response.code != 200 && !noMapping)
-                                throw IllegalStateException("Kitsu HTTP ${response.code}")
-                            body = text
-                            val videos = root.optJSONObject("meta")?.optJSONArray("videos")
-                            if (response != null) MetaTrace.log("KITSU_RESPONSE", "key=$imdb code=${response.code} noMapping=$noMapping")
-                            buildMap<Pair<Int, Int>, Int> {
-                                if (videos != null) for (i in 0 until videos.length()) {
-                                    val video = videos.optJSONObject(i) ?: continue
-                                    val season = video.optInt("season").takeIf { it >= 0 } ?: continue
-                                    val number = video.optInt("episode", video.optInt("number"))
-                                        .takeIf { it > 0 } ?: continue
-                                    val absolute = video.optInt("absoluteEpisode")
-                                        .takeIf { it > 0 } ?: continue
-                                    put(season to number, absolute)
-                                }
-                            }
-                        }
-                    } ?: emptyMap()
-                } catch (e: CancellationException) { throw e }
-                  catch (_: Exception) { emptyMap() }
-                if (result.isNotEmpty() || noMapping) {
-                    synchronized(imdbKitsuCache) { imdbKitsuCache[imdb] = (disk?.at ?: System.currentTimeMillis()) to result }
-                    if (disk != null) MetaTrace.log("KITSU_CACHE", "key=$imdb state=DISK empty=${result.isEmpty()}")
-                    else {
-                        body?.let { ElevateMetadataDiskCache.write("kitsu", imdb, it,
-                            if (result.isEmpty()) MISSING_TTL else POSITIVE_TTL) }
-                        MetaTrace.log("KITSU_CACHE", "key=$imdb state=WRITE ttl=${if (result.isEmpty()) "15m" else "24h"}")
-                    }
-                } else MetaTrace.log("KITSU_CACHE", "key=$imdb state=SKIP_UNVERIFIED")
-                result
-            }.also { task ->
-                imdbKitsuFlights[imdb] = task
-                task.invokeOnCompletion {
-                    synchronized(imdbKitsuCache) {
-                        if (imdbKitsuFlights[imdb] === task) imdbKitsuFlights.remove(imdb)
+                        if (kitsuFlights[key] === task) kitsuFlights.remove(key)
                     }
                 }
             }
         }
         flight.start()
         return flight.await()
+    }
+
+    /** Kitsu Stremio metadata exposes per-episode absoluteEpisode; never infer offsets. */
+    suspend fun kitsuAbsoluteEpisodes(
+        rawId: String?, trace: String? = null
+    ): Map<Int, Int> {
+        val id = rawId?.removePrefix("kitsu:")?.substringBefore(':')
+            ?.toLongOrNull()?.takeIf { it > 0 }?.toString() ?: return emptyMap()
+        val videos = kitsuRoot(id)?.optJSONObject("meta")?.optJSONArray("videos")
+            ?: return emptyMap()
+        return buildMap {
+            for (n in 0 until videos.length()) {
+                val video = videos.optJSONObject(n) ?: continue
+                val local = video.optInt("episode").takeIf { it > 0 } ?: continue
+                val absolute = video.optInt("absoluteEpisode").takeIf { it > 0 } ?: continue
+                put(local, absolute)
+            }
+        }
+    }
+
+    /** IMDb-form Kitsu metadata preserves the addon season/episode alongside absoluteEpisode. */
+    suspend fun kitsuImdbAbsolutes(imdb: String): Map<Pair<Int, Int>, Int> {
+        if (!imdb.matches(Regex("tt[0-9]+"))) return emptyMap()
+        val videos = kitsuRoot(imdb)?.optJSONObject("meta")?.optJSONArray("videos")
+            ?: return emptyMap()
+        return buildMap {
+            for (i in 0 until videos.length()) {
+                val video = videos.optJSONObject(i) ?: continue
+                val season = video.optInt("season").takeIf { it >= 0 } ?: continue
+                val number = video.optInt("episode", video.optInt("number"))
+                    .takeIf { it > 0 } ?: continue
+                val absolute = video.optInt("absoluteEpisode").takeIf { it > 0 } ?: continue
+                put(season to number, absolute)
+            }
+        }
     }
 
     private suspend fun resolveByField(
