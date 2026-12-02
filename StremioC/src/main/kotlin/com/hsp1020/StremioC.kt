@@ -1325,8 +1325,11 @@ open class StremioC(
                             "Pragma" to "no-cache"
                         ))
                         val text = response.text
-                        if (url.contains("/api/v1/anime?")) MetaTrace.log("AIO_RESPONSE_HTTP",
-                            "host=${url.substringAfter("://").substringBefore('/')} query=${url.substringAfter('?')} code=${response.code} bytes=${text.toByteArray(Charsets.UTF_8).size}")
+                        if (url.contains("/api/v1/anime?")) {
+                            MetaTrace.log("AIO_RESPONSE_HTTP",
+                                "host=${url.substringAfter("://").substringBefore('/')} query=${url.substringAfter('?')} code=${response.code} bytes=${text.toByteArray(Charsets.UTF_8).size}")
+                            if (response.code !in 200..299) throw IllegalStateException("AIO HTTP ${response.code}")
+                        }
                         text
                     } catch (error: Throwable) {
                         throw error
@@ -3777,12 +3780,14 @@ open class StremioC(
         if (noMappingStamp != null) {
             val age = System.currentTimeMillis() - noMappingStamp
             if (age >= 0L && age < 15L * 60 * 1000) {
+                MetaTrace.log("AIO_NO_MAPPING_CACHE", "query=$query cache=RAM")
                 return null
             }
             animeNoMappingCache.remove(query)
         }
         MetadataDiskCache.read("missing_anime", query)?.takeIf { it.first == "null" }?.let {
             animeNoMappingCache[query] = it.second
+            MetaTrace.log("AIO_NO_MAPPING_CACHE", "query=$query cache=DISK")
             return null
         }
         val hosts = listOf(
@@ -3795,6 +3800,7 @@ open class StremioC(
         )
         for (host in hosts) {
             var acceptedResponse = false
+            var noMapping = false
             val requestStarted = SystemClock.elapsedRealtime()
             if (traceId != null) traceSource(traceId, "AIO_HOST_REQUEST",
                 "host=$host season=$season episode=$episode")
@@ -3815,6 +3821,8 @@ open class StremioC(
                 return@runSuspendCatching null
             }
             if (root.get("data")?.isNull == true) {
+                noMapping = root.get("success")?.isBoolean == true &&
+                    root.get("error")?.isNull == true
                 return@runSuspendCatching null
             }
             val data = root.get("data") ?: run {
@@ -3937,6 +3945,12 @@ open class StremioC(
                 alternateImdbFromEpisode = data.get("imdb")?.get("fromEpisode").intOrNull()
                     ?.takeIf { it > 0 }
             )
+            }
+            if (noMapping) {
+                MetaTrace.log("AIO_NO_MAPPING", "host=$host query=$query retry=false cache=15m")
+                animeNoMappingCache[query] = System.currentTimeMillis()
+                MetadataDiskCache.write("missing_anime", query, "null")
+                return null
             }
             val mapping = outcome.getOrNull()
             if (mapping == null) android.util.Log.i("MetaEpisodeMap",

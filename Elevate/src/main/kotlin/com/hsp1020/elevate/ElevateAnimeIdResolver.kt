@@ -510,6 +510,10 @@ internal object ElevateAnimeIdResolver {
                             val response = app.get(url, timeout = 5L)
                             val body = response.text
                             MetaTrace.log("AIO_RESPONSE_HTTP", "host=$host field=$field id=$id season=$season episode=$episode code=${response.code} bytes=${body.toByteArray(Charsets.UTF_8).size}")
+                            if (response.code !in 200..299) {
+                                MetaTrace.log("AIO_HTTP_RETRY", "host=$host field=$field id=$id season=$season episode=$episode code=${response.code}")
+                                continue
+                            }
                             JSONObject(body)
                         } catch (e: CancellationException) { throw e }
                           catch (ex: Exception) {
@@ -529,6 +533,11 @@ internal object ElevateAnimeIdResolver {
                             if (allowSplitSeasons) android.util.Log.i("MetaEpisodeMap",
                                 "phase=AIO_RETRY season=$season host=$host reason=API_UNSUCCESSFUL elapsedMs=${android.os.SystemClock.elapsedRealtime() - requestedAt}")
                             continue
+                        }
+                        if (root.opt("success") == true && root.has("data") && root.isNull("data") &&
+                            root.has("error") && root.isNull("error")) {
+                            MetaTrace.log("AIO_NO_MAPPING", "host=$host field=$field id=$id season=$season episode=$episode retry=false cache=5m")
+                            break
                         }
                         val data = root.optJSONObject("data")
                         if (data == null) {
