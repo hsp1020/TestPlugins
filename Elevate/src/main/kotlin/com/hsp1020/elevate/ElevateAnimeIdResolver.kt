@@ -507,15 +507,23 @@ internal object ElevateAnimeIdResolver {
 
                         val requestedAt = android.os.SystemClock.elapsedRealtime()
                         val root = try {
-                            JSONObject(app.get(url,
-                                
-                                timeout = 5L).text)
+                            val response = app.get(url, timeout = 5L)
+                            val body = response.text
+                            MetaTrace.log("AIO_RESPONSE_HTTP", "host=$host field=$field id=$id season=$season episode=$episode code=${response.code} bytes=${body.toByteArray(Charsets.UTF_8).size}")
+                            JSONObject(body)
                         } catch (e: CancellationException) { throw e }
                           catch (ex: Exception) {
                               if (allowSplitSeasons) android.util.Log.i("MetaEpisodeMap",
                                   "phase=AIO_RETRY season=$season host=$host reason=HTTP_OR_PARSE_ERROR elapsedMs=${android.os.SystemClock.elapsedRealtime() - requestedAt}")
                               continue
                           }
+                        val probeData = root.optJSONObject("data")
+                        val probeMappings = probeData?.optJSONObject("mappings")
+                        MetaTrace.log("AIO_RESPONSE_FIELDS", "host=$host field=$field id=$id season=$season episode=$episode" +
+                            " success=${root.opt("success")} detail=${root.optString("detail").take(160)}" +
+                            " dataPresent=${root.has("data")} dataNull=${root.isNull("data")}" +
+                            " mappingsPresent=${probeData?.has("mappings")} count=${probeMappings?.length() ?: 0}" +
+                            if (probeData == null && root.toString().length <= 256) " body=$root" else "")
                         if (!root.optBoolean("success") ||
                             root.optString("detail") != "OK") {
                             if (allowSplitSeasons) android.util.Log.i("MetaEpisodeMap",

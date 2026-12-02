@@ -1041,8 +1041,10 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
         private var selectionIndex: Int? = null
         private var season: Int? = null
         private data class SeasonInput(
-            val season: Int, val options: List<Int>, val sync: Map<String, String>,
-            val identity: ElevateMediaIdentity.Ids, val episodeIds: Map<String, String>
+            val season: Int, val multi: Boolean, val episodeBased: Boolean,
+            val anime: Boolean, val speculative: Boolean, val special: Boolean,
+            val sync: Map<String, String>, val identity: ElevateMediaIdentity.Ids,
+            val episodeIds: Map<String, String>, val accounts: Map<String, String>
         )
         private var resolvedSeasonInputs: SeasonInput? = null
         private var startedFor: String? = null
@@ -1167,6 +1169,7 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
                     if (combo != null) render()
                 }
                 observe(model.synced, owner) {
+                    resolve()
                     if (combo != null) render()
                 }
             }
@@ -1240,9 +1243,17 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
             ) ?: if (seasonNumbers.isEmpty() && episodeBased)
                 responseSeasons.singleOrNull() else null
             if (chosen == null || chosen < 0) return
-            val inputs = SeasonInput(chosen, seasonNumbers.toList(), rawSyncs.toMap(),
-                mediaIds, seasonEpisodeIds[chosen].orEmpty())
-            if (inputs == resolvedSeasonInputs) return
+            val accounts = AccountManager.syncApis.mapNotNull { repo ->
+                repo.authUser()?.let { repo.idPrefix to it.id.toString() }
+            }.toMap()
+            val inputs = SeasonInput(chosen, maxOf(seasonNumbers.size, responseSeasons.size) > 1,
+                episodeBased, animePage, speculativeAnimeIds, isSpecialSeason(chosen),
+                rawSyncs.filterKeys { it in allowed }, mediaIds,
+                seasonEpisodeIds[chosen].orEmpty(), accounts)
+            if (inputs == resolvedSeasonInputs) {
+                MetaTrace.log("HISTORY_REUSE", "key=${url.hashCode()} season=$chosen active=${fetchJob?.isActive == true}")
+                return
+            }
             resolvedSeasonInputs = inputs
             season = chosen
             generation++

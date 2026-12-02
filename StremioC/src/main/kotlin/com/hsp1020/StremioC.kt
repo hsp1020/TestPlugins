@@ -1320,10 +1320,13 @@ open class StremioC(
             val task = synchronized(animeHttpFlights) {
                 animeHttpFlights[url] ?: addonMetaScope.async(start = CoroutineStart.LAZY) {
                     try {
-                        val text = aioAnimeSession.get(url, headers = mapOf(
+                        val response = aioAnimeSession.get(url, headers = mapOf(
                             "Cache-Control" to "no-cache, no-store",
                             "Pragma" to "no-cache"
-                        )).text
+                        ))
+                        val text = response.text
+                        if (url.contains("/api/v1/anime?")) MetaTrace.log("AIO_RESPONSE_HTTP",
+                            "host=${url.substringAfter("://").substringBefore('/')} query=${url.substringAfter('?')} code=${response.code} bytes=${text.toByteArray(Charsets.UTF_8).size}")
                         text
                     } catch (error: Throwable) {
                         throw error
@@ -2720,14 +2723,6 @@ open class StremioC(
         val hintedMetaDeferred = hintedMetaUrl?.let { metaUrl ->
             async(Dispatchers.IO) { run { fetchSecondaryMeta(metaUrl, urlHint!!.id) } }
         }
-        val hintedImdbId = (urlHint?.id ?: if (url.startsWith("{"))
-            runCatching { parseJson<CatalogEntry>(url)?.id }.getOrNull() else null)
-            ?.takeIf { IMDB_ID_REGEX.matches(it) }
-        val speculativeImdbAnimeDeferred = hintedImdbId?.let { id ->
-            async(Dispatchers.IO) {
-                run { fetchAnimeSeasonMapping(LoadData(id = id, imdbId = id, isAnime = true)) }
-            }
-        }
         val hintMediaType = detailMediaType(urlHint?.type)
         val hintedAnimeId = urlHint?.id?.takeIf { isLibraryAnimeId(it) }
         val speculativeAnimeDeferred: Deferred<AnimeSeasonMapping?>? = hintedAnimeId?.let { id ->
@@ -2801,7 +2796,6 @@ open class StremioC(
 
             if (hintedAnimeId != requestedAnimeId) speculativeAnimeDeferred?.cancel()
 
-            if (hintedImdbId != res.id) speculativeImdbAnimeDeferred?.cancel()
         }
 
         val normalizedId = try { normalizeId(res.id ?: "") } catch (e: Exception) { res.id ?: "" }
@@ -2951,9 +2945,7 @@ open class StremioC(
             resolvedTmdbId = resolvedTmdbId,
             resolvedTmdbMediaType = resolvedTmdbMediaType,
             resolvedIdHolder = resolvedIdHolder,
-            requestedAnimeId = requestedAnimeId,
-            prefetchedAnimeMapping = speculativeImdbAnimeDeferred?.takeIf { hintedImdbId == res.id },
-            prefetchedAnimeImdbId = hintedImdbId
+            requestedAnimeId = requestedAnimeId
         ) }
 
         if (url != loadRes.url) {
@@ -3811,6 +3803,14 @@ open class StremioC(
                 fetchSharedAnimeText("https://$host/api/v1/anime?$query")
             }
             val root = run { parseJson<JsonNode>(response) }
+            val probeData = root.get("data")
+            val probeMappings = probeData?.get("mappings")
+            MetaTrace.log("AIO_RESPONSE_FIELDS", "host=$host query=$query success=${root.get("success")}" +
+                " detail=${root.get("detail")?.asText()?.take(160)} data=${probeData?.nodeType ?: "MISSING"}" +
+                " mappings=${probeMappings?.nodeType ?: "MISSING"} count=${probeMappings?.size() ?: 0}" +
+                if (response.length <= 256 && (probeData == null || probeData.isNull ||
+                    probeMappings == null || probeMappings.size() == 0))
+                    " body=${root.toString()}" else "")
             if (root.get("success")?.asBoolean() != true || root.get("detail").textOrNull() != "OK") {
                 return@runSuspendCatching null
             }
@@ -5938,9 +5938,7 @@ open class StremioC(
             resolvedTmdbId: String? = null,
             resolvedTmdbMediaType: String? = null,
             resolvedIdHolder: Array<String?>? = null,
-            requestedAnimeId: String? = null,
-            prefetchedAnimeMapping: Deferred<AnimeSeasonMapping?>? = null,
-            prefetchedAnimeImdbId: String? = null
+            requestedAnimeId: String? = null
         ): LoadResponse = coroutineScope {
             val traceKey = id?.hashCode()?.toString() ?: "unknown"
             val syncedEntry = MetaTrace.timed("STREMIO_SECONDARY_META_WAIT", traceKey) { addonDeferred?.await() }
@@ -6087,18 +6085,31 @@ open class StremioC(
                 (originalAnimeId.startsWith("anilist:") &&
                     fetchedAniListId == null && fetchedMalId == null && fetchedKitsuId == null)) &&
                 finalImdbId?.let { IMDB_ID_REGEX.matches(it) } == true && canSyncAnimeTrackers
-            val detailSyncMapping = if (useImdbSyncMapping) {
-                if (prefetchedAnimeImdbId != finalImdbId) prefetchedAnimeMapping?.cancel()
-                prefetchedAnimeMapping?.takeIf { prefetchedAnimeImdbId == finalImdbId }
-                    ?: async(Dispatchers.IO) {
-                        provider.fetchAnimeSeasonMapping(LoadData(
-                            id = finalImdbId, imdbId = finalImdbId, isAnime = true
-                        ))
-                    }
-            } else {
-                prefetchedAnimeMapping?.cancel()
-                null
+            val animationNames = mutableSetOf("anime", "animation", "cartoon", "cartoons")
+            CloudStreamApp.context?.let { ctx ->
+                for (resource in listOf(com.lagradost.cloudstream3.R.string.anime,
+                    com.lagradost.cloudstream3.R.string.anime_singular,
+                    com.lagradost.cloudstream3.R.string.cartoons,
+                    com.lagradost.cloudstream3.R.string.cartoons_singular)) {
+                    runCatching { ctx.getString(resource).trim().lowercase(java.util.Locale.ROOT) }
+                        .getOrNull()?.let(animationNames::add)
+                }
             }
+            val addonAnime = originalAnimeId != null || fetchedMalId != null ||
+                fetchedAniListId != null || fetchedKitsuId != null ||
+                sequenceOf(detailedEntry, this@CatalogEntry).any { entry ->
+                    entry.type.equals("anime", true) || provider.isLibraryAnimeId(entry.id) ||
+                        (entry.malIdExt?.toIntOrNull() ?: 0) > 0 ||
+                        (entry.kitsuIdExt?.toIntOrNull() ?: 0) > 0 ||
+                        (entry.genre.orEmpty() + entry.genres.orEmpty()).any {
+                            it.trim().lowercase(java.util.Locale.ROOT) in animationNames
+                        }
+                }
+            fun startImdbMapping() = async(Dispatchers.IO) {
+                provider.fetchAnimeSeasonMapping(LoadData(
+                    id = finalImdbId, imdbId = finalImdbId, isAnime = true))
+            }
+            var detailSyncMapping = if (useImdbSyncMapping && addonAnime) startImdbMapping() else null
 
             if (findApiDeferred != null) {
                 val findResult = MetaTrace.timed("STREMIO_TMDB_FIND_WAIT", traceKey) { findApiDeferred.await() }
@@ -6123,6 +6134,12 @@ open class StremioC(
                     }
                 }
             }
+            val classificationDetail = probedTmdbDetail ?: preFetchedDetail?.takeIf {
+                preFetchedDetailTmdbId == tmdbIdStr && preFetchedDetailMediaType == tmdbType
+            }
+            val earlyGenreIds = classificationDetail?.genres.orEmpty().mapNotNull { it.id }
+            if (useImdbSyncMapping && detailSyncMapping == null && 16 in earlyGenreIds)
+                detailSyncMapping = startImdbMapping()
             val resolvedSimklJob = simklJob ?: if (eligibleNonstandardId &&
                 (tmdbType == "movie" || tmdbType == "tv")) StremioC.requestSimklSuggestions(
                 if (tmdbType == "movie") "movie" else "series",
@@ -6144,7 +6161,8 @@ open class StremioC(
                 (originalAnimeId != null || fetchedKitsuId != null ||
                     detailedEntry.kitsuIdExt != null || this@CatalogEntry.kitsuIdExt != null ||
                     fetchedMalId != null || fetchedAniListId != null ||
-                    (nonstandardType && useImdbSyncMapping))) {
+                    (nonstandardType && useImdbSyncMapping &&
+                        (addonAnime || earlyGenreIds.isEmpty() || 16 in earlyGenreIds)))) {
                 var sharedRanges: AnimeSeasonMapping? = null
                 videoSeasons.mapNotNull { season ->
                     val directId = originalAnimeId?.takeIf { videoSeasons.size == 1 }
@@ -6274,6 +6292,16 @@ open class StremioC(
             val isCartoon = tmdbData?.fetchedGenreIds?.contains(16) == true ||
                 finalGenre?.any { it.contains("Animation", true) } == true
             val isAnimeFromMetadata = originalAnimeId != null || fetchedMalId != null || provider.isLibraryAnimeId(finalImdbId) || finalGenre?.contains("Anime") == true || (countries.any { it.contains("JP", true) } && isCartoon)
+            val genreIds = tmdbData?.fetchedGenreIds.orEmpty().ifEmpty { earlyGenreIds }
+            val confirmedNonAnime = !addonAnime && genreIds.isNotEmpty() && 16 !in genreIds
+            MetaTrace.log("STREMIO_ANIME_CLASSIFY", "imdb=$finalImdbId tmdb=$tmdbIdStr" +
+                " addonAnime=$addonAnime tmdbGenres=$genreIds decision=${when {
+                    confirmedNonAnime -> "NON_ANIME"
+                    addonAnime || 16 in genreIds -> "ANIMATION_CANDIDATE"
+                    else -> "UNKNOWN"
+                }}")
+            if (useImdbSyncMapping && detailSyncMapping == null && !confirmedNonAnime)
+                detailSyncMapping = startImdbMapping()
             val imdbSyncMapping = MetaTrace.timed("STREMIO_SYNC_MAPPING_WAIT", traceKey) { detailSyncMapping?.await() }
             val isAnimeMedia = isAnimeFromMetadata || imdbSyncMapping != null
             val originalTrackerId = originalAnimeId?.substringAfter(':')?.substringBefore(':')
@@ -6460,7 +6488,7 @@ open class StremioC(
                     isLenient = false
                     timeZone = java.util.TimeZone.getTimeZone("UTC")
                 }
-                val needsKitsu = finalVideos.orEmpty().any { video ->
+                val needsKitsu = !confirmedNonAnime && finalVideos.orEmpty().any { video ->
                     val season = video.seasonNumber ?: return@any false
                     val mapping = animeEpisodeSeasons[season]
                     val absolute = video.absoluteEpisode

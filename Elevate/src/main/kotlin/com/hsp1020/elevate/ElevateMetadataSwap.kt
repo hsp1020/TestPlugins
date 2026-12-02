@@ -1034,6 +1034,25 @@ internal class ElevateMetadataSwap(private val application: Application) :
                 val movie = response?.type in setOf(TvType.Movie, TvType.AnimeMovie) ||
                     runCatching { JSONObject(page.url).optString("type") == "movie" }.getOrDefault(false)
                 val locale = tmdbAppLocale(fragment.requireContext())
+                // For native episode presentation, the first verified IMDb season
+                // mapping is independent of work-level metadata. The resolver's
+                // existing flight/cache joins the later episode mapping request.
+                val firstNativeSeason = (response as? TvSeriesLoadResponse)?.episodes
+                    ?.mapNotNull { ep -> ep.season?.takeIf { it > 0 && (ep.episode ?: 0) > 0 } }
+                    ?.minOrNull()
+                if (!movie && (provider == "TMDB" || policy != "true") &&
+                    firstNativeSeason != null && ids.imdb != null &&
+                    ElevateMediaIdentity.anime(response, originalEpisodes?.firstOrNull(), ids)) {
+                    val imdb = ids.imdb
+                    launch(Dispatchers.IO) {
+                        try {
+                            MetaTrace.timed("SWAP_FIRST_SEASON_PREFETCH", "$traceKey:$firstNativeSeason") {
+                                ElevateAnimeIdResolver.resolveImdbSeason(imdb, firstNativeSeason)
+                            }
+                        } catch (e: CancellationException) { throw e }
+                          catch (_: Exception) { }
+                    }
+                }
                 if (provider == "AIO") Log.i("ElevateAioTrace",
                     "phase=IDS key=$traceKey responseMatched=${response != null}" +
                         " ignoreNative=${ElevateMediaIdentity.ignoreNativeAnimeIds(response)}" +
@@ -1053,10 +1072,26 @@ internal class ElevateMetadataSwap(private val application: Application) :
                                 " imdb=${aioIds.imdb} tmdb=${aioIds.tmdb}" +
                                 " mal=${aioIds.mal} anilist=${aioIds.anilist}" +
                                 " kitsu=${aioIds.kitsu}")
-                        val aioRaw = if (provider == "AIO") MetaTrace.timed("SWAP_AIO_LOAD", traceKey.toString()) { Addon.load(
-                            manifest, movie, aioIds, page.url, locale, policy == "true", traceKey) }
-                        else null
-                        val aio = MetaTrace.timed("SWAP_AIO_PARSE", traceKey.toString()) { aioRaw?.let { metadataFromAddon(it, includeActors, locale) } }
+                        val aioTask = if (provider == "AIO") async {
+                            val raw = MetaTrace.timed("SWAP_AIO_LOAD", traceKey.toString()) { Addon.load(
+                                manifest, movie, aioIds, page.url, locale, policy == "true", traceKey) }
+                            raw to MetaTrace.timed("SWAP_AIO_PARSE", traceKey.toString()) {
+                                raw?.let { metadataFromAddon(it, includeActors, locale) }
+                            }
+                        } else null
+                        val idStarted = SystemClock.elapsedRealtime()
+                        val id = tmdbId(aioIds, movie)
+                        Log.i("ElevateMetaTiming",
+                            "phase=ID_RESOLVE key=$traceKey id=${id ?: "NONE"} elapsedMs=${SystemClock.elapsedRealtime() - idStarted}")
+                        val detailStarted = SystemClock.elapsedRealtime()
+                        val tmdbTask = async {
+                            MetaTrace.timed("SWAP_TMDB_RAW", traceKey.toString()) {
+                                id?.let { ElevateTmdbMetadata.details(it, movie, locale, includeCredits = includeActors) }
+                            }
+                        }
+                        val aioResult = aioTask?.await()
+                        val aioRaw = aioResult?.first
+                        val aio = aioResult?.second
                         if (provider == "AIO") Log.i("ElevateAioTrace",
                             "phase=PARSE key=$traceKey response=${aioRaw != null}" +
                                 " parsed=${aio != null} plotChars=${aio?.overview?.length ?: 0}" +
@@ -1065,14 +1100,8 @@ internal class ElevateMetadataSwap(private val application: Application) :
                                 " logo=${!aio?.logo.isNullOrBlank()}" +
                                 " videos=${aio?.videos?.size ?: 0}" +
                                 " episodePairs=${aio?.episodes?.size ?: 0}")
-                        val idStarted = SystemClock.elapsedRealtime()
-                        val id = tmdbId(aioIds, movie)
-                        Log.i("ElevateMetaTiming",
-                            "phase=ID_RESOLVE key=$traceKey id=${id ?: "NONE"} elapsedMs=${SystemClock.elapsedRealtime() - idStarted}")
-                        val detailStarted = SystemClock.elapsedRealtime()
                         val tmdb = id?.let { key ->
-                            ElevateTmdbMetadata.details(key, movie, locale,
-                                includeCredits = includeActors)?.let { json ->
+                            tmdbTask.await()?.let { json ->
                                 metadataFromTmdb(json, key, movie, locale,
                                     addonLogoPreferred = provider == "AIO" &&
                                         !aio?.logo.isNullOrBlank()).let { details ->
@@ -1497,16 +1526,19 @@ internal class ElevateMetadataSwap(private val application: Application) :
                     withContext(Dispatchers.IO) {
                         val firstSeason = regularSeasons.first()
                         val first = ElevateAnimeIdResolver.resolveImdbSeason(imdb, firstSeason)
-                        regularSeasons.associateWith { season ->
-                            if (season == firstSeason) first else first?.takeIf { item ->
-                                val absolute = numbersBySeason[season].orEmpty()
-                                    .mapNotNull { absoluteByEpisode[season to it] }
-                                absolute.isNotEmpty() && absolute.size == numbersBySeason[season]?.size &&
-                                    absolute.all { n -> item.tmdbRanges.any { r ->
-                                        n >= r.start && (r.end == null || n <= r.end)
-                                    } }
-                            } ?: ElevateAnimeIdResolver.resolveImdbSeason(imdb, season)
-                        }
+                        regularSeasons.map { season ->
+                            async {
+                                val value = if (season == firstSeason) first else first?.takeIf { item ->
+                                    val absolute = numbersBySeason[season].orEmpty()
+                                        .mapNotNull { absoluteByEpisode[season to it] }
+                                    absolute.isNotEmpty() && absolute.size == numbersBySeason[season]?.size &&
+                                        absolute.all { n -> item.tmdbRanges.any { r ->
+                                            n >= r.start && (r.end == null || n <= r.end)
+                                        } }
+                                } ?: ElevateAnimeIdResolver.resolveImdbSeason(imdb, season)
+                                season to value
+                            }
+                        }.awaitAll().toMap()
                     } else emptyMap()
                 // A paged S1 feed may carry absolute numbers without E1 in the page.
                 // Only trust them when AIOStreams identifies the exact range.
