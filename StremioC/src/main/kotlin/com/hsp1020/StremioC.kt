@@ -6369,6 +6369,43 @@ open class StremioC(
                 }}")
             if (useImdbSyncMapping && detailSyncMapping == null && !confirmedNonAnime)
                 detailSyncMapping = startImdbMapping()
+            // Kitsu's IMDb lookup uses the source videos and TMDB episode metadata,
+            // not the title-level AIO mapping; overlap only when it was already required.
+            val dateParser = java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.ROOT).apply {
+                isLenient = false
+                timeZone = java.util.TimeZone.getTimeZone("UTC")
+            }
+            val needsKitsu = !confirmedNonAnime && !finalVideos.isNullOrEmpty() &&
+                !isSingleMovie(finalType, finalVideos) && finalVideos.orEmpty().any { video ->
+                val season = video.seasonNumber ?: return@any false
+                val mapping = animeEpisodeSeasons[season]
+                val absolute = video.absoluteEpisode
+                val range = absolute?.let { n -> mapping?.tmdbRanges
+                    ?.singleOrNull { n >= it.start && (it.end == null || n <= it.end) } }
+                val key = range?.let { "${it.season}_$absolute" }
+                    ?: mapping?.tmdbSeason?.let { target ->
+                        val number = (video.episode ?: video.number ?: 1) +
+                            (mapping.tmdbFromEpisode ?: 1) - 1
+                        "${target}_$number"
+                    }
+                val matched = key?.let { tmdbData?.episodeTmdbMeta?.get(it) }
+                if (matched == null) true else {
+                    val sourceDate = (video.firstAired ?: video.released)?.take(10)
+                    val targetDate = matched.airDate?.take(10)
+                    if (sourceDate == null || targetDate == null) false else
+                        runCatching {
+                            val left = dateParser.parse(sourceDate)?.time
+                            val right = dateParser.parse(targetDate)?.time
+                            left != null && right != null &&
+                                kotlin.math.abs(left - right) >= 30L * 86_400_000L
+                        }.getOrDefault(false)
+                }
+            }
+            val kitsuImdbDeferred = if (needsKitsu) async(Dispatchers.IO) {
+                MetaTrace.timed("STREMIO_KITSU_IMDB", traceKey) {
+                    provider.fetchKitsuImdbEpisodes(finalImdbId)
+                }
+            } else null
             val imdbSyncMapping = MetaTrace.timed("STREMIO_SYNC_MAPPING_WAIT", traceKey) { detailSyncMapping?.await() }
             val isAnimeMedia = isAnimeFromMetadata || imdbSyncMapping != null
             val originalTrackerId = originalAnimeId?.substringAfter(':')?.substringBefore(':')
@@ -6551,37 +6588,9 @@ open class StremioC(
 
             } else {
                 val representativeRunTime = stremioRuntimeMinutes(detailedEntry.runtime ?: this@CatalogEntry.runtime)
-                val dateParser = java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.ROOT).apply {
-                    isLenient = false
-                    timeZone = java.util.TimeZone.getTimeZone("UTC")
+                val kitsuImdb = MetaTrace.timed("STREMIO_KITSU_IMDB_WAIT", traceKey) {
+                    kitsuImdbDeferred?.await().orEmpty()
                 }
-                val needsKitsu = !confirmedNonAnime && finalVideos.orEmpty().any { video ->
-                    val season = video.seasonNumber ?: return@any false
-                    val mapping = animeEpisodeSeasons[season]
-                    val absolute = video.absoluteEpisode
-                    val range = absolute?.let { n -> mapping?.tmdbRanges
-                        ?.singleOrNull { n >= it.start && (it.end == null || n <= it.end) } }
-                    val key = range?.let { "${it.season}_$absolute" }
-                        ?: mapping?.tmdbSeason?.let { target ->
-                            val number = (video.episode ?: video.number ?: 1) +
-                                (mapping.tmdbFromEpisode ?: 1) - 1
-                            "${target}_$number"
-                        }
-                    val matched = key?.let { tmdbData?.episodeTmdbMeta?.get(it) }
-                    if (matched == null) true else {
-                        val sourceDate = (video.firstAired ?: video.released)?.take(10)
-                        val targetDate = matched.airDate?.take(10)
-                        if (sourceDate == null || targetDate == null) false else
-                            runCatching {
-                                val left = dateParser.parse(sourceDate)?.time
-                                val right = dateParser.parse(targetDate)?.time
-                                left != null && right != null &&
-                                    kotlin.math.abs(left - right) >= 30L * 86_400_000L
-                            }.getOrDefault(false)
-                    }
-                }
-                val kitsuImdb = if (needsKitsu) provider.fetchKitsuImdbEpisodes(finalImdbId)
-                    else emptyMap()
                 val kitsuEpisodes = (videoSeasons +
                     (if (finalVideos.orEmpty().any { it.seasonNumber == 0 }) listOf(0)
                     else emptyList())).distinct().mapNotNull { season ->

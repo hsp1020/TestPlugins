@@ -33,6 +33,8 @@ internal object ElevateIdResolver {
     private val tmdbLimiter = Semaphore(6)
     private val simklCache = LinkedHashMap<String, Cached<Mapping?>>()
     private val simklFlights = mutableMapOf<String, Deferred<Mapping?>>()
+    private val redirectCache = LinkedHashMap<String, Cached<Pair<String, String>>>(48, .75f, true)
+    private val redirectFlights = mutableMapOf<String, Deferred<Pair<String, String>?>>()
     private val tmdbCache = LinkedHashMap<String, Cached<String?>>()
     private val tmdbFlights = mutableMapOf<String, Deferred<String?>>()
     private val imdbCache = LinkedHashMap<String, Cached<String?>>()
@@ -70,47 +72,100 @@ internal object ElevateIdResolver {
         MetaTrace.log("SIMKL_RESPONSE", "endpoint=$endpoint http=$code $shape")
     }
 
-    /** Resolve a TMDB credit ID through Simkl's exact-ID 301 redirect. */
+    /** Resolve a TMDB credit ID through Simkl's exact-ID redirect. */
     suspend fun simklForTmdb(tmdbId: Int, movie: Boolean): Pair<String, String>? {
         if (tmdbId <= 0) return null
         val auth = AccountManager.syncApis.firstOrNull { it.idPrefix == "simkl" }?.authData()
         val clientId = simklClientId() ?: auth?.let { SimklApi.getHeaders(it.token)["simkl-api-key"] }
             ?: return null
-        return try {
-            withTimeoutOrNull(9_000L) {
-                val response = app.get("https://api.simkl.com/redirect",
-                    params = mapOf(
-                        "to" to "simkl",
-                        "tmdb" to tmdbId.toString(),
-                        "type" to if (movie) "movie" else "tv",
-                        "client_id" to clientId,
-                        "app-name" to "elevate",
-                        "app-version" to "1.0"
-                    ),
-                    headers = (auth?.let { SimklApi.getHeaders(it.token) } ?: emptyMap()) +
-                        ("User-Agent" to "Elevate/1.0"),
-                    timeout = 8L, allowRedirects = false)
-                traceSimkl("redirect", response.code, response.text)
-                if (response.code !in 300..399) return@withTimeoutOrNull null
-                val location = response.headers["Location"]
-                    ?: response.headers["location"]
-                    ?: return@withTimeoutOrNull null
-                val destination = Uri.parse(location)
-                if (destination.host?.lowercase() !in setOf("simkl.com", "www.simkl.com"))
-                    return@withTimeoutOrNull null
-                val path = destination.pathSegments
-                val segment = path.getOrNull(0) ?: return@withTimeoutOrNull null
-                if (if (movie) segment != "movies" else segment !in setOf("tv", "anime"))
-                    return@withTimeoutOrNull null
-                val id = path.getOrNull(1)?.toLongOrNull()
-                    ?.takeIf { it > 0L }?.toString() ?: return@withTimeoutOrNull null
-                id to segment
+        val type = if (movie) "movie" else "tv"
+        val key = "${auth?.token?.hashCode() ?: 0}:${clientId.hashCode()}:$type:$tmdbId"
+        val label = "tmdb=$tmdbId type=$type"
+        val flight = synchronized(redirectCache) {
+            val now = System.currentTimeMillis()
+            redirectCache[key]?.takeIf { now - it.at in 0 until 3_600_000L }?.let {
+                MetaTrace.log("SIMKL_REDIRECT_CACHE", "$label state=RAM")
+                return it.value
             }
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (error: Exception) {
-            null
+            redirectFlights[key]?.also {
+                MetaTrace.log("SIMKL_REDIRECT_CACHE", "$label state=JOIN")
+            } ?: scope.async(start = CoroutineStart.LAZY) {
+                MetaTrace.log("SIMKL_REDIRECT_CACHE", "$label state=MISS")
+                var http = -1
+                var locationHost = "-"
+                var locationPath = "-"
+                var reason = "TIMEOUT"
+                val found = try {
+                    withTimeoutOrNull(9_000L) {
+                        val response = app.get("https://api.simkl.com/redirect",
+                            params = mapOf(
+                                "to" to "simkl", "tmdb" to tmdbId.toString(),
+                                "type" to type, "client_id" to clientId,
+                                "app-name" to "elevate", "app-version" to "1.0"
+                            ),
+                            headers = (auth?.let { SimklApi.getHeaders(it.token) } ?: emptyMap()) +
+                                ("User-Agent" to "Elevate/1.0"),
+                            timeout = 8L, allowRedirects = false)
+                        http = response.code
+                        traceSimkl("redirect", http, response.text)
+                        val location = response.headers["Location"] ?: response.headers["location"]
+                        val destination = location?.let(Uri::parse)
+                        locationHost = destination?.host.orEmpty().take(100).ifEmpty { "-" }
+                        // Exclude query parameters and fragments (may contain credentials).
+                        locationPath = destination?.encodedPath.orEmpty().take(200)
+                            .replace(Regex("[\\r\\n\\t]"), "_").ifEmpty { "-" }
+                        reason = when {
+                            http !in 300..399 -> "HTTP_$http"
+                            location.isNullOrBlank() -> "MISSING_LOCATION"
+                            destination?.host?.lowercase() !in setOf("simkl.com", "www.simkl.com") ->
+                                "UNEXPECTED_HOST"
+                            else -> "INVALID_PATH"
+                        }
+                        if (reason != "INVALID_PATH" || destination == null)
+                            return@withTimeoutOrNull null
+                        val path = destination.pathSegments
+                        val segment = path.getOrNull(0) ?: return@withTimeoutOrNull null
+                        if (if (movie) segment != "movies" else segment !in setOf("tv", "anime")) {
+                            reason = "UNEXPECTED_SEGMENT"
+                            return@withTimeoutOrNull null
+                        }
+                        reason = "INVALID_ID"
+                        val id = path.getOrNull(1)?.toLongOrNull()
+                            ?.takeIf { it > 0L }?.toString() ?: return@withTimeoutOrNull null
+                        reason = "MATCH"
+                        id to segment
+                    }
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (error: Exception) {
+                    reason = error.javaClass.simpleName
+                    null
+                }
+                MetaTrace.log("SIMKL_REDIRECT",
+                    "$label http=$http locationHost=$locationHost locationPath=$locationPath" +
+                        " result=${if (found == null) "EMPTY" else "MATCH"} reason=$reason")
+                if (found != null) {
+                    synchronized(redirectCache) {
+                        redirectCache[key] = Cached(System.currentTimeMillis(), found)
+                        if (redirectCache.size > 96) redirectCache.remove(redirectCache.keys.first())
+                    }
+                    MetaTrace.log("SIMKL_REDIRECT_CACHE", "$label state=WRITE ttl=1h")
+                } else {
+                    // Until the actual absent-title redirect is verified, never negative-cache it.
+                    MetaTrace.log("SIMKL_REDIRECT_CACHE", "$label state=SKIP_UNVERIFIED")
+                }
+                found
+            }.also { task ->
+                redirectFlights[key] = task
+                task.invokeOnCompletion {
+                    synchronized(redirectCache) {
+                        if (redirectFlights[key] === task) redirectFlights.remove(key)
+                    }
+                }
+            }
         }
+        flight.start()
+        return flight.await()
     }
 
     suspend fun simkl(rawId: String, movie: Boolean, route: String? = null): Mapping? {
