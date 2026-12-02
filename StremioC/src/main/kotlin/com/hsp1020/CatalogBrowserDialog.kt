@@ -227,6 +227,18 @@ internal class StremioDetailHandoff(
         if (toOrigin) onReturn() else onLeave()
     }
 
+    // The visible browser can receive a new click before the return-frame check finishes.
+    // Only an actual click on the original destination may supersede that return.
+    fun acceptMediaClick(): Boolean {
+        if (!isActive) return true
+        if (!returning || !returnToOrigin || returnTargetId != returnEntryId ||
+            navigation?.currentBackStackEntry?.id != returnEntryId ||
+            !dialog.isShowing || dialog.window?.decorView?.isShown != true) return false
+        close()
+        onReturn()
+        return true
+    }
+
     private fun watchReturnFrame(view: View) {
         if (!returning || !isActive || detailRevealEnd != null ||
             !view.isAttachedToWindow) return
@@ -759,7 +771,9 @@ internal class CatalogBrowserDialog(
     private val collectionFolders = mutableListOf<StremioCollectionFolder>()
     private val adapter = SearchAdapter(grid, false) { clickMedia(it) }
     private fun clickMedia(click: SearchClickCallback) {
-        if (!closed && !detailHandoff.isActive) when (click.action) {
+        if (!closed && (if (click.action == SEARCH_ACTION_LOAD ||
+                click.action == SEARCH_ACTION_SHOW_METADATA) detailHandoff.acceptMediaClick()
+            else !detailHandoff.isActive)) when (click.action) {
             SEARCH_ACTION_FOCUSED -> collectionLevel?.takeUnless { it.rows }?.let { level ->
                 if (items.any { it.url == click.card.url })
                     level.focus[collectionScrollKey(level)] = click.card.url
@@ -882,7 +896,9 @@ internal class CatalogBrowserDialog(
     private val inlineAdapter = ParentItemAdapter(
         "StremioCCatalogInlineSearch".hashCode(),
         { click ->
-            if (!closed && !detailHandoff.isActive) when (click.action) {
+            if (!closed && (click.action == SEARCH_ACTION_LOAD ||
+                    click.action == SEARCH_ACTION_SHOW_METADATA) &&
+                detailHandoff.acceptMediaClick()) when (click.action) {
                 SEARCH_ACTION_SHOW_METADATA -> SearchHelper.handleSearchClickCallback(click)
                 SEARCH_ACTION_LOAD -> {
                     val covered = detailHandoff.begin()
