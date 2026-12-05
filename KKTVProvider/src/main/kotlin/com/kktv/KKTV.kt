@@ -3,14 +3,19 @@ package com.kktv
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.utils.*
 import org.jsoup.Jsoup
-import android.util.Log
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import java.net.URLEncoder
 import java.net.URLDecoder
 import java.security.SecureRandom
 import javax.crypto.Cipher
-import javax.crypto.spec.IvParameterSpec
+import java.time.LocalDateTime
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+import java.time.format.ResolverStyle
 import javax.crypto.spec.SecretKeySpec
 
 class KKTVProvider : MainAPI() {
@@ -26,33 +31,49 @@ class KKTVProvider : MainAPI() {
 
     private val userAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
 
-    private val diagnosticTag = "KKTV"
-    private val sensitiveField = Regex("token|auth|cookie|secret|password|credential|signature|session|key", RegexOption.IGNORE_CASE)
+    private val playerReferer = "https://player.fkwdsvop.com/"
+    private val matchDateFormat = DateTimeFormatter.ofPattern("uuuu-MM-dd HH:mm")
+        .withResolverStyle(ResolverStyle.STRICT)
+    private val matchZone = ZoneId.of("Asia/Seoul")
 
-    private fun diagnosticValue(value: String): String =
-        value.replace(Regex("""[?&][^=\s&]+=[^&\s]*""")) { parameter ->
-            val key = parameter.value.substringBefore("=")
-            if (sensitiveField.containsMatchIn(key)) "$key=[redacted]" else parameter.value
-        }.replace('\n', ' ').replace('\r', ' ').take(600)
-
-    private suspend fun probeStream(url: String) {
-        val start = System.nanoTime()
+    private fun matchTimestamp(date: String): Long? =
         try {
-            val result = withTimeoutOrNull(5000L) {
-                val response = app.get(url, headers = mapOf(
-                    "Referer" to "https://kktv.goststream.com/",
-                    "User-Agent" to userAgent
-                ))
-                val body = response.text
-                val hls = body.trimStart().startsWith("#EXTM3U")
-                val sequence = body.lineSequence().firstOrNull { it.startsWith("#EXT-X-MEDIA-SEQUENCE:") }
-                "http=${response.code} hls=$hls chars=${body.length} sequence=$sequence"
+            LocalDateTime.parse(date, matchDateFormat).atZone(matchZone).toEpochSecond()
+        } catch (_: java.time.DateTimeException) {
+            null
+        }
+
+    private suspend fun selectStream(path: String): String? = coroutineScope {
+        val candidates = listOf("wcdn", "scdn").map { "https://$it.krelxo.com$path" }
+        val results = Channel<String?>(candidates.size)
+        val jobs = candidates.map { url ->
+            launch {
+                val valid = try {
+                    withTimeoutOrNull(4000L) {
+                        val response = app.get(url, headers = mapOf(
+                            "Referer" to playerReferer,
+                            "User-Agent" to userAgent
+                        ))
+                        val body = response.text.trimStart()
+                        response.code == 200 && body.startsWith("#EXTM3U") &&
+                            (body.contains("#EXT-X-STREAM-INF:") || body.contains("#EXTINF:"))
+                    } == true
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    false
+                }
+                results.send(if (valid) url else null)
             }
-            Log.i(diagnosticTag, "HLS_PROBE url=$url elapsedMs=${(System.nanoTime() - start) / 1000000} result=${result ?: "TIMEOUT"}")
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            Log.w(diagnosticTag, "HLS_PROBE url=$url elapsedMs=${(System.nanoTime() - start) / 1000000} error=${e.javaClass.simpleName}: ${diagnosticValue(e.message.orEmpty())}")
+        }
+        try {
+            repeat(candidates.size) {
+                results.receive()?.let { return@coroutineScope it }
+            }
+            null
+        } finally {
+            jobs.forEach { it.cancel() }
+            results.cancel()
         }
     }
 
@@ -196,33 +217,11 @@ class KKTVProvider : MainAPI() {
                         }
 
                         val channelId = thumbnail.substringBefore("?").substringAfterLast("/")
-                        val m3u8Url = "https://play.arirangstream.com/live/live$channelId.m3u8?site=kktv"
-
-                        Log.i(diagnosticTag, "MATCH title=$displayTitle seq=${match.get("seq")?.asText()} channel=$channelId thumbnail=${diagnosticValue(thumbnail)} generated=$m3u8Url")
-                        val fields = match.fields()
-                        while (fields.hasNext()) {
-                            val field = fields.next()
-                            if (sensitiveField.containsMatchIn(field.key)) continue
-                            val value = field.value
-                            if (field.key == "video" && value.isTextual) {
-                                val raw = value.asText()
-                                val isHex = raw.isNotEmpty() && raw.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }
-                                val seq = match.get("seq")?.asText().orEmpty()
-                                Log.i(diagnosticTag, "VIDEO_META channel=$channelId seq=$seq length=${raw.length} hex=$isHex")
-                                if (isHex) {
-                                    val chunks = raw.chunked(900)
-                                    chunks.forEachIndexed { index, chunk ->
-                                        Log.i(diagnosticTag, "VIDEO_RAW channel=$channelId seq=$seq part=${index + 1}/${chunks.size} $chunk")
-                                    }
-                                }
-                                continue
-                            }
-                            val detail = if (value.isValueNode) diagnosticValue(value.asText()) else {
-                                if (value.isObject) "object keys=${value.fieldNames().asSequence().joinToString(",")}"
-                                else "array size=${value.size()}"
-                            }
-                            Log.d(diagnosticTag, "MATCH_FIELD channel=$channelId ${field.key}=$detail")
-                        }
+                        val seq = match.get("seq")?.asText().orEmpty()
+                        val timestamp = matchTimestamp(match.get("date")?.asText().orEmpty())
+                        if (!channelId.matches(Regex("""\d+""")) ||
+                            !seq.matches(Regex("""\d+""")) || timestamp == null) return@forEach
+                        val m3u8Url = "https://wcdn.krelxo.com/bigwinsoft/$channelId/playlist.m3u8?t=$timestamp&ds=$seq"
 
                         val encodedTitle = URLEncoder.encode(displayTitle, "UTF-8")
                         val encodedPoster = URLEncoder.encode(posterUrlFromJson, "UTF-8")
@@ -266,7 +265,6 @@ class KKTVProvider : MainAPI() {
         val poster = if (posterParam != null) URLDecoder.decode(posterParam, "UTF-8") else ""
 
         val cleanUrl = url.substringBefore("&kktv_title=")
-        Log.i(diagnosticTag, "LOAD title=$title stream=$cleanUrl")
 
         return newLiveStreamLoadResponse(
             name = title,
@@ -284,17 +282,12 @@ class KKTVProvider : MainAPI() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ): Boolean {
-        val legacyChannel = Regex("""^https://[ksw]cdn\.ehfkdowl\.com/bigwinsoft/([^/]+)/chunklist\.m3u8(?:\?|$)""")
-            .find(data)?.groupValues?.get(1)
-        val streamUrl = if (legacyChannel != null) {
-            "https://play.arirangstream.com/live/live$legacyChannel.m3u8?site=kktv"
-        } else {
-            data
-        }
-        if (!streamUrl.startsWith("https://play.arirangstream.com/live/") || !streamUrl.contains(".m3u8")) return false
+        // Old cached CDN links with match parameters can be migrated to the current endpoints.
+        val match = Regex("""^https://[ksw]cdn\.(?:krelxo|ehfkdowl)\.com/bigwinsoft/(\d+)/(?:playlist|chunklist)\.m3u8\?t=(\d+)&ds=(\d+)$""")
+            .matchEntire(data) ?: return false
+        val (channel, timestamp, seq) = match.destructured
+        val streamUrl = selectStream("/bigwinsoft/$channel/playlist.m3u8?t=$timestamp&ds=$seq") ?: return false
 
-        Log.i(diagnosticTag, "LINK_REQUEST url=$streamUrl legacyChannel=$legacyChannel casting=$isCasting")
-        probeStream(streamUrl)
         callback.invoke(
             newExtractorLink(
                 source = this.name,
@@ -302,7 +295,7 @@ class KKTVProvider : MainAPI() {
                 url = streamUrl,
                 type = ExtractorLinkType.M3U8
             ) {
-                this.referer = "https://kktv.goststream.com/"
+                this.referer = playerReferer
                 this.headers = mapOf("User-Agent" to userAgent)
             }
         )
