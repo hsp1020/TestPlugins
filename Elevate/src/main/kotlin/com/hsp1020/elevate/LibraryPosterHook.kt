@@ -949,13 +949,6 @@ internal object LibraryPosterPrefs {
                     InputType.TYPE_TEXT_VARIATION_PASSWORD
                 else InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
                 applyElevateSettingsField()
-                // Keep the label and its value visually grouped; preserve the key reveal target.
-                if (!secret) {
-                    minHeight = dp(36)
-                    includeFontPadding = false
-                    gravity = Gravity.START or Gravity.CENTER_VERTICAL
-                    setPaddingRelative(paddingStart, dp(2), paddingEnd, dp(4))
-                }
                 setText(value)
             }
         fun addField(parent: LinearLayout, field: EditText, secret: Boolean = false) {
@@ -966,7 +959,8 @@ internal object LibraryPosterPrefs {
             }
             val row = FrameLayout(context)
             row.addView(field, FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.CENTER_VERTICAL))
             field.setPadding(field.paddingLeft, field.paddingTop,
                 field.paddingRight + dp(48), field.paddingBottom)
             var revealed = false

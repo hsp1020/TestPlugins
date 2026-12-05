@@ -143,9 +143,13 @@ internal fun TextView.applyElevateSettingsText(sizeSp: Float, weight: Int = 400,
 private fun View.elevateSettingsDp(value: Int): Int =
     (value * resources.displayMetrics.density + 0.5f).toInt()
 
-internal fun EditText.applyElevateSettingsField() {
+internal fun TextView.applyElevateSettingsField() {
     applyElevateSettingsText(14f)
-    minHeight = elevateSettingsDp(48)
+    minHeight = elevateSettingsDp(36)
+    minimumHeight = elevateSettingsDp(36)
+    includeFontPadding = false
+    gravity = Gravity.START or Gravity.CENTER_VERTICAL
+    setPaddingRelative(paddingStart, elevateSettingsDp(2), paddingEnd, elevateSettingsDp(4))
 }
 
 /** The same native-font dropdown and background as the Elevate settings dialog. */
@@ -156,14 +160,16 @@ internal fun Spinner.useElevateSettingsDropdown(
     val surface = context.colorFromAttribute(R.attr.primaryGrayBackground)
     val textColor = context.colorFromAttribute(R.attr.textColor)
     setPopupBackgroundDrawable(ColorDrawable(surface))
-    if (settingsStyle) minimumHeight = elevateSettingsDp(48)
+    if (settingsStyle) {
+        minimumHeight = elevateSettingsDp(36)
+        setPaddingRelative(paddingStart, 0, paddingEnd, 0)
+    }
     adapter = object : ArrayAdapter<String>(context, android.R.layout.simple_spinner_dropdown_item, labels) {
         override fun getView(position: Int, convertView: View?, parent: ViewGroup): View =
             super.getView(position, convertView, parent).also {
                 (it as? TextView)?.apply {
                     if (settingsStyle) {
-                        applyElevateSettingsText(14f)
-                        minHeight = elevateSettingsDp(48)
+                        applyElevateSettingsField()
                     } else applyElevateNativeFont()
                     setBackgroundColor(surface)
                     setTextColor(textColor)
@@ -286,7 +292,7 @@ class ElevateSettingsFragment : DialogFragment() {
                 val skipControls = if (feature == ElevateFeature.SKIP) {
                     LinearLayout(ctx).apply {
                         orientation = LinearLayout.VERTICAL
-                        setPaddingRelative(dp(24), 0, 0, dp(8))
+                        setPaddingRelative(dp(24), 0, 0, dp(2))
                         // Automatic skipping only controls seeking; manual native buttons stay enabled.
                         addView(TextView(ctx).apply {
                             text = "Automatic Skipping"
@@ -418,7 +424,8 @@ class ElevateSettingsFragment : DialogFragment() {
                         }, LinearLayout.LayoutParams(
                             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
                         addView(addonInput, LinearLayout.LayoutParams(
-                            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+                            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+                        ).apply { topMargin = dp(8) })
                     }
                 } else null
                 val externalControls = if (feature == ElevateFeature.EXTERNAL_DOWNLOADS) {
@@ -428,7 +435,7 @@ class ElevateSettingsFragment : DialogFragment() {
                         addView(TextView(ctx).apply {
                             text = "Download App"
                             applyElevateSettingsText(14f, 400, 18f)
-                            setPadding(0, dp(8), 0, dp(2))
+                            setPadding(0, dp(8), 0, 0)
                         })
                         val apps = listOf(
                             Triple("1DM", "idm.internet.download.manager", "idm.internet.download.manager.Downloader"),
