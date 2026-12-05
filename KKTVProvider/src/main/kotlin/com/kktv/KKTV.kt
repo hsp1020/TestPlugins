@@ -9,10 +9,6 @@ import java.security.SecureRandom
 import javax.crypto.Cipher
 import javax.crypto.spec.IvParameterSpec
 import javax.crypto.spec.SecretKeySpec
-import kotlinx.coroutines.async
-import kotlinx.coroutines.awaitAll
-import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.withTimeoutOrNull
 
 class KKTVProvider : MainAPI() {
     override var mainUrl = "https://www.goli.tv"
@@ -155,7 +151,6 @@ class KKTVProvider : MainAPI() {
                         val league = match.get("leagueName")?.asText() ?: "스포츠"
                         val displayTitle = "[$league] $cleanTitle"
 
-                        val seq = match.get("seq")?.asText() ?: ""
                         val thumbnail = match.get("thumbnail")?.asText() ?: ""
                         
                         // [개선] 캐시 우회 기법(Cache Busting)을 위해 썸네일 URL 뒤에 분단위 타임스탬프를 덧붙여 전송합니다.
@@ -167,9 +162,8 @@ class KKTVProvider : MainAPI() {
                             ""
                         }
 
-                        val channelId = thumbnail.substringAfterLast("/")
-                        val tParam = (System.currentTimeMillis() / 1000) + 86400
-                        val m3u8Url = "https://kcdn.ehfkdowl.com/bigwinsoft/$channelId/chunklist.m3u8?t=$tParam&ds=$seq"
+                        val channelId = thumbnail.substringBefore("?").substringAfterLast("/")
+                        val m3u8Url = "https://play.arirangstream.com/live/live$channelId.m3u8?site=kktv"
 
                         val encodedTitle = URLEncoder.encode(displayTitle, "UTF-8")
                         val encodedPoster = URLEncoder.encode(posterUrlFromJson, "UTF-8")
@@ -224,85 +218,32 @@ class KKTVProvider : MainAPI() {
         }
     }
 
-    private suspend fun checkUrl(url: String): Boolean {
-        return try {
-            withTimeoutOrNull(2500) {
-                val response = app.get(
-                    url,
-                    headers = mapOf(
-                        "Referer" to "https://fkwdsvop.com/",
-                        "User-Agent" to userAgent
-                    )
-                )
-                response.code == 200
-            } ?: false
-        } catch (e: Exception) {
-            false
-        }
-    }
-
     override suspend fun loadLinks(
         data: String,
         isCasting: Boolean,
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ): Boolean {
-        try {
-            if (data.contains(".m3u8")) {
-                val kcdnUrl = data
-                val scdnUrl = data.replace("kcdn.ehfkdowl.com", "scdn.ehfkdowl.com")
-                val wcdnUrl = data.replace("kcdn.ehfkdowl.com", "wcdn.ehfkdowl.com")
-
-                val candidates = listOf(
-                    "K-CDN" to kcdnUrl,
-                    "S-CDN" to scdnUrl,
-                    "W-CDN" to wcdnUrl
-                )
-
-                val validLinks = coroutineScope {
-                    candidates.map { (cdnName, url) ->
-                        async {
-                            if (checkUrl(url)) {
-                                cdnName to url
-                            } else {
-                                null
-                            }
-                        }
-                    }.awaitAll().filterNotNull()
-                }
-
-                if (validLinks.isNotEmpty()) {
-                    for ((cdnName, url) in validLinks) {
-                        callback.invoke(
-                            newExtractorLink(
-                                source = this.name,
-                                name = "${this.name} $cdnName",
-                                url = url,
-                                type = ExtractorLinkType.M3U8
-                            ) {
-                                this.referer = "https://fkwdsvop.com/"
-                                this.headers = mapOf("User-Agent" to userAgent)
-                            }
-                        )
-                    }
-                } else {
-                    callback.invoke(
-                        newExtractorLink(
-                            source = this.name,
-                            name = "${this.name} K-CDN (Fallback)",
-                            url = kcdnUrl,
-                            type = ExtractorLinkType.M3U8
-                        ) {
-                            this.referer = "https://fkwdsvop.com/"
-                            this.headers = mapOf("User-Agent" to userAgent)
-                        }
-                    )
-                }
-                return true
-            }
-        } catch (e: Exception) {
-            e.printStackTrace()
+        val legacyChannel = Regex("""^https://[ksw]cdn\.ehfkdowl\.com/bigwinsoft/([^/]+)/chunklist\.m3u8(?:\?|$)""")
+            .find(data)?.groupValues?.get(1)
+        val streamUrl = if (legacyChannel != null) {
+            "https://play.arirangstream.com/live/live$legacyChannel.m3u8?site=kktv"
+        } else {
+            data
         }
-        return false
+        if (!streamUrl.startsWith("https://play.arirangstream.com/live/") || !streamUrl.contains(".m3u8")) return false
+
+        callback.invoke(
+            newExtractorLink(
+                source = this.name,
+                name = this.name,
+                url = streamUrl,
+                type = ExtractorLinkType.M3U8
+            ) {
+                this.referer = "https://kktv.goststream.com/"
+                this.headers = mapOf("User-Agent" to userAgent)
+            }
+        )
+        return true
     }
 }
