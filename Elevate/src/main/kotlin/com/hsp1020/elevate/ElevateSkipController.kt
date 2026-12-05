@@ -1152,13 +1152,8 @@ internal object ElevateSkipRepository {
                 season, episode, anime, movie, imdbSeason, imdbEpisode,
                 episodeMal, episodeAniList, singleSeason).joinToString("|")
     }
-    private data class OfflineIds(
-        val imdb: String?, val tmdb: String?, val mal: String?,
-        val anilist: String?, val kitsu: String?, val simkl: String?,
-        val original: String?, val anime: Boolean, val movie: Boolean
-    )
     // Bounded cache stores identifiers only, never full provider responses.
-    private val offlineIds = LinkedHashMap<String, Timed<OfflineIds?>>(24)
+    private val offlineIds = LinkedHashMap<String, Timed<Identity?>>(24)
     private data class Timed<T>(val data: T, val until: Long)
     private data class ReleaseStamps(val duration: Long, val data: List<VideoSkipStamp>)
     private data class CachedStamps(
@@ -1192,69 +1187,88 @@ internal object ElevateSkipRepository {
             singleSeason)
     }
 
+    fun titleIdentity(response: LoadResponse, movie: Boolean, anime: Boolean): Identity? {
+        val ids = ElevateMediaIdentity.collect(response)
+        if (ids.asMap().isEmpty()) return null
+        return Identity(ids.imdb, ids.tmdb, ids.mal, ids.anilist, ids.kitsu,
+            null, 0, anime, movie, 0L, null, ids.simkl, ids.original)
+    }
+
     suspend fun identityDownloaded(
         header: DownloadObjects.DownloadHeaderCached, file: ExtractorUri, duration: Long,
-        trace: String? = null
+        trace: String? = null, loadedResponse: LoadResponse? = null
     ): Identity? {
-
         val type = file.tvType ?: header.type
-        CloudStreamApp.context?.let { ctx ->
-            ElevateOfflineMedia.identity(ctx, header.id)?.let { saved ->
-
-                return saved.copy(
-                    season = file.season, episode = file.episode ?: 0, duration = duration,
-                    anime = ElevateOfflineMedia.anime(ctx, header.id) ?: saved.anime
-                )
+        val ctx = CloudStreamApp.context
+        ctx?.let {
+            ElevateOfflineMedia.identity(it, file)?.let { saved ->
+                return saved.copy(season = file.season ?: saved.season,
+                    episode = file.episode ?: saved.episode, duration = duration)
             }
         }
-        val key = header.apiName + "|" + header.url
+        val key = listOf(header.apiName, header.url, file.parentId, file.id,
+            file.season, file.episode).joinToString("|")
         val now = System.currentTimeMillis()
-        val cached = synchronized(offlineIds) {
-            offlineIds[key]?.takeIf { it.until > now }
+        if (loadedResponse == null) {
+            val cached = synchronized(offlineIds) { offlineIds[key]?.takeIf { it.until > now } }
+            if (cached != null) return cached.data?.copy(duration = duration)
         }
-
-        val info = if (cached != null) cached.data else {
-            val directImdb = header.url.substringBefore(':').takeIf { imdbPattern.matches(it) }
-            val response = if (directImdb != null || header.url.isBlank()) null else {
-                val provider = APIHolder.getApiFromNameNull(header.apiName)
-                try {
-                    if (provider == null) null else withContext(Dispatchers.IO) {
-                        withTimeoutOrNull(8_000L) { provider.load(header.url) }
-                    }
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (_: Exception) {
-                    null
+        val directImdb = header.url.substringBefore(':').takeIf { imdbPattern.matches(it) }
+        val response = loadedResponse ?: if (directImdb != null || header.url.isBlank()) null else {
+            val provider = APIHolder.getApiFromNameNull(header.apiName)
+            try {
+                if (provider == null) null else withContext(Dispatchers.IO) {
+                    withTimeoutOrNull(8_000L) { provider.load(header.url) }
                 }
-            }
-            val collected = ElevateMediaIdentity.collect(response, urls = listOf(header.url))
-                .merge(ElevateMediaIdentity.Ids(imdb = directImdb))
-            val movie = type in setOf(TvType.Movie, TvType.AnimeMovie)
-            val ids = if (collected.simkl != null &&
-                (!collected.animeIds || collected.imdb == null && collected.tmdb == null))
-                ElevateMediaIdentity.enrichSimkl(collected, movie) else collected
-            val found = if (ids.asMap().isEmpty()) null else OfflineIds(
-                ids.imdb, ids.tmdb, ids.mal, ids.anilist, ids.kitsu, ids.simkl, ids.original,
-                type in setOf(TvType.Anime, TvType.OVA, TvType.AnimeMovie) ||
-                    ElevateMediaIdentity.anime(response, null, ids), movie)
-            synchronized(offlineIds) {
-                offlineIds[key] = Timed(found, now + if (found != null) DAY else MISS)
-                if (offlineIds.size > 24) offlineIds.remove(offlineIds.keys.first())
-            }
-            found
-        } ?: run {
-
-            return null
-        }
-
-        return Identity(info.imdb, info.tmdb, info.mal, info.anilist, info.kitsu,
-            file.season, file.episode ?: 0, info.anime, info.movie, duration, null,
-            info.simkl, info.original).also { resolved ->
-            CloudStreamApp.context?.let { ctx ->
-                ElevateOfflineMedia.putIdentity(ctx, header.id, resolved)
-                if (resolved.anime) ElevateOfflineMedia.putAnime(ctx, header.id, true)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                null
             }
         }
+        val movie = type in setOf(TvType.Movie, TvType.AnimeMovie)
+        val episodes = ElevateOfflineMedia.episodes(response)
+        val matched = ElevateOfflineMedia.matchingEpisode(response, file)
+        if (!movie && matched == null && (episodes.isNotEmpty() ||
+                (ctx != null && ElevateOfflineMedia.needsLegacyEpisodeMapping(ctx, file)))) return null
+        val data = if (movie) (response as? com.lagradost.cloudstream3.MovieLoadResponse)?.dataUrl
+            else matched?.data
+        val collected = ElevateMediaIdentity.collect(response, data,
+            urls = listOf(header.url), episodeFirst = true)
+            .merge(ElevateMediaIdentity.Ids(imdb = directImdb))
+        val title = ctx?.let { ElevateOfflineMedia.titleIdentity(it, header.id) }
+        val common = if (response == null && title != null) collected.merge(
+            ElevateMediaIdentity.Ids(title.imdb, title.tmdb, title.mal, title.anilist,
+                title.kitsu, title.simkl, title.original)) else collected
+        val ids = if (common.simkl != null &&
+            (!common.animeIds || common.imdb == null && common.tmdb == null))
+            ElevateMediaIdentity.enrichSimkl(common, movie) else common
+        val episodeIds = ElevateMediaIdentity.collect(episodeData = data)
+        val anime = type in setOf(TvType.Anime, TvType.OVA, TvType.AnimeMovie) ||
+            ElevateMediaIdentity.anime(response, null, ids) ||
+            ctx?.let { ElevateOfflineMedia.anime(it, header.id) } == true ||
+            runCatching { JSONObject(data.orEmpty()).optBoolean("isAnime") }.getOrDefault(false)
+        val found = if (ids.asMap().isEmpty()) null else Identity(
+            ids.imdb, ids.tmdb, ids.mal, ids.anilist, ids.kitsu,
+            file.season ?: matched?.season ?: ids.imdbSeason, file.episode ?: 0,
+            anime, movie, 0L, null, ids.simkl, ids.original, ids.imdbSeason,
+            ids.imdbEpisode, episodeIds.mal, episodeIds.anilist,
+            episodes.mapNotNull { it.season }.distinct().size == 1
+        )
+        synchronized(offlineIds) {
+            offlineIds[key] = Timed(found, now + if (found != null) DAY else MISS)
+            if (offlineIds.size > 24) offlineIds.remove(offlineIds.keys.first())
+        }
+        if (ctx != null && found != null) {
+            if (movie || matched != null) file.id?.let {
+                ElevateOfflineMedia.putIdentity(ctx, header.id, it, found)
+            }
+            if (response != null) titleIdentity(response, movie, anime)?.let {
+                ElevateOfflineMedia.putTitleIdentity(ctx, header.id, it)
+            }
+            if (found.anime) ElevateOfflineMedia.putAnime(ctx, header.id, true)
+        }
+        return found?.copy(duration = duration)
     }
 
     /** Resolve ambiguous offline TvSeries using existing cached IDs and AIOStreams mapping. */

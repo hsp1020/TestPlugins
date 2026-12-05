@@ -21,7 +21,6 @@ import androidx.media3.common.Player as Media3Player
 import androidx.media3.common.util.UnstableApi
 import com.lagradost.cloudstream3.APIHolder
 import com.lagradost.cloudstream3.MovieLoadResponse
-import com.lagradost.cloudstream3.TvSeriesLoadResponse
 import com.lagradost.cloudstream3.TvType
 import com.lagradost.cloudstream3.app
 import com.lagradost.cloudstream3.ui.player.GeneratorPlayer
@@ -596,22 +595,8 @@ internal class ElevateWatchProgressReporter(private val application: Application
         } catch (_: Exception) {
             null
         }
-        val matchedEpisode = (detail as? TvSeriesLoadResponse)?.episodes?.let { episodes ->
-            episodes.firstOrNull { it.season == file.season && it.episode == file.episode }
-                ?: episodes.filter { it.episode == file.episode }.singleOrNull()
-        }
-        val episodeData = when (detail) {
-            is TvSeriesLoadResponse -> {
-                val episodeNumber = file.episode
-                val matches = detail.episodes.filter {
-                    episodeNumber != null && episodeNumber > 0 && it.episode == episodeNumber
-                }
-                (matches.firstOrNull { it.season == file.season }
-                    ?: matches.singleOrNull())?.data
-            }
-            is MovieLoadResponse -> detail.dataUrl
-            else -> null
-        }
+        val matchedEpisode = ElevateOfflineMedia.matchingEpisode(detail, file)
+        val episodeData = if (detail is MovieLoadResponse) detail.dataUrl else matchedEpisode?.data
         // The source's current metadata carries its policy. When a Stremio
         // metadata endpoint cannot be reloaded, never assume permission.
         if (detail == null && Regex("/stremio/[^/]+/meta/").containsMatchIn(header.url)) return null
@@ -622,8 +607,21 @@ internal class ElevateWatchProgressReporter(private val application: Application
         val ids = collected.asMap().toMutableMap()
         var imdbNumbers = if (collected.imdbSeason != null || collected.imdbEpisode != null)
             collected.imdbSeason to collected.imdbEpisode else null
-        if (detail == null || ids.isEmpty()) {
-            ElevateSkipRepository.identityDownloaded(header, file, 0L)?.let { mapped ->
+        var recoveredOriginal: String? = null
+        if (episodeData == null || ids.isEmpty()) {
+            val mapped = ElevateSkipRepository.identityDownloaded(header, file, 0L,
+                loadedResponse = detail)
+            if (mapped == null && (ElevateOfflineMedia.episodes(detail).isNotEmpty() ||
+                    ElevateOfflineMedia.needsLegacyEpisodeMapping(application, file))) return null
+            mapped?.let {
+                recoveredOriginal = mapped.original
+                // When the provider lacks this episode, its title-wide tracker
+                // IDs must not override the recovered episode-specific IDs.
+                if (episodeData == null) {
+                    mapped.kitsu?.let { ids["kitsu"] = it }
+                    mapped.mal?.let { ids["mal"] = it }
+                    mapped.anilist?.let { ids["anilist"] = it }
+                }
                 if (imdbNumbers == null && mapped.imdbSeason != null &&
                     mapped.imdbEpisode != null)
                     imdbNumbers = mapped.imdbSeason to mapped.imdbEpisode
@@ -650,7 +648,8 @@ internal class ElevateWatchProgressReporter(private val application: Application
             season = if (movie) null else file.season,
             episode = if (movie) null else file.episode,
             anime = anime, progressAllowed = policy.first, preferKitsu = policy.second,
-            originalAnimeId = originalAnimeId(episodeData, collected),
+            originalAnimeId = recoveredOriginal.takeIf { episodeData == null }
+                ?: originalAnimeId(episodeData, collected),
             ids = ids, imdbNumbers = imdbNumbers, urlId = urlId,
             expectedDurationMs = ElevateWatchProgressRules.expectedDurationMs(
                 if (movie) (detail as? MovieLoadResponse)?.duration

@@ -3,6 +3,10 @@ package com.hsp1020.elevate
 import android.app.Application
 import android.content.Context
 import com.lagradost.cloudstream3.APIHolder
+import com.lagradost.cloudstream3.AnimeLoadResponse
+import com.lagradost.cloudstream3.Episode
+import com.lagradost.cloudstream3.TvSeriesLoadResponse
+import com.lagradost.cloudstream3.ui.player.ExtractorUri
 import com.lagradost.cloudstream3.LoadResponse
 import com.lagradost.cloudstream3.TvType
 import com.lagradost.cloudstream3.services.DownloadQueueService
@@ -59,8 +63,8 @@ internal object ElevateOfflineMedia {
         prefs(ctx).edit().putString("original_language:$parentId", language).apply()
     }
 
-    fun identity(ctx: Context, parentId: Int?): ElevateSkipRepository.Identity? {
-        val raw = prefs(ctx).getString("identity:${parentId ?: return null}", null) ?: return null
+    private fun readIdentity(ctx: Context, key: String): ElevateSkipRepository.Identity? {
+        val raw = prefs(ctx).getString(key, null) ?: return null
         return runCatching {
             val j = JSONObject(raw)
             ElevateSkipRepository.Identity(
@@ -78,7 +82,57 @@ internal object ElevateOfflineMedia {
             )
         }.getOrNull()
     }
-    fun putIdentity(ctx: Context, parentId: Int, i: ElevateSkipRepository.Identity) {
+    // Legacy parent records may contain another episode. Only reuse exact matches.
+    fun identity(ctx: Context, file: ExtractorUri): ElevateSkipRepository.Identity? {
+        val parent = file.parentId ?: return null
+        val id = file.id ?: return null
+        return readIdentity(ctx, "identity_episode:$parent:$id")
+            ?: readIdentity(ctx, "identity:$parent")?.takeIf {
+                (it.movie && file.episode == null) ||
+                    (file.episode != null && it.season == file.season && it.episode == file.episode)
+            }
+    }
+
+    // A legacy anime record proves that episode-dependent identifiers exist,
+    // but cannot establish them for another downloaded episode.
+    fun needsLegacyEpisodeMapping(ctx: Context, file: ExtractorUri): Boolean {
+        val parent = file.parentId ?: return false
+        val legacy = readIdentity(ctx, "identity:$parent") ?: return false
+        return legacy.anime && !legacy.movie &&
+            (legacy.season != file.season || legacy.episode != file.episode) &&
+            (legacy.imdbSeason != null || legacy.imdbEpisode != null ||
+                legacy.episodeMal != null || legacy.episodeAniList != null)
+    }
+
+    fun titleIdentity(ctx: Context, parentId: Int?): ElevateSkipRepository.Identity? =
+        parentId?.let { readIdentity(ctx, "identity_title:$it") }
+
+    fun putTitleIdentity(ctx: Context, parentId: Int, i: ElevateSkipRepository.Identity) {
+        writeIdentity(ctx, "identity_title:$parentId", i)
+    }
+
+    fun putIdentity(ctx: Context, parentId: Int, episodeId: Int, i: ElevateSkipRepository.Identity) {
+        writeIdentity(ctx, "identity_episode:$parentId:$episodeId", i)
+    }
+
+    fun episodes(response: LoadResponse?): List<Episode> = when (response) {
+        is TvSeriesLoadResponse -> response.episodes
+        is AnimeLoadResponse -> response.episodes.values.flatten()
+        else -> emptyList()
+    }
+
+    fun matchingEpisode(response: LoadResponse?, file: ExtractorUri): Episode? {
+        val number = file.episode ?: return null
+        val candidates = episodes(response).filter { it.episode == number }
+        val exact = candidates.filter { it.season == file.season }
+        val compatible = exact.ifEmpty {
+            candidates.filter { it.season == null || file.season == null }
+                .takeIf { candidates.map { it.season }.distinct().size == 1 }.orEmpty()
+        }
+        return compatible.distinctBy { it.data }.singleOrNull()
+    }
+
+    private fun writeIdentity(ctx: Context, key: String, i: ElevateSkipRepository.Identity) {
         val j = JSONObject().apply {
             put("imdb", i.imdb); put("tmdb", i.tmdb); put("mal", i.mal)
             put("anilist", i.anilist); put("kitsu", i.kitsu)
@@ -89,7 +143,7 @@ internal object ElevateOfflineMedia {
             put("singleSeason", i.singleSeason)
             put("anime", i.anime); put("movie", i.movie)
         }
-        prefs(ctx).edit().putString("identity:$parentId", j.toString()).apply()
+        prefs(ctx).edit().putString(key, j.toString()).apply()
     }
 
     fun expectedDurationMs(ctx: Context, episodeId: Int?): Long? =
@@ -222,7 +276,10 @@ internal class ElevateDownloadMetadataCapture(private val application: Applicati
         }
         if (listOf(identity.imdb, identity.tmdb, identity.mal,
                 identity.anilist, identity.kitsu, identity.simkl).any { !it.isNullOrBlank() }) {
-            ElevateOfflineMedia.putIdentity(application, parent, identity)
+            ElevateOfflineMedia.putIdentity(application, parent, episode.id, identity)
+            ElevateSkipRepository.titleIdentity(response, identity.movie, identity.anime)?.let {
+                ElevateOfflineMedia.putTitleIdentity(application, parent, it)
+            }
             if (needSkip && duration > 0L)
                 ElevateSkipRepository.fetch(identity, expectedDurationMs = prefetchExpected)
         }

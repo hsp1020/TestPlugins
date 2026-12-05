@@ -115,7 +115,7 @@ internal class ElevateAutoWatchedHook(private val application: Application) :
         private val openingButton = fragment.view?.findViewById<View>(R.id.player_skip_op)
         private val nextButton = fragment.view?.findViewById<View>(R.id.player_skip_episode)
         private var openingOverride = false
-        private var openingEpisode: ResultEpisode? = null
+        private var openingEpisodeId: Int? = null
         private var openingInstance = -1
         private var openingPercentage = 100L
 
@@ -127,10 +127,16 @@ internal class ElevateAutoWatchedHook(private val application: Application) :
         fun refreshOpeningSkip() {
             if (detached) return
             val state = model.state
-            val episode = state.generatorState?.meta as? ResultEpisode
-            val sameEpisode = episode?.id == openingEpisode?.id && state.instance == openingInstance
-            val show = openingSkipEnabled && sameEpisode &&
-                episode?.tvType == TvType.TvSeries && openingPercentage < SKIP_OP_VIDEO_PERCENTAGE
+            val meta = state.generatorState?.meta
+            val episode = meta as? ResultEpisode
+            val file = meta as? ExtractorUri
+            val episodeId = episode?.id ?: file?.id
+            val type = episode?.tvType ?: file?.tvType
+            val sameEpisode = episodeId != null && episodeId == openingEpisodeId &&
+                state.instance == openingInstance
+            val extendedType = type == TvType.TvSeries || (file != null && type?.isAnimeOp() == true)
+            val show = openingSkipEnabled && sameEpisode && extendedType &&
+                openingPercentage < SKIP_OP_VIDEO_PERCENTAGE
             if (show) {
                 val button = openingButton ?: return
                 button.isVisible = true
@@ -138,7 +144,7 @@ internal class ElevateAutoWatchedHook(private val application: Application) :
                 openingOverride = true
             } else if (openingOverride) {
                 // Never overwrite native Anime/OVA visibility on an episode change.
-                if (episode?.tvType == TvType.TvSeries && sameEpisode) {
+                if (extendedType && sameEpisode) {
                     openingButton?.isVisible = false
                     if (isLayout(PHONE)) nextButton?.isVisible = model.hasNextEpisode() == true
                 }
@@ -192,7 +198,7 @@ internal class ElevateAutoWatchedHook(private val application: Application) :
             if (detached || duration <= 0L || position < 0L || generator == null) return
             // Native has just set both buttons. Extend only its TvSeries visibility rule.
             if (openingSkipEnabled || openingOverride) {
-                openingEpisode = episode
+                openingEpisodeId = episode?.id ?: file?.id
                 openingInstance = state.instance
                 openingPercentage = position * 100L / duration
                 refreshOpeningSkip()
