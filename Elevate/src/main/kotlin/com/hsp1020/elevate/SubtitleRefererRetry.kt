@@ -10,6 +10,7 @@ import android.view.View
 import androidx.fragment.app.Fragment
 import androidx.fragment.app.FragmentActivity
 import androidx.fragment.app.FragmentManager
+import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.Observer
 import androidx.lifecycle.ViewModelProvider
 import com.lagradost.cloudstream3.CommonActivity
@@ -358,9 +359,14 @@ internal class SubtitleRefererRetry(private val application: Application) : Appl
                 traceRefresh("OBSERVE_LOADING", "eventInstance=${event?.instance} status=${event?.value?.javaClass?.simpleName}")
                 refresh("loading")
             }
-            model?.currentSubtitles?.observe(f.viewLifecycleOwner, subtitlesObserver)
-            model?.currentLinks?.observe(f.viewLifecycleOwner, linksObserver)
-            model?.loadingLinks?.observe(f.viewLifecycleOwner, loadingObserver)
+            // Native removeObservers(viewLifecycleOwner) must not remove Elevate observers.
+            val nativeOwner = f.viewLifecycleOwner
+            val elevateOwner = object : LifecycleOwner {
+                override val lifecycle = nativeOwner.lifecycle
+            }
+            model?.currentSubtitles?.observe(elevateOwner, subtitlesObserver)
+            model?.currentLinks?.observe(elevateOwner, linksObserver)
+            model?.loadingLinks?.observe(elevateOwner, loadingObserver)
             traceRefresh("OBSERVE_ATTACHED", "linksActive=${model?.currentLinks?.hasActiveObservers()}" +
                 " subtitlesActive=${model?.currentSubtitles?.hasActiveObservers()}" +
                 " loadingActive=${model?.loadingLinks?.hasActiveObservers()}")
