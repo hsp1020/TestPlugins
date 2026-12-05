@@ -2,6 +2,8 @@ package com.hsp1020.elevate
 
 import android.app.Dialog
 import android.graphics.Typeface
+import android.graphics.Color
+import android.content.res.ColorStateList
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -32,6 +34,7 @@ import android.content.ComponentName
 import com.lagradost.cloudstream3.R
 import com.lagradost.cloudstream3.utils.UIHelper.colorFromAttribute
 import android.graphics.drawable.ColorDrawable
+import android.graphics.drawable.RippleDrawable
 import androidx.fragment.app.DialogFragment
 import androidx.core.widget.TextViewCompat
 
@@ -163,6 +166,18 @@ internal fun Spinner.useElevateSettingsDropdown(
     if (settingsStyle) {
         minimumHeight = elevateSettingsDp(36)
         setPaddingRelative(paddingStart, 0, paddingEnd, 0)
+        // Draw the host's bounded ripple over the entire closed selector, not behind its text.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            val attr = TypedValue()
+            if (context.theme.resolveAttribute(android.R.attr.selectableItemBackground, attr, true) &&
+                attr.resourceId != 0) {
+                (context.getDrawable(attr.resourceId) as? RippleDrawable)?.let { ripple ->
+                    (background?.mutate() as? RippleDrawable)?.setColor(ColorStateList.valueOf(Color.TRANSPARENT))
+                    foreground = ripple
+                    foregroundGravity = Gravity.FILL
+                }
+            }
+        }
     }
     adapter = object : ArrayAdapter<String>(context, android.R.layout.simple_spinner_dropdown_item, labels) {
         override fun getView(position: Int, convertView: View?, parent: ViewGroup): View =
@@ -171,7 +186,7 @@ internal fun Spinner.useElevateSettingsDropdown(
                     if (settingsStyle) {
                         applyElevateSettingsField()
                     } else applyElevateNativeFont()
-                    setBackgroundColor(surface)
+                    setBackgroundColor(if (settingsStyle) Color.TRANSPARENT else surface)
                     setTextColor(textColor)
                     initialLabel?.invoke()?.let { text = it }
                 }
