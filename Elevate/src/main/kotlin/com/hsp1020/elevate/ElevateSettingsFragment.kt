@@ -101,6 +101,8 @@ internal enum class ElevateFeature(
         "Adjust subtitle scale and placement while in Picture-in-Picture."),
     SUBTITLE_RETRY("Playback & Subtitles", "Subtitle Referer Retry",
         "Retry blocked subtitle downloads using the current video's source information when needed."),
+    BLOCK_DONATION_POPUPS("Stability & Repairs", "Block Donation Popups",
+        "Prevent extension donation dialogs from appearing."),
     HTTP_RESPONSE_CLEANUP("Stability & Repairs", "HTTP Response Cleanup",
         "Release unused network responses from StreamPlay/CineStream and header-only requests to help prevent connection leaks."),
     NATIVE_LISTENER_CLEANUP("Stability & Repairs", "List Scroll Listener Cleanup",

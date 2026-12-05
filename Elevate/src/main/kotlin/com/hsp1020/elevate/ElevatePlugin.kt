@@ -77,6 +77,7 @@ import com.lagradost.cloudstream3.utils.UIHelper.navigate
 @CloudstreamPlugin
 class ElevatePlugin : Plugin() {
     private var hook: NativeDetailSearchHook? = null
+    private var donationPopupBlocker: DonationPopupBlocker? = null
     private var pipSubtitles: PipSubtitleLifecycle? = null
     private var pipLibrary: PipLibraryNavigation? = null
     private var externalDownloaderLifecycle: ExternalDownloaderLifecycle? = null
@@ -268,6 +269,14 @@ class ElevatePlugin : Plugin() {
     private fun syncFeatures() {
         val application = app ?: run {
             return
+        }
+        if (enabled(ElevateFeature.BLOCK_DONATION_POPUPS)) {
+            if (donationPopupBlocker == null) {
+                donationPopupBlocker = DonationPopupBlocker(application).also { it.start() }
+            }
+        } else {
+            donationPopupBlocker?.stop()
+            donationPopupBlocker = null
         }
         if (enabled(ElevateFeature.WATCH_HISTORY_SYNC)) {
             if (watchHistoryHook == null) {
@@ -559,6 +568,8 @@ class ElevatePlugin : Plugin() {
     }
 
     private fun stopAll() {
+        donationPopupBlocker?.stop()
+        donationPopupBlocker = null
         playbackTrace?.stop()
         playbackTrace = null
         featureListener?.let { featurePrefs?.unregisterOnSharedPreferenceChangeListener(it) }
