@@ -203,24 +203,63 @@ internal class SubtitleRefererRetry(private val application: Application) : Appl
     private var generation = 0L
     private var worker: ExecutorService? = null
     private var pendingJob: Future<*>? = null
+    private fun traceRefresh(phase: String, details: String = "") {
+        val state = model?.state
+        Log.i("ElevateSubtitleReferer", "phase=$phase active=$active generation=$generation" +
+            " fragment=${fragment?.let { System.identityHashCode(it) }}" +
+            " model=${model?.let { System.identityHashCode(it) }}" +
+            " lifecycle=${fragment?.viewLifecycleOwnerLiveData?.value?.lifecycle?.currentState}" +
+            " instance=${state?.instance} links=${state?.links?.size} subtitles=${state?.subtitles?.size}" +
+            " pending=$refreshPending $details")
+    }
+
     private val refreshRunnable = Runnable {
         refreshPending = false
-        val state = model?.state ?: return@Runnable
+        traceRefresh("MAP_RUN")
+        val state = model?.state ?: run {
+            traceRefresh("MAP_ABORT", "reason=no_model")
+            return@Runnable
+        }
         ensureInterceptor()
         val token = generation
         val links = state.links.toList()
         val subtitles = state.subtitles.toList()
-        pendingJob = worker?.submit {
-            val referers = buildReferers(links, subtitles)
-            if (!Thread.currentThread().isInterrupted) {
-                main.post {
-                    if (active && generation == token) {
-                        subtitleReferers = referers
-                        Log.i("ElevateSubtitleReferer", "phase=MAP_PUBLISHED instance=${state.instance}" +
-                            " links=${links.size} subtitles=${subtitles.size} registered=${referers.size}")
+        val executor = worker ?: run {
+            traceRefresh("MAP_ABORT", "reason=no_worker")
+            return@Runnable
+        }
+        traceRefresh("MAP_SUBMIT", "token=$token shutdown=${executor.isShutdown}")
+        pendingJob = try {
+            executor.submit {
+                val context = "token=$token instance=${state.instance} links=${links.size} subtitles=${subtitles.size}"
+                Log.i("ElevateSubtitleReferer", "phase=MAP_BUILD_START $context")
+                try {
+                    val referers = buildReferers(links, subtitles)
+                    if (Thread.currentThread().isInterrupted) {
+                        Log.i("ElevateSubtitleReferer", "phase=MAP_BUILD_CANCELLED $context")
+                    } else {
+                        Log.i("ElevateSubtitleReferer", "phase=MAP_BUILD_END $context registered=${referers.size}")
+                        val posted = main.post {
+                            if (active && generation == token) {
+                                subtitleReferers = referers
+                                Log.i("ElevateSubtitleReferer", "phase=MAP_PUBLISHED $context registered=${referers.size}")
+                            } else {
+                                traceRefresh("MAP_DISCARDED", "token=$token reason=inactive_or_stale")
+                            }
+                        }
+                        if (!posted) Log.w("ElevateSubtitleReferer", "phase=MAP_POST_REJECTED $context")
                     }
+                } catch (error: Throwable) {
+                    // Future.submit normally hides exceptions until Future.get().
+                    Log.e("ElevateSubtitleReferer", "phase=MAP_BUILD_ERROR $context" +
+                        " type=${error.javaClass.name} stack=${error.stackTrace.take(10).joinToString(" <- ")}")
+                    throw error
                 }
             }
+        } catch (error: RuntimeException) {
+            Log.e("ElevateSubtitleReferer", "phase=MAP_SUBMIT_ERROR token=$token" +
+                " type=${error.javaClass.name} stack=${error.stackTrace.take(10).joinToString(" <- ")}")
+            throw error
         }
     }
 
@@ -297,38 +336,62 @@ internal class SubtitleRefererRetry(private val application: Application) : Appl
     }
 
     private fun watch(f: Fragment) {
-        if (f !is GeneratorPlayer || !f.isAdded || f.view == null) return
+        if (f !is GeneratorPlayer) return
+        if (!f.isAdded || f.view == null) {
+            traceRefresh("WATCH_SKIPPED", "target=${System.identityHashCode(f)} added=${f.isAdded} hasView=${f.view != null}")
+            return
+        }
         if (fragment !== f) {
             detach()
             fragment = f
             model = ViewModelProvider(f)[PlayerGeneratorViewModel::class.java]
-            val subtitlesObserver = Observer<VideoLive<Set<SubtitleData>>> { refresh() }
-            val linksObserver = Observer<VideoLive<Set<VideoLink>>> { refresh() }
-            val loadingObserver = Observer<VideoLive<Resource<Unit>>> { refresh() }
+            traceRefresh("OBSERVE_ATTACH")
+            val subtitlesObserver = Observer<VideoLive<Set<SubtitleData>>> { event ->
+                traceRefresh("OBSERVE_SUBTITLES", "eventInstance=${event?.instance} eventCount=${event?.value?.size}")
+                refresh("subtitles")
+            }
+            val linksObserver = Observer<VideoLive<Set<VideoLink>>> { event ->
+                traceRefresh("OBSERVE_LINKS", "eventInstance=${event?.instance} eventCount=${event?.value?.size}")
+                refresh("links")
+            }
+            val loadingObserver = Observer<VideoLive<Resource<Unit>>> { event ->
+                traceRefresh("OBSERVE_LOADING", "eventInstance=${event?.instance} status=${event?.value?.javaClass?.simpleName}")
+                refresh("loading")
+            }
             model?.currentSubtitles?.observe(f.viewLifecycleOwner, subtitlesObserver)
             model?.currentLinks?.observe(f.viewLifecycleOwner, linksObserver)
             model?.loadingLinks?.observe(f.viewLifecycleOwner, loadingObserver)
+            traceRefresh("OBSERVE_ATTACHED", "linksActive=${model?.currentLinks?.hasActiveObservers()}" +
+                " subtitlesActive=${model?.currentSubtitles?.hasActiveObservers()}" +
+                " loadingActive=${model?.loadingLinks?.hasActiveObservers()}")
             removeObserver = {
+                traceRefresh("OBSERVE_REMOVE")
                 model?.currentSubtitles?.removeObserver(subtitlesObserver)
                 model?.currentLinks?.removeObserver(linksObserver)
                 model?.loadingLinks?.removeObserver(loadingObserver)
             }
         }
-        refresh()
+        refresh("watch")
     }
 
-    private fun refresh() {
+    private fun refresh(source: String) {
+        traceRefresh("MAP_REQUEST", "source=$source")
         if (!active) return
         val instance = model?.state?.instance ?: return
         if (lastInstance != instance) {
+            traceRefresh("MAP_RESET", "previousInstance=$lastInstance")
             lastInstance = instance
             subtitleReferers = emptyMap()
         }
-        if (refreshPending) return
+        if (refreshPending) {
+            traceRefresh("MAP_COALESCED", "source=$source")
+            return
+        }
         refreshPending = true
         generation++
-        pendingJob?.cancel(true)
-        main.postDelayed(refreshRunnable, 100L)
+        val cancelled = pendingJob?.cancel(true)
+        val posted = main.postDelayed(refreshRunnable, 100L)
+        traceRefresh("MAP_SCHEDULED", "source=$source previousCancelled=$cancelled posted=$posted")
     }
 
     private fun buildReferers(
@@ -384,6 +447,7 @@ internal class SubtitleRefererRetry(private val application: Application) : Appl
 
     private fun detach(f: Fragment? = null) {
         if (f != null && f !== fragment) return
+        traceRefresh("OBSERVE_DETACH", "target=${f?.let { System.identityHashCode(it) }}")
         ElevateJavaAllocationProfile.traceHook("SubtitleReferer", "DETACH", host, fragment)
         main.removeCallbacks(refreshRunnable)
         refreshPending = false
