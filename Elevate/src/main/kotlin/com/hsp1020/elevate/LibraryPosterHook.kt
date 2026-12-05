@@ -938,7 +938,7 @@ internal object LibraryPosterPrefs {
                 text = label
                 applyElevateSettingsText(if (smaller) 13f else 14f, 400, if (smaller) 17f else 18f)
                 if (smaller) alpha = 0.80f
-                setPadding(0, dp(8), 0, dp(2))
+                setPadding(0, dp(8), 0, if (smaller) dp(2) else 0)
             })
         }
         fun field(value: String, hintText: String, secret: Boolean = false) =
@@ -949,6 +949,13 @@ internal object LibraryPosterPrefs {
                     InputType.TYPE_TEXT_VARIATION_PASSWORD
                 else InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
                 applyElevateSettingsField()
+                // Keep the label and its value visually grouped; preserve the key reveal target.
+                if (!secret) {
+                    minHeight = dp(36)
+                    includeFontPadding = false
+                    gravity = Gravity.START or Gravity.CENTER_VERTICAL
+                    setPaddingRelative(paddingStart, dp(2), paddingEnd, dp(4))
+                }
                 setText(value)
             }
         fun addField(parent: LinearLayout, field: EditText, secret: Boolean = false) {

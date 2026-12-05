@@ -222,7 +222,6 @@ class ElevateSettingsFragment : DialogFragment() {
     override fun onStart() {
         super.onStart()
         val alert = dialog as? AlertDialog ?: return
-        alert.findViewById<TextView>(androidx.appcompat.R.id.alertTitle)?.applyElevateSettingsText(20f, 500)
         alert.getButton(android.content.DialogInterface.BUTTON_POSITIVE)?.apply {
             applyElevateSettingsText(15f, 700)
             minHeight = elevateSettingsDp(48)
@@ -261,7 +260,7 @@ class ElevateSettingsFragment : DialogFragment() {
                     orientation = LinearLayout.HORIZONTAL
                     gravity = Gravity.CENTER_VERTICAL
                     minimumHeight = dp(56)
-                    setPadding(0, dp(8), 0, dp(8))
+                    setPaddingRelative(dp(12), dp(8), 0, dp(8))
                 }
                 val labels = LinearLayout(ctx).apply {
                     orientation = LinearLayout.VERTICAL
@@ -281,13 +280,13 @@ class ElevateSettingsFragment : DialogFragment() {
                 val posterControls = if (feature == ElevateFeature.LIBRARY_POSTERS) {
                     LinearLayout(ctx).apply {
                         orientation = LinearLayout.VERTICAL
-                        setPadding(dp(12), 0, 0, dp(8))
+                        setPaddingRelative(dp(24), 0, 0, dp(8))
                     }
                 } else null
                 val skipControls = if (feature == ElevateFeature.SKIP) {
                     LinearLayout(ctx).apply {
                         orientation = LinearLayout.VERTICAL
-                        setPadding(dp(12), 0, 0, dp(8))
+                        setPaddingRelative(dp(24), 0, 0, dp(8))
                         // Automatic skipping only controls seeking; manual native buttons stay enabled.
                         addView(TextView(ctx).apply {
                             text = "Automatic Skipping"
@@ -322,7 +321,7 @@ class ElevateSettingsFragment : DialogFragment() {
                                 orientation = LinearLayout.HORIZONTAL
                                 gravity = Gravity.CENTER_VERTICAL
                                 minimumHeight = dp(48)
-                                setPadding(0, dp(6), 0, dp(6))
+                                setPaddingRelative(dp(12), dp(6), 0, dp(6))
                             }
                             val itemLabels = LinearLayout(ctx).apply {
                                 orientation = LinearLayout.VERTICAL
@@ -361,7 +360,7 @@ class ElevateSettingsFragment : DialogFragment() {
                 val progressControls = if (feature == ElevateFeature.WATCH_PROGRESS_SYNC) {
                     LinearLayout(ctx).apply {
                         orientation = LinearLayout.VERTICAL
-                        setPadding(dp(12), 0, 0, dp(8))
+                        setPaddingRelative(dp(24), 0, 0, dp(8))
                         addView(EditText(ctx).apply {
                             hint = "AIOMetadata Addon URL"
                             inputType = android.text.InputType.TYPE_CLASS_TEXT or
@@ -384,7 +383,7 @@ class ElevateSettingsFragment : DialogFragment() {
                 val metadataControls = if (feature == ElevateFeature.METADATA_SWAP) {
                     LinearLayout(ctx).apply {
                         orientation = LinearLayout.VERTICAL
-                        setPadding(dp(12), 0, 0, dp(8))
+                        setPaddingRelative(dp(24), 0, 0, dp(8))
                         val addonInput = EditText(ctx).apply {
                             hint = "AIOMetadata manifest.json URL"
                             inputType = android.text.InputType.TYPE_CLASS_TEXT or
@@ -425,7 +424,7 @@ class ElevateSettingsFragment : DialogFragment() {
                 val externalControls = if (feature == ElevateFeature.EXTERNAL_DOWNLOADS) {
                     LinearLayout(ctx).apply {
                         orientation = LinearLayout.VERTICAL
-                        setPadding(dp(12), 0, 0, dp(8))
+                        setPaddingRelative(dp(24), 0, 0, dp(8))
                         addView(TextView(ctx).apply {
                             text = "Download App"
                             applyElevateSettingsText(14f, 400, 18f)
@@ -546,7 +545,7 @@ class ElevateSettingsFragment : DialogFragment() {
         // Manual diagnostics are a UI-only preference; changing it must not restart playback hooks.
         val allocationControls = LinearLayout(ctx).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(12), 0, 0, dp(8))
+            setPaddingRelative(dp(24), 0, 0, dp(8))
             visibility = if (preferences.getBoolean(ElevateFeaturePrefs.JAVA_ALLOCATION_DIAGNOSTICS, false))
                 View.VISIBLE else View.GONE
         }
@@ -559,7 +558,7 @@ class ElevateSettingsFragment : DialogFragment() {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             minimumHeight = dp(56)
-            setPadding(0, dp(8), 0, dp(8))
+            setPaddingRelative(dp(12), dp(8), 0, dp(8))
         }
         val allocationLabels = LinearLayout(ctx).apply { orientation = LinearLayout.VERTICAL }
         allocationLabels.addView(TextView(ctx).apply {
@@ -650,6 +649,12 @@ class ElevateSettingsFragment : DialogFragment() {
         }
         return AlertDialog.Builder(ctx)
             .setTitle("Elevate Settings")
+            .setCustomTitle(TextView(ctx).apply {
+                text = "Elevate Settings"
+                applyElevateSettingsText(20f, 500)
+                setPaddingRelative(dp(8), dp(20), dp(20), dp(4))
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) isAccessibilityHeading = true
+            })
             .setView(scroll)
             .setPositiveButton("Save") { _, _ -> savePosterSettings?.invoke() }
             .create()
