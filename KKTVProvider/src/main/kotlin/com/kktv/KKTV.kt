@@ -3,6 +3,9 @@ package com.kktv
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.utils.*
 import org.jsoup.Jsoup
+import android.util.Log
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.withTimeoutOrNull
 import java.net.URLEncoder
 import java.net.URLDecoder
 import java.security.SecureRandom
@@ -22,6 +25,36 @@ class KKTVProvider : MainAPI() {
     )
 
     private val userAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+
+    private val diagnosticTag = "KKTV"
+    private val sensitiveField = Regex("token|auth|cookie|secret|password|credential|signature|session|key", RegexOption.IGNORE_CASE)
+
+    private fun diagnosticValue(value: String): String =
+        value.replace(Regex("""[?&][^=\s&]+=[^&\s]*""")) { parameter ->
+            val key = parameter.value.substringBefore("=")
+            if (sensitiveField.containsMatchIn(key)) "$key=[redacted]" else parameter.value
+        }.replace('\n', ' ').replace('\r', ' ').take(600)
+
+    private suspend fun probeStream(url: String) {
+        val start = System.nanoTime()
+        try {
+            val result = withTimeoutOrNull(5000L) {
+                val response = app.get(url, headers = mapOf(
+                    "Referer" to "https://kktv.goststream.com/",
+                    "User-Agent" to userAgent
+                ))
+                val body = response.text
+                val hls = body.trimStart().startsWith("#EXTM3U")
+                val sequence = body.lineSequence().firstOrNull { it.startsWith("#EXT-X-MEDIA-SEQUENCE:") }
+                "http=${response.code} hls=$hls chars=${body.length} sequence=$sequence"
+            }
+            Log.i(diagnosticTag, "HLS_PROBE url=$url elapsedMs=${(System.nanoTime() - start) / 1000000} result=${result ?: "TIMEOUT"}")
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(diagnosticTag, "HLS_PROBE url=$url elapsedMs=${(System.nanoTime() - start) / 1000000} error=${e.javaClass.simpleName}: ${diagnosticValue(e.message.orEmpty())}")
+        }
+    }
 
     private fun isBlockedMatch(league: String, title: String): Boolean =
         league.contains("bigwin24", ignoreCase = true) ||
@@ -165,6 +198,19 @@ class KKTVProvider : MainAPI() {
                         val channelId = thumbnail.substringBefore("?").substringAfterLast("/")
                         val m3u8Url = "https://play.arirangstream.com/live/live$channelId.m3u8?site=kktv"
 
+                        Log.i(diagnosticTag, "MATCH title=$displayTitle seq=${match.get("seq")?.asText()} channel=$channelId thumbnail=${diagnosticValue(thumbnail)} generated=$m3u8Url")
+                        val fields = match.fields()
+                        while (fields.hasNext()) {
+                            val field = fields.next()
+                            if (sensitiveField.containsMatchIn(field.key)) continue
+                            val value = field.value
+                            val detail = if (value.isValueNode) diagnosticValue(value.asText()) else {
+                                if (value.isObject) "object keys=${value.fieldNames().asSequence().joinToString(",")}"
+                                else "array size=${value.size()}"
+                            }
+                            Log.d(diagnosticTag, "MATCH_FIELD channel=$channelId ${field.key}=$detail")
+                        }
+
                         val encodedTitle = URLEncoder.encode(displayTitle, "UTF-8")
                         val encodedPoster = URLEncoder.encode(posterUrlFromJson, "UTF-8")
                         val fakeUrl = "$m3u8Url&kktv_title=$encodedTitle&kktv_poster=$encodedPoster"
@@ -207,6 +253,7 @@ class KKTVProvider : MainAPI() {
         val poster = if (posterParam != null) URLDecoder.decode(posterParam, "UTF-8") else ""
 
         val cleanUrl = url.substringBefore("&kktv_title=")
+        Log.i(diagnosticTag, "LOAD title=$title stream=$cleanUrl")
 
         return newLiveStreamLoadResponse(
             name = title,
@@ -233,6 +280,8 @@ class KKTVProvider : MainAPI() {
         }
         if (!streamUrl.startsWith("https://play.arirangstream.com/live/") || !streamUrl.contains(".m3u8")) return false
 
+        Log.i(diagnosticTag, "LINK_REQUEST url=$streamUrl legacyChannel=$legacyChannel casting=$isCasting")
+        probeStream(streamUrl)
         callback.invoke(
             newExtractorLink(
                 source = this.name,
