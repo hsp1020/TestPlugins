@@ -313,7 +313,7 @@ class UltimaEvoSettingsDialog : DialogFragment() {
                         dlg.show()
                     } catch (e: Exception) {
                         e.printStackTrace()
-                        Toast.makeText(ctx, "Export failed", Toast.LENGTH_SHORT).show()
+                        com.lagradost.cloudstream3.CommonActivity.showToast("Export failed", Toast.LENGTH_SHORT)
                     }
                 }
             }
@@ -328,7 +328,7 @@ class UltimaEvoSettingsDialog : DialogFragment() {
 
                 val clipboardText = (ctx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager).primaryClip?.getItemAt(0)?.text?.toString()?.trim() ?: ""
                 if (clipboardText.isEmpty()) { 
-                    Toast.makeText(ctx, "Clipboard is empty", Toast.LENGTH_SHORT).show()
+                    com.lagradost.cloudstream3.CommonActivity.showToast("Clipboard is empty", Toast.LENGTH_SHORT)
                     return@setOnClickListener 
                 }
 

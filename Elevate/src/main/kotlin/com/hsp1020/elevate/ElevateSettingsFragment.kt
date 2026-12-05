@@ -232,9 +232,8 @@ class ElevateSettingsFragment : DialogFragment() {
             }
             Handler(Looper.getMainLooper()).post {
                 context?.let { ctx ->
-                    Toast.makeText(ctx, if (result.isSuccess) "Perfetto + HPROF ZIP exported"
-                        else "Export failed: " + result.exceptionOrNull()?.javaClass?.simpleName,
-                        Toast.LENGTH_LONG).show()
+                    com.lagradost.cloudstream3.CommonActivity.showToast(if (result.isSuccess) "Perfetto + HPROF ZIP exported"
+                        else "Export failed: " + result.exceptionOrNull()?.javaClass?.simpleName, Toast.LENGTH_LONG)
                 }
             }
         }, "ElevateJavaAllocExport").start()
@@ -489,7 +488,7 @@ class ElevateSettingsFragment : DialogFragment() {
                                         ExternalDownloads.selected(ctx)?.component.orEmpty()
                                     )?.packageName
                                     super.setSelection(apps.indexOfFirst { it.second == previous }.coerceAtLeast(0))
-                                    android.widget.Toast.makeText(ctx, "Please install $label.", android.widget.Toast.LENGTH_LONG).show()
+                                    com.lagradost.cloudstream3.CommonActivity.showToast("Please install $label.", Toast.LENGTH_LONG)
                                     return
                                 }
                                 super.setSelection(position)
@@ -634,18 +633,18 @@ class ElevateSettingsFragment : DialogFragment() {
         allocationButton("Start Java allocation profile (600s)") {
             val result = ElevateJavaAllocationProfile.start(ctx.applicationContext)
             allocationStatus.text = result
-            Toast.makeText(ctx, result, Toast.LENGTH_LONG).show()
+            com.lagradost.cloudstream3.CommonActivity.showToast(result, Toast.LENGTH_LONG)
             if (result.startsWith("Recording requested")) dismiss()
         }
         allocationButton("Stop / save Perfetto + HPROF") {
             val result = ElevateJavaAllocationProfile.stop(ctx.applicationContext)
             allocationStatus.text = result
-            Toast.makeText(ctx, result, Toast.LENGTH_LONG).show()
+            com.lagradost.cloudstream3.CommonActivity.showToast(result, Toast.LENGTH_LONG)
         }
         allocationButton("Export Perfetto + HPROF ZIP") {
             val sessions = ElevateJavaAllocationProfile.completedSessions(ctx)
             if (sessions.isEmpty()) {
-                Toast.makeText(ctx, "No complete pair yet. Check profiling status.", Toast.LENGTH_LONG).show()
+                com.lagradost.cloudstream3.CommonActivity.showToast("No complete pair yet. Check profiling status.", Toast.LENGTH_LONG)
             } else {
                 AlertDialog.Builder(ctx)
                     .setTitle("Choose memory diagnostic session")
@@ -666,7 +665,7 @@ class ElevateSettingsFragment : DialogFragment() {
                 .setPositiveButton("Delete") { _, _ ->
                     val result = ElevateJavaAllocationProfile.deleteSavedProfiles(ctx.applicationContext)
                     allocationStatus.text = result
-                    Toast.makeText(ctx, result, Toast.LENGTH_LONG).show()
+                    com.lagradost.cloudstream3.CommonActivity.showToast(result, Toast.LENGTH_LONG)
                 }.show()
         }
         return AlertDialog.Builder(ctx)

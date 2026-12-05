@@ -541,7 +541,7 @@ internal class ElevatePlayerPanel(
         val offline = state?.meta as? ExtractorUri
         val name = episode?.headerName ?: offline?.headerName ?: state?.response?.name
         if (!name.isNullOrBlank()) {
-            android.widget.Toast.makeText(ctx, R.string.loading, android.widget.Toast.LENGTH_SHORT).show()
+            com.lagradost.cloudstream3.CommonActivity.showToast(fragment.activity, R.string.loading, android.widget.Toast.LENGTH_SHORT)
             withSubtitleMetadata { response ->
                 val type = episode?.tvType ?: offline?.tvType ?: response?.type
                 val query = SubtitleSearch(

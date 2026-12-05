@@ -185,7 +185,17 @@ internal object ExternalDownloads {
     }
 
     fun toast(c: Context, message: String) {
-        main.post { Toast.makeText(c.applicationContext, message, Toast.LENGTH_LONG).show() }
+        main.post {
+            val activity = com.lagradost.cloudstream3.CommonActivity.activity
+            if (activity is androidx.lifecycle.LifecycleOwner && !activity.isFinishing &&
+                !activity.isDestroyed && activity.lifecycle.currentState.isAtLeast(
+                    androidx.lifecycle.Lifecycle.State.RESUMED
+                )) {
+                com.lagradost.cloudstream3.CommonActivity.showToast(activity, message, Toast.LENGTH_LONG)
+            } else {
+                Toast.makeText(c.applicationContext, message, Toast.LENGTH_LONG).show()
+            }
+        }
     }
 
     private fun basePath(c: Context): String? =

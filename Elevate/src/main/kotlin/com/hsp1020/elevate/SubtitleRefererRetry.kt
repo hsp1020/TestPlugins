@@ -5,6 +5,7 @@ import android.app.Application
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.util.Log
 import android.view.View
 import androidx.fragment.app.Fragment
 import androidx.fragment.app.FragmentActivity
@@ -36,6 +37,13 @@ import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.Future
 
+// Log origins and stable URL fingerprints, never signed query strings or credentials.
+internal fun subtitleTraceUrl(value: String?): String {
+    if (value.isNullOrBlank()) return "-"
+    val url = value.toHttpUrlOrNull() ?: return "invalid"
+    return "${url.scheme}://${url.host}:${url.port}/#${url.toString().hashCode().toUInt().toString(16)}"
+}
+
 internal class SubtitleRefererRetry(private val application: Application) : Application.ActivityLifecycleCallbacks {
     private val main = Handler(Looper.getMainLooper())
     @Volatile private var active = false
@@ -52,17 +60,43 @@ internal class SubtitleRefererRetry(private val application: Application) : Appl
     private val retryInterceptor = Interceptor { chain ->
         val request = chain.request()
         val response = chain.proceed(request)
+        val candidates = subtitleReferers[request.url.toString()]
+        val initialReferer = request.header("Referer")
         val referers = if (active && response.code == 403 &&
-            request.header("Referer").isNullOrBlank()
-        ) subtitleReferers[request.url.toString()].orEmpty() else emptyList()
+            initialReferer.isNullOrBlank()
+        ) candidates.orEmpty() else emptyList()
+        val trace = active && (candidates != null || response.code == 403)
+        if (trace) Log.i("ElevateSubtitleReferer",
+            "phase=INITIAL url=${subtitleTraceUrl(request.url.toString())}" +
+                " finalUrl=${subtitleTraceUrl(response.request.url.toString())}" +
+                " code=${response.code} registered=${candidates != null}" +
+                " initialReferer=${subtitleTraceUrl(initialReferer)}" +
+                " sentReferer=${subtitleTraceUrl(response.request.header("Referer"))}" +
+                " candidates=${candidates.orEmpty().map(::subtitleTraceUrl)} retries=${referers.size}")
         val resolved = when (referers.size) {
             0 -> response
             1 -> {
                 response.close()
-                chain.proceed(request.newBuilder().header("Referer", referers[0]).build())
+                val referer = referers[0]
+                Log.i("ElevateSubtitleReferer", "phase=RETRY_START mode=single" +
+                    " url=${subtitleTraceUrl(request.url.toString())} referer=${subtitleTraceUrl(referer)}")
+                try {
+                    chain.proceed(request.newBuilder().header("Referer", referer).build()).also {
+                        Log.i("ElevateSubtitleReferer", "phase=RETRY_RESULT mode=single" +
+                            " url=${subtitleTraceUrl(request.url.toString())} code=${it.code}" +
+                            " sentReferer=${subtitleTraceUrl(it.request.header("Referer"))}")
+                    }
+                } catch (e: IOException) {
+                    Log.i("ElevateSubtitleReferer", "phase=RETRY_ERROR mode=single" +
+                        " url=${subtitleTraceUrl(request.url.toString())} error=${e.javaClass.simpleName}")
+                    throw e
+                }
             }
             else -> retryInParallel(chain, request, response, referers)
         }
+        if (trace) Log.i("ElevateSubtitleReferer", "phase=FINAL" +
+            " url=${subtitleTraceUrl(request.url.toString())} code=${resolved.code}" +
+            " retried=${referers.isNotEmpty()}")
         resolved
     }
 
@@ -97,17 +131,25 @@ internal class SubtitleRefererRetry(private val application: Application) : Appl
 
         fun launchNext() {
             val referer = referers[nextIndex++]
+            Log.i("ElevateSubtitleReferer", "phase=RETRY_START mode=parallel" +
+                " url=${subtitleTraceUrl(request.url.toString())} referer=${subtitleTraceUrl(referer)}")
             val call = client.newCall(request.newBuilder().header("Referer", referer).build())
             calls.add(call)
             inFlight++
             call.enqueue(object : Callback {
                 override fun onFailure(call: Call, e: IOException) {
+                    Log.i("ElevateSubtitleReferer", "phase=RETRY_ERROR mode=parallel" +
+                        " url=${subtitleTraceUrl(request.url.toString())}" +
+                        " referer=${subtitleTraceUrl(referer)} error=${e.javaClass.simpleName}")
                     synchronized(lock) {
                         if (accepting) finished.offer(call to null)
                     }
                 }
 
                 override fun onResponse(call: Call, response: Response) {
+                    Log.i("ElevateSubtitleReferer", "phase=RETRY_RESULT mode=parallel" +
+                        " url=${subtitleTraceUrl(request.url.toString())} code=${response.code}" +
+                        " sentReferer=${subtitleTraceUrl(response.request.header("Referer"))}")
                     synchronized(lock) {
                         if (accepting) finished.offer(call to response)
                         else response.close()
@@ -172,7 +214,11 @@ internal class SubtitleRefererRetry(private val application: Application) : Appl
             val referers = buildReferers(links, subtitles)
             if (!Thread.currentThread().isInterrupted) {
                 main.post {
-                    if (active && generation == token) subtitleReferers = referers
+                    if (active && generation == token) {
+                        subtitleReferers = referers
+                        Log.i("ElevateSubtitleReferer", "phase=MAP_PUBLISHED instance=${state.instance}" +
+                            " links=${links.size} subtitles=${subtitles.size} registered=${referers.size}")
+                    }
                 }
             }
         }
@@ -191,6 +237,7 @@ internal class SubtitleRefererRetry(private val application: Application) : Appl
         main.post {
             if (active) return@post
             active = true
+            Log.i("ElevateSubtitleReferer", "phase=ENABLE")
             worker = Executors.newSingleThreadExecutor()
             application.registerActivityLifecycleCallbacks(this)
             PipLibraryNavigation.currentPlayerHost()?.let(::use)
@@ -201,6 +248,7 @@ internal class SubtitleRefererRetry(private val application: Application) : Appl
         main.post {
             if (!active) return@post
             active = false
+            Log.i("ElevateSubtitleReferer", "phase=DISABLE")
             detach()
             retryDispatcher.cancelAll()
             synchronized(retryClientLock) {
@@ -226,6 +274,8 @@ internal class SubtitleRefererRetry(private val application: Application) : Appl
         val client = app.baseClient
         if (client.interceptors.none { it === retryInterceptor }) {
             app.baseClient = client.newBuilder().addInterceptor(retryInterceptor).build()
+            Log.i("ElevateSubtitleReferer", "phase=INTERCEPTOR_INSTALLED" +
+                " client=${System.identityHashCode(app.baseClient)}")
         }
     }
 
@@ -293,7 +343,10 @@ internal class SubtitleRefererRetry(private val application: Application) : Appl
             val candidate = video.headers.entries.firstOrNull {
                 it.key.equals("Referer", ignoreCase = true) && it.value.isNotBlank()
             }?.value?.trim() ?: video.referer.trim()
-            val videoReferer = candidate.toHttpUrlOrNull() ?: return@forEach
+            val videoReferer = candidate.toHttpUrlOrNull()
+            Log.i("ElevateSubtitleReferer", "phase=VIDEO url=${subtitleTraceUrl(video.url)}" +
+                " referer=${subtitleTraceUrl(candidate)} valid=${videoReferer != null}")
+            if (videoReferer == null) return@forEach
             val referer = videoReferer.toString()
             listOfNotNull(videoReferer, video.url.toHttpUrlOrNull()).forEach { source ->
                 byHost.getOrPut(source.host) { LinkedHashSet() }.add(referer)
@@ -305,13 +358,25 @@ internal class SubtitleRefererRetry(private val application: Application) : Appl
         val result = HashMap<String, List<String>>()
         subtitles.forEach { subtitle ->
             if (Thread.currentThread().isInterrupted) return emptyMap()
-            if (subtitle.origin != SubtitleOrigin.URL || subtitle.headers.entries.any {
-                    it.key.equals("Referer", ignoreCase = true) && it.value.isNotBlank()
-                }) return@forEach
+            if (subtitle.origin != SubtitleOrigin.URL) return@forEach
+            val existing = subtitle.headers.entries.firstOrNull {
+                it.key.equals("Referer", ignoreCase = true) && it.value.isNotBlank()
+            }?.value
+            if (existing != null) {
+                Log.i("ElevateSubtitleReferer", "phase=MAP_SKIP name=${subtitle.name}" +
+                    " url=${subtitleTraceUrl(subtitle.getFixedUrl())}" +
+                    " reason=existing_referer referer=${subtitleTraceUrl(existing)}")
+                return@forEach
+            }
             val url = subtitle.getFixedUrl().toHttpUrlOrNull() ?: return@forEach
             val matches = LinkedHashSet<String>()
             byHost[url.host]?.let(matches::addAll)
             url.topPrivateDomain()?.let { byDomain[it]?.let(matches::addAll) }
+            Log.i("ElevateSubtitleReferer", "phase=MAP_CANDIDATES name=${subtitle.name}" +
+                " url=${subtitleTraceUrl(url.toString())}" +
+                " hostMatch=${byHost[url.host].orEmpty().size}" +
+                " domainMatch=${url.topPrivateDomain()?.let { byDomain[it]?.size } ?: 0}" +
+                " referers=${matches.map(::subtitleTraceUrl)}")
             if (matches.isNotEmpty()) result[url.toString()] = matches.toList()
         }
         return result

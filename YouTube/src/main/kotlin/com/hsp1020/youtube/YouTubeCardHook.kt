@@ -870,7 +870,7 @@ internal class YouTubeCardHook(private val app: Application) : Application.Activ
                 expandedReturnDialog = null
                 popupDialog?.show()
             }
-            Toast.makeText(activity, e.localizedMessage ?: "Unable to play video", Toast.LENGTH_SHORT).show()
+            com.lagradost.cloudstream3.CommonActivity.showToast(activity, e.localizedMessage ?: "Unable to play video", Toast.LENGTH_SHORT)
         } finally {
             directLoading = false
         }
@@ -1255,7 +1255,7 @@ internal class YouTubeCardHook(private val app: Application) : Application.Activ
             try {
                 activity.startActivity(intent)
             } catch (_: android.content.ActivityNotFoundException) {
-                Toast.makeText(activity, "No app to open link", Toast.LENGTH_SHORT).show()
+                com.lagradost.cloudstream3.CommonActivity.showToast(activity, "No app to open link", Toast.LENGTH_SHORT)
                 Log.w("YouTubeMeta", "[DETAIL_LINK] action=$kind opened=false")
             } catch (_: SecurityException) {
                 Log.w("YouTubeMeta", "[DETAIL_LINK] action=$kind blocked=true")

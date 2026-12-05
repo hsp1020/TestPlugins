@@ -789,9 +789,7 @@ internal class ElevateSkipController(private val application: Application) :
                 }
                 val localizedLabel = active.uiText.asString(ctx)
                 val toastMessage: String = "${localizedLabel} → ${clock}"
-                android.widget.Toast.makeText(
-                    ctx, toastMessage, android.widget.Toast.LENGTH_SHORT
-                ).show()
+                CommonActivity.showToast(fragment?.activity, toastMessage, android.widget.Toast.LENGTH_SHORT)
             }
         }
     }

@@ -198,7 +198,7 @@ class YoutubeSettingsBottomSheet(private val sharedPref: SharedPreferences) : Bo
                         if (success) {
                             val visitorVal = sharedPref.getString(KEY_VISITOR, "")
                             visitorPref.text = visitorVal
-                            Toast.makeText(ctx, Loc.getString(sharedPref, "saved_msg"), Toast.LENGTH_SHORT).show()
+                            com.lagradost.cloudstream3.CommonActivity.showToast(Loc.getString(sharedPref, "saved_msg"), Toast.LENGTH_SHORT)
                             updateTexts()
                         }
                     }
@@ -266,7 +266,7 @@ class YoutubeSettingsBottomSheet(private val sharedPref: SharedPreferences) : Bo
                         // Preserve existing settings when their JSON cannot be parsed.
                     }
 
-                            Toast.makeText(ctx, Loc.getString(sharedPref, "cleared_msg"), Toast.LENGTH_SHORT).show()
+                            com.lagradost.cloudstream3.CommonActivity.showToast(Loc.getString(sharedPref, "cleared_msg"), Toast.LENGTH_SHORT)
                             visitorPref.text = ""
                             updateTexts()
                         }
@@ -375,17 +375,12 @@ class YoutubeSettingsBottomSheet(private val sharedPref: SharedPreferences) : Bo
                     defaultPrefs.edit().putString(KEY_CUSTOM_PKG, pkg).apply()
                     
                     if (pkg.isNotEmpty() && !isAppInstalled(ctx, pkg)) {
-                        val langCode = Loc.currentLanguage()
-                        val title = if (langCode == "ko") "패키지 미설치" else "Package Not Installed"
-                        val msg = if (langCode == "ko") {
-                            "입력하신 패키지명($pkg)에 해당하는 앱이 기기에 설치되어 있지 않습니다. 패키지명을 다시 확인해 주세요."
-                        } else {
-                            "The app with package name ($pkg) is not installed on this device. Please check the package name again."
-                        }
+                        val title = "Package Not Installed"
+                        val msg = "The app with package name ($pkg) is not installed on this device. Please check the package name again."
                         MaterialAlertDialogBuilder(ctx)
                             .setTitle(title)
                             .setMessage(msg)
-                            .setPositiveButton(if (langCode == "ko") "확인" else "OK", null)
+                            .setPositiveButton("OK", null)
                             .show()
                     }
                     true
@@ -414,26 +409,17 @@ class YoutubeSettingsBottomSheet(private val sharedPref: SharedPreferences) : Bo
             githubUrl: String,
             downloaderPref: ListPreference
         ) {
-            val langCode = Loc.currentLanguage()
-            val title = if (langCode == "ko") "다운로더 미설치" else "Downloader Not Installed"
-            val message = if (langCode == "ko") {
-                "$appName 앱이 기기에 설치되어 있지 않습니다.\nGitHub에서 다운로드하시겠습니까?"
-            } else {
-                "$appName is not installed on your device.\nWould you like to download it from GitHub?"
-            }
-            val btnDownload = if (langCode == "ko") "다운로드" else "Download"
-            val btnCancel = if (langCode == "ko") "취소" else "Cancel"
+            val title = "Downloader Not Installed"
+            val message = "$appName is not installed on your device.\nWould you like to download it from GitHub?"
+            val btnDownload = "Download"
+            val btnCancel = "Cancel"
 
             MaterialAlertDialogBuilder(context)
                 .setTitle(title)
                 .setMessage(message)
                 .setPositiveButton(btnDownload) { _, _ ->
-                    val toastMsg = if (langCode == "ko") {
-                        "다운로드 및 설치 완료 후 설정에서 다시 선택해 주세요."
-                    } else {
-                        "Please select again after downloading and installing the app."
-                    }
-                    Toast.makeText(context, toastMsg, Toast.LENGTH_LONG).show()
+                    val toastMsg = "Please select again after downloading and installing the app."
+                    com.lagradost.cloudstream3.CommonActivity.showToast(toastMsg, Toast.LENGTH_LONG)
 
                     try {
                         val intent = android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(githubUrl)).apply {
@@ -441,7 +427,7 @@ class YoutubeSettingsBottomSheet(private val sharedPref: SharedPreferences) : Bo
                         }
                         context.startActivity(intent)
                     } catch (e: Exception) {
-                        Toast.makeText(context, "Error opening browser", Toast.LENGTH_SHORT).show()
+                        com.lagradost.cloudstream3.CommonActivity.showToast("Error opening browser", Toast.LENGTH_SHORT)
                     }
 
                     downloaderPref.value = sharedPref.getString(KEY_DOWNLOADER_TYPE, "none")
@@ -705,7 +691,7 @@ class YoutubeSettingsBottomSheet(private val sharedPref: SharedPreferences) : Bo
                 .setPositiveButton(Loc.getString(sharedPref, "save")) { _, _ ->
                     val newUrl = inputUrl.text.toString().trim()
                     if (newUrl.isEmpty()) {
-                        Toast.makeText(ctx, Loc.getString(sharedPref, "url_empty"), Toast.LENGTH_SHORT).show()
+                        com.lagradost.cloudstream3.CommonActivity.showToast(Loc.getString(sharedPref, "url_empty"), Toast.LENGTH_SHORT)
                         return@setPositiveButton
                     }
 
@@ -984,12 +970,12 @@ class YoutubeSettingsBottomSheet(private val sharedPref: SharedPreferences) : Bo
                     dismiss()
                 } else {
                     context?.let {
-                        Toast.makeText(it, Loc.getString(sharedPref, "no_data"), Toast.LENGTH_SHORT).show()
+                        com.lagradost.cloudstream3.CommonActivity.showToast(Loc.getString(sharedPref, "no_data"), Toast.LENGTH_SHORT)
                     }
                 }
             } catch (e: Exception) {
                 context?.let {
-                    Toast.makeText(it, "Error", Toast.LENGTH_SHORT).show()
+                    com.lagradost.cloudstream3.CommonActivity.showToast("Error", Toast.LENGTH_SHORT)
                 }
             }
         }

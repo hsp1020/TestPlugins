@@ -580,7 +580,7 @@ internal class TrailerChooser(
     }
 
     private fun toast(message: String) {
-        fragment.activity?.let { Toast.makeText(it, message, Toast.LENGTH_SHORT).show() }
+        com.lagradost.cloudstream3.CommonActivity.showToast(fragment.activity, message, Toast.LENGTH_SHORT)
     }
 
     fun stop() {

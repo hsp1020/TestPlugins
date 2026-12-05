@@ -1020,7 +1020,7 @@ internal class CatalogBrowserDialog(
         if (query.length < 2 || closed) return
         val providers = catalogSearchProviders()
         if (providers.isEmpty()) {
-            Toast.makeText(activity, "No searchable catalog addons.", Toast.LENGTH_SHORT).show()
+            com.lagradost.cloudstream3.CommonActivity.showToast(activity, "No searchable catalog addons.", Toast.LENGTH_SHORT)
             return
         }
         enterInlineSearch()
@@ -1840,7 +1840,7 @@ internal class CatalogBrowserDialog(
         val activeSources = sources.filter { StremioC.isCatalogAddonEnabled(it.first) }
         if (activeSources.isNotEmpty()) initialProgress(true)
         if (activeSources.isEmpty()) {
-            Toast.makeText(activity, "No Stremio catalogs available.", Toast.LENGTH_SHORT).show()
+            com.lagradost.cloudstream3.CommonActivity.showToast(activity, "No Stremio catalogs available.", Toast.LENGTH_SHORT)
             return
         }
         val ticket = generation
@@ -1893,7 +1893,7 @@ internal class CatalogBrowserDialog(
             catalogs = result
             if (result.isEmpty()) {
                 initialProgress(false)
-                Toast.makeText(activity, "Unable to load any catalog manifests.", Toast.LENGTH_SHORT).show()
+                com.lagradost.cloudstream3.CommonActivity.showToast(activity, "Unable to load any catalog manifests.", Toast.LENGTH_SHORT)
                 retry.visibility = View.VISIBLE
                 return@launch
             }
@@ -1951,7 +1951,7 @@ internal class CatalogBrowserDialog(
             pendingFolderId = null
             updateCollectionSelectors()
             pendingGenre = null
-            Toast.makeText(activity, "Requested catalog is not available.", Toast.LENGTH_SHORT).show()
+            com.lagradost.cloudstream3.CommonActivity.showToast(activity, "Requested catalog is not available.", Toast.LENGTH_SHORT)
         }
         initial?.let(::selectCatalog)
     }
@@ -1968,7 +1968,7 @@ internal class CatalogBrowserDialog(
             pendingFolderId = null
             updateCollectionSelectors()
             genreSelector.choices("Genre", emptyList(), -1) {}
-            Toast.makeText(activity, blocked, Toast.LENGTH_LONG).show()
+            com.lagradost.cloudstream3.CommonActivity.showToast(activity, blocked, Toast.LENGTH_LONG)
             return
         }
         val required = next.catalog.requiresExtra("genre")
@@ -1992,7 +1992,7 @@ internal class CatalogBrowserDialog(
         if (initialGenre != null && genreIndex < 0) {
             pendingFolderId = null
             updateCollectionSelectors()
-            Toast.makeText(activity, "Requested genre is not available.", Toast.LENGTH_SHORT).show()
+            com.lagradost.cloudstream3.CommonActivity.showToast(activity, "Requested genre is not available.", Toast.LENGTH_SHORT)
             return
         }
         genre = genres.getOrNull(genreIndex)
@@ -2232,7 +2232,7 @@ internal class CatalogBrowserDialog(
                 throw e
             } catch (e: Exception) {
                 if (ticket == generation) {
-                    Toast.makeText(activity, "Unable to load catalog. Please retry.", Toast.LENGTH_SHORT).show()
+                    com.lagradost.cloudstream3.CommonActivity.showToast(activity, "Unable to load catalog. Please retry.", Toast.LENGTH_SHORT)
                     retry.visibility = View.VISIBLE
                 }
             } finally {

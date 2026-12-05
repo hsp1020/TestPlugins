@@ -801,7 +801,7 @@ class SyncSettingsFragment : DialogFragment() {
                     val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE)
                         as ClipboardManager
                     clipboard.setPrimaryClip(ClipData.newPlainText("GitHub device code", code))
-                    Toast.makeText(context, "GitHub code copied", Toast.LENGTH_SHORT).show()
+                    com.lagradost.cloudstream3.CommonActivity.showToast("GitHub code copied", Toast.LENGTH_SHORT)
                 }
             }
         }

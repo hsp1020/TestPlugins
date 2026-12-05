@@ -1302,7 +1302,7 @@ class SettingsBottomFragment(
                     okBtn.setOnClickListener { dlg.dismiss() } 
                     dlg.show()
                 } catch (e: Exception) {
-                    Toast.makeText(appContext, "Failed to export settings", Toast.LENGTH_SHORT).show()
+                    com.lagradost.cloudstream3.CommonActivity.showToast("Failed to export settings", Toast.LENGTH_SHORT)
                 }
             }
         }
@@ -1317,7 +1317,7 @@ class SettingsBottomFragment(
             } else ""
 
             if (clipboardText.isEmpty()) {
-                Toast.makeText(appContext, "Clipboard is empty. Copy the backup data first.", Toast.LENGTH_LONG).show()
+                com.lagradost.cloudstream3.CommonActivity.showToast("Clipboard is empty. Copy the backup data first.", Toast.LENGTH_LONG)
                 return@setOnClickListener
             }
 

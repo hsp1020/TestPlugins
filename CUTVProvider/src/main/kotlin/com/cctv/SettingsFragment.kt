@@ -144,7 +144,7 @@ class SettingsFragment(
             setOnClickListener {
                 webView.visibility = View.VISIBLE
                 webView.loadUrl("https://cu-tv01.com")
-                showToast("우회 페이지를 새로고침합니다.")
+                showToast("Refreshing the bypass page.")
             }
         }
 
@@ -169,7 +169,7 @@ class SettingsFragment(
                 cookieManager.flush()
                 
                 webView.loadUrl("https://cu-tv01.com")
-                showToast("저장된 쿠키가 초기화되었습니다.")
+                showToast("Saved cookies cleared.")
             }
         }
 
@@ -228,7 +228,7 @@ class SettingsFragment(
                         activity?.runOnUiThread {
                             statusTextView.text = "현재 상태 : 우회 완료 (쿠키 저장됨)"
                             statusTextView.setTextColor(Color.parseColor("#55FF55"))
-                            showToast("우회 성공! 새로운 쿠키가 저장되었습니다.")
+                            showToast("Bypass successful. New cookies saved.")
                             dismiss() // 토스트 출력 후 설정 창 자동 종료
                         }
                     }

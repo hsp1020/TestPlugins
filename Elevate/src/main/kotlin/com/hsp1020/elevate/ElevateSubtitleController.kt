@@ -927,11 +927,11 @@ internal class ElevateSubtitleController(private val pluginResources: Resources)
             } catch (e: Exception) {
                 android.util.Log.e("ElevateSubtitleRefresh", "Subtitle refresh failed", e)
                 if (current()) {
-                    android.widget.Toast.makeText(
-                        target.context, getPluginSubtitleString(
+                    CommonActivity.showToast(
+                        target.activity, getPluginSubtitleString(
                             "elevate_refresh_failed", "Subtitle refresh failed"
                         ), android.widget.Toast.LENGTH_SHORT
-                    ).show()
+                    )
                 }
             } finally {
                 if (generation == refreshGeneration) {

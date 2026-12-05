@@ -531,8 +531,8 @@ internal object ElevateActorInformation {
                         widget.context.startActivity(Intent(Intent.ACTION_VIEW, uri)
                             .addCategory(Intent.CATEGORY_BROWSABLE))
                     } catch (_: android.content.ActivityNotFoundException) {
-                        android.widget.Toast.makeText(widget.context, "No app to open link",
-                            android.widget.Toast.LENGTH_SHORT).show()
+                        com.lagradost.cloudstream3.CommonActivity.showToast("No app to open link",
+                            android.widget.Toast.LENGTH_SHORT)
                     } catch (_: SecurityException) { }
                 }
                 override fun updateDrawState(ds: TextPaint) {
@@ -1789,8 +1789,8 @@ internal object ElevateActorInformation {
                 catch (error: Exception) {
                     android.util.Log.w("ElevateAniListLink", "phase=OPEN kind=$kind id=$id source=$source", error)
                     if (!closed && dialog === originDialog && contentToken === token)
-                        android.widget.Toast.makeText(view.context, "Unable to open AniList link",
-                            android.widget.Toast.LENGTH_SHORT).show()
+                        com.lagradost.cloudstream3.CommonActivity.showToast("Unable to open AniList link",
+                            android.widget.Toast.LENGTH_SHORT)
                 }
             }
             return true
