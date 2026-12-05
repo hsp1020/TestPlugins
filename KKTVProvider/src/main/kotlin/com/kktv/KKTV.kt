@@ -4,6 +4,7 @@ import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.utils.*
 import org.jsoup.Jsoup
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
@@ -11,6 +12,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 import java.net.URLEncoder
 import java.net.URLDecoder
 import java.security.SecureRandom
+import java.util.Locale
 import javax.crypto.Cipher
 import java.time.LocalDateTime
 import java.time.ZoneId
@@ -77,6 +79,59 @@ class KKTVProvider : MainAPI() {
         }
     }
 
+    private data class HighlightedMatch(val league: String, val time: String, val title: String)
+
+    private fun titleKey(title: String): String =
+        title.trim().lowercase(Locale.ROOT).split(Regex("""\s+vs\.?\s+"""))
+            .map { it.replace(Regex("""\s+"""), "") }.sorted().joinToString(" vs ")
+
+    private fun sameEventTitle(first: String, second: String): Boolean {
+        if (first == second) return true
+        if (" vs " in first || " vs " in second) return false
+        // Single-event titles can differ by a trailing session number.
+        val suffix = Regex("""\d+$""")
+        return first.replace(suffix, "") == second || second.replace(suffix, "") == first
+    }
+
+    private suspend fun fetchHighlightedMatches(): List<HighlightedMatch> =
+        try {
+            withTimeoutOrNull(2000L) {
+                val pageUrl = "$mainUrl/live/sportstv"
+                val headers = mapOf("User-Agent" to "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+                val main = app.get(pageUrl, headers = headers)
+                if (main.code != 200) return@withTimeoutOrNull emptyList<HighlightedMatch>()
+                val frameUrl = Jsoup.parse(main.text, pageUrl).select("iframe[src]")
+                    .map { it.absUrl("src") }
+                    .firstOrNull { it.startsWith("https://kktv.goststream.com/kktv/") }
+                    ?: return@withTimeoutOrNull emptyList<HighlightedMatch>()
+                val frame = app.get(frameUrl, headers = headers + ("Referer" to pageUrl))
+                if (frame.code != 200) return@withTimeoutOrNull emptyList<HighlightedMatch>()
+                val ticket = Regex("""encodeURIComponent\("([^"]+)"\)""").find(frame.text)?.groupValues?.get(1)
+                    ?: return@withTimeoutOrNull emptyList<HighlightedMatch>()
+                val response = app.post(frameUrl, data = mapOf("frame_ticket" to ticket), headers = headers + mapOf(
+                    "Referer" to frameUrl,
+                    "Origin" to "https://kktv.goststream.com",
+                    "Content-Type" to "application/x-www-form-urlencoded; charset=UTF-8",
+                    "X-Broadcast-Frame-Check" to "1"
+                ), cookies = frame.cookies)
+                if (response.code != 200 || response.headers["X-Broadcast-Frame-Response"] != "1")
+                    return@withTimeoutOrNull emptyList<HighlightedMatch>()
+                Jsoup.parse(response.text).select("tr[data-media-row]").mapNotNull { row ->
+                    row.selectFirst(".media-title.is-highlighted") ?: return@mapNotNull null
+                    val title = row.selectFirst("button[data-action=select-channel][data-title]")?.attr("data-title")
+                        ?: return@mapNotNull null
+                    val league = row.selectFirst(".media-league")?.text()?.trim()?.lowercase(Locale.ROOT).orEmpty()
+                    val time = row.selectFirst(".media-time")?.text()?.trim().orEmpty()
+                    val key = titleKey(title)
+                    if (league.isBlank() || time.isBlank() || key.isBlank()) null else HighlightedMatch(league, time, key)
+                }
+            }.orEmpty()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            emptyList()
+        }
+
     private fun isBlockedMatch(league: String, title: String): Boolean =
         league.contains("bigwin24", ignoreCase = true) ||
             title.contains("bigwin24", ignoreCase = true)
@@ -120,7 +175,11 @@ class KKTVProvider : MainAPI() {
         )
     }
 
-    override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
+    override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse =
+        getMatches(request, prioritize = true)
+
+    private suspend fun getMatches(request: MainPageRequest, prioritize: Boolean): HomePageResponse = coroutineScope {
+        val highlighted = if (prioritize) async { fetchHighlightedMatches() } else null
         
         val items = mutableListOf<SearchResponse>()
         val iframeUrl = "https://fkwdsvop.com/KingKong/livescore/livescore/"
@@ -159,13 +218,13 @@ class KKTVProvider : MainAPI() {
             val response = app.post(apiUrl, headers = postHeaders, data = postData)
 
             if (response.code != 200) {
-                return getNoMatchesResponse(request.name, "API 통신 에러 (HTTP ${response.code})")
+                return@coroutineScope getNoMatchesResponse(request.name, "API 통신 에러 (HTTP ${response.code})")
             }
 
             val responseText = response.text
             
             if (!responseText.trim().startsWith("{") && !responseText.trim().startsWith("[")) {
-                return getNoMatchesResponse(request.name, "잘못된 응답 데이터 (JSON이 아님)")
+                return@coroutineScope getNoMatchesResponse(request.name, "잘못된 응답 데이터 (JSON이 아님)")
             }
 
             val jsonTree = mapper.readTree(responseText)
@@ -180,28 +239,20 @@ class KKTVProvider : MainAPI() {
                     )
                 }
                 
-                val sortedMatches = matchList.sortedBy { match ->
-                    val color = match.get("title_color")?.asText()?.trim().orEmpty()
-                    val title = Jsoup.parseBodyFragment(match.get("title")?.asText().orEmpty())
-                    val styles = title.select("[style]").map { it.attr("style") }
-                    val bold = title.select("b, strong").isNotEmpty() ||
-                        styles.any { Regex("""(?i)(?:^|;)\s*font-weight\s*:\s*(?:bold|[6-9]00)\b""").containsMatchIn(it) }
-                    val inlineColors = styles.mapNotNull {
-                        Regex("""(?i)(?:^|;)\s*color\s*:\s*([^;]+)""").find(it)?.groupValues?.get(1)?.trim()
-                    } + title.select("font[color]").map { it.attr("color") }
-                    val colors = (listOf(color) + inlineColors).map {
-                        it.lowercase().replace(Regex("""\s+|!important"""), "").removePrefix("#")
+                val liveMatches = matchList.filter { it.get("states")?.asText() == "ING" }
+                val priority = highlighted?.await().orEmpty().mapNotNull { event ->
+                    val candidates = liveMatches.filter { match ->
+                        match.get("leagueName")?.asText()?.trim()?.lowercase(Locale.ROOT) == event.league &&
+                            match.get("time")?.asText()?.trim() == event.time
+                    }.map { match ->
+                        match to titleKey(Jsoup.parse(match.get("title")?.asText().orEmpty()).text())
                     }
-                    val yellow = colors.any {
-                        it in setOf("yellow", "gold", "ff0", "ffff00", "ffd700", "rgb(255,255,0)", "rgb(255,215,0)")
-                    }
-                    when {
-                        yellow -> 0
-                        bold || colors.any { it.isNotEmpty() && it != "n" && it != "null" } -> 1
-                        else -> 2
-                    }
-                }
-                
+                    val exact = candidates.filter { it.second == event.title }
+                    if (exact.isNotEmpty()) exact.singleOrNull()?.first
+                    else candidates.filter { sameEventTitle(it.second, event.title) }.singleOrNull()?.first
+                }.toSet()
+                val sortedMatches = liveMatches.sortedBy { it !in priority }
+
                 sortedMatches.forEach { match ->
                     val states = match.get("states")?.asText() ?: ""
                     
@@ -246,23 +297,27 @@ class KKTVProvider : MainAPI() {
                     }
                 }
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             e.printStackTrace()
-            return getNoMatchesResponse(request.name, "파싱 중 치명적 오류 발생")
+            return@coroutineScope getNoMatchesResponse(request.name, "파싱 중 치명적 오류 발생")
+        } finally {
+            highlighted?.cancel()
         }
 
         if (items.isEmpty()) {
-            return getNoMatchesResponse(request.name, "현재 진행중인 중계가 없습니다")
+            return@coroutineScope getNoMatchesResponse(request.name, "현재 진행중인 중계가 없습니다")
         }
 
-        return newHomePageResponse(
+        return@coroutineScope newHomePageResponse(
             list = listOf(HomePageList(request.name, items, isHorizontalImages = true)),
             hasNext = false
         )
     }
 
     override suspend fun search(query: String): List<SearchResponse> {
-        val homeResponse = getMainPage(1, MainPageRequest("live_matches", "main", false))
+        val homeResponse = getMatches(MainPageRequest("live_matches", "main", false), prioritize = false)
         val allMatches = homeResponse.items.flatMap { it.list }
         return allMatches.filter { it.name.contains(query, ignoreCase = true) }
     }
