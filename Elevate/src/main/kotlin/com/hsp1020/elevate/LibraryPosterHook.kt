@@ -936,10 +936,9 @@ internal object LibraryPosterPrefs {
         fun title(parent: LinearLayout, label: String, smaller: Boolean = false) {
             parent.addView(TextView(context).apply {
                 text = label
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, if (smaller) 12f else 15f)
-                applyElevateNativeFont()
-                if (smaller) alpha = 0.75f
-                setPadding(0, dp(8), 0, dp(4))
+                applyElevateSettingsText(if (smaller) 13f else 14f, 400, if (smaller) 17f else 18f)
+                if (smaller) alpha = 0.80f
+                setPadding(0, dp(8), 0, dp(2))
             })
         }
         fun field(value: String, hintText: String, secret: Boolean = false) =
@@ -949,7 +948,7 @@ internal object LibraryPosterPrefs {
                 inputType = if (secret) InputType.TYPE_CLASS_TEXT or
                     InputType.TYPE_TEXT_VARIATION_PASSWORD
                 else InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
-                applyElevateNativeFont()
+                applyElevateSettingsField()
                 setText(value)
             }
         fun addField(parent: LinearLayout, field: EditText, secret: Boolean = false) {
@@ -998,7 +997,7 @@ internal object LibraryPosterPrefs {
 
         title(content, "Library Poster Service")
         val service = Spinner(context).apply {
-            useElevateSettingsDropdown(context, PosterService.entries.map { it.title })
+            useElevateSettingsDropdown(context, PosterService.entries.map { it.title }, settingsStyle = true)
             setSelection(saved.service.ordinal)
         }
         content.addView(service)

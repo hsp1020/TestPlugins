@@ -1,6 +1,8 @@
 package com.hsp1020.elevate
 
 import android.app.Dialog
+import android.graphics.Typeface
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.widget.Toast
@@ -31,6 +33,7 @@ import com.lagradost.cloudstream3.R
 import com.lagradost.cloudstream3.utils.UIHelper.colorFromAttribute
 import android.graphics.drawable.ColorDrawable
 import androidx.fragment.app.DialogFragment
+import androidx.core.widget.TextViewCompat
 
 internal enum class ElevateFeature(
     val section: String,
@@ -123,18 +126,45 @@ internal object ElevateFeaturePrefs {
             .getBoolean(feature.name, defaultEnabled(feature))
 }
 
+// Settings-only typography; do not change the shared native font helper or other screens.
+internal fun TextView.applyElevateSettingsText(sizeSp: Float, weight: Int = 400, lineHeightSp: Float? = null) {
+    setTextSize(TypedValue.COMPLEX_UNIT_SP, sizeSp)
+    val modern = Build.VERSION.SDK_INT >= Build.VERSION_CODES.P
+    val reference = if (modern) Typeface.create(Typeface.DEFAULT, weight, false) else Typeface.DEFAULT
+    applyElevateNativeFont(reference = reference, bold = weight >= 700 || (!modern && weight >= 600))
+    if (lineHeightSp != null) {
+        includeFontPadding = false
+        TextViewCompat.setLineHeight(this, (TypedValue.applyDimension(
+            TypedValue.COMPLEX_UNIT_SP, lineHeightSp, resources.displayMetrics
+        ) + 0.5f).toInt())
+    }
+}
+
+private fun View.elevateSettingsDp(value: Int): Int =
+    (value * resources.displayMetrics.density + 0.5f).toInt()
+
+internal fun EditText.applyElevateSettingsField() {
+    applyElevateSettingsText(14f)
+    minHeight = elevateSettingsDp(48)
+}
+
 /** The same native-font dropdown and background as the Elevate settings dialog. */
 internal fun Spinner.useElevateSettingsDropdown(
-    context: Context, labels: List<String>, initialLabel: (() -> String?)? = null
+    context: Context, labels: List<String>, settingsStyle: Boolean = false,
+    initialLabel: (() -> String?)? = null
 ) {
     val surface = context.colorFromAttribute(R.attr.primaryGrayBackground)
     val textColor = context.colorFromAttribute(R.attr.textColor)
     setPopupBackgroundDrawable(ColorDrawable(surface))
+    if (settingsStyle) minimumHeight = elevateSettingsDp(48)
     adapter = object : ArrayAdapter<String>(context, android.R.layout.simple_spinner_dropdown_item, labels) {
         override fun getView(position: Int, convertView: View?, parent: ViewGroup): View =
             super.getView(position, convertView, parent).also {
                 (it as? TextView)?.apply {
-                    applyElevateNativeFont()
+                    if (settingsStyle) {
+                        applyElevateSettingsText(14f)
+                        minHeight = elevateSettingsDp(48)
+                    } else applyElevateNativeFont()
                     setBackgroundColor(surface)
                     setTextColor(textColor)
                     initialLabel?.invoke()?.let { text = it }
@@ -144,7 +174,10 @@ internal fun Spinner.useElevateSettingsDropdown(
         override fun getDropDownView(position: Int, convertView: View?, parent: ViewGroup): View =
             super.getDropDownView(position, convertView, parent).also {
                 (it as? TextView)?.apply {
-                    applyElevateNativeFont()
+                    if (settingsStyle) {
+                        applyElevateSettingsText(14f)
+                        minHeight = elevateSettingsDp(48)
+                    } else applyElevateNativeFont()
                     setBackgroundColor(surface)
                     setTextColor(textColor)
                 }
@@ -186,6 +219,16 @@ class ElevateSettingsFragment : DialogFragment() {
         }, "ElevateJavaAllocExport").start()
     }
 
+    override fun onStart() {
+        super.onStart()
+        val alert = dialog as? AlertDialog ?: return
+        alert.findViewById<TextView>(androidx.appcompat.R.id.alertTitle)?.applyElevateSettingsText(20f, 500)
+        alert.getButton(android.content.DialogInterface.BUTTON_POSITIVE)?.apply {
+            applyElevateSettingsText(15f, 700)
+            minHeight = elevateSettingsDp(48)
+        }
+    }
+
     override fun onCreateDialog(savedInstanceState: Bundle?): Dialog {
         val ctx = requireContext()
         fun dp(value: Int): Int = (value * ctx.resources.displayMetrics.density + 0.5f).toInt()
@@ -204,54 +247,51 @@ class ElevateSettingsFragment : DialogFragment() {
         fun updatePhoneHeroAvailability() {
             val available = !preferences.getBoolean(ElevateFeature.HERO_CAROUSEL.name, false)
             phoneHeroSwitch?.isEnabled = available
-            phoneHeroLabels?.alpha = if (available) 1f else 0.5f
+            phoneHeroLabels?.alpha = if (available) 1f else 0.65f
         }
         var savePosterSettings: (() -> Unit)? = null
         ElevateFeature.entries.groupBy { it.section }.forEach { (section, features) ->
             content.addView(TextView(ctx).apply {
                 text = section
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
-                applyElevateNativeFont(bold = true)
-                setPadding(0, dp(13), 0, dp(6))
+                applyElevateSettingsText(18f, 700, 22f)
+                setPadding(0, dp(16), 0, dp(8))
             })
             features.forEach { feature ->
                 val row = LinearLayout(ctx).apply {
                     orientation = LinearLayout.HORIZONTAL
                     gravity = Gravity.CENTER_VERTICAL
-                    setPadding(0, dp(9), 0, dp(9))
+                    minimumHeight = dp(56)
+                    setPadding(0, dp(8), 0, dp(8))
                 }
                 val labels = LinearLayout(ctx).apply {
                     orientation = LinearLayout.VERTICAL
                 }
                 labels.addView(TextView(ctx).apply {
                     text = feature.label
-                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
-                    applyElevateNativeFont()
+                    applyElevateSettingsText(16f, 500, 20f)
                 })
                 labels.addView(TextView(ctx).apply {
                     text = feature.description
-                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-                    applyElevateNativeFont()
-                    alpha = 0.73f
-                    setPadding(0, dp(3), 0, 0)
+                    applyElevateSettingsText(13f, 400, 17f)
+                    alpha = 0.80f
+                    setPadding(0, dp(2), 0, 0)
                 })
                 row.addView(labels, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
                 if (feature == ElevateFeature.PHONE_HERO_LAYOUT) phoneHeroLabels = labels
                 val posterControls = if (feature == ElevateFeature.LIBRARY_POSTERS) {
                     LinearLayout(ctx).apply {
                         orientation = LinearLayout.VERTICAL
-                        setPadding(dp(8), 0, 0, dp(12))
+                        setPadding(dp(12), 0, 0, dp(8))
                     }
                 } else null
                 val skipControls = if (feature == ElevateFeature.SKIP) {
                     LinearLayout(ctx).apply {
                         orientation = LinearLayout.VERTICAL
-                        setPadding(dp(14), 0, 0, dp(8))
+                        setPadding(dp(12), 0, 0, dp(8))
                         // Automatic skipping only controls seeking; manual native buttons stay enabled.
                         addView(TextView(ctx).apply {
                             text = "Automatic Skipping"
-                            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
-                            applyElevateNativeFont(bold = true)
+                            applyElevateSettingsText(15f, 600, 19f)
                             setPadding(0, dp(10), 0, dp(5))
                         })
                         // Keep existing preference keys, only match Nuvio's labels and descriptions.
@@ -281,6 +321,7 @@ class ElevateSettingsFragment : DialogFragment() {
                             val itemRow = LinearLayout(ctx).apply {
                                 orientation = LinearLayout.HORIZONTAL
                                 gravity = Gravity.CENTER_VERTICAL
+                                minimumHeight = dp(48)
                                 setPadding(0, dp(6), 0, dp(6))
                             }
                             val itemLabels = LinearLayout(ctx).apply {
@@ -288,15 +329,13 @@ class ElevateSettingsFragment : DialogFragment() {
                             }
                             itemLabels.addView(TextView(ctx).apply {
                                 text = title
-                                setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
-                                applyElevateNativeFont()
+                                applyElevateSettingsText(14f, 400, 18f)
                             })
                             itemLabels.addView(TextView(ctx).apply {
                                 text = description
-                                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-                                applyElevateNativeFont()
-                                alpha = 0.73f
-                                setPadding(0, dp(3), 0, 0)
+                                applyElevateSettingsText(13f, 400, 17f)
+                                alpha = 0.80f
+                                setPadding(0, dp(2), 0, 0)
                             })
                             itemRow.addView(
                                 itemLabels,
@@ -322,14 +361,13 @@ class ElevateSettingsFragment : DialogFragment() {
                 val progressControls = if (feature == ElevateFeature.WATCH_PROGRESS_SYNC) {
                     LinearLayout(ctx).apply {
                         orientation = LinearLayout.VERTICAL
-                        setPadding(dp(8), 0, 0, dp(12))
+                        setPadding(dp(12), 0, 0, dp(8))
                         addView(EditText(ctx).apply {
                             hint = "AIOMetadata Addon URL"
                             inputType = android.text.InputType.TYPE_CLASS_TEXT or
                                 android.text.InputType.TYPE_TEXT_VARIATION_URI
                             isSingleLine = true
-                            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
-                            applyElevateNativeFont()
+                            applyElevateSettingsField()
                             setText(preferences.getString(ElevateFeaturePrefs.WATCH_PROGRESS_SYNC_URL, "").orEmpty())
                             addTextChangedListener(object : TextWatcher {
                                 override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
@@ -346,14 +384,13 @@ class ElevateSettingsFragment : DialogFragment() {
                 val metadataControls = if (feature == ElevateFeature.METADATA_SWAP) {
                     LinearLayout(ctx).apply {
                         orientation = LinearLayout.VERTICAL
-                        setPadding(dp(8), 0, 0, dp(12))
+                        setPadding(dp(12), 0, 0, dp(8))
                         val addonInput = EditText(ctx).apply {
                             hint = "AIOMetadata manifest.json URL"
                             inputType = android.text.InputType.TYPE_CLASS_TEXT or
                                 android.text.InputType.TYPE_TEXT_VARIATION_URI
                             isSingleLine = true
-                            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
-                            applyElevateNativeFont()
+                            applyElevateSettingsField()
                             setText(preferences.getString(ElevateFeaturePrefs.METADATA_SWAP_ADDON_URL, "").orEmpty())
                             addTextChangedListener(object : TextWatcher {
                                 override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
@@ -365,7 +402,7 @@ class ElevateSettingsFragment : DialogFragment() {
                             })
                         }
                         addView(Spinner(ctx).apply {
-                            useElevateSettingsDropdown(ctx, listOf("TMDB", "Aiometadata Addon"))
+                            useElevateSettingsDropdown(ctx, listOf("TMDB", "Aiometadata Addon"), settingsStyle = true)
                             val selected = preferences.getString(ElevateFeaturePrefs.METADATA_SWAP_PROVIDER, "TMDB")
                             setSelection(if (selected == "AIO") 1 else 0)
                             addonInput.visibility = if (selected == "AIO") View.VISIBLE else View.GONE
@@ -388,12 +425,11 @@ class ElevateSettingsFragment : DialogFragment() {
                 val externalControls = if (feature == ElevateFeature.EXTERNAL_DOWNLOADS) {
                     LinearLayout(ctx).apply {
                         orientation = LinearLayout.VERTICAL
-                        setPadding(dp(8), 0, 0, dp(12))
+                        setPadding(dp(12), 0, 0, dp(8))
                         addView(TextView(ctx).apply {
                             text = "Download App"
-                            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
-                            applyElevateNativeFont()
-                            setPadding(0, dp(8), 0, dp(4))
+                            applyElevateSettingsText(14f, 400, 18f)
+                            setPadding(0, dp(8), 0, dp(2))
                         })
                         val apps = listOf(
                             Triple("1DM", "idm.internet.download.manager", "idm.internet.download.manager.Downloader"),
@@ -445,7 +481,7 @@ class ElevateSettingsFragment : DialogFragment() {
                                 (adapter as? android.widget.BaseAdapter)?.notifyDataSetChanged()
                             }
                         }.apply {
-                            useElevateSettingsDropdown(ctx, apps.map { it.first }) {
+                            useElevateSettingsDropdown(ctx, apps.map { it.first }, settingsStyle = true) {
                                 if (unselected) "Select app" else null
                             }
                             setSelection(apps.indexOfFirst { it.second == saved }.coerceAtLeast(0))
@@ -458,12 +494,12 @@ class ElevateSettingsFragment : DialogFragment() {
                         ).apply {
                             text = "Sync Download Files"
                             isAllCaps = false
-                            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
-                            applyElevateNativeFont(bold = true)
+                            applyElevateSettingsText(15f, 700)
+                            minHeight = dp(48)
                             gravity = Gravity.CENTER
                             setOnClickListener { ExternalDownloads.syncNow(ctx.applicationContext) }
                         }, LinearLayout.LayoutParams(
-                            ViewGroup.LayoutParams.WRAP_CONTENT, dp(40)
+                            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
                         ).apply { marginStart = dp(10) })
                         addView(selectorRow)
                     }
@@ -510,33 +546,31 @@ class ElevateSettingsFragment : DialogFragment() {
         // Manual diagnostics are a UI-only preference; changing it must not restart playback hooks.
         val allocationControls = LinearLayout(ctx).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(8), 0, 0, dp(12))
+            setPadding(dp(12), 0, 0, dp(8))
             visibility = if (preferences.getBoolean(ElevateFeaturePrefs.JAVA_ALLOCATION_DIAGNOSTICS, false))
                 View.VISIBLE else View.GONE
         }
         val allocationStatus = TextView(ctx).apply {
             text = if (allocationControls.visibility == View.VISIBLE)
                 ElevateJavaAllocationProfile.statusText() else ""
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            applyElevateNativeFont()
+            applyElevateSettingsText(13f, 400, 17f)
         }
         val allocationRow = LinearLayout(ctx).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, dp(9), 0, dp(9))
+            minimumHeight = dp(56)
+            setPadding(0, dp(8), 0, dp(8))
         }
         val allocationLabels = LinearLayout(ctx).apply { orientation = LinearLayout.VERTICAL }
         allocationLabels.addView(TextView(ctx).apply {
             text = "Java Allocation & Memory Diagnostics"
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
-            applyElevateNativeFont()
+            applyElevateSettingsText(16f, 500, 20f)
         })
         allocationLabels.addView(TextView(ctx).apply {
             text = "Manually capture Perfetto and HPROF diagnostics on Android 15+."
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            applyElevateNativeFont()
-            alpha = 0.73f
-            setPadding(0, dp(3), 0, 0)
+            applyElevateSettingsText(13f, 400, 17f)
+            alpha = 0.80f
+            setPadding(0, dp(2), 0, 0)
         })
         allocationRow.addView(allocationLabels,
             LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
@@ -556,9 +590,8 @@ class ElevateSettingsFragment : DialogFragment() {
             text = "Start the 10-minute allocation sampling (two 5-minute Perfetto segments), reproduce the issue, " +
                 "then press Stop once (or let 10 minutes finish automatically). HPROF starts without waiting for the Perfetto file; a Java heap " +
                 "dump may pause the app. Export both files and timing notes together as one ZIP."
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            applyElevateNativeFont()
-            alpha = 0.73f
+            applyElevateSettingsText(13f, 400, 17f)
+            alpha = 0.80f
             setPadding(0, 0, 0, dp(6))
         })
         allocationControls.addView(allocationStatus)
@@ -569,11 +602,11 @@ class ElevateSettingsFragment : DialogFragment() {
             ).apply {
                 text = title
                 isAllCaps = false
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
-                applyElevateNativeFont(bold = true)
+                applyElevateSettingsText(15f, 700)
+                minHeight = dp(48)
                 gravity = Gravity.CENTER
                 setOnClickListener { action() }
-            }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(40)).apply {
+            }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                 topMargin = dp(6)
             })
         }
