@@ -46,7 +46,7 @@ class KKTVProvider : MainAPI() {
         }
 
     private suspend fun selectStream(path: String): String? = coroutineScope {
-        val candidates = listOf("wcdn", "scdn").map { "https://$it.krelxo.com$path" }
+        val candidates = listOf("wcdn", "scdn", "kcdn").map { "https://$it.krelxo.com$path" }
         val results = Channel<String?>(candidates.size)
         val jobs = candidates.map { url ->
             launch {
