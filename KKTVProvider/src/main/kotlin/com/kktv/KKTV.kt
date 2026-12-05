@@ -204,6 +204,19 @@ class KKTVProvider : MainAPI() {
                             val field = fields.next()
                             if (sensitiveField.containsMatchIn(field.key)) continue
                             val value = field.value
+                            if (field.key == "video" && value.isTextual) {
+                                val raw = value.asText()
+                                val isHex = raw.isNotEmpty() && raw.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }
+                                val seq = match.get("seq")?.asText().orEmpty()
+                                Log.i(diagnosticTag, "VIDEO_META channel=$channelId seq=$seq length=${raw.length} hex=$isHex")
+                                if (isHex) {
+                                    val chunks = raw.chunked(900)
+                                    chunks.forEachIndexed { index, chunk ->
+                                        Log.i(diagnosticTag, "VIDEO_RAW channel=$channelId seq=$seq part=${index + 1}/${chunks.size} $chunk")
+                                    }
+                                }
+                                continue
+                            }
                             val detail = if (value.isValueNode) diagnosticValue(value.asText()) else {
                                 if (value.isObject) "object keys=${value.fieldNames().asSequence().joinToString(",")}"
                                 else "array size=${value.size()}"
