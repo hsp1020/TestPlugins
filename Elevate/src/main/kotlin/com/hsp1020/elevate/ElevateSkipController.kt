@@ -404,8 +404,9 @@ internal class ElevateSkipController(private val application: Application) :
             refresh()
             retryPlayerAttach()
         }
-        vm.currentStamps.observe(candidate.viewLifecycleOwner, stampsObserver)
-        vm.currentLinks.observe(candidate.viewLifecycleOwner, linksObserver)
+        val observerOwner = candidate.viewLifecycleOwner.isolatedElevateOwner()
+        vm.currentStamps.observe(observerOwner, stampsObserver)
+        vm.currentLinks.observe(observerOwner, linksObserver)
         unobserve = {
             vm.currentStamps.removeObserver(stampsObserver)
             vm.currentLinks.removeObserver(linksObserver)

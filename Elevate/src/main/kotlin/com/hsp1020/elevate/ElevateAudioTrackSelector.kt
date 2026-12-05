@@ -204,8 +204,9 @@ internal class ElevateAudioTrackSelector(private val application: Application) :
             refreshPlayer()
             if (player == null) requestAttach()
         }
-        vm.loadingLinks.observe(candidate.viewLifecycleOwner, loadingObserver)
-        vm.currentLinks.observe(candidate.viewLifecycleOwner, linksObserver)
+        val observerOwner = candidate.viewLifecycleOwner.isolatedElevateOwner()
+        vm.loadingLinks.observe(observerOwner, loadingObserver)
+        vm.currentLinks.observe(observerOwner, linksObserver)
         removeObserver = {
             vm.loadingLinks.removeObserver(loadingObserver)
             vm.currentLinks.removeObserver(linksObserver)

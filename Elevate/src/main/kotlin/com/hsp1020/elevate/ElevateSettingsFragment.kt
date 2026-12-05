@@ -105,8 +105,6 @@ internal enum class ElevateFeature(
         "Show a native-style PiP player button when PiP is enabled in CloudStream."),
     PIP_SUBTITLES("Playback & Subtitles", "PiP Subtitle Styling",
         "Adjust subtitle scale and placement while in Picture-in-Picture."),
-    SUBTITLE_RETRY("Playback & Subtitles", "Subtitle Referer Retry",
-        "Retry blocked subtitle downloads using the current video's source information when needed."),
     BLOCK_DONATION_POPUPS("Stability & Repairs", "Block Donation Popups",
         "Prevent extension donation dialogs from appearing."),
     HTTP_RESPONSE_CLEANUP("Stability & Repairs", "HTTP Response Cleanup",

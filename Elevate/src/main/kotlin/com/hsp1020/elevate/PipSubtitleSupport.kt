@@ -70,7 +70,7 @@ class PipSubtitleScaler(private val acceptsProvider: (String) -> Boolean) {
             val model = ViewModelProvider(candidate)[PlayerGeneratorViewModel::class.java]
 
             val observer = Observer<VideoLive<Resource<Unit>>> { bind(candidate) }
-            model.loadingLinks.observe(candidate.viewLifecycleOwner, observer)
+            model.loadingLinks.observe(candidate.viewLifecycleOwner.isolatedElevateOwner(), observer)
             removeObserver = { model.loadingLinks.removeObserver(observer) }
         }
         bind(candidate)

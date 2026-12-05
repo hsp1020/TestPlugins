@@ -453,7 +453,7 @@ internal class SubtitleLanguageNormalizer(private val application: Application) 
                 normalize(vm)
             }
         }
-        vm.currentSubtitles.observe(candidate.viewLifecycleOwner, observer)
+        vm.currentSubtitles.observe(candidate.viewLifecycleOwner.isolatedElevateOwner(), observer)
         removeObserver = { vm.currentSubtitles.removeObserver(observer) }
         candidate.activity?.window?.decorView?.viewTreeObserver?.takeIf { it.isAlive }?.let {
             focusTree = it

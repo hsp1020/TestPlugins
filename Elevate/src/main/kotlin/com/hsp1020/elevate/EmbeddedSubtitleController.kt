@@ -630,15 +630,16 @@ internal class EmbeddedSubtitleController(private val application: Application) 
         settings = candidate.context?.getSharedPreferences(PREFERENCES_NAME, Context.MODE_PRIVATE)
         preferredLanguage = readPreferredLanguage()
         settings?.registerOnSharedPreferenceChangeListener(settingsListener)
-        model?.currentSubtitles?.observe(candidate.viewLifecycleOwner, subtitleObserver)
+        val observerOwner = candidate.viewLifecycleOwner.isolatedElevateOwner()
+        model?.currentSubtitles?.observe(observerOwner, subtitleObserver)
         val linksObserver = Observer<VideoLive<Set<com.lagradost.cloudstream3.ui.player.VideoLink>>> {
             synchronizeSource()
         }
-        model?.currentLinks?.observe(candidate.viewLifecycleOwner, linksObserver)
+        model?.currentLinks?.observe(observerOwner, linksObserver)
         val loadingObserver = Observer<VideoLive<com.lagradost.cloudstream3.mvvm.Resource<Unit>>> {
             synchronizeSource()
         }
-        model?.loadingLinks?.observe(candidate.viewLifecycleOwner, loadingObserver)
+        model?.loadingLinks?.observe(observerOwner, loadingObserver)
         removeObserver = {
             model?.currentSubtitles?.removeObserver(subtitleObserver)
             model?.currentLinks?.removeObserver(linksObserver)

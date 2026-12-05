@@ -144,9 +144,6 @@ internal object ElevateSubtitleRefreshRegistry {
         return base.newBuilder().cache(null).build().also {
             refreshBaseClient = base
             refreshClient = it
-            android.util.Log.i("ElevateSubtitleReferer", "phase=REFRESH_CLIENT" +
-                " base=${System.identityHashCode(base)} client=${System.identityHashCode(it)}" +
-                " interceptors=${it.interceptors.map { interceptor -> interceptor.javaClass.name }}")
         }
     }
     private val cacheControl = CacheControl.Builder().noCache().noStore().build()
@@ -181,23 +178,13 @@ internal object ElevateSubtitleRefreshRegistry {
             headers.forEach { (name, value) -> header(name, value) }
         }.build()
         return suspendCancellableCoroutine { continuation ->
-            val client = noCacheClient()
-            val kind = if (max == MAX_SUB_BYTES) "body" else "list"
-            android.util.Log.i("ElevateSubtitleReferer", "phase=REFRESH_REQUEST kind=$kind" +
-                " url=${subtitleTraceUrl(url)} client=${System.identityHashCode(client)}" +
-                " referer=${subtitleTraceUrl(request.header("Referer"))}")
-            val call = client.newCall(request)
+            val call = noCacheClient().newCall(request)
             continuation.invokeOnCancellation { call.cancel() }
             call.enqueue(object : Callback {
                 override fun onFailure(call: Call, e: IOException) {
-                    android.util.Log.i("ElevateSubtitleReferer", "phase=REFRESH_ERROR kind=$kind" +
-                        " url=${subtitleTraceUrl(url)} error=${e.javaClass.simpleName}")
                     continuation.resumeWithException(e)
                 }
                 override fun onResponse(call: Call, response: Response) {
-                    android.util.Log.i("ElevateSubtitleReferer", "phase=REFRESH_RESULT kind=$kind" +
-                        " url=${subtitleTraceUrl(url)} code=${response.code}" +
-                        " sentReferer=${subtitleTraceUrl(response.request.header("Referer"))}")
                     try {
                         val bytes = response.use {
                             check(response.isSuccessful) { "HTTP " + response.code }

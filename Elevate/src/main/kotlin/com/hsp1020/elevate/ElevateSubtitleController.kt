@@ -336,7 +336,7 @@ internal class ElevateSubtitleController(private val pluginResources: Resources)
             val observer = Observer<com.lagradost.cloudstream3.ui.player.VideoLive<Set<com.lagradost.cloudstream3.ui.player.VideoLink>>> {
                 if (isStremio && vm.state.instance == lastInstance) bindPlayer()
             }
-            vm.currentLinks.observe(f.viewLifecycleOwner, observer)
+            vm.currentLinks.observe(f.viewLifecycleOwner.isolatedElevateOwner(), observer)
             removeLinksObserver = { vm.currentLinks.removeObserver(observer) }
         }
         if (focusTree == null) {
@@ -398,7 +398,7 @@ internal class ElevateSubtitleController(private val pluginResources: Resources)
             }
             if (isStremio) bindPlayer()
         }
-        currentModel.loadingLinks.observe(candidate.viewLifecycleOwner, observer)
+        currentModel.loadingLinks.observe(candidate.viewLifecycleOwner.isolatedElevateOwner(), observer)
         removeStateObserver = { currentModel.loadingLinks.removeObserver(observer) }
         inspectDialogs()
     }

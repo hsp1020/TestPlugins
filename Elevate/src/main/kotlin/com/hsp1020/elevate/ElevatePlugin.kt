@@ -88,7 +88,6 @@ class ElevatePlugin : Plugin() {
     private var mdbRatings: ElevateMdbRatings? = null
     private var downloadPickerPresentation: DownloadPickerPresentationHook? = null
     private var episodeProgress: EpisodeProgressHook? = null
-    private var subtitleRetry: SubtitleRefererRetry? = null
     private var homeRecyclerGuard: HomeRecyclerCacheGuard? = null
     private var liveHomeAutoplay: LiveHomeAutoplayHook? = null
     private var nativeRecyclerGuard: NativeRecyclerListenerGuard? = null
@@ -558,14 +557,6 @@ class ElevatePlugin : Plugin() {
             pipSubtitles?.stop()
             pipSubtitles = null
         }
-        if (enabled(ElevateFeature.SUBTITLE_RETRY)) {
-            if (subtitleRetry == null) {
-                subtitleRetry = SubtitleRefererRetry(application).also { it.start() }
-            }
-        } else {
-            subtitleRetry?.stop()
-            subtitleRetry = null
-        }
     }
 
     private fun stopAll() {
@@ -598,8 +589,6 @@ class ElevatePlugin : Plugin() {
         pipSubtitles = null
         episodeProgress?.stop()
         episodeProgress = null
-        subtitleRetry?.stop()
-        subtitleRetry = null
         homeRecyclerGuard?.stop()
         homeRecyclerGuard = null
         liveHomeAutoplay?.stop()
