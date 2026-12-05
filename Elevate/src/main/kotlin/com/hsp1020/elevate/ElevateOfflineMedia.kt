@@ -92,6 +92,20 @@ internal object ElevateOfflineMedia {
         prefs(ctx).edit().putString("identity:$parentId", j.toString()).apply()
     }
 
+    fun expectedDurationMs(ctx: Context, episodeId: Int?): Long? =
+        episodeId?.let { prefs(ctx).getLong("runtime:$it", 0L).takeIf { value -> value > 0L } }
+
+    fun putExpectedDuration(ctx: Context, episodeId: Int, duration: Long?) {
+        if (duration == null) return
+        val p = prefs(ctx)
+        val key = "runtime:$episodeId"
+        if (p.getLong(key, 0L) == duration) return
+        val old = p.all.keys.filter { it.startsWith("runtime:") && it != key }
+        val edit = p.edit().putLong(key, duration)
+        if (old.size >= 400) old.take(old.size - 399).forEach(edit::remove)
+        edit.apply()
+    }
+
     fun stamps(ctx: Context, i: ElevateSkipRepository.Identity): List<VideoSkipStamp>? {
         val raw = prefs(ctx).getString("stamps:${key(i)}", null) ?: return null
         return runCatching {
@@ -166,9 +180,14 @@ internal class ElevateDownloadMetadataCapture(private val application: Applicati
     private suspend fun capture(item: DownloadObjects.DownloadQueueItem) {
         val needAudio = ElevateFeaturePrefs.enabled(application, ElevateFeature.AUDIO_TRACKS)
         val needSkip = ElevateFeaturePrefs.enabled(application, ElevateFeature.SKIP)
-        if (!needAudio && !needSkip) return
+        val needRuntime = ElevateFeaturePrefs.enabled(application, ElevateFeature.WATCH_PROGRESS_SYNC) ||
+            ElevateFeaturePrefs.enabled(application, ElevateFeature.AUTO_MARK_WATCHED)
+        if (!needAudio && !needSkip && !needRuntime) return
         val episode = item.episode
         val parent = item.resultId
+        val episodeExpected = ElevateWatchProgressRules.expectedDurationMs(episode.runTime)
+        ElevateOfflineMedia.putExpectedDuration(application, episode.id, episodeExpected)
+        if (!needAudio && !needSkip && (!item.isMovie || episodeExpected != null)) return
         val knownAnime = if (needSkip) {
             val animeTypes = setOf(TvType.Anime, TvType.AnimeMovie, TvType.OVA)
             val direct = runCatching {
@@ -185,14 +204,16 @@ internal class ElevateDownloadMetadataCapture(private val application: Applicati
         } catch (e: CancellationException) {
             throw e
         } catch (_: Exception) { null } ?: return
-        // Duration in ResultEpisode is watched-media milliseconds; runTime is seconds,
-        // while LoadResponse.duration is minutes. New downloads often lack a watched duration.
-        val duration = episode.duration.takeIf { it in 60_000L..86_400_000L }
-            ?: episode.runTime?.toLong()?.times(1000L)
-                ?.takeIf { it in 60_000L..86_400_000L }
-            ?: response.duration?.toLong()?.times(60_000L)
-                ?.takeIf { it in 60_000L..86_400_000L }
-            ?: 0L
+        // Saved playback duration is milliseconds; episode metadata is minutes.
+        val expected = ElevateWatchProgressRules.expectedDurationMs(response, episode)
+        ElevateOfflineMedia.putExpectedDuration(application, episode.id, expected)
+        if (!needAudio && !needSkip) return
+        // A representative series runtime is only a prefetch fallback, not an
+        // authoritative episode length. Never reuse a rejected saved duration.
+        val prefetchExpected = expected ?: ElevateWatchProgressRules.expectedDurationMs(response.duration)
+        val duration = episode.duration.takeIf {
+            ElevateWatchProgressRules.approvedRuntime(it, prefetchExpected)
+        } ?: prefetchExpected ?: 0L
         if (needAudio) response.syncData["original_language"]?.trim()?.takeIf(String::isNotBlank)
             ?.let { ElevateOfflineMedia.putOriginalLanguage(application, parent, it) }
         val identity = ElevateSkipRepository.identity(response, episode, duration)
@@ -202,7 +223,8 @@ internal class ElevateDownloadMetadataCapture(private val application: Applicati
         if (listOf(identity.imdb, identity.tmdb, identity.mal,
                 identity.anilist, identity.kitsu, identity.simkl).any { !it.isNullOrBlank() }) {
             ElevateOfflineMedia.putIdentity(application, parent, identity)
-            if (needSkip && duration > 0L) ElevateSkipRepository.fetch(identity)
+            if (needSkip && duration > 0L)
+                ElevateSkipRepository.fetch(identity, expectedDurationMs = prefetchExpected)
         }
     }
 }

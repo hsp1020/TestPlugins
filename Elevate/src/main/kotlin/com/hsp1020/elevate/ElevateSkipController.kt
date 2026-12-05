@@ -125,8 +125,8 @@ internal class ElevateSkipController(private val application: Application) :
             skipPlaybackId(vm.state.generatorState?.meta) != activeEpisode ||
             mediaPlayer?.playbackState != Media3Player.STATE_READY) return
         reconcileSelected()
-        if (published.isNotEmpty()) host.player.addTimeStamps(published)
         restorePlayerOnReady = false
+        host.player.addTimeStamps(published)
     }
     // Nuvio Mobile-style: hide before the first READY, not during rebuffering.
     private var initialLoadCompleted = false
@@ -137,7 +137,7 @@ internal class ElevateSkipController(private val application: Application) :
     private var generation = 0
     private var activeKey: String? = null
     private var activeDuration = 0L
-    private var activeIdentity: ElevateSkipRepository.Identity? = null
+    private var activeExpectedDuration: Long? = null
     private var activeInstance = -1
     private var activeEpisode = -1
     private var custom = emptyList<VideoSkipStamp>()
@@ -445,7 +445,7 @@ internal class ElevateSkipController(private val application: Application) :
         fragment = null
         activeKey = null
         activeDuration = 0L
-        activeIdentity = null
+        activeExpectedDuration = null
         activeEpisode = -1
         activeInstance = -1
         custom = emptyList()
@@ -505,14 +505,12 @@ internal class ElevateSkipController(private val application: Application) :
         val response = gen.response
         if ((episode == null || response == null) && offline?.parentId == null) return
         val episodeId = skipPlaybackId(gen.meta) ?: return
-        // Some HLS streams expose a temporary 30-second duration before their
-        // real timeline becomes available. Prefer a known full episode duration.
-        val playerDuration = nextPlayer?.duration?.takeIf { it > 0L }
-        val episodeDuration = episode?.duration?.takeIf { it > 0L }
-        val duration = if (playerDuration != null && episodeDuration != null &&
-            playerDuration < 60_000L && episodeDuration > playerDuration) {
-            episodeDuration
-        } else playerDuration ?: episodeDuration ?: 0L
+        // A previously watched duration or metadata is not proof that the
+        // current mirror contains the full episode. Wait for actual Media3 duration.
+        val duration = nextPlayer?.duration?.takeIf { it > 0L } ?: 0L
+        val expected = if (offline != null)
+            ElevateOfflineMedia.expectedDurationMs(application, offline.id)
+        else ElevateWatchProgressRules.expectedDurationMs(response, episode)
         val trace = "${state.instance}:$nextEpisode"
         val identity = if (episode != null && response != null)
             ElevateSkipRepository.identity(response, episode, duration,
@@ -520,57 +518,53 @@ internal class ElevateSkipController(private val application: Application) :
                     trace else null) else null
         val key = state.instance.toString() + ":" + episodeId + ":" +
             (identity?.key ?: "download:${offline?.parentId}:${offline?.season}:${offline?.episode}")
-        if (activeKey == key) {
-            reconcileSelected()
-            // Keep the other providers and the visible skip controls untouched.
-            // Only TheIntroDB has release-specific results.
-            if (publishedReady && ElevateSkipRepository.needsDurationUpdate(activeDuration, duration)) {
-                activeDuration = duration
-                activeIdentity?.let { current ->
-                    generation++
-                    job?.cancel()
-                    val serial = generation
-                    job = scope.launch {
-                        val updated = ElevateSkipRepository.fetchTheIntroDbRelease(
-                            current.copy(duration = duration), trace) ?: return@launch
-                        if (serial != generation || activeKey != key) return@launch
-                        custom = ElevateSkipRepository.merge(
-                            custom.filterNot { it.source == "Elevate/TheIntroDB" } + updated)
-                        publish()
-                    }
-                }
+        val changed = activeKey != key
+        if (changed) {
+            generation++
+            job?.cancel()
+            job = null
+            activeInstance = state.instance
+            activeEpisode = episodeId
+            activeKey = key
+            activeDuration = 0L
+            custom = emptyList()
+            publishedReady = false
+            autoSkipped.clear()
+            manualSeekProtected.clear()
+            lastManualSeek = null
+            ownSeek = null
+        }
+        activeExpectedDuration = expected
+        if (!runtimeApproved()) {
+            if (changed || activeDuration != 0L || !publishedReady || published.isNotEmpty()) {
+                generation++
+                job?.cancel()
+                job = null
+                activeDuration = 0L
+                custom = emptyList()
+                publish()
             }
-            // A new/reloaded Media3 player can begin inside an already known skip.
+            reconcileSelected()
+            skipButtonTimer?.refreshVisibility()
+            scheduleAutoSkip()
+            return
+        }
+        if (!changed && activeDuration == duration) {
+            reconcileSelected()
             if (nextPlayer?.isPlaying == true) tryAutoSkip()
             scheduleAutoSkip()
             skipButtonTimer?.refreshVisibility()
             return
         }
+
+        // Re-select every provider against the actual runtime. The repository
+        // keeps raw intervals in memory, so this does not refetch common providers.
         generation++
         job?.cancel()
         val serial = generation
-
-        activeInstance = state.instance
-        activeEpisode = episodeId
-        activeKey = key
         activeDuration = duration
-        activeIdentity = null
-        // Prevent a native interval from being shown while Elevate fetches.
-        if (vm.state.stamps.isNotEmpty()) {
-            vm.modifyState {
-                if (this.instance != state.instance ||
-                    skipPlaybackId(generatorState?.meta) != episodeId) this
-                else set(emptyList<VideoSkipStamp>())
-            }
-        }
         custom = emptyList()
-        published = emptyList()
-        publishedReady = false
-        autoSkipped.clear()
-        manualSeekProtected.clear()
-        lastManualSeek = null
-        ownSeek = null
-        scheduleAutoSkip()
+        publish()
         job = scope.launch {
             val target = identity ?: offline?.let { file ->
                 val header = withContext(Dispatchers.IO) {
@@ -580,52 +574,51 @@ internal class ElevateSkipController(private val application: Application) :
                 } ?: return@launch
                 ElevateSkipRepository.identityDownloaded(header, file, duration, trace)
             } ?: return@launch
-            if (serial != generation || activeKey != key) {
-
-                return@launch
-            }
-
+            if (serial != generation || activeKey != key || !runtimeApproved()) return@launch
             val result = ElevateSkipRepository.fetch(target,
-                preferLocal = offline != null, trace = trace)
-            if (serial != generation || activeKey != key) {
-
-                return@launch
-            }
-
-            activeIdentity = target
+                preferLocal = offline != null, trace = trace, expectedDurationMs = expected)
+            if (serial != generation || activeKey != key || !runtimeApproved()) return@launch
             custom = result
             publish()
-            // The stream's real duration may have appeared during the initial lookup.
-            // Recheck without clearing stamps or reloading the three common providers.
             main.post { refresh() }
         }
     }
 
+    private fun runtimeApproved(): Boolean {
+        val player = mediaPlayer ?: return false
+        val state = model?.state ?: return false
+        return initialLoadCompleted && activeKey != null &&
+            state.instance == activeInstance &&
+            skipPlaybackId(state.generatorState?.meta) == activeEpisode &&
+            ElevateWatchProgressRules.approvedRuntime(player.duration, activeExpectedDuration)
+    }
+
+    private fun validForPlayer(stamp: VideoSkipStamp): Boolean {
+        val duration = mediaPlayer?.duration ?: return false
+        val data = stamp.timestamp
+        return data.startMs >= 0L && data.endMs > data.startMs && data.endMs <= duration
+    }
+
     private fun publish() {
         val vm = model ?: return
-        val combined = ElevateSkipRepository.merge(custom)
         val instance = activeInstance
         val episode = activeEpisode
-        if (instance < 0 || activeKey == null) return
+        if (instance < 0 || activeKey == null || vm.state.instance != instance ||
+            skipPlaybackId(vm.state.generatorState?.meta) != episode) return
+        val combined = if (runtimeApproved())
+            ElevateSkipRepository.merge(custom).filter(::validForPlayer)
+        else emptyList()
 
-        if (combined == vm.state.stamps) {
-            published = combined
-            publishedReady = true
-            if (restorePlayerOnReady) main.post(restorePlayerStamps)
-            return
-        }
-        vm.modifyState {
-            if (this.instance != instance || skipPlaybackId(generatorState?.meta) != episode) {
-                this
-            } else {
-                set(combined)
+        // Publish ownership before the synchronous VM observer can reconcile.
+        published = combined
+        publishedReady = true
+        if (combined != vm.state.stamps) {
+            vm.modifyState {
+                if (this.instance != instance || skipPlaybackId(generatorState?.meta) != episode)
+                    this else set(combined)
             }
         }
-        published = combined
-        publishedReady = vm.state.instance == instance &&
-            skipPlaybackId(vm.state.generatorState?.meta) == episode
         if (restorePlayerOnReady) main.post(restorePlayerStamps)
-
         lastManualSeek?.let { protectManualSeek(it.first, it.second) }
         skipButtonTimer?.refreshVisibility()
         if (autoEnabled()) {
@@ -685,8 +678,8 @@ internal class ElevateSkipController(private val application: Application) :
     // Preserve the native manual button even with auto-skip enabled: auto-skip can
     // be ineligible (not playing, unknown duration, late timestamps or failed seek).
     // Hide only before the first READY, never for ordinary rebuffering.
-    private fun suppressNativeSkipButton(@Suppress("UNUSED_PARAMETER") stamp: VideoSkipStamp?): Boolean =
-        mediaPlayer == null || !initialLoadCompleted
+    private fun suppressNativeSkipButton(stamp: VideoSkipStamp?): Boolean =
+        !runtimeApproved() || (stamp != null && (stamp !in published || !validForPlayer(stamp)))
 
     private fun autoEnabled(): Boolean = ElevateSkipPreferences.autoTypes.any { name ->
         settings.getBoolean(name, false)
@@ -708,7 +701,7 @@ internal class ElevateSkipController(private val application: Application) :
         val player = mediaPlayer ?: run {
             return null
         }
-        if (!player.isPlaying) {
+        if (!player.isPlaying || !runtimeApproved()) {
             return null
         }
         if (published.isEmpty()) {
@@ -718,7 +711,7 @@ internal class ElevateSkipController(private val application: Application) :
         val upcoming = published.asSequence()
             .filter { settings.getBoolean(autoPreference(it), false) }
             .filter { stampKey(it) !in autoSkipped && stampKey(it) !in manualSeekProtected }
-            .filter { it.timestamp.endMs > now }
+            .filter { validForPlayer(it) && it.timestamp.endMs > now }
             .map { it.timestamp.startMs }
             .minOrNull() ?: run {
                 return null
@@ -754,12 +747,12 @@ internal class ElevateSkipController(private val application: Application) :
         if (published.isEmpty()) {
             return
         }
-        if (player.duration <= 0L) {
+        if (!runtimeApproved()) {
             return
         }
         val current = player.currentPosition
         val active = published.firstOrNull {
-            current >= it.timestamp.startMs && current < it.timestamp.endMs
+            validForPlayer(it) && current >= it.timestamp.startMs && current < it.timestamp.endMs
         } ?: run {
             return
         }
@@ -1178,7 +1171,6 @@ internal object ElevateSkipRepository {
     private const val RELEASE_DIFFERENCE_MS = 60_000L
     private fun sameRelease(a: Long, b: Long): Boolean =
         a == b || (a > 0L && b > 0L && kotlin.math.abs(a - b) < RELEASE_DIFFERENCE_MS)
-    internal fun needsDurationUpdate(a: Long, b: Long): Boolean = !sameRelease(a, b)
 
     private fun JSONObject.nonEmpty(key: String): String? =
         optString(key).trim().takeUnless { it.isEmpty() || it == "null" }
@@ -1723,29 +1715,12 @@ internal object ElevateSkipRepository {
               emptyList()
           }
 
-    // For a different runtime, re-query only TheIntroDB. Never refetch the
-    // other providers or replace their already-published intervals.
-    suspend fun fetchTheIntroDbRelease(i: Identity, trace: String = ""): List<VideoSkipStamp>? =
-        withContext(Dispatchers.IO) {
-            val cached = resultCache[i.key] ?: return@withContext null
-            val identity = cached.theIntroIdentity ?: return@withContext null
-            if (cached.releaseRefetched) return@withContext null
-            val release = cached.releases.firstOrNull { sameRelease(it.duration, i.duration) }
-                ?: ReleaseStamps(i.duration, provider(trace, "TheIntroDB") {
-                    theIntroDB(identity.copy(duration = i.duration), trace)
-                }).also { added ->
-                    resultCache[i.key] = cached.copy(
-                        releases = (cached.releases + added).takeLast(4),
-                        releaseRefetched = true)
-                }
-            project(release.data, i)
-        }
-
     suspend fun fetch(
         i: Identity, preferLocal: Boolean = false,
-        trace: String = ""
+        trace: String = "", expectedDurationMs: Long? = null
     ): List<VideoSkipStamp> = withContext(Dispatchers.IO) {
-        if (i.duration < 0L || i.duration > 24L * 60L * 60L * 1000L)
+        if (i.duration > 24L * 60L * 60L * 1000L ||
+            !ElevateWatchProgressRules.approvedRuntime(i.duration, expectedDurationMs))
             return@withContext emptyList()
         val now = System.currentTimeMillis()
         android.util.Log.i("ElevateSeasonAudit", "feature=SKIP phase=INPUT trace=$trace" +

@@ -1,5 +1,9 @@
 package com.hsp1020.elevate
 
+import com.lagradost.cloudstream3.LoadResponse
+import com.lagradost.cloudstream3.MovieLoadResponse
+import com.lagradost.cloudstream3.ui.result.ResultEpisode
+
 /** A missing provider policy means no per-catalog restriction. */
 internal object ElevateWatchProgressRules {
     fun flag(value: String?): Boolean? = when (value?.trim()?.lowercase()) {
@@ -10,6 +14,10 @@ internal object ElevateWatchProgressRules {
 
     fun expectedDurationMs(minutes: Int?): Long? =
         minutes?.takeIf { it in 1 until 1_440 }?.toLong()?.times(60_000L)
+
+    // CloudStream's episode UI and StremioC use minutes, despite the old API comment.
+    fun expectedDurationMs(response: LoadResponse?, episode: ResultEpisode?): Long? =
+        expectedDurationMs((response as? MovieLoadResponse)?.duration ?: episode?.runTime)
 
     fun approvedRuntime(actualMs: Long, expectedMs: Long?): Boolean {
         if (actualMs <= 0L) return false

@@ -28,7 +28,6 @@ import com.lagradost.cloudstream3.ui.player.GeneratorPlayer
 import com.lagradost.cloudstream3.ui.player.ExtractorUri
 import com.lagradost.cloudstream3.ui.player.PlayerGeneratorViewModel
 import com.lagradost.cloudstream3.ui.result.ResultEpisode
-import com.lagradost.cloudstream3.utils.DataStoreHelper
 import com.lagradost.cloudstream3.utils.DataStore.getKey
 import com.lagradost.cloudstream3.utils.DOWNLOAD_HEADER_CACHE
 import com.lagradost.cloudstream3.utils.downloader.DownloadObjects
@@ -134,7 +133,8 @@ internal class ElevateWatchProgressReporter(private val application: Application
             return Item(id, "download:$parentId", "Download", movie,
                 if (movie) null else file.season, if (movie) null else file.episode,
                 file.tvType in setOf(TvType.Anime, TvType.AnimeMovie, TvType.OVA),
-                null, false, null, emptyMap(), null, null, null, file)
+                null, false, null, emptyMap(), null, null,
+                ElevateOfflineMedia.expectedDurationMs(application, id), file)
         }
         val episode = state.meta as? ResultEpisode ?: run { return null }
         val collected = ElevateMediaIdentity.collect(response, episode.data, episodeFirst = true)
@@ -145,13 +145,11 @@ internal class ElevateWatchProgressReporter(private val application: Application
             collected.imdbSeason to collected.imdbEpisode else null
         val urlId = Regex("/meta/(?:movie|series)/([^/?]+)[.]json").find(response.url)
             ?.groupValues?.getOrNull(1)?.let(Uri::decode)
-        val expectedMinutes = if (movie) (response as? MovieLoadResponse)?.duration
-            ?: episode.runTime else episode.runTime
         return Item(episode.id, response.url, response.apiName, movie,
             if (movie) null else episode.season, if (movie) null else episode.episode,
             ElevateMediaIdentity.anime(response, episode, collected),
             policy.first, policy.second, originalAnimeId(episode.data, collected), ids, imdbNumbers, urlId,
-            ElevateWatchProgressRules.expectedDurationMs(expectedMinutes))
+            ElevateWatchProgressRules.expectedDurationMs(response, episode))
     }
 
     private fun progressEndpointBase(): String? {
@@ -169,25 +167,26 @@ internal class ElevateWatchProgressReporter(private val application: Application
         }.getOrNull()
     }
 
-    private fun playbackPosition(item: Item, current: Media3Player?): Pair<Long, Long> {
-        val position = current?.currentPosition?.takeIf { it >= 0L }
-        val duration = current?.duration?.takeIf { it > 0L }
-        if (position != null && duration != null) return position to duration
-        val saved = DataStoreHelper.getViewPos(item.id)
-        return (position ?: saved?.position ?: lastPosition).coerceAtLeast(0L) to
-            (duration ?: saved?.duration?.takeIf { it > 0L } ?: lastDuration).coerceAtLeast(0L)
-    }
+    private fun playbackPosition(current: Media3Player?): Pair<Long, Long> =
+        if (current != null) current.currentPosition.coerceAtLeast(0L) to current.duration
+        else lastPosition to lastDuration
 
     private fun approvedRuntime(item: Item, current: Media3Player?): Boolean {
-        val actual = current?.duration?.takeIf { it > 0L }
-        if (actual != null) {
-            val passed = ElevateWatchProgressRules.approvedRuntime(actual, item.expectedDurationMs)
-            if (active?.key == item.key && current === player)
-                approvedDurationMs = if (passed) actual else 0L
-            return passed
+        if (current == null) return active?.key == item.key &&
+            approvedDurationMs > 0L && lastDuration == approvedDurationMs
+        if (current !== player || active?.key != item.key || playbackKey() != item.key)
+            return false
+        val actual = current.duration
+        val position = current.currentPosition
+        val passed = position >= 0L &&
+            ElevateWatchProgressRules.approvedRuntime(actual, item.expectedDurationMs)
+        approvedDurationMs = if (passed) actual else 0L
+        if (passed) {
+            // Save a matched pair from this player, never mix with native storage.
+            lastPosition = position
+            lastDuration = actual
         }
-
-        return current == null && active?.key == item.key && approvedDurationMs > 0L
+        return passed
     }
 
     private fun emit(event: String, item: Item, current: Media3Player? = player, played: Boolean? = null, allowRepeat: Boolean = false) {
@@ -208,8 +207,7 @@ internal class ElevateWatchProgressReporter(private val application: Application
             return
         }
         val openingSession = event == "start" && lastEvent == null
-        val (pos, rawDuration) = playbackPosition(item, current)
-        val duration = if (current == null) approvedDurationMs else rawDuration
+        val (pos, duration) = playbackPosition(current)
         lastPosition = pos
         lastDuration = duration
         lastEvent = event
@@ -225,13 +223,17 @@ internal class ElevateWatchProgressReporter(private val application: Application
         }
     }
 
-    private fun refreshEpisode(): Boolean {
-        val state = model?.state?.generatorState ?: run { return false }
-        val key = when (val meta = state.meta) {
+    private fun playbackKey(): String? {
+        val state = model?.state?.generatorState ?: return null
+        return when (val meta = state.meta) {
             is ResultEpisode -> state.response?.let { it.url + "#" + meta.id }
             is ExtractorUri -> "download:" + meta.parentId + "#" + meta.id
             else -> null
-        } ?: run { return false }
+        }
+    }
+
+    private fun refreshEpisode(): Boolean {
+        val key = playbackKey() ?: return false
         if (active?.key == key) return false
 
         val next = snapshot()
@@ -262,6 +264,8 @@ internal class ElevateWatchProgressReporter(private val application: Application
         cancelPendingSeek()
         lastSeekReportAtMs = 0L
         cancelCompletion()
+        // Capture only the old player's own approved position before replacement.
+        active?.let { item -> player?.let { approvedRuntime(item, it) } }
         player?.removeListener(listener)
         player = next
         next?.addListener(listener)
@@ -280,7 +284,7 @@ internal class ElevateWatchProgressReporter(private val application: Application
         if (lastEvent == "stop" || !current.isPlaying) return
         val item = active ?: return
         if (!approvedRuntime(item, current)) return
-        val (position, duration) = playbackPosition(item, current)
+        val (position, duration) = playbackPosition(current)
         if (duration <= 0L) return
         val threshold = (duration * 0.80).toLong()
         val remaining = (threshold - position).coerceAtLeast(0L)
@@ -299,7 +303,7 @@ internal class ElevateWatchProgressReporter(private val application: Application
         val current = player
         if (item != null && current?.isPlaying == true && lastEvent != "stop" &&
             approvedRuntime(item, current)) {
-            val (position, duration) = playbackPosition(item, current)
+            val (position, duration) = playbackPosition(current)
             val seekWaitSatisfied = seekPlaybackStartedAtMs != 0L &&
                 SystemClock.elapsedRealtime() - seekPlaybackStartedAtMs >= 60_000L
             if (duration > 0L && position.toDouble() / duration >= 0.80 &&
@@ -401,6 +405,10 @@ internal class ElevateWatchProgressReporter(private val application: Application
             "onMediaItemTransition" -> {
                 val changed = refreshEpisode()
                 if (!changed) approvedDurationMs = 0L
+                cancelPendingSeek()
+                cancelCompletion()
+                seekCompletionPending = false
+                seekPlaybackStartedAtMs = 0L
                 if (!changed && player?.isPlaying == true && lastEvent != "stop") {
                     active?.let { emit("start", it) }
                     scheduleCompletion()
@@ -408,6 +416,7 @@ internal class ElevateWatchProgressReporter(private val application: Application
                 null
             }
             "onTimelineChanged" -> {
+                active?.let { item -> player?.let { approvedRuntime(item, it) } }
                 if (player?.isPlaying == true && lastEvent == null)
                     active?.let { emit("start", it) }
                 scheduleCompletion()
@@ -420,8 +429,9 @@ internal class ElevateWatchProgressReporter(private val application: Application
                     reason == Media3Player.DISCONTINUITY_REASON_SEEK_ADJUSTMENT) {
                     val current = player
                     val item = active
-                    if (item != null && current != null && lastEvent != "stop") {
-                        val (position, duration) = playbackPosition(item, current)
+                    if (item != null && current != null && lastEvent != "stop" &&
+                        approvedRuntime(item, current)) {
+                        val (position, duration) = playbackPosition(current)
                         seekCompletionPending = duration > 0L &&
                             position.toDouble() / duration >= 0.80
                         seekPlaybackStartedAtMs = if (seekCompletionPending && current.isPlaying)
@@ -642,10 +652,10 @@ internal class ElevateWatchProgressReporter(private val application: Application
             anime = anime, progressAllowed = policy.first, preferKitsu = policy.second,
             originalAnimeId = originalAnimeId(episodeData, collected),
             ids = ids, imdbNumbers = imdbNumbers, urlId = urlId,
-            expectedDurationMs = item.expectedDurationMs ?: ElevateWatchProgressRules.expectedDurationMs(
+            expectedDurationMs = ElevateWatchProgressRules.expectedDurationMs(
                 if (movie) (detail as? MovieLoadResponse)?.duration
                 else matchedEpisode?.runTime
-            )
+            ) ?: item.expectedDurationMs
         )
         Log.i("ElevateSeasonAudit", "feature=PROGRESS phase=DOWNLOAD_ID" +
             " app=S${file.season}:E${file.episode} imdb=${ids["imdb"]}" +

@@ -313,7 +313,8 @@ class ElevatePlugin : Plugin() {
             mdbRatings?.stop()
             mdbRatings = null
         }
-        if (enabled(ElevateFeature.AUDIO_TRACKS) || enabled(ElevateFeature.SKIP)) {
+        if (enabled(ElevateFeature.AUDIO_TRACKS) || enabled(ElevateFeature.SKIP) ||
+            progressSyncEnabled || autoMarkEnabled) {
             if (downloadMetadataCapture == null) {
                 downloadMetadataCapture = ElevateDownloadMetadataCapture(application)
                     .also { it.start() }

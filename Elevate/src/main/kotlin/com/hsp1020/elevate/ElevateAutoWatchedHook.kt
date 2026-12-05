@@ -16,7 +16,7 @@ import androidx.fragment.app.FragmentManager
 import androidx.lifecycle.ViewModelProvider
 import com.lagradost.cloudstream3.CommonActivity
 import com.lagradost.cloudstream3.MainActivity
-import com.lagradost.cloudstream3.MovieLoadResponse
+import com.lagradost.cloudstream3.isAnimeOp
 import com.lagradost.cloudstream3.isEpisodeBased
 import com.lagradost.cloudstream3.ui.player.AbstractPlayerFragment
 import com.lagradost.cloudstream3.ui.player.ExtractorUri
@@ -150,15 +150,34 @@ internal class ElevateAutoWatchedHook(private val application: Application) :
             val state = model.state
             val generator = state.generatorState
             val episode = generator?.meta as? ResultEpisode
+            val file = generator?.meta as? ExtractorUri
+            val type = episode?.tvType ?: file?.tvType
+            val supported = type == TvType.Movie || type == TvType.AnimeMovie ||
+                type?.isEpisodeBased() == true
             val expected = if (!detached && (progressSyncEnabled || autoMarkEnabled)) {
-                ElevateWatchProgressRules.expectedDurationMs(
-                    (generator?.response as? MovieLoadResponse)?.duration ?: episode?.runTime
-                )
+                if (file != null) ElevateOfflineMedia.expectedDurationMs(application, file.id)
+                else ElevateWatchProgressRules.expectedDurationMs(generator?.response, episode)
             } else null
+            val approved = ElevateWatchProgressRules.approvedRuntime(duration, expected)
 
-            // Suppress only native Episode Sync, not the native position callback.
-            // maxEpisodeSet is the native synchronous guard before modifyMaxEpisode().
-            if (!detached && progressSyncEnabled && episode != null) {
+            // Only Progress Sync owns native progress protection. The native
+            // callback writes position, watched state and resume data together.
+            // Do not feed it a rejected stream, even temporarily.
+            if (!detached && progressSyncEnabled && supported && !approved) {
+                if (duration > 0L && position >= 0L) {
+                    val isOpVisible = episode?.tvType?.isAnimeOp() == true &&
+                        position * 100L / duration < SKIP_OP_VIDEO_PERCENTAGE
+                    openingButton?.isVisible = isOpVisible
+                    val hasNext = model.hasNextEpisode() == true
+                    if (isLayout(PHONE)) nextButton?.isVisible = !isOpVisible && hasNext
+                    else {
+                        fragment.view?.findViewById<View>(R.id.player_go_forward)?.isVisible = hasNext
+                        fragment.view?.findViewById<View>(R.id.player_go_forward_root)?.isVisible = hasNext
+                    }
+                }
+            } else if (!detached && progressSyncEnabled && episode != null) {
+                // Keep all native position/UI/preload behavior on valid streams,
+                // except the separate native external Episode Sync.
                 val previous = fragment.maxEpisodeSet
                 fragment.maxEpisodeSet = Int.MAX_VALUE
                 try {
@@ -169,6 +188,7 @@ internal class ElevateAutoWatchedHook(private val application: Application) :
             } else {
                 delegate.playerPositionChanged(position, duration)
             }
+            if (!detached && autoMarkEnabled && !approved) resetWatch()
             if (detached || duration <= 0L || position < 0L || generator == null) return
             // Native has just set both buttons. Extend only its TvSeries visibility rule.
             if (openingSkipEnabled || openingOverride) {
@@ -178,15 +198,11 @@ internal class ElevateAutoWatchedHook(private val application: Application) :
                 refreshOpeningSkip()
             }
             if (!autoMarkEnabled) return
-            val file = generator.meta as? ExtractorUri
             val currentId = episode?.id ?: file?.id ?: return
             val currentParent = episode?.parentId ?: file?.parentId ?: return
             if (episode?.tvType?.isEpisodeBased() != true &&
                 file?.tvType?.isEpisodeBased() != true) return
-            if (!ElevateWatchProgressRules.approvedRuntime(duration, expected)) {
-                resetWatch()
-                return
-            }
+            if (!approved) return
             if (instance != state.instance || id != currentId) {
                 instance = state.instance
                 id = currentId
@@ -241,7 +257,15 @@ internal class ElevateAutoWatchedHook(private val application: Application) :
         fun finish() {
             if (!detached && autoMarkEnabled && reached && percentage in 80L..89L &&
                 model.state.instance == instance && model.state.generatorState?.id == id) {
-                saveNext()
+                val generator = model.state.generatorState
+                val episode = generator?.meta as? ResultEpisode
+                val file = generator?.meta as? ExtractorUri
+                val expected = if (file != null)
+                    ElevateOfflineMedia.expectedDurationMs(application, file.id)
+                else ElevateWatchProgressRules.expectedDurationMs(generator?.response, episode)
+                val duration = fragment.playerView?.player?.duration
+                if (duration == null || ElevateWatchProgressRules.approvedRuntime(duration, expected))
+                    saveNext()
             }
         }
 
