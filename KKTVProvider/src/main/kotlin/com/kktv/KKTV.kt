@@ -180,16 +180,27 @@ class KKTVProvider : MainAPI() {
                     )
                 }
                 
-                val importantMatches = matchList.filter { 
-                    val color = it.get("title_color")?.asText()
-                    color != null && color != "N" 
+                val sortedMatches = matchList.sortedBy { match ->
+                    val color = match.get("title_color")?.asText()?.trim().orEmpty()
+                    val title = Jsoup.parseBodyFragment(match.get("title")?.asText().orEmpty())
+                    val styles = title.select("[style]").map { it.attr("style") }
+                    val bold = title.select("b, strong").isNotEmpty() ||
+                        styles.any { Regex("""(?i)(?:^|;)\s*font-weight\s*:\s*(?:bold|[6-9]00)\b""").containsMatchIn(it) }
+                    val inlineColors = styles.mapNotNull {
+                        Regex("""(?i)(?:^|;)\s*color\s*:\s*([^;]+)""").find(it)?.groupValues?.get(1)?.trim()
+                    } + title.select("font[color]").map { it.attr("color") }
+                    val colors = (listOf(color) + inlineColors).map {
+                        it.lowercase().replace(Regex("""\s+|!important"""), "").removePrefix("#")
+                    }
+                    val yellow = colors.any {
+                        it in setOf("yellow", "gold", "ff0", "ffff00", "ffd700", "rgb(255,255,0)", "rgb(255,215,0)")
+                    }
+                    when {
+                        yellow -> 0
+                        bold || colors.any { it.isNotEmpty() && it != "n" && it != "null" } -> 1
+                        else -> 2
+                    }
                 }
-                val normalMatches = matchList.filter { 
-                    val color = it.get("title_color")?.asText()
-                    color == null || color == "N" 
-                }
-                
-                val sortedMatches = importantMatches + normalMatches
                 
                 sortedMatches.forEach { match ->
                     val states = match.get("states")?.asText() ?: ""

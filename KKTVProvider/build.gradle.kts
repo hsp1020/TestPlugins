@@ -1,4 +1,4 @@
-version = 6
+version = 7
 
 cloudstream {
     description = "스포츠 생중계 제공"
