@@ -5770,7 +5770,7 @@ open class StremioC(
                 
             }
 
-            val countryCode = langCode.substringAfter("-", "KR").uppercase()
+            val countryCode = java.util.Locale.forLanguageTag(langCode).country
 
             val fetchedAgeRating = if (isMovie) {
                 detailRes.release_dates?.results?.firstOrNull { it.iso_3166_1 == countryCode }?.release_dates?.firstOrNull { !it.certification.isNullOrEmpty() }?.certification
@@ -6539,7 +6539,7 @@ open class StremioC(
             val finalYear = sequenceOf(detailedEntry.year, this@CatalogEntry.year)
                 .mapNotNull { it?.trim()?.toIntOrNull()?.takeIf { year -> year in 1800..3000 } }
                 .firstOrNull() ?: tmdbData?.fetchedYear
-            val countryCode = StremioTmdb.language().substringAfter("-", "KR").uppercase()
+            val countryCode = java.util.Locale.forLanguageTag(StremioTmdb.language()).country
             val finalAgeRating = sequenceOf(detailedEntry.appExtras, this@CatalogEntry.appExtras)
                 .mapNotNull { it?.certificationLocal?.trim()?.takeIf(String::isNotBlank) }
                 .firstOrNull()

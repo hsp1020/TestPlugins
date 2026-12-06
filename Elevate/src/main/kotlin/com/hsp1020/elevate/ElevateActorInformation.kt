@@ -544,24 +544,6 @@ internal object ElevateActorInformation {
         return text
     }
 
-    private fun localizedActorName(info: JSONObject, fallback: String, language: String): String {
-        val name = info.optString("name").takeIf { it.isNotBlank() && it != "null" }
-        val script = when (language.substringBefore('-').lowercase(Locale.ROOT)) {
-            "ko" -> Regex("[가-힣]")
-            "ja" -> Regex("[ぁ-ヿ]")
-            "zh" -> Regex("[㐀-鿿]")
-            else -> null
-        }
-        if (script != null && (name == null || !script.containsMatchIn(name))) {
-            val aliases = info.optJSONArray("also_known_as")
-            if (aliases != null) for (i in 0 until aliases.length()) {
-                val alias = aliases.optString(i)
-                if (alias.isNotBlank() && script.containsMatchIn(alias)) return alias
-            }
-        }
-        return name ?: fallback
-    }
-
     internal class Controller(initialFragment: Fragment) {
         private var fragment = initialFragment
         private var model = ViewModelProvider(initialFragment)[ResultViewModel2::class.java]
@@ -1265,7 +1247,7 @@ internal object ElevateActorInformation {
                         val summary = summaryView
                         details.removeViews(1, details.childCount - 1)
                         personResult.onSuccess { info ->
-                            actorNameLabel.text = localizedActorName(info, actor.name, language)
+                            actorNameLabel.text = creditPersonName(info) ?: actor.name
                             if (anilist && actor.photo.isNullOrBlank()) {
                                 info.optString("photo").takeIf { it.isNotBlank() && it != "null" }?.let { photo ->
                                     (portraitHolder.getChildAt(0) as? ImageView)?.loadImage(photo)

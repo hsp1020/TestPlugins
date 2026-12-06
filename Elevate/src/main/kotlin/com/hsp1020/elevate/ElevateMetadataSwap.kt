@@ -1554,7 +1554,7 @@ internal class ElevateMetadataSwap(
                 val episode = Episode(payload.toString())
                 episode.season = season
                 episode.episode = number
-                episode.name = name ?: "Episode $number"
+                episode.name = name
                 episode.posterUrl = info.poster
                 episode.description = description
                 episode.score = info.rating?.let { Score.from10(it) }

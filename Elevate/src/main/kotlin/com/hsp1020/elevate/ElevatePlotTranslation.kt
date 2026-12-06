@@ -1,11 +1,13 @@
 package com.hsp1020.elevate
 
 import android.content.Context
+import android.icu.util.ULocale
 import android.os.Build
 import android.text.TextUtils
 import android.view.textclassifier.TextClassificationManager
 import android.view.textclassifier.TextLanguage
 import com.lagradost.cloudstream3.app
+import com.lagradost.cloudstream3.ui.settings.getCurrentLocale
 import com.lagradost.cloudstream3.utils.AppContextUtils.html
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -36,23 +38,27 @@ internal class ElevatePlotTranslation(private val context: Context) {
         val locale = Locale.forLanguageTag(tmdbAppLocale(context).replace('_', '-'))
         val language = locale.language.takeIf { it.isNotBlank() && it != "und" } ?: return null
         return if (language == "zh") {
-            if (locale.script == "Hant" || locale.country in setOf("TW", "HK", "MO")) "zh-TW"
-            else "zh-CN"
+            // Keep the original app script before TMDB's language-region normalization.
+            val appLocale = Locale.forLanguageTag(getCurrentLocale(context).replace('_', '-'))
+            chineseTarget(appLocale)
         } else language
     }
+
+    private fun chineseTarget(locale: Locale): String? =
+        when (ULocale.addLikelySubtags(ULocale.forLocale(locale)).script) {
+            "Hant" -> "zh-TW"
+            "Hans" -> "zh-CN"
+            else -> null
+        }
 
     private fun sameLanguage(source: String, target: String): Boolean {
         val a = Locale.forLanguageTag(source.replace('_', '-'))
         val b = Locale.forLanguageTag(target)
         if (a.language.isBlank() || a.language != b.language) return false
         if (a.language != "zh") return true
-        // A generic Chinese language prediction cannot distinguish the two scripts.
-        val variant = when {
-            a.script == "Hant" || a.country in setOf("TW", "HK", "MO") -> "zh-TW"
-            a.script == "Hans" || a.country in setOf("CN", "SG") -> "zh-CN"
-            else -> return false
-        }
-        return variant == target
+        // Do not infer the script of text reported only as generic Chinese.
+        if (a.script.isBlank() && a.country.isBlank()) return false
+        return chineseTarget(a) == target
     }
 
     private fun detectedLanguage(text: String): String? {
