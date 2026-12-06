@@ -17,6 +17,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
@@ -111,21 +112,14 @@ internal class ElevatePlotTranslation(private val context: Context) {
 
     private data class Chunk(val source: String, val text: String)
 
-    // TEMP diagnostic: one active range per translator lifetime; probes never publish or write results.
-    private val titleAuditClaimed = java.util.concurrent.atomic.AtomicBoolean(false)
+    // TEMP diagnostic: every title translation invocation; probes never publish or write results.
     internal data class TitleAudit(val episode: Int, val source: String, val cached: String?)
 
     suspend fun captureTitleAudit(titles: List<Pair<Int, String>>, target: String): List<TitleAudit> =
         withContext(Dispatchers.IO) {
-            val candidates = titles.filter { (_, name) -> name.isNotBlank() && name.length <= 1500 }
-                .distinctBy { it.second }.take(20)
-            if (candidates.isEmpty() || !titleAuditClaimed.compareAndSet(false, true))
-                return@withContext emptyList()
             val captured = ArrayList<TitleAudit>()
-            var length = 0
-            for ((episode, source) in candidates) {
-                if (length + source.length > 6000) break
-                length += source.length
+            for ((episode, source) in titles) {
+                if (source.isBlank()) continue
                 val cached = ElevateMetadataDiskCache.read("plot_translation", translationKey(source, target))
                     ?.body?.takeIf { it.isNotBlank() }
                 captured.add(TitleAudit(episode, source, cached))
@@ -146,31 +140,54 @@ internal class ElevatePlotTranslation(private val context: Context) {
                     "ep=" + row.episode + " key=" + row.source.hashCode() +
                         " chars=" + value.length + " text=" + JSONArray().put(value))
             }
-            val rows = audit.filter { it.cached != null }
-            if (rows.isEmpty()) {
-                MetaTrace.log("PLOT_TITLE_AUDIT", "event=NO_EXISTING_CACHE")
-                return@withContext
+            val bySource = audit.groupBy { it.source }
+            val titleChunks = bySource.keys.associateWith { source ->
+                ArrayList<Chunk>().apply { appendChunks(this, source, plainText(source)) }
             }
-            val chunks = rows.map { Chunk(it.source, plainText(it.source)) }
-            gate.withPermit {
-                val batch = request(chunks, target, "BATCH")
-                // Compare individual requests for the most shortened cached titles.
-                val singles = rows.indices.sortedBy { i ->
-                    rows[i].cached!!.length.toDouble() / rows[i].source.length
-                }.take(3)
-                for (i in singles) {
-                    val single = request(listOf(chunks[i]), target, "SINGLE").firstOrNull()
-                    val b = batch.getOrNull(i)
-                    MetaTrace.log("PLOT_TITLE_COMPARE",
-                        "ep=" + rows[i].episode + " key=" + rows[i].source.hashCode() +
-                            " cacheChars=" + rows[i].cached!!.length + " batchChars=" + (b?.length ?: 0) +
-                            " singleChars=" + (single?.length ?: 0) +
-                            " batchEqualsCache=" + (b == rows[i].cached) +
-                            " singleEqualsBatch=" + (single != null && single == b))
-                }
+            val chunks = titleChunks.values.flatten()
+            coroutineScope {
+                val auto = async { probeTitles(chunks, target, "BATCH", "auto") }
+                val ja = async { probeTitles(chunks, target, "BATCH", "ja") }
+                val batchAuto = auto.await()
+                val batchJa = ja.await()
+                // Every title is compared individually in both source-language modes.
+                titleChunks.map { (source, parts) ->
+                    async {
+                        val singleAuto = probeTitles(parts, target, "SINGLE", "auto")[source]
+                        val singleJa = probeTitles(parts, target, "SINGLE", "ja")[source]
+                        for (row in bySource.getValue(source)) {
+                            MetaTrace.log("PLOT_TITLE_COMPARE",
+                                "ep=" + row.episode + " key=" + source.hashCode() +
+                                    " cacheChars=" + (row.cached?.length ?: 0) +
+                                    " autoBatch=" + JSONArray().put(batchAuto[source] ?: org.json.JSONObject.NULL) +
+                                    " jaBatch=" + JSONArray().put(batchJa[source] ?: org.json.JSONObject.NULL) +
+                                    " autoSingle=" + JSONArray().put(singleAuto ?: org.json.JSONObject.NULL) +
+                                    " jaSingle=" + JSONArray().put(singleJa ?: org.json.JSONObject.NULL))
+                        }
+                    }
+                }.forEach { it.await() }
             }
-            MetaTrace.log("PLOT_TITLE_AUDIT", "event=COMPLETE count=" + rows.size)
+            MetaTrace.log("PLOT_TITLE_AUDIT", "event=COMPLETE count=" + audit.size)
         }
+    }
+
+    private suspend fun probeTitles(chunks: List<Chunk>, target: String, mode: String,
+        sourceLanguage: String): Map<String, String> {
+        val translated = mutableMapOf<String, MutableList<String>>()
+        val failed = mutableSetOf<String>()
+        var offset = 0
+        while (offset < chunks.size) {
+            val end = batchEnd(chunks, offset)
+            val batch = chunks.subList(offset, end)
+            val values = gate.withPermit { request(batch, target, mode, sourceLanguage) }
+            batch.forEachIndexed { index, chunk ->
+                val value = values.getOrNull(index)
+                if (value.isNullOrBlank()) failed.add(chunk.source)
+                else translated.getOrPut(chunk.source) { ArrayList() }.add(value)
+            }
+            offset = end
+        }
+        return translated.filterKeys { it !in failed }.mapValues { it.value.joinToString(" ") }
     }
 
     private fun translationKey(source: String, target: String) = "translateHtml\u0000$target\u0000$source"
@@ -179,13 +196,39 @@ internal class ElevatePlotTranslation(private val context: Context) {
         if ('<' in source || '&' in source)
             source.replace("\n", "<br>").html().toString().trim() else source.trim()
 
-    private suspend fun request(chunks: List<Chunk>, target: String, audit: String? = null): List<String?> {
+    private fun appendChunks(chunks: MutableList<Chunk>, source: String, plain: String) {
+        var start = 0
+        while (start < plain.length) {
+            var end = minOf(start + 1500, plain.length)
+            if (end < plain.length) {
+                val split = plain.lastIndexOfAny(charArrayOf(' ', '\n', '\t'), end - 1)
+                if (split > start + 750) end = split + 1
+                if (plain[end - 1].isHighSurrogate()) end--
+            }
+            chunks.add(Chunk(source, plain.substring(start, end)))
+            start = end
+        }
+    }
+
+    private fun batchEnd(chunks: List<Chunk>, offset: Int): Int {
+        var end = offset
+        var length = 0
+        while (end < chunks.size && end - offset < 20 &&
+            length + chunks[end].text.length <= 6000) {
+            length += chunks[end].text.length
+            end++
+        }
+        return end
+    }
+
+    private suspend fun request(chunks: List<Chunk>, target: String, audit: String? = null,
+        sourceLanguage: String = "auto"): List<String?> {
         return try {
             val texts = JSONArray(chunks.map { TextUtils.htmlEncode(it.text).replace("\n", "<br>") })
-            val payload = JSONArray().put(JSONArray().put(texts).put("auto").put(target)).put("wt_lib")
+            val payload = JSONArray().put(JSONArray().put(texts).put(sourceLanguage).put(target)).put("wt_lib")
             if (audit != null) chunks.forEachIndexed { i, chunk ->
                 MetaTrace.log("PLOT_TITLE_REQUEST",
-                    "mode=$audit key=" + chunk.source.hashCode() + " index=$i target=$target" +
+                    "mode=$audit sourceLanguage=$sourceLanguage key=" + chunk.source.hashCode() + " index=$i target=$target" +
                         " chars=" + chunk.text.length + " text=" + JSONArray().put(texts.optString(i)))
             }
             val response = app.post("https://translate-pa.googleapis.com/v1/translateHtml",
@@ -193,13 +236,13 @@ internal class ElevatePlotTranslation(private val context: Context) {
                 requestBody = payload.toString().toRequestBody("application/json+protobuf".toMediaType()),
                 timeout = 12L)
             if (audit != null) MetaTrace.log("PLOT_TITLE_HTTP",
-                "mode=$audit code=" + response.code + " chars=" + response.text.length + " requested=" + chunks.size)
+                "mode=$audit sourceLanguage=$sourceLanguage code=" + response.code + " chars=" + response.text.length + " requested=" + chunks.size)
             if (response.code !in 200..299) return emptyList()
             val json = JSONArray(response.text)
             val translations = json.optJSONArray(0) ?: return emptyList()
             val detected = json.optJSONArray(1)
             if (audit != null) MetaTrace.log("PLOT_TITLE_SHAPE",
-                "mode=$audit requested=" + chunks.size + " received=" + translations.length())
+                "mode=$audit sourceLanguage=$sourceLanguage requested=" + chunks.size + " received=" + translations.length())
             if (translations.length() != chunks.size) return emptyList()
             chunks.mapIndexed { index, chunk ->
                 val value = translations.opt(index) as? String
@@ -208,7 +251,7 @@ internal class ElevatePlotTranslation(private val context: Context) {
                 else if ('<' in value || '&' in value) value.html().toString()
                 else value
                 if (audit != null) MetaTrace.log("PLOT_TITLE_RESPONSE",
-                    "mode=$audit key=" + chunk.source.hashCode() + " index=$index" +
+                    "mode=$audit sourceLanguage=$sourceLanguage key=" + chunk.source.hashCode() + " index=$index" +
                         " detected=" + detected?.optString(index) + " rawChars=" + (value?.length ?: 0) +
                         " parsedChars=" + (parsed?.length ?: 0) + " raw=" + JSONArray().put(value ?: org.json.JSONObject.NULL) +
                         " parsed=" + JSONArray().put(parsed ?: org.json.JSONObject.NULL))
@@ -216,7 +259,7 @@ internal class ElevatePlotTranslation(private val context: Context) {
             }
         } catch (cancelled: CancellationException) { throw cancelled }
           catch (error: Exception) {
-              if (audit != null) MetaTrace.log("PLOT_TITLE_HTTP", "mode=$audit error=" + error.javaClass.simpleName)
+              if (audit != null) MetaTrace.log("PLOT_TITLE_HTTP", "mode=$audit sourceLanguage=$sourceLanguage error=" + error.javaClass.simpleName)
               emptyList()
           }
     }
@@ -247,29 +290,13 @@ internal class ElevatePlotTranslation(private val context: Context) {
                 continue
             }
             plainTexts[source] = plain
-            var start = 0
-            while (start < plain.length) {
-                var end = minOf(start + 1500, plain.length)
-                if (end < plain.length) {
-                    val split = plain.lastIndexOfAny(charArrayOf(' ', '\n', '\t'), end - 1)
-                    if (split > start + 750) end = split + 1
-                    if (plain[end - 1].isHighSurrogate()) end--
-                }
-                chunks.add(Chunk(source, plain.substring(start, end)))
-                start = end
-            }
+            appendChunks(chunks, source, plain)
         }
         val translated = mutableMapOf<String, MutableList<String>>()
         val failed = mutableSetOf<String>()
         var offset = 0
         while (offset < chunks.size) {
-            var end = offset
-            var length = 0
-            while (end < chunks.size && end - offset < 20 &&
-                length + chunks[end].text.length <= 6000) {
-                length += chunks[end].text.length
-                end++
-            }
+            val end = batchEnd(chunks, offset)
             val batch = chunks.subList(offset, end)
             val first = request(batch, target)
             val values = MutableList(batch.size) { first.getOrNull(it) }
