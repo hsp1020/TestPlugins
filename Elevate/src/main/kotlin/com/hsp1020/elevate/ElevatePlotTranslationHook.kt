@@ -242,11 +242,14 @@ internal class ElevatePlotTranslationHook(
                 rangeKey = selected
                 val texts = items.flatMap { listOfNotNull(it.name, it.description) }
                 rangeJob = scope.launch {
+                    val audit = translator.captureTitleAudit(
+                        items.mapNotNull { row -> row.name?.let { row.episode to it } }, target)
                     val results = translator.translateMany(texts, target)
                     if (rangeKey == selected && active) {
                         rangeResult = results
                         appliedVersion = -1
                         schedule()
+                        translator.diagnoseTitles(audit, target, results)
                     }
                 }
             }

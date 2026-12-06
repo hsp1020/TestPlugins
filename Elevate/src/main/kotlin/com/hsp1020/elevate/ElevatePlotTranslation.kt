@@ -20,6 +20,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.RequestBody.Companion.toRequestBody
@@ -110,35 +111,121 @@ internal class ElevatePlotTranslation(private val context: Context) {
 
     private data class Chunk(val source: String, val text: String)
 
-    private suspend fun request(chunks: List<Chunk>, target: String): List<String?> {
+    // TEMP diagnostic: one active range per translator lifetime; probes never publish or write results.
+    private val titleAuditClaimed = java.util.concurrent.atomic.AtomicBoolean(false)
+    internal data class TitleAudit(val episode: Int, val source: String, val cached: String?)
+
+    suspend fun captureTitleAudit(titles: List<Pair<Int, String>>, target: String): List<TitleAudit> =
+        withContext(Dispatchers.IO) {
+            val candidates = titles.filter { (_, name) -> name.isNotBlank() && name.length <= 1500 }
+                .distinctBy { it.second }.take(20)
+            if (candidates.isEmpty() || !titleAuditClaimed.compareAndSet(false, true))
+                return@withContext emptyList()
+            val captured = ArrayList<TitleAudit>()
+            var length = 0
+            for ((episode, source) in candidates) {
+                if (length + source.length > 6000) break
+                length += source.length
+                val cached = ElevateMetadataDiskCache.read("plot_translation", translationKey(source, target))
+                    ?.body?.takeIf { it.isNotBlank() }
+                captured.add(TitleAudit(episode, source, cached))
+                MetaTrace.log("PLOT_TITLE_CACHE",
+                    "ep=$episode key=" + source.hashCode() + " target=$target hit=" + (cached != null) +
+                        " sourceChars=" + source.length + " cacheChars=" + (cached?.length ?: 0) +
+                        " source=" + JSONArray().put(source) + " cached=" + JSONArray().put(cached ?: org.json.JSONObject.NULL))
+            }
+            captured
+        }
+
+    suspend fun diagnoseTitles(audit: List<TitleAudit>, target: String, normal: Map<String, String>) {
+        if (audit.isEmpty()) return
+        withContext(Dispatchers.IO) {
+            for (row in audit) {
+                val value = normal[row.source]?.html()?.toString() ?: row.source
+                MetaTrace.log("PLOT_TITLE_NORMAL",
+                    "ep=" + row.episode + " key=" + row.source.hashCode() +
+                        " chars=" + value.length + " text=" + JSONArray().put(value))
+            }
+            val rows = audit.filter { it.cached != null }
+            if (rows.isEmpty()) {
+                MetaTrace.log("PLOT_TITLE_AUDIT", "event=NO_EXISTING_CACHE")
+                return@withContext
+            }
+            val chunks = rows.map { Chunk(it.source, plainText(it.source)) }
+            gate.withPermit {
+                val batch = request(chunks, target, "BATCH")
+                // Compare individual requests for the most shortened cached titles.
+                val singles = rows.indices.sortedBy { i ->
+                    rows[i].cached!!.length.toDouble() / rows[i].source.length
+                }.take(3)
+                for (i in singles) {
+                    val single = request(listOf(chunks[i]), target, "SINGLE").firstOrNull()
+                    val b = batch.getOrNull(i)
+                    MetaTrace.log("PLOT_TITLE_COMPARE",
+                        "ep=" + rows[i].episode + " key=" + rows[i].source.hashCode() +
+                            " cacheChars=" + rows[i].cached!!.length + " batchChars=" + (b?.length ?: 0) +
+                            " singleChars=" + (single?.length ?: 0) +
+                            " batchEqualsCache=" + (b == rows[i].cached) +
+                            " singleEqualsBatch=" + (single != null && single == b))
+                }
+            }
+            MetaTrace.log("PLOT_TITLE_AUDIT", "event=COMPLETE count=" + rows.size)
+        }
+    }
+
+    private fun translationKey(source: String, target: String) = "translateHtml\u0000$target\u0000$source"
+
+    private fun plainText(source: String): String =
+        if ('<' in source || '&' in source)
+            source.replace("\n", "<br>").html().toString().trim() else source.trim()
+
+    private suspend fun request(chunks: List<Chunk>, target: String, audit: String? = null): List<String?> {
         return try {
             val texts = JSONArray(chunks.map { TextUtils.htmlEncode(it.text).replace("\n", "<br>") })
             val payload = JSONArray().put(JSONArray().put(texts).put("auto").put(target)).put("wt_lib")
+            if (audit != null) chunks.forEachIndexed { i, chunk ->
+                MetaTrace.log("PLOT_TITLE_REQUEST",
+                    "mode=$audit key=" + chunk.source.hashCode() + " index=$i target=$target" +
+                        " chars=" + chunk.text.length + " text=" + JSONArray().put(texts.optString(i)))
+            }
             val response = app.post("https://translate-pa.googleapis.com/v1/translateHtml",
                 headers = mapOf("X-Goog-API-Key" to "AIzaSyATBXajvzQLTDHEQbcpq0Ihe0vWDHmO520"),
                 requestBody = payload.toString().toRequestBody("application/json+protobuf".toMediaType()),
                 timeout = 12L)
+            if (audit != null) MetaTrace.log("PLOT_TITLE_HTTP",
+                "mode=$audit code=" + response.code + " chars=" + response.text.length + " requested=" + chunks.size)
             if (response.code !in 200..299) return emptyList()
             val json = JSONArray(response.text)
             val translations = json.optJSONArray(0) ?: return emptyList()
             val detected = json.optJSONArray(1)
+            if (audit != null) MetaTrace.log("PLOT_TITLE_SHAPE",
+                "mode=$audit requested=" + chunks.size + " received=" + translations.length())
             if (translations.length() != chunks.size) return emptyList()
             chunks.mapIndexed { index, chunk ->
                 val value = translations.opt(index) as? String
-                if (value.isNullOrBlank()) null
+                val parsed = if (value.isNullOrBlank()) null
                 else if (detected?.optString(index)?.let { sameLanguage(it, target) } == true) chunk.text
                 else if ('<' in value || '&' in value) value.html().toString()
                 else value
+                if (audit != null) MetaTrace.log("PLOT_TITLE_RESPONSE",
+                    "mode=$audit key=" + chunk.source.hashCode() + " index=$index" +
+                        " detected=" + detected?.optString(index) + " rawChars=" + (value?.length ?: 0) +
+                        " parsedChars=" + (parsed?.length ?: 0) + " raw=" + JSONArray().put(value ?: org.json.JSONObject.NULL) +
+                        " parsed=" + JSONArray().put(parsed ?: org.json.JSONObject.NULL))
+                parsed
             }
         } catch (cancelled: CancellationException) { throw cancelled }
-          catch (_: Exception) { emptyList() }
+          catch (error: Exception) {
+              if (audit != null) MetaTrace.log("PLOT_TITLE_HTTP", "mode=$audit error=" + error.javaClass.simpleName)
+              emptyList()
+          }
     }
 
     private suspend fun resolve(sources: List<String>, target: String): Map<String, String> {
         val results = mutableMapOf<String, String>()
         val plainTexts = mutableMapOf<String, String>()
         val chunks = ArrayList<Chunk>()
-        fun key(source: String) = "translateHtml\u0000$target\u0000$source"
+        fun key(source: String) = translationKey(source, target)
         suspend fun publish(source: String, plain: String, value: String, cached: Boolean) {
             if (value.isBlank()) return
             if (!cached)
@@ -147,8 +234,7 @@ internal class ElevatePlotTranslation(private val context: Context) {
                 results[source] = TextUtils.htmlEncode(value).replace("\n", "<br>")
         }
         for (source in sources) {
-            val plain = if ('<' in source || '&' in source)
-                source.replace("\n", "<br>").html().toString().trim() else source.trim()
+            val plain = plainText(source)
             if (plain.isBlank()) continue
             val cached = ElevateMetadataDiskCache.read("plot_translation", key(source))?.body
                 ?.takeIf { it.isNotBlank() }
