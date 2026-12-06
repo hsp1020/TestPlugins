@@ -53,7 +53,7 @@ internal object ElevateTmdbMetadata {
         )
     }
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val cache = LinkedHashMap<String, Entry>(128, 0.75f, true)
+    private val cache = LinkedHashMap<String, Entry>(256, 0.75f, true)
     private val flights = mutableMapOf<String, Deferred<Entry?>>()
     private val animationCache = LinkedHashMap<String, Pair<Long, Boolean>>(128, .75f, true)
     private val originLogoCache = LinkedHashMap<String, Pair<Long, JSONArray>>(128, 0.75f, true)
@@ -81,7 +81,7 @@ internal object ElevateTmdbMetadata {
                 original, previous?.creditsLocale, previous?.credits,
                 previous?.detailLocale, previous?.details,
                 previous?.creditsAt ?: 0L, previous?.detailAt ?: 0L)
-            if (cache.size > 128) cache.remove(cache.keys.first())
+            if (cache.size > 256) cache.remove(cache.keys.first())
         }
     }
 
@@ -308,7 +308,7 @@ internal object ElevateTmdbMetadata {
                                     if (useDiskLanguage) diskLanguage else previous?.originalLanguage,
                                     previous?.creditsLocale, previous?.credits,
                                     normalizedLocale, detail, previous?.creditsAt ?: 0L, disk.at)
-                                if (cache.size > 128) cache.remove(cache.keys.first())
+                                if (cache.size > 256) cache.remove(cache.keys.first())
                             }
                         }
                     }
@@ -404,7 +404,7 @@ internal object ElevateTmdbMetadata {
                                     if (fetchCredits && foundCredits != null) now else current?.creditsAt ?: 0L,
                                     if (foundDetail != null) now else current?.detailAt ?: 0L)
                                 cache[key] = entry
-                                if (cache.size > 128) cache.remove(cache.keys.first())
+                                if (cache.size > 256) cache.remove(cache.keys.first())
                                 entry
                             }
                         } catch (e: CancellationException) {

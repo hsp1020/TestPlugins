@@ -350,7 +350,7 @@ internal class ElevateAudioTrackSelector(private val application: Application) :
                     tmdbId?.let {
                         ElevateTmdbMetadata.originalLanguage(it, resolvedMovie,
                             locale,
-                            includeCredits = ElevateFeaturePrefs.enabled(application,
+                            includeCredits = resolvedMovie && ElevateFeaturePrefs.enabled(application,
                                 ElevateFeature.ACTOR_INFORMATION))
                     }
                 } catch (e: kotlinx.coroutines.CancellationException) { throw e }

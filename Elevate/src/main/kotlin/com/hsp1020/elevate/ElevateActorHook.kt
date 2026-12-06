@@ -159,67 +159,69 @@ internal class ElevateActorHook(
             val json = (if (movie) ElevateTmdbMetadata.credits(id, true, locale)
                 else season?.let { ElevateTmdbMetadata.aggregateCredits(id, it, locale) }
                     ?: ElevateTmdbMetadata.aggregateCredits(id, null, locale)) ?: return null
-            val pairs = ArrayList<Pair<ActorData, ElevateActorPersonRef>>()
-            val crew = json.optJSONArray("crew")
-            if (crew != null) for (i in 0 until crew.length()) {
-                val obj = crew.optJSONObject(i) ?: continue
-                val jobs = if (movie) listOf(obj.optString("job")) else
-                    obj.optJSONArray("jobs")?.let { list ->
-                        (0 until list.length()).mapNotNull { list.optJSONObject(it)?.optString("job") }
-                    }.orEmpty()
-                val roles = jobs.mapNotNull { job ->
-                    when {
-                        job == "Director" -> "Director"
-                        job == "Writer" || !movie && job in setOf("Screenplay", "Story", "Teleplay") -> "Writer"
-                        else -> null
-                    }
-                }.distinct()
-                if (roles.isEmpty()) continue
-                val job = roles.sortedBy { if (it == "Director") 0 else 1 }.joinToString(", ")
-                val name = obj.optString("name").takeIf(String::isNotBlank) ?: continue
-                val personId = obj.optInt("id").takeIf { it > 0 } ?: continue
-                val photo = obj.optString("profile_path")
-                    .takeIf { it.startsWith("/") }
-                    ?.let { "https://image.tmdb.org/t/p/w185$it" } ?: noActorImage
-                val existing = pairs.indexOfFirst { it.second.id == personId }
-                if (existing >= 0) {
-                    val roles = listOfNotNull(pairs[existing].first.roleString, job)
-                        .flatMap { it.split(", ") }.distinct()
-                        .let { if (movie) it else it.sortedBy { role -> if (role == "Director") 0 else 1 } }
-                        .joinToString(", ")
-                    pairs[existing] = ActorData(Actor(name, photo), roleString = roles) to
-                        ElevateActorPersonRef(personId, name, photo, true)
-                } else pairs += ActorData(Actor(name, photo), roleString = job) to
-                    ElevateActorPersonRef(personId, name, photo, true)
-            }
-            if (!movie) pairs.sortBy { row ->
-                when (row.first.roleString) {
-                    "Director, Writer" -> 0
-                    "Director" -> 1
-                    else -> 2
-                }
-            }
-            val cast = json.optJSONArray("cast")
-            if (cast != null) for (i in 0 until cast.length()) {
-                val obj = cast.optJSONObject(i) ?: continue
-                val personId = obj.optInt("id").takeIf { it > 0 } ?: continue
-                val name = obj.optString("name").takeIf(String::isNotBlank) ?: continue
-                val photo = obj.optString("profile_path")
-                    .takeIf { it.startsWith("/") }
-                    ?.let { "https://image.tmdb.org/t/p/w185$it" } ?: noActorImage
-                val role = if (movie) obj.optString("character").takeIf(String::isNotBlank)
-                else obj.optJSONArray("roles")?.let { list ->
-                    (0 until list.length()).mapNotNull { index ->
-                        list.optJSONObject(index)?.let { item ->
-                            item.optString("character").takeIf { it.isNotBlank() && !item.isNull("character") }
+            withContext(Dispatchers.Default) {
+                val pairs = ArrayList<Pair<ActorData, ElevateActorPersonRef>>()
+                val crew = json.optJSONArray("crew")
+                if (crew != null) for (i in 0 until crew.length()) {
+                    val obj = crew.optJSONObject(i) ?: continue
+                    val jobs = if (movie) listOf(obj.optString("job")) else
+                        obj.optJSONArray("jobs")?.let { list ->
+                            (0 until list.length()).mapNotNull { list.optJSONObject(it)?.optString("job") }
+                        }.orEmpty()
+                    val roles = jobs.mapNotNull { job ->
+                        when {
+                            job == "Director" -> "Director"
+                            job == "Writer" || !movie && job in setOf("Screenplay", "Story", "Teleplay") -> "Writer"
+                            else -> null
                         }
-                    }.distinct().joinToString(", ").takeIf(String::isNotBlank)
+                    }.distinct()
+                    if (roles.isEmpty()) continue
+                    val job = roles.sortedBy { if (it == "Director") 0 else 1 }.joinToString(", ")
+                    val name = obj.optString("name").takeIf(String::isNotBlank) ?: continue
+                    val personId = obj.optInt("id").takeIf { it > 0 } ?: continue
+                    val photo = obj.optString("profile_path")
+                        .takeIf { it.startsWith("/") }
+                        ?.let { "https://image.tmdb.org/t/p/w185$it" } ?: noActorImage
+                    val existing = pairs.indexOfFirst { it.second.id == personId }
+                    if (existing >= 0) {
+                        val roles = listOfNotNull(pairs[existing].first.roleString, job)
+                            .flatMap { it.split(", ") }.distinct()
+                            .let { if (movie) it else it.sortedBy { role -> if (role == "Director") 0 else 1 } }
+                            .joinToString(", ")
+                        pairs[existing] = ActorData(Actor(name, photo), roleString = roles) to
+                            ElevateActorPersonRef(personId, name, photo, true)
+                    } else pairs += ActorData(Actor(name, photo), roleString = job) to
+                        ElevateActorPersonRef(personId, name, photo, true)
                 }
-                pairs += ActorData(Actor(name, photo), roleString = role) to
-                    ElevateActorPersonRef(personId, name, photo, false)
-            }
-            pairs.takeIf { it.isNotEmpty() }?.let { rows ->
-                CastResult(rows.map { it.first }, rows.map { it.second })
+                if (!movie) pairs.sortBy { row ->
+                    when (row.first.roleString) {
+                        "Director, Writer" -> 0
+                        "Director" -> 1
+                        else -> 2
+                    }
+                }
+                val cast = json.optJSONArray("cast")
+                if (cast != null) for (i in 0 until cast.length()) {
+                    val obj = cast.optJSONObject(i) ?: continue
+                    val personId = obj.optInt("id").takeIf { it > 0 } ?: continue
+                    val name = obj.optString("name").takeIf(String::isNotBlank) ?: continue
+                    val photo = obj.optString("profile_path")
+                        .takeIf { it.startsWith("/") }
+                        ?.let { "https://image.tmdb.org/t/p/w185$it" } ?: noActorImage
+                    val role = if (movie) obj.optString("character").takeIf(String::isNotBlank)
+                    else obj.optJSONArray("roles")?.let { list ->
+                        (0 until list.length()).mapNotNull { index ->
+                            list.optJSONObject(index)?.let { item ->
+                                item.optString("character").takeIf { it.isNotBlank() && !item.isNull("character") }
+                            }
+                        }.distinct().joinToString(", ").takeIf(String::isNotBlank)
+                    }
+                    pairs += ActorData(Actor(name, photo), roleString = role) to
+                        ElevateActorPersonRef(personId, name, photo, false)
+                }
+                pairs.takeIf { it.isNotEmpty() }?.let { rows ->
+                    CastResult(rows.map { it.first }, rows.map { it.second })
+                }
             }
         } catch (cancelled: CancellationException) { throw cancelled }
           catch (e: Exception) {
@@ -343,16 +345,21 @@ internal class ElevateActorHook(
         val options = if (anime) {
             if (multiSeason) emptyList() else listOf("anilist", "mal")
         } else listOf("tmdb", "imdb", "simkl")
+        val attemptedTmdb = mutableSetOf<String>()
+        suspend fun lookupTmdb(raw: String): CastResult? {
+            val id = positive(raw) ?: return null
+            return if (attemptedTmdb.add(id)) tmdb(id, movie, locale, tmdbSeason) else null
+        }
         for (candidate in options) {
             val result = when (candidate) {
                 "anilist" -> ids.anilist?.let { anilist(it) }
                 "mal" -> ids.mal?.let { animeMapped("mal", it) }
-                "tmdb" -> ids.tmdb?.let { tmdb(it, movie, locale, tmdbSeason) }
+                "tmdb" -> ids.tmdb?.let { lookupTmdb(it) }
                 "imdb" -> ids.imdb?.let { imdb ->
-                    ElevateIdResolver.tmdbForImdb(imdb, movie)?.let { tmdb(it, movie, locale, tmdbSeason) }
+                    ElevateIdResolver.tmdbForImdb(imdb, movie)?.let { lookupTmdb(it) }
                 }
                 "simkl" -> ids.simkl?.let { simkl ->
-                    (simklMapping ?: ElevateIdResolver.simkl(simkl, movie))?.tmdb?.let { tmdb(it, movie, locale, tmdbSeason) }
+                    (simklMapping ?: ElevateIdResolver.simkl(simkl, movie))?.tmdb?.let { lookupTmdb(it) }
                 }
                 else -> null
             }
