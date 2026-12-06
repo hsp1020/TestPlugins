@@ -148,10 +148,10 @@ internal object ElevateTmdbMetadata {
 
     /** Series creators are work-level; cast and writer fallback retain their existing credit scope. */
     fun representativeCrew(credits: JSONObject?, creators: JSONArray?, movie: Boolean,
-        aggregate: Boolean, locale: String): List<Pair<JSONObject, String>> {
+        aggregate: Boolean): List<Pair<JSONObject, String>> {
         fun rows(array: JSONArray?) = (0 until (array?.length() ?: 0)).mapNotNull { i ->
             array?.optJSONObject(i)?.takeIf {
-                it.optInt("id") > 0 && creditPersonName(it, locale) != null
+                it.optInt("id") > 0 && creditPersonName(it) != null
             }
         }
         fun jobs(person: JSONObject) = if (!aggregate) listOf(person.optString("job"))
@@ -410,7 +410,7 @@ internal object ElevateTmdbMetadata {
                                 val cast = foundCredits?.optJSONArray("cast") ?: return@async null
                                 if ((0 until cast.length()).none { index ->
                                     cast.optJSONObject(index)?.let {
-                                        it.optInt("id") > 0 && creditPersonName(it, locale) != null
+                                        it.optInt("id") > 0 && creditPersonName(it) != null
                                     } == true
                                 }) return@async null
                             }

@@ -734,10 +734,8 @@ open class StremioC(
         private const val tmdbAPI = "https://api.themoviedb.org/3"
         private const val TRANSPARENT_PIXEL = "https://upload.wikimedia.org/wikipedia/commons/c/ca/1x1.png"
         private var noActorImage = TRANSPARENT_PIXEL
-        private var actorResources: android.content.res.Resources? = null
 
         internal fun initializeActorImage(context: Context, pluginResources: android.content.res.Resources?) {
-            actorResources = pluginResources
             val res = pluginResources ?: return
             val id = res.getIdentifier("no_image", "drawable", BuildConfig.LIBRARY_PACKAGE_NAME)
             if (id == 0) return
@@ -5345,12 +5343,12 @@ open class StremioC(
         @JsonProperty("links") val links: List<Link>? = null
     ) {
 
-        private fun aioActorRows(credits: AioCredits?, locale: String): List<AioActorRow> {
+        private fun aioActorRows(credits: AioCredits?): List<AioActorRow> {
             if (credits == null) return emptyList()
             val crew = linkedMapOf<String, MutableList<Pair<String, AioPerson>>>()
             fun collect(job: String, people: List<AioPerson>?) {
                 people.orEmpty().forEach { person ->
-                    val name = creditPersonName(person.name, person.originalName, locale) ?: return@forEach
+                    val name = creditPersonName(person.name, person.originalName) ?: return@forEach
                     val key = person.tmdbId?.takeIf { it > 0 }?.let { "id:$it" }
                         ?: "name:${name.trim().lowercase()}"
                     crew.getOrPut(key) { mutableListOf() }.add(job to person)
@@ -5360,7 +5358,7 @@ open class StremioC(
             collect("Writer", credits.writers)
             val crewRows = crew.values.mapNotNull { jobs ->
                 val person = jobs.first().second
-                val name = creditPersonName(person.name, person.originalName, locale) ?: return@mapNotNull null
+                val name = creditPersonName(person.name, person.originalName) ?: return@mapNotNull null
                 val roles = jobs.map { it.first }.distinct()
                     .sortedBy { if (it == "Director") 0 else 1 }.joinToString(", ")
                 val photo = jobs.firstNotNullOfOrNull { it.second.photo?.takeIf(String::isNotBlank) }
@@ -5375,7 +5373,7 @@ open class StremioC(
                 }
             }
             val castRows = credits.cast.orEmpty().mapNotNull { person ->
-                val name = creditPersonName(person.name, person.originalName, locale) ?: return@mapNotNull null
+                val name = creditPersonName(person.name, person.originalName) ?: return@mapNotNull null
                 AioActorRow(ActorData(Actor(name,
                     person.photo?.takeIf(String::isNotBlank) ?: noActorImage),
                     roleString = person.character),
@@ -6205,9 +6203,8 @@ open class StremioC(
                 this@CatalogEntry.background, this@CatalogEntry.backdrop)
                 .firstOrNull { !it.isNullOrBlank() }
                         val finalType = detailedEntry.type ?: this@CatalogEntry.type
-            val peopleLocale = StremioTmdb.language()
-            val extraActors = aioActorRows(detailedEntry.appExtras, peopleLocale)
-                .ifEmpty { aioActorRows(this@CatalogEntry.appExtras, peopleLocale) }
+            val extraActors = aioActorRows(detailedEntry.appExtras)
+                .ifEmpty { aioActorRows(this@CatalogEntry.appExtras) }
             val nativeActors = if (extraActors.any { !it.crew }) extraActors else {
                 fun plainCast(names: List<String>?) = names.orEmpty()
                     .mapNotNull { it.trim().takeIf { name -> name.isNotBlank() &&
@@ -6298,7 +6295,7 @@ open class StremioC(
                 castTmdbId != null && castTmdbType != null &&
                 (!nonstandardType || eligibleNonstandardId)) {
                 async(Dispatchers.IO) {
-                    aioActorRows(provider.fetchTmdbCredits(castTmdbType, castTmdbId), peopleLocale)
+                    aioActorRows(provider.fetchTmdbCredits(castTmdbType, castTmdbId))
                 }
             } else null
 
@@ -6592,7 +6589,7 @@ open class StremioC(
             val creators = if (!isAnimeMedia && tmdbType == "tv") tmdbData?.creators else null
             val finalActors = if (isAnimeMedia) sourceActors else {
                 val creatorRows = creators.orEmpty().mapNotNull { person ->
-                    val name = creditPersonName(person.name, person.originalName, peopleLocale) ?: return@mapNotNull null
+                    val name = creditPersonName(person.name, person.originalName) ?: return@mapNotNull null
                     val id = person.id?.takeIf { it > 0 } ?: return@mapNotNull null
                     AioActorRow(ActorData(Actor(name, provider.getActorUrl(person.profilePath)
                         ?: noActorImage), roleString = "Creator"), id, true)
@@ -6607,7 +6604,6 @@ open class StremioC(
                     !row.crew && (row.id == null || seen.add(row.id to creditRoleKey(row.data.roleString)))
                 }
             }
-            val crewLabels = if (isAnimeMedia) emptyMap() else creditRoleLabels(actorResources, peopleLocale)
 
             fun LoadResponse.attachMappedIds() {
                 val validImdb = cleanImdbId?.takeIf { it.startsWith("tt") }
@@ -6626,18 +6622,13 @@ open class StremioC(
                 }
                 apiName = provider.getTargetApiName()
                 if (finalActors.isNotEmpty()) {
-                    actors = finalActors.map { row ->
-                        val label = if (row.crew) row.data.roleString?.let { crewLabels[it] } else null
-                        if (label == null) row.data else row.data.copy(roleString = label)
-                    }
+                    actors = finalActors.map { it.data }
                     syncData["tmdb_people"] = org.json.JSONArray().apply {
                         finalActors.forEach { row ->
                             put(org.json.JSONObject()
                                 .put("name", row.data.actor.name)
                                 .put("id", row.id ?: org.json.JSONObject.NULL)
-                                .put("crew", row.crew).apply {
-                                    if (row.crew) put("role", row.data.roleString)
-                                })
+                                .put("crew", row.crew))
                         }
                     }.toString()
                 }
