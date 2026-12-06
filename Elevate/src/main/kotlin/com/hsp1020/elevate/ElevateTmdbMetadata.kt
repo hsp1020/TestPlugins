@@ -60,6 +60,8 @@ internal object ElevateTmdbMetadata {
     private val originLogoFlights = mutableMapOf<String, Deferred<JSONArray?>>()
     private val seasonCache = LinkedHashMap<String, Pair<Long, JSONObject>>(128, 0.75f, true)
     private val seasonFlights = mutableMapOf<String, Deferred<JSONObject?>>()
+    private val aggregateCreditsCache = LinkedHashMap<String, Pair<Long, JSONObject>>(128, 0.75f, true)
+    private val aggregateCreditsFlights = mutableMapOf<String, Deferred<JSONObject?>>()
 
     private fun language(raw: String?): String? {
         val value = raw?.trim()?.replace('_', '-')?.lowercase(Locale.ROOT) ?: return null
@@ -129,6 +131,52 @@ internal object ElevateTmdbMetadata {
     suspend fun credits(id: String, movie: Boolean, locale: String): JSONObject? =
         resolve(id, movie, locale, needsDetails = false,
             needsCredits = true, prefetchCredits = false)?.credits
+
+    /** Season and series aggregate credits have distinct keys and schemas from /credits. */
+    suspend fun aggregateCredits(id: String, season: Int?, locale: String): JSONObject? {
+        val number = id.toLongOrNull()?.takeIf { it > 0 } ?: return null
+        if (season != null && season < 0) return null
+        val key = "$number:${season ?: "all"}:${locale.lowercase(Locale.ROOT)}"
+        val task = synchronized(aggregateCreditsCache) {
+            aggregateCreditsCache[key]?.takeIf {
+                System.currentTimeMillis() - it.first in 0 until TTL
+            }?.let { return it.second }
+            aggregateCreditsFlights[key] ?: scope.async(start = CoroutineStart.LAZY) {
+                try {
+                    val apiKey = ElevateIdResolver.tmdbApiKey() ?: return@async null
+                    val path = if (season == null) "/tv/$number/aggregate_credits"
+                        else "/tv/$number/season/$season/aggregate_credits"
+                    val response = app.get("https://api.themoviedb.org/3$path",
+                        params = mapOf("api_key" to apiKey, "language" to locale), timeout = 12L)
+                    if (response.code !in 200..299) return@async null
+                    val json = JSONObject(response.text)
+                    val cast = json.optJSONArray("cast") ?: return@async null
+                    if ((0 until cast.length()).none { index ->
+                        cast.optJSONObject(index)?.let {
+                            it.optInt("id") > 0 && it.optString("name").isNotBlank() &&
+                                !it.isNull("name")
+                        } == true
+                    }) return@async null
+                    synchronized(aggregateCreditsCache) {
+                        aggregateCreditsCache[key] = System.currentTimeMillis() to json
+                        if (aggregateCreditsCache.size > 128)
+                            aggregateCreditsCache.remove(aggregateCreditsCache.keys.first())
+                    }
+                    json
+                } catch (cancelled: CancellationException) { throw cancelled }
+                  catch (_: Exception) { null }
+            }.also { active ->
+                aggregateCreditsFlights[key] = active
+                active.invokeOnCompletion {
+                    synchronized(aggregateCreditsCache) {
+                        if (aggregateCreditsFlights[key] === active) aggregateCreditsFlights.remove(key)
+                    }
+                }
+            }
+        }
+        task.start()
+        return task.await()
+    }
 
     /** Full detail from the same response as /credits; no second TMDB request on cache hits. */
     suspend fun details(id: String, movie: Boolean, locale: String,

@@ -6198,8 +6198,17 @@ open class StremioC(
                 this@CatalogEntry.background, this@CatalogEntry.backdrop)
                 .firstOrNull { !it.isNullOrBlank() }
                         val finalType = detailedEntry.type ?: this@CatalogEntry.type
-            val nativeActors = aioActorRows(detailedEntry.appExtras)
+            val extraActors = aioActorRows(detailedEntry.appExtras)
                 .ifEmpty { aioActorRows(this@CatalogEntry.appExtras) }
+            val nativeActors = if (extraActors.any { !it.crew }) extraActors else {
+                fun plainCast(names: List<String>?) = names.orEmpty()
+                    .mapNotNull { it.trim().takeIf { name -> name.isNotBlank() &&
+                        !name.equals("null", ignoreCase = true) } }
+                    .distinct()
+                    .map { AioActorRow(ActorData(Actor(it, noActorImage)), null, false) }
+                extraActors + plainCast(detailedEntry.cast)
+                    .ifEmpty { plainCast(this@CatalogEntry.cast) }
+            }
 
             val videoSeasons = finalVideos.orEmpty().mapNotNull {
                 it.seasonNumber?.takeIf { number -> number > 0 }

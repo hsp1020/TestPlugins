@@ -147,7 +147,8 @@ internal class ElevateActorHook(
         return mapped.anilist?.let { anilist(it) }
     }
 
-    private suspend fun tmdb(raw: String, movie: Boolean, locale: String): CastResult? {
+    private suspend fun tmdb(raw: String, movie: Boolean, locale: String,
+        season: Int?): CastResult? {
         val id = positive(raw)
         val apiKey = ElevateIdResolver.tmdbApiKey()
         if (id == null || apiKey == null) {
@@ -155,13 +156,26 @@ internal class ElevateActorHook(
         }
         return try {
             // Credits live in a separate shared cache entry, not inside details().
-            val json = ElevateTmdbMetadata.credits(id, movie, locale) ?: return null
+            val json = (if (movie) ElevateTmdbMetadata.credits(id, true, locale)
+                else season?.let { ElevateTmdbMetadata.aggregateCredits(id, it, locale) }
+                    ?: ElevateTmdbMetadata.aggregateCredits(id, null, locale)) ?: return null
             val pairs = ArrayList<Pair<ActorData, ElevateActorPersonRef>>()
             val crew = json.optJSONArray("crew")
             if (crew != null) for (i in 0 until crew.length()) {
                 val obj = crew.optJSONObject(i) ?: continue
-                val job = obj.optString("job")
-                if (job != "Director" && job != "Writer") continue
+                val jobs = if (movie) listOf(obj.optString("job")) else
+                    obj.optJSONArray("jobs")?.let { list ->
+                        (0 until list.length()).mapNotNull { list.optJSONObject(it)?.optString("job") }
+                    }.orEmpty()
+                val roles = jobs.mapNotNull { job ->
+                    when {
+                        job == "Director" -> "Director"
+                        job == "Writer" || !movie && job in setOf("Screenplay", "Story", "Teleplay") -> "Writer"
+                        else -> null
+                    }
+                }.distinct()
+                if (roles.isEmpty()) continue
+                val job = roles.sortedBy { if (it == "Director") 0 else 1 }.joinToString(", ")
                 val name = obj.optString("name").takeIf(String::isNotBlank) ?: continue
                 val personId = obj.optInt("id").takeIf { it > 0 } ?: continue
                 val photo = obj.optString("profile_path")
@@ -170,11 +184,20 @@ internal class ElevateActorHook(
                 val existing = pairs.indexOfFirst { it.second.id == personId }
                 if (existing >= 0) {
                     val roles = listOfNotNull(pairs[existing].first.roleString, job)
-                        .flatMap { it.split(", ") }.distinct().joinToString(", ")
+                        .flatMap { it.split(", ") }.distinct()
+                        .let { if (movie) it else it.sortedBy { role -> if (role == "Director") 0 else 1 } }
+                        .joinToString(", ")
                     pairs[existing] = ActorData(Actor(name, photo), roleString = roles) to
                         ElevateActorPersonRef(personId, name, photo, true)
                 } else pairs += ActorData(Actor(name, photo), roleString = job) to
                     ElevateActorPersonRef(personId, name, photo, true)
+            }
+            if (!movie) pairs.sortBy { row ->
+                when (row.first.roleString) {
+                    "Director, Writer" -> 0
+                    "Director" -> 1
+                    else -> 2
+                }
             }
             val cast = json.optJSONArray("cast")
             if (cast != null) for (i in 0 until cast.length()) {
@@ -184,8 +207,15 @@ internal class ElevateActorHook(
                 val photo = obj.optString("profile_path")
                     .takeIf { it.startsWith("/") }
                     ?.let { "https://image.tmdb.org/t/p/w185$it" } ?: noActorImage
-                pairs += ActorData(Actor(name, photo),
-                    roleString = obj.optString("character").takeIf(String::isNotBlank)) to
+                val role = if (movie) obj.optString("character").takeIf(String::isNotBlank)
+                else obj.optJSONArray("roles")?.let { list ->
+                    (0 until list.length()).mapNotNull { index ->
+                        list.optJSONObject(index)?.let { item ->
+                            item.optString("character").takeIf { it.isNotBlank() && !item.isNull("character") }
+                        }
+                    }.distinct().joinToString(", ").takeIf(String::isNotBlank)
+                }
+                pairs += ActorData(Actor(name, photo), roleString = role) to
                     ElevateActorPersonRef(personId, name, photo, false)
             }
             pairs.takeIf { it.isNotEmpty() }?.let { rows ->
@@ -301,6 +331,15 @@ internal class ElevateActorHook(
                 else null
         }
         val anime = nativeAnime
+        val tmdbSeason = if (movie || anime) null else {
+            val episodes = (response as? TvSeriesLoadResponse)?.episodes.orEmpty()
+            val season = selectedSeason ?: episodes.mapNotNull { it.season }.distinct().singleOrNull()
+            val originalSeasons = episodes.filter { it.season == season && (it.episode ?: 0) > 0 }
+                .map { ElevateMediaIdentity.collect(episodeData = it.data).imdbSeason }
+            // A provider can display specials after regular seasons. Keep TMDB season zero.
+            if (originalSeasons.isNotEmpty() && originalSeasons.all { it == 0 }) 0
+            else season?.takeIf { it >= 0 }
+        }
         val options = if (anime) {
             if (multiSeason) emptyList() else listOf("anilist", "mal")
         } else listOf("tmdb", "imdb", "simkl")
@@ -308,12 +347,12 @@ internal class ElevateActorHook(
             val result = when (candidate) {
                 "anilist" -> ids.anilist?.let { anilist(it) }
                 "mal" -> ids.mal?.let { animeMapped("mal", it) }
-                "tmdb" -> ids.tmdb?.let { tmdb(it, movie, locale) }
+                "tmdb" -> ids.tmdb?.let { tmdb(it, movie, locale, tmdbSeason) }
                 "imdb" -> ids.imdb?.let { imdb ->
-                    ElevateIdResolver.tmdbForImdb(imdb, movie)?.let { tmdb(it, movie, locale) }
+                    ElevateIdResolver.tmdbForImdb(imdb, movie)?.let { tmdb(it, movie, locale, tmdbSeason) }
                 }
                 "simkl" -> ids.simkl?.let { simkl ->
-                    (simklMapping ?: ElevateIdResolver.simkl(simkl, movie))?.tmdb?.let { tmdb(it, movie, locale) }
+                    (simklMapping ?: ElevateIdResolver.simkl(simkl, movie))?.tmdb?.let { tmdb(it, movie, locale, tmdbSeason) }
                 }
                 else -> null
             }
