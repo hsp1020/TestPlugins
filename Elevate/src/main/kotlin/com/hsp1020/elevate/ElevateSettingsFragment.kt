@@ -69,6 +69,8 @@ internal enum class ElevateFeature(
         "Report playback progress and watched history to the configured AIOMetadata addon."),
     METADATA_SWAP("Home & Library", "Metadata Swap",
         "Swap displayed detail metadata from TMDB or an AIOMetadata addon without changing playback and sync data."),
+    PLOT_TRANSLATION("Home & Library", "Plot Translation",
+        "Translate content and episode descriptions into the app language."),
     PMDB_RATINGS("Home & Library", "PMDB Ratings",
         "Show PublicMetaDB ratings on home previews and detail pages without an API key."),
     EXTERNAL_DOWNLOADS("Home & Library", "External Downloads",

@@ -105,6 +105,7 @@ class ElevatePlugin : Plugin() {
     private var recommendationPosters: RecommendationPosterHook? = null
     private var actorHook: ElevateActorHook? = null
     private var metadataSwap: ElevateMetadataSwap? = null
+    private var plotTranslation: ElevatePlotTranslationHook? = null
     private var thumbnailRatios: OriginalThumbnailRatioHook? = null
     private var metadataDiagnostics: MetadataDiagnostics? = null
     private var httpResponseGuard: ElevateHttpResponseGuard? = null
@@ -372,11 +373,23 @@ class ElevatePlugin : Plugin() {
         }
         if (enabled(ElevateFeature.METADATA_SWAP)) {
             if (metadataSwap == null) {
-                metadataSwap = ElevateMetadataSwap(application).also { it.start() }
+                metadataSwap = ElevateMetadataSwap(application) { fragment ->
+                    plotTranslation?.refresh(fragment)
+                }.also { it.start() }
             }
         } else {
             metadataSwap?.stop()
             metadataSwap = null
+        }
+        if (enabled(ElevateFeature.PLOT_TRANSLATION)) {
+            if (plotTranslation == null) {
+                plotTranslation = ElevatePlotTranslationHook(application) { fragment, episodes ->
+                    metadataSwap?.plotReady(fragment, episodes) ?: true
+                }.also { it.start() }
+            }
+        } else {
+            plotTranslation?.stop()
+            plotTranslation = null
         }
         if (enabled(ElevateFeature.ACTOR_INFORMATION)) {
             if (actorHook == null) actorHook = ElevateActorHook(application, resources).also { it.start() }
@@ -619,6 +632,8 @@ class ElevatePlugin : Plugin() {
         recommendationPosters = null
         actorHook?.stop()
         actorHook = null
+        plotTranslation?.stop()
+        plotTranslation = null
         metadataSwap?.stop()
         metadataSwap = null
         libraryPosters?.stop()

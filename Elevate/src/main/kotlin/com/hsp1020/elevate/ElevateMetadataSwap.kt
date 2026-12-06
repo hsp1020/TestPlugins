@@ -64,7 +64,10 @@ import kotlin.coroutines.intrinsics.suspendCoroutineUninterceptedOrReturn
 import java.lang.reflect.InvocationTargetException
 
 /** Metadata presentation only: playback, episode identity and sync data remain provider-owned. */
-internal class ElevateMetadataSwap(private val application: Application) :
+internal class ElevateMetadataSwap(
+    private val application: Application,
+    private val onPlotReady: (Fragment) -> Unit = {}
+) :
     Application.ActivityLifecycleCallbacks {
 
     private data class EpisodeMeta(
@@ -722,6 +725,7 @@ internal class ElevateMetadataSwap(private val application: Application) :
         private var swapped: ResultData? = null
         private var originalEpisodes: List<ResultEpisode>? = null
         private var swappedEpisodes: List<ResultEpisode>? = null
+        private var finalPlotEpisodes: List<ResultEpisode>? = null
         private val hostEpisodeOriginals = mutableMapOf<Pair<Int, String>, ResultEpisode>()
         private var hostEpisodeResponse: LoadResponse? = null
         private var pendingHostBase: List<ResultEpisode>? = null
@@ -903,6 +907,7 @@ internal class ElevateMetadataSwap(private val application: Application) :
                     swapped = null
                     originalEpisodes = null
                     swappedEpisodes = null
+                    finalPlotEpisodes = null
                     metadata = null
                     clearLinks()
                     pendingPage = null
@@ -945,7 +950,7 @@ internal class ElevateMetadataSwap(private val application: Application) :
             when (state) {
                 is Resource.Loading -> {
                     if (metadata != null && !rebuildingHost)
-                        swappedEpisodes?.let(::nativeEpisodes)
+                        swappedEpisodes?.let { nativeEpisodes(it, it === finalPlotEpisodes) }
                 }
                 is Resource.Success -> {
                     val list = state.value
@@ -967,7 +972,7 @@ internal class ElevateMetadataSwap(private val application: Application) :
                         resolvedHostResult == null) {
                         val masked = list.map { it.copy(poster = null) }
                         swappedEpisodes = masked
-                        nativeEpisodes(masked)
+                        nativeEpisodes(masked, finalForTranslation = false)
                     }
                     maybePrefetchSeasons()
                     updateEpisodes()
@@ -1082,10 +1087,20 @@ internal class ElevateMetadataSwap(private val application: Application) :
             hostEpisodeResponse = null
         }
 
-        private fun nativeEpisodes(items: List<ResultEpisode>) {
+        private fun nativeEpisodes(items: List<ResultEpisode>, finalForTranslation: Boolean = true) {
             val live = episodeField?.get(model) as?
                 MutableLiveData<Resource<List<ResultEpisode>>?> ?: return
+            finalPlotEpisodes = items.takeIf { finalForTranslation }
             live.value = Resource.Success(items)
+        }
+
+        fun plotReady(episodes: Boolean): Boolean {
+            if (pendingPage != null) return false
+            if (!episodes || metadata == null) return true
+            if (rebuildingHost) return false
+            if (aioRebuilt) return true
+            val visible = (model.episodes.value as? Resource.Success<List<ResultEpisode>>)?.value
+            return visible != null && visible === finalPlotEpisodes
         }
 
         @Suppress("UNCHECKED_CAST")
@@ -1122,6 +1137,7 @@ internal class ElevateMetadataSwap(private val application: Application) :
                 aioRebuilt = false
             }
             val previous = swapped
+            finalPlotEpisodes = null
             original = page
             swapped = null
             metadata = null
@@ -1144,7 +1160,7 @@ internal class ElevateMetadataSwap(private val application: Application) :
                 if (previous != null &&
                     (model.page.value as? Resource.Success<ResultData>)?.value === previous)
                     nativePage(model, page)
-                if (previous != null) originalEpisodes?.let(::nativeEpisodes)
+                if (previous != null) originalEpisodes?.let { nativeEpisodes(it) }
                 return
             }
             val manifest = prefs.getString(ElevateFeaturePrefs.METADATA_SWAP_ADDON_URL, "").orEmpty()
@@ -1154,7 +1170,7 @@ internal class ElevateMetadataSwap(private val application: Application) :
                 if (previous != null &&
                     (model.page.value as? Resource.Success<ResultData>)?.value === previous)
                     nativePage(model, page)
-                if (previous != null) originalEpisodes?.let(::nativeEpisodes)
+                if (previous != null) originalEpisodes?.let { nativeEpisodes(it) }
                 return
             }
             nativePageLoading(page)
@@ -1308,7 +1324,7 @@ internal class ElevateMetadataSwap(private val application: Application) :
                     }
                     pendingPage = null
                     nativePage(model, page)
-                    originalEpisodes?.let(::nativeEpisodes)
+                    originalEpisodes?.let { nativeEpisodes(it) }
                     return@launch
                 }
                 val generationMatches = generation == serial
@@ -1578,7 +1594,7 @@ internal class ElevateMetadataSwap(private val application: Application) :
             if (source.source == "AIO" && source.videos.isEmpty()) {
                 Log.i("ElevateAioTrace",
                     "phase=EP_SKIP key=${original?.url?.hashCode()} reason=NO_AIO_VIDEOS")
-                originalEpisodes?.let(::nativeEpisodes)
+                originalEpisodes?.let { nativeEpisodes(it) }
                 return
             }
             if (!completeAio && baseRef == null) {
@@ -2200,6 +2216,7 @@ internal class ElevateMetadataSwap(private val application: Application) :
                             }
                             rebuildingHost = false
                             if (published) {
+                                onPlotReady(fragment)
                                 Log.i("ElevateMetaTiming",
                                     "phase=EPISODES_DONE key=$traceKey mode=AIO totalMs=${SystemClock.elapsedRealtime() - episodeStarted}")
                                 return@launch
@@ -2305,7 +2322,7 @@ internal class ElevateMetadataSwap(private val application: Application) :
                 restoreNativeTrailers()
                 if ((model.episodes.value as? Resource.Success<List<ResultEpisode>>)
                         ?.value === swappedEpisodes)
-                    originalEpisodes?.let(::nativeEpisodes)
+                    originalEpisodes?.let { nativeEpisodes(it) }
                 val visible = (model.page.value as? Resource.Success<ResultData>)?.value
                 if (visible === swapped) original?.let { nativePage(model, it) }
             }
@@ -2313,6 +2330,7 @@ internal class ElevateMetadataSwap(private val application: Application) :
             original = null
             originalEpisodes = null
             swappedEpisodes = null
+            finalPlotEpisodes = null
             nativeSeries = null
             rebuiltSeries = null
             metadata = null
@@ -2351,6 +2369,9 @@ internal class ElevateMetadataSwap(private val application: Application) :
         host?.supportFragmentManager?.unregisterFragmentLifecycleCallbacks(callbacks)
         host = null
     }
+
+    fun plotReady(fragment: Fragment, episodes: Boolean): Boolean =
+        screens[fragment]?.plotReady(episodes) ?: false
 
     fun refresh() = screens.values.toList().forEach { it.refresh() }
     fun start() {
