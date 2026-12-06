@@ -3,7 +3,7 @@ package com.hsp1020.elevate
 import java.text.Normalizer
 import java.util.Locale
 
-/** TMDB default episode-name data, extracted from locales/*.yml: episode_number_name.
+/** TMDB default episode-name data, extracted from YAML files in locales: episode_number_name.
  * Source: https://github.com/travisbell/tmdb-web-translations/tree/3d653a752f03b84d54c26330cb73c4de8b29c460
  * Nonempty templates only, exact duplicates removed. No runtime resource download.
  */
