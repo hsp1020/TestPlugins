@@ -52,7 +52,7 @@ import java.util.WeakHashMap
 /** Universal cast binding based on sync IDs, never on provider names or URL schemas. */
 internal class ElevateActorHook(
     private val appContext: Application,
-    pluginResources: android.content.res.Resources?
+    private val pluginResources: android.content.res.Resources?
 ) :
     Application.ActivityLifecycleCallbacks {
     private val noActorImage = runCatching {
@@ -170,19 +170,21 @@ internal class ElevateActorHook(
             if (json == null) return null
             withContext(Dispatchers.Default) {
                 val pairs = ArrayList<Pair<ActorData, ElevateActorPersonRef>>()
-                for ((obj, job) in ElevateTmdbMetadata.representativeCrew(json, creators, movie, !movie)) {
-                    val name = obj.optString("name")
+                val labels = creditRoleLabels(pluginResources, locale)
+                for ((obj, job) in ElevateTmdbMetadata.representativeCrew(json, creators, movie, !movie, locale)) {
+                    val name = creditPersonName(obj, locale) ?: continue
                     val personId = obj.optInt("id")
                     val photo = obj.optString("profile_path").takeIf { it.startsWith("/") }
                         ?.let { "https://image.tmdb.org/t/p/w185$it" } ?: noActorImage
-                    pairs += ActorData(Actor(name, photo), roleString = job) to
+                    pairs += ActorData(Actor(name, photo), roleString = labels[job] ?: job) to
                         ElevateActorPersonRef(personId, name, photo, true)
                 }
                 val cast = json.optJSONArray("cast")
+                val seenCast = HashSet<Pair<Int, String>>()
                 if (cast != null) for (i in 0 until cast.length()) {
                     val obj = cast.optJSONObject(i) ?: continue
                     val personId = obj.optInt("id").takeIf { it > 0 } ?: continue
-                    val name = obj.optString("name").takeIf(String::isNotBlank) ?: continue
+                    val name = creditPersonName(obj, locale) ?: continue
                     val photo = obj.optString("profile_path")
                         .takeIf { it.startsWith("/") }
                         ?.let { "https://image.tmdb.org/t/p/w185$it" } ?: noActorImage
@@ -194,6 +196,7 @@ internal class ElevateActorHook(
                             }
                         }.distinct().joinToString(", ").takeIf(String::isNotBlank)
                     }
+                    if (!seenCast.add(personId to creditRoleKey(role))) continue
                     pairs += ActorData(Actor(name, photo), roleString = role) to
                         ElevateActorPersonRef(personId, name, photo, false)
                 }

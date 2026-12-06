@@ -66,6 +66,7 @@ import java.lang.reflect.InvocationTargetException
 /** Metadata presentation only: playback, episode identity and sync data remain provider-owned. */
 internal class ElevateMetadataSwap(
     private val application: Application,
+    private val pluginResources: android.content.res.Resources? = null,
     private val onPlotReady: (Fragment) -> Unit = {}
 ) :
     Application.ActivityLifecycleCallbacks {
@@ -288,7 +289,7 @@ internal class ElevateMetadataSwap(
         }.distinctBy { it.category to it.url }
     }
 
-    private fun addonActors(meta: JSONObject): Pair<List<ActorData>?, String?> {
+    private fun addonActors(meta: JSONObject, locale: String, preserveCrew: Boolean): Pair<List<ActorData>?, String?> {
         val extra = meta.optJSONObject("app_extras") ?: return null to null
         val rows = ArrayList<ActorData>()
         val refs = JSONArray()
@@ -297,7 +298,7 @@ internal class ElevateMetadataSwap(
             val people = extra.optJSONArray(field) ?: continue
             for (i in 0 until people.length()) {
                 val person = people.optJSONObject(i) ?: continue
-                val name = person.string("name") ?: continue
+                val name = (if (preserveCrew) person.string("name") else creditPersonName(person, locale)) ?: continue
                 val id = person.optInt("tmdbId").takeIf { it > 0 }
                 val key = id?.let { "id:$it" } ?: name.trim().lowercase(Locale.ROOT)
                 crew.getOrPut(key) { person to mutableListOf() }.second.add(job)
@@ -305,7 +306,7 @@ internal class ElevateMetadataSwap(
         }
         for ((_, value) in crew) {
             val person = value.first
-            val name = person.string("name") ?: continue
+            val name = (if (preserveCrew) person.string("name") else creditPersonName(person, locale)) ?: continue
             rows += ActorData(Actor(name, person.string("photo")),
                 roleString = value.second.distinct().joinToString(", "))
             refs.put(JSONObject().put("name", name)
@@ -315,7 +316,7 @@ internal class ElevateMetadataSwap(
         extra.optJSONArray("cast")?.let { cast ->
             for (i in 0 until cast.length()) {
                 val person = cast.optJSONObject(i) ?: continue
-                val name = person.string("name") ?: continue
+                val name = (if (preserveCrew) person.string("name") else creditPersonName(person, locale)) ?: continue
                 rows += ActorData(Actor(name, person.string("photo")),
                     roleString = person.string("character"))
                 refs.put(JSONObject().put("name", name)
@@ -489,7 +490,8 @@ internal class ElevateMetadataSwap(
             (if ('?' in value) "?" + value.substringAfter('?') else "")
     }
 
-    private fun metadataFromAddon(json: JSONObject, includeActors: Boolean, locale: String): Metadata? {
+    private fun metadataFromAddon(json: JSONObject, includeActors: Boolean, locale: String,
+        preserveCrew: Boolean): Metadata? {
         val meta = json.optJSONObject("meta") ?: json
         val title = meta.string("name", "title")
         if (title == null && meta.string("description", "overview", "poster",
@@ -515,7 +517,7 @@ internal class ElevateMetadataSwap(
                 else -> null
             }
         }
-        val (actors, people) = if (includeActors) addonActors(meta) else null to null
+        val (actors, people) = if (includeActors) addonActors(meta, locale, preserveCrew) else null to null
         val videos = addonVideos(meta)
         return Metadata(title, meta.string("description", "overview"),
             meta.string("poster"), meta.string("background", "backdrop"),
@@ -631,12 +633,12 @@ internal class ElevateMetadataSwap(
     }
 
     private fun tmdbActors(credits: JSONObject?, creators: JSONArray?, movie: Boolean,
-        preserveCrew: Boolean): Pair<List<ActorData>?, String?> {
+        preserveCrew: Boolean, locale: String): Pair<List<ActorData>?, String?> {
         if (credits == null) return null to null
         val actors = ArrayList<ActorData>()
         val people = JSONArray()
         fun append(item: JSONObject, role: String?, crew: Boolean) {
-            val name = item.string("name") ?: return
+            val name = (if (preserveCrew) item.string("name") else creditPersonName(item, locale)) ?: return
             val image = item.string("profile_path")?.takeIf { it.startsWith("/") }
                 ?.let { "https://image.tmdb.org/t/p/w185$it" }
             actors += ActorData(Actor(name, image), roleString = role)
@@ -651,7 +653,7 @@ internal class ElevateMetadataSwap(
                 val job = item.string("job")
                 if (job in listOf("Director", "Writer")) append(item, job, true)
             }
-        } else for ((item, job) in ElevateTmdbMetadata.representativeCrew(credits, creators, movie, false))
+        } else for ((item, job) in ElevateTmdbMetadata.representativeCrew(credits, creators, movie, false, locale))
             append(item, job, true)
         val cast = credits.optJSONArray("cast")
         for (i in 0 until (cast?.length() ?: 0)) {
@@ -685,6 +687,29 @@ internal class ElevateMetadataSwap(
         val selected = chosen + source.filter { !it.second.optBoolean("crew") }
         return merged.copy(actors = selected.map { it.first },
             people = JSONArray().apply { selected.forEach { put(it.second) } }.toString())
+    }
+
+    /** Apply labels after representative selection; keep rows and person references aligned. */
+    private fun presentActors(value: Metadata, locale: String): Metadata {
+        val actors = value.actors ?: return value
+        val refs = value.people?.let { runCatching { JSONArray(it) }.getOrNull() } ?: return value
+        if (refs.length() != actors.size) return value
+        val labels = creditRoleLabels(pluginResources, locale)
+        val seen = HashSet<Pair<Int, String>>()
+        val displayed = ArrayList<ActorData>(actors.size)
+        val people = JSONArray()
+        actors.forEachIndexed { index, actor ->
+            val ref = refs.optJSONObject(index) ?: return value
+            val id = ref.optInt("id").takeIf { it > 0 }
+            val crew = ref.optBoolean("crew")
+            if (!crew && id != null && !seen.add(id to creditRoleKey(actor.roleString))) return@forEachIndexed
+            val role = actor.roleString
+            if (crew && role != null) ref.put("role", role)
+            displayed += if (crew && role != null) labels[role]?.let { actor.copy(roleString = it) } ?: actor
+                else actor
+            people.put(ref)
+        }
+        return value.copy(actors = displayed, people = people.toString())
     }
 
     private fun directAnimeLookup(ids: ElevateMediaIdentity.Ids): Pair<String, String>? {
@@ -1303,7 +1328,7 @@ internal class ElevateMetadataSwap(
                             val raw = MetaTrace.timed("SWAP_AIO_LOAD", traceKey.toString()) { Addon.load(
                                 manifest, movie, aioIds, page.url, locale, policy == "true", traceKey) }
                             raw to MetaTrace.timed("SWAP_AIO_PARSE", traceKey.toString()) {
-                                raw?.let { metadataFromAddon(it, includeActors, locale) }
+                                raw?.let { metadataFromAddon(it, includeActors, locale, preserveCrew) }
                             }
                         } else null
                         val idStarted = SystemClock.elapsedRealtime()
@@ -1346,7 +1371,7 @@ internal class ElevateMetadataSwap(
                                         val (actors, people) = tmdbActors(
                                             MetaTrace.timed("SWAP_CREDITS", traceKey.toString()) {
                                                 ElevateTmdbMetadata.credits(key, movie, locale)
-                                            }, json.optJSONArray("created_by"), movie, preserveCrew)
+                                            }, json.optJSONArray("created_by"), movie, preserveCrew, locale)
                                         details.copy(actors = actors, people = people)
                                     }
                                 }
@@ -1364,7 +1389,9 @@ internal class ElevateMetadataSwap(
                         (if (provider == "AIO") aio?.withFallback(tmdb)?.let { merged ->
                             if (includeActors && !preserveCrew) representativeAddonActors(merged, tmdb, movie)
                             else merged
-                        } else tmdb) to id
+                        } else tmdb)?.let { value ->
+                            if (includeActors && !preserveCrew) presentActors(value, locale) else value
+                        } to id
                     }
                 } catch (cancelled: CancellationException) {
                     Log.i("ElevateMetaTiming",
