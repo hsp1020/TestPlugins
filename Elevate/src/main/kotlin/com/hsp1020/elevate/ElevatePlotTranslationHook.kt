@@ -39,9 +39,10 @@ import kotlinx.coroutines.launch
 /** UI-only translations: never publish modified page/episode LiveData or rebuild the playback index. */
 internal class ElevatePlotTranslationHook(
     private val application: Application,
+    papago: Boolean,
     private val ready: (Fragment, Boolean) -> Boolean
 ) : Application.ActivityLifecycleCallbacks {
-    private val translator = ElevatePlotTranslation(application)
+    private val translator = ElevatePlotTranslation(application, papago)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val screens = mutableMapOf<Fragment, Screen>()
     private var host: FragmentActivity? = null
@@ -242,14 +243,11 @@ internal class ElevatePlotTranslationHook(
                 rangeKey = selected
                 val texts = items.flatMap { listOfNotNull(it.name, it.description) }
                 rangeJob = scope.launch {
-                    val audit = translator.captureTitleAudit(
-                        items.mapNotNull { row -> row.name?.let { row.episode to it } }, target)
                     val results = translator.translateMany(texts, target)
                     if (rangeKey == selected && active) {
                         rangeResult = results
                         appliedVersion = -1
                         schedule()
-                        translator.diagnoseTitles(audit, target, results)
                     }
                 }
             }

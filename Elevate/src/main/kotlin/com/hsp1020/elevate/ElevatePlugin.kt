@@ -145,13 +145,18 @@ class ElevatePlugin : Plugin() {
                 featureListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
                     if (ElevateFeature.entries.any { it.name == key } ||
                         key == ElevateFeaturePrefs.METADATA_SWAP_PROVIDER ||
-                        key == ElevateFeaturePrefs.METADATA_SWAP_ADDON_URL) {
+                        key == ElevateFeaturePrefs.METADATA_SWAP_ADDON_URL ||
+                        key == ElevateFeaturePrefs.PLOT_TRANSLATION_ENGINE) {
                         main.post {
                             if (generation.get() == token) {
                                 try {
                                     val actorChanged = key == ElevateFeature.ACTOR_INFORMATION.name
                                     if (actorChanged) metadataSwap?.refresh()
-                                    syncFeatures()
+                                    if (key == ElevateFeaturePrefs.PLOT_TRANSLATION_ENGINE) {
+                                        plotTranslation?.stop()
+                                        plotTranslation = null
+                                        app?.let(::syncPlotTranslation)
+                                    } else syncFeatures()
                                     if (key == ElevateFeaturePrefs.METADATA_SWAP_PROVIDER ||
                                         key == ElevateFeaturePrefs.METADATA_SWAP_ADDON_URL)
                                         metadataSwap?.refresh()
@@ -265,6 +270,20 @@ class ElevatePlugin : Plugin() {
     private fun enabled(feature: ElevateFeature): Boolean =
         featurePrefs?.getBoolean(feature.name, ElevateFeaturePrefs.defaultEnabled(feature))
             ?: ElevateFeaturePrefs.defaultEnabled(feature)
+
+    private fun syncPlotTranslation(application: Application) {
+        if (enabled(ElevateFeature.PLOT_TRANSLATION)) {
+            if (plotTranslation == null) {
+                val papago = featurePrefs?.getString(ElevateFeaturePrefs.PLOT_TRANSLATION_ENGINE, "Google") == "Papago"
+                plotTranslation = ElevatePlotTranslationHook(application, papago) { fragment, episodes ->
+                    metadataSwap?.plotReady(fragment, episodes) ?: true
+                }.also { it.start() }
+            }
+        } else {
+            plotTranslation?.stop()
+            plotTranslation = null
+        }
+    }
 
     private fun syncFeatures() {
         val application = app ?: run {
@@ -381,16 +400,7 @@ class ElevatePlugin : Plugin() {
             metadataSwap?.stop()
             metadataSwap = null
         }
-        if (enabled(ElevateFeature.PLOT_TRANSLATION)) {
-            if (plotTranslation == null) {
-                plotTranslation = ElevatePlotTranslationHook(application) { fragment, episodes ->
-                    metadataSwap?.plotReady(fragment, episodes) ?: true
-                }.also { it.start() }
-            }
-        } else {
-            plotTranslation?.stop()
-            plotTranslation = null
-        }
+        syncPlotTranslation(application)
         if (enabled(ElevateFeature.ACTOR_INFORMATION)) {
             if (actorHook == null) actorHook = ElevateActorHook(application, resources).also { it.start() }
         } else {

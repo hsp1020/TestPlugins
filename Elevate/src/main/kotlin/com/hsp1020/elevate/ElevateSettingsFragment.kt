@@ -122,6 +122,7 @@ internal object ElevateFeaturePrefs {
     const val JAVA_ALLOCATION_DIAGNOSTICS = "JAVA_ALLOCATION_DIAGNOSTICS"
     const val WATCH_PROGRESS_SYNC_URL = "WATCH_PROGRESS_SYNC_URL"
     const val METADATA_SWAP_PROVIDER = "METADATA_SWAP_PROVIDER"
+    const val PLOT_TRANSLATION_ENGINE = "PLOT_TRANSLATION_ENGINE"
     const val METADATA_SWAP_ADDON_URL = "METADATA_SWAP_ADDON_URL"
     fun defaultEnabled(@Suppress("UNUSED_PARAMETER") feature: ElevateFeature): Boolean = false
     fun enabled(context: Context, feature: ElevateFeature): Boolean =
@@ -442,6 +443,26 @@ class ElevateSettingsFragment : DialogFragment() {
                         ).apply { topMargin = dp(8) })
                     }
                 } else null
+                val translationControls = if (feature == ElevateFeature.PLOT_TRANSLATION) {
+                    LinearLayout(ctx).apply {
+                        orientation = LinearLayout.VERTICAL
+                        setPaddingRelative(dp(24), 0, 0, dp(8))
+                        addView(Spinner(ctx).apply {
+                            useElevateSettingsDropdown(ctx, listOf("Google", "Papago"), settingsStyle = true)
+                            setSelection(if (preferences.getString(ElevateFeaturePrefs.PLOT_TRANSLATION_ENGINE, "Google") == "Papago") 1 else 0)
+                            onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+                                override fun onNothingSelected(parent: AdapterView<*>?) = Unit
+                                override fun onItemSelected(parent: AdapterView<*>?, view: View?,
+                                    position: Int, id: Long) {
+                                    val engine = if (position == 1) "Papago" else "Google"
+                                    if (preferences.getString(ElevateFeaturePrefs.PLOT_TRANSLATION_ENGINE, "Google") != engine)
+                                        preferences.edit().putString(ElevateFeaturePrefs.PLOT_TRANSLATION_ENGINE, engine).apply()
+                                }
+                            }
+                        }, LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+                    }
+                } else null
                 val externalControls = if (feature == ElevateFeature.EXTERNAL_DOWNLOADS) {
                     LinearLayout(ctx).apply {
                         orientation = LinearLayout.VERTICAL
@@ -537,6 +558,7 @@ class ElevateSettingsFragment : DialogFragment() {
                     progressControls?.visibility = if (isChecked) android.view.View.VISIBLE else android.view.View.GONE
 
                     metadataControls?.visibility = if (isChecked) View.VISIBLE else View.GONE
+                    translationControls?.visibility = if (isChecked) View.VISIBLE else View.GONE
                     setOnCheckedChangeListener { _, checked ->
                         preferences.edit().putBoolean(feature.name, checked).apply()
                         if (feature == ElevateFeature.HERO_CAROUSEL) updatePhoneHeroAvailability()
@@ -549,12 +571,14 @@ class ElevateSettingsFragment : DialogFragment() {
                         progressControls?.visibility =
                             if (checked) android.view.View.VISIBLE else android.view.View.GONE
                         metadataControls?.visibility = if (checked) View.VISIBLE else View.GONE
+                        translationControls?.visibility = if (checked) View.VISIBLE else View.GONE
                     }
                 }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginStart = dp(12) })
                 content.addView(row)
                 progressControls?.let { content.addView(it) }
                 metadataControls?.let { content.addView(it) }
+                translationControls?.let { content.addView(it) }
                 externalControls?.let { content.addView(it) }
                 skipControls?.let { content.addView(it) }
                 posterControls?.let { container ->
