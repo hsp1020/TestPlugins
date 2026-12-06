@@ -3,7 +3,6 @@ package com.hsp1020.elevate
 import android.app.Activity
 import android.app.Application
 import android.os.Bundle
-import android.util.Log
 import android.view.View
 import android.widget.TextView
 import java.util.WeakHashMap
@@ -104,7 +103,6 @@ internal class ElevatePlotTranslationHook(
             if (translatedPage !== page || view.text.toString() != text.html().toString()) {
                 view.setTextHtml(txt(text))
                 translatedPage = page
-                Log.i("ElevatePlotTrace", "phase=PLOT_APPLY key=${page.url.hashCode()}")
                 if (fragment is ResultFragmentTv && !isLayout(EMULATOR)) {
                     // Match the native TV description dialog, using the translated body.
                     view.setOnClickListener {
@@ -142,7 +140,6 @@ internal class ElevatePlotTranslationHook(
             val list = episodeList ?: return
             val items = episodes() ?: return
             if (!active || !ready(fragment, true)) return
-            var applied = 0
             for (i in 0 until list.childCount) {
                 val child = list.getChildAt(i)
                 val row = items.getOrNull(list.getChildAdapterPosition(child)) ?: continue
@@ -151,11 +148,8 @@ internal class ElevatePlotTranslationHook(
                 if (view.text.toString() == names.first) {
                     episodeTitleViews[view] = names
                     view.text = names.second
-                    applied++
                 }
             }
-            if (applied > 0)
-                Log.i("ElevatePlotTrace", "phase=TITLE_APPLY key=${rangeKey?.url?.hashCode()} count=$applied")
         }
 
         private fun restoreEpisodeTitles() {
@@ -175,21 +169,15 @@ internal class ElevatePlotTranslationHook(
                 val shown = formattedTitle(name, translated)
                 if (shown == name) null else row.id to ("${row.episode}. $name" to "${row.episode}. $shown")
             }.toMap()
-            var descriptions = 0
             val updated = items.map { row ->
                 val description = row.description?.let { rangeResult[it] }
-                if (description == null || description == row.description) row else {
-                    descriptions++
-                    row.copy(description = description)
-                }
+                if (description == null || description == row.description) row else row.copy(description = description)
             }
             if (updated != items) {
                 adapter.submitList(updated)
                 translatedAdapter = adapter
             }
             appliedVersion = episodeVersion
-            Log.i("ElevatePlotTrace", "phase=RANGE_APPLY key=${rangeKey?.url?.hashCode()}" +
-                " rows=${items.size} titles=${rangeTitles.size} descriptionsSubmitted=$descriptions")
             applyEpisodeTitles()
         }
 
@@ -235,7 +223,6 @@ internal class ElevatePlotTranslationHook(
                     val translated = translator.translateMany(listOf(key.text), key.locale)
                     if (workKey == key && active) {
                         workResult = translated
-                        Log.i("ElevatePlotTrace", "phase=PLOT_RESULT key=${key.url.hashCode()} changed=${translated.size}")
                         schedule()
                     }
                 }
@@ -259,8 +246,6 @@ internal class ElevatePlotTranslationHook(
                     if (rangeKey == selected && active) {
                         rangeResult = results
                         appliedVersion = -1
-                        Log.i("ElevatePlotTrace", "phase=RANGE_RESULT key=${selected.url.hashCode()}" +
-                            " rows=${items.size} changed=${results.size}")
                         schedule()
                     }
                 }

@@ -2,9 +2,7 @@ package com.hsp1020.elevate
 
 import android.content.Context
 import android.os.Build
-import android.os.SystemClock
 import android.text.TextUtils
-import android.util.Log
 import android.view.textclassifier.TextClassificationManager
 import android.view.textclassifier.TextLanguage
 import com.lagradost.cloudstream3.app
@@ -106,11 +104,7 @@ internal class ElevatePlotTranslation(private val context: Context) {
 
     private data class Chunk(val source: String, val text: String)
 
-    private suspend fun request(chunks: List<Chunk>, target: String, attempt: Int): List<String?> {
-        val started = SystemClock.elapsedRealtime()
-        var status = "ERROR"
-        var received = 0
-        Log.i("ElevatePlotTrace", "phase=REQUEST target=$target attempt=$attempt chunks=${chunks.size}")
+    private suspend fun request(chunks: List<Chunk>, target: String): List<String?> {
         return try {
             val texts = JSONArray(chunks.map { TextUtils.htmlEncode(it.text).replace("\n", "<br>") })
             val payload = JSONArray().put(JSONArray().put(texts).put("auto").put(target)).put("wt_lib")
@@ -118,54 +112,31 @@ internal class ElevatePlotTranslation(private val context: Context) {
                 headers = mapOf("X-Goog-API-Key" to "AIzaSyATBXajvzQLTDHEQbcpq0Ihe0vWDHmO520"),
                 requestBody = payload.toString().toRequestBody("application/json+protobuf".toMediaType()),
                 timeout = 12L)
-            status = "HTTP_${response.code}"
             if (response.code !in 200..299) return emptyList()
-            status = "INVALID_RESPONSE"
             val json = JSONArray(response.text)
             val translations = json.optJSONArray(0) ?: return emptyList()
             val detected = json.optJSONArray(1)
-            received = translations.length()
-            if (received != chunks.size) {
-                status = "COUNT_MISMATCH"
-                return emptyList()
-            }
+            if (translations.length() != chunks.size) return emptyList()
             chunks.mapIndexed { index, chunk ->
                 val value = translations.opt(index) as? String
                 if (value.isNullOrBlank()) null
                 else if (detected?.optString(index)?.let { sameLanguage(it, target) } == true) chunk.text
                 else if ('<' in value || '&' in value) value.html().toString()
                 else value
-            }.also { values ->
-                received = values.count { !it.isNullOrBlank() }
-                status = if (received == chunks.size) "OK" else "PARTIAL"
             }
-        } catch (cancelled: CancellationException) {
-            status = "CANCELLED"
-            throw cancelled
-        } catch (error: Exception) {
-            status = error.javaClass.simpleName
-            emptyList()
-        } finally {
-            Log.i("ElevatePlotTrace", "phase=RESPONSE target=$target attempt=$attempt" +
-                " chunks=${chunks.size} received=$received status=$status" +
-                " elapsedMs=${SystemClock.elapsedRealtime() - started}")
-        }
+        } catch (cancelled: CancellationException) { throw cancelled }
+          catch (_: Exception) { emptyList() }
     }
 
     private suspend fun resolve(sources: List<String>, target: String): Map<String, String> {
         val results = mutableMapOf<String, String>()
         val plainTexts = mutableMapOf<String, String>()
         val chunks = ArrayList<Chunk>()
-        var cacheHits = 0
-        var sameLanguageCount = 0
-        var cacheWrites = 0
         fun key(source: String) = "translateHtml\u0000$target\u0000$source"
         suspend fun publish(source: String, plain: String, value: String, cached: Boolean) {
             if (value.isBlank()) return
-            if (!cached) {
+            if (!cached)
                 ElevateMetadataDiskCache.write("plot_translation", key(source), value, 30L * 24 * 60 * 60 * 1000)
-                cacheWrites++
-            }
             if (value.trim() != plain.trim())
                 results[source] = TextUtils.htmlEncode(value).replace("\n", "<br>")
         }
@@ -176,12 +147,10 @@ internal class ElevatePlotTranslation(private val context: Context) {
             val cached = ElevateMetadataDiskCache.read("plot_translation", key(source))?.body
                 ?.takeIf { it.isNotBlank() }
             if (cached != null) {
-                cacheHits++
                 publish(source, plain, cached, true)
                 continue
             }
             if (plain.length >= 32 && detectedLanguage(plain)?.let { sameLanguage(it, target) } == true) {
-                sameLanguageCount++
                 publish(source, plain, plain, false)
                 continue
             }
@@ -198,9 +167,6 @@ internal class ElevatePlotTranslation(private val context: Context) {
                 start = end
             }
         }
-        Log.i("ElevatePlotTrace", "phase=CACHE target=$target sources=${sources.size}" +
-            " hits=$cacheHits localLanguage=$sameLanguageCount pendingSources=${plainTexts.size}" +
-            " chunks=${chunks.size}")
         val translated = mutableMapOf<String, MutableList<String>>()
         val failed = mutableSetOf<String>()
         var offset = 0
@@ -213,13 +179,13 @@ internal class ElevatePlotTranslation(private val context: Context) {
                 end++
             }
             val batch = chunks.subList(offset, end)
-            val first = request(batch, target, 1)
+            val first = request(batch, target)
             val values = MutableList(batch.size) { first.getOrNull(it) }
             val retry = values.indices.filter { values[it].isNullOrBlank() }
             if (retry.isNotEmpty()) {
                 // Retry only unresolved chunks once; keep successful chunks in source order.
                 delay(350L)
-                val recovered = request(retry.map { batch[it] }, target, 2)
+                val recovered = request(retry.map { batch[it] }, target)
                 retry.forEachIndexed { index, original ->
                     values[original] = recovered.getOrNull(index)
                 }
@@ -234,8 +200,6 @@ internal class ElevatePlotTranslation(private val context: Context) {
         for ((source, values) in translated) {
             if (source !in failed) publish(source, plainTexts.getValue(source), values.joinToString(" "), false)
         }
-        Log.i("ElevatePlotTrace", "phase=RESOLVE target=$target sources=${sources.size}" +
-            " changed=${results.size} failed=${failed.size} cacheWriteAttempts=$cacheWrites")
         return results
     }
 }
