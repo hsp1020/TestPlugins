@@ -72,12 +72,14 @@ internal class ElevateMetadataSwap(
 
     private data class EpisodeMeta(
         val name: String?, val description: String?, val poster: String?,
-        val date: String?, val runTime: Int?, val rating: Double?
+        val date: String?, val runTime: Int?, val rating: Double?,
+        val realName: String? = name
     ) {
         fun withFallback(other: EpisodeMeta?): EpisodeMeta = EpisodeMeta(
             name ?: other?.name, description ?: other?.description,
             poster ?: other?.poster, date ?: other?.date,
-            runTime ?: other?.runTime, rating ?: other?.rating
+            runTime ?: other?.runTime, rating ?: other?.rating,
+            realName ?: other?.realName
         )
     }
 
@@ -218,13 +220,20 @@ internal class ElevateMetadataSwap(
     private fun JSONObject.episodeMeta(tmdb: Boolean): EpisodeMeta {
         val still = if (tmdb) string("still_path")?.takeIf { it.startsWith("/") }
             ?.let { "https://image.tmdb.org/t/p/w500$it" } else string("thumbnail", "poster")
+        val number = if (tmdb) optInt("episode_number", -1)
+            else optInt("episode", optInt("number", -1))
+        val name = string(if (tmdb) "name" else "title", "name")
+        val realName = name?.takeUnless { TmdbEpisodeName.isDefault(it, number) }
+            ?: if (!tmdb) string("name")?.takeUnless { TmdbEpisodeName.isDefault(it, number) }
+                else null
         return EpisodeMeta(
-            string(if (tmdb) "name" else "title", "name"),
+            name,
             string("overview", "description"), still,
             string(if (tmdb) "air_date" else "firstAired", "released"),
             if (tmdb) optInt("runtime").takeIf { it > 0 } else minutes(string("runtime")),
             optDouble(if (tmdb) "vote_average" else "rating", Double.NaN)
-                .takeIf { it.isFinite() && it > 0 && it <= 10 }
+                .takeIf { it.isFinite() && it > 0 && it <= 10 },
+            realName
         )
     }
 
@@ -1424,7 +1433,7 @@ internal class ElevateMetadataSwap(
             val needsOriginalText = source.videos.any { video ->
                 val key = video.season?.let { season -> video.number?.let { season to it } }
                 val info = video.meta.withFallback(key?.let(tmdb::get))
-                info.name.isNullOrBlank() || info.description.isNullOrBlank()
+                info.realName.isNullOrBlank() || info.description.isNullOrBlank()
             }
             val originalText = if (needsOriginalText) originalEpisodeText(response, source.videos)
                 else emptyMap()
@@ -1458,8 +1467,12 @@ internal class ElevateMetadataSwap(
                 val key = video.season?.let { s -> video.number?.let { n -> s to n } }
                 val info = video.meta.withFallback(key?.let(tmdb::get))
                 val fallback = originalText[index]
-                val name = info.name?.takeIf(String::isNotBlank)
-                    ?: fallback?.name?.takeIf(String::isNotBlank)
+                val originalName = fallback?.name?.takeIf(String::isNotBlank)
+                val name = info.realName
+                    ?: originalName?.takeUnless {
+                        TmdbEpisodeName.isDefault(it, fallback?.episode ?: -1)
+                    }
+                    ?: info.name ?: originalName
                 val description = info.description?.takeIf(String::isNotBlank)
                     ?: fallback?.description?.takeIf(String::isNotBlank)
                 info.name?.let { payload.put("embeddedStreamTitle", it) }
@@ -1862,14 +1875,14 @@ internal class ElevateMetadataSwap(
                                 it.season == appSeason
                             }.map { it.meta }.let { list ->
                                 list.isNotEmpty() && list.all {
-                                    it.name != null && it.description != null &&
+                                    it.realName != null && it.description != null &&
                                     it.poster != null && it.date != null &&
                                     it.runTime != null && it.rating != null
                                 }
                             } else numbersBySeason[appSeason].orEmpty().distinct()
                                 .takeIf { it.isNotEmpty() }?.all { number ->
                                     verifiedAddon[appSeason to number]?.let {
-                                        it.name != null && it.description != null &&
+                                        it.realName != null && it.description != null &&
                                             it.poster != null && it.date != null &&
                                             it.runTime != null && it.rating != null
                                     } == true
@@ -2313,7 +2326,11 @@ internal class ElevateMetadataSwap(
                         if (info == null) return@map episode
                         // Keep the original field whenever the TMDB value is missing.
                         episode.copy(
-                            name = info.name ?: episode.name,
+                            name = info.realName
+                                ?: episode.name?.takeIf(String::isNotBlank)?.takeUnless {
+                                    TmdbEpisodeName.isDefault(it, episode.episode)
+                                }
+                                ?: info.name ?: episode.name,
                             description = info.description ?: episode.description,
                             poster = info.poster ?: episode.poster,
                             score = info.rating?.let { Score.from10(it) } ?: episode.score,
