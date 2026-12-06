@@ -1960,18 +1960,17 @@ class SettingsBottomFragment(
         onClose(progressDialog) { if (!delivered) request?.cancel() }
         request = uiScope.launch {
             val currentUrl = stremioManifestUrl(item.link)
-            val manifestResponse = withContext(Dispatchers.IO) {
+            val manifestResult = withContext(Dispatchers.IO) {
                 try {
-                    com.lagradost.cloudstream3.app.get(currentUrl, timeout = 10L)
+                    val response = com.lagradost.cloudstream3.app.get(currentUrl, timeout = 10L)
+                    response.text to response.headers.toList()
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (error: Exception) {
                     null
                 }
             }
-            val manifestText = manifestResponse?.text
-            if (manifestResponse != null) {
-            }
+            val manifestText = manifestResult?.first
             if (!isActive || !alive(owner) || !progressDialog.isShowing) return@launch
             delivered = true
             progressDialog.dismiss()
@@ -1990,7 +1989,7 @@ class SettingsBottomFragment(
                 val catalogs = manifest.catalogs
                 val key = stremioCatalogKey(item.link)
                 val cachePolicy = stremioManifestCachePolicy(
-                    manifestResponse?.headers?.toList().orEmpty())
+                    manifestResult?.second.orEmpty())
                 val noStore = cachePolicy.noStore
                 val ttl = cachePolicy.ttlMs
                 val version = runCatching { JSONObject(manifestText).optString("version") }
