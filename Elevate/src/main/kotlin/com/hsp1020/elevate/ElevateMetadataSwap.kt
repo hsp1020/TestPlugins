@@ -158,7 +158,7 @@ internal class ElevateMetadataSwap(
                 syncData = sync,
                 title = title ?: original.title, // Required identity label, not an artwork fallback.
                 titleText = txt(title ?: original.title),
-                plotText = txt(overview.orEmpty()),
+                plotText = overview?.takeIf(String::isNotBlank)?.let { txt(it) } ?: original.plotText,
                 posterImage = poster, posterBackgroundImage = background,
                 backgroundPosterUrl = background, logoUrl = logo,
                 posterHeaders = null, tags = genres,
@@ -1361,7 +1361,7 @@ internal class ElevateMetadataSwap(
                 activateLinks()
                 suppressNativeTrailers()
                 val publishedPlotSource = when {
-                    current.overview.isNullOrBlank() -> "EMPTY"
+                    current.overview.isNullOrBlank() -> "NATIVE_FALLBACK"
                     provider == "AIO" && aioPlot -> "AIO"
                     tmdbPlot -> "TMDB"
                     else -> "UNKNOWN"
@@ -1371,6 +1371,42 @@ internal class ElevateMetadataSwap(
                         " aioPlot=$aioPlot tmdbPlot=$tmdbPlot publishedPlotSource=$publishedPlotSource")
                 updateEpisodes()
             }
+        }
+
+        /** Match original text only by unique, explicit episode identity, never display numbering. */
+        private fun originalEpisodeText(response: TvSeriesLoadResponse, videos: List<AioVideo>):
+            Map<Int, Episode> {
+            val episodeId = Regex("(?:tt[0-9]+:[0-9]+:[1-9][0-9]*|(?:mal|anilist|kitsu):[0-9]+:(?:[0-9]+:)?[1-9][0-9]*|tmdb:[0-9]+:[0-9]+:[1-9][0-9]*)")
+            val imdbId = Regex("tt[0-9]+")
+            val seriesImdb = response.syncData["imdb"]?.takeIf(imdbId::matches)
+            val sourceId = Uri.decode(response.url.substringBefore('?')
+                .substringAfterLast('/').removeSuffix(".json"))
+            fun keys(id: String?, imdb: String?, season: Int?, number: Int?): Set<String> {
+                val explicit = id?.takeIf(episodeId::matches)
+                val exactImdb = explicit?.takeIf { it.startsWith("tt") }
+                val alias = if (exactImdb == null && seriesImdb != null && imdb == seriesImdb &&
+                    season != null && season >= 0 && number != null && number > 0)
+                    "$seriesImdb:$season:$number" else null
+                return setOfNotNull(explicit, alias)
+            }
+            val native = response.episodes.flatMap { ep ->
+                val raw = runCatching { JSONObject(ep.data) }.getOrNull()
+                    ?: return@flatMap emptyList()
+                keys(raw.string("id"), raw.string("imdbId"),
+                    raw.optInt("imdbSeason", -1), raw.optInt("imdbEpisode", -1))
+                    .map { it to ep }
+            }.groupBy({ it.first }, { it.second })
+            val candidates = videos.map { video ->
+                val imdb = video.imdbId ?: sourceId.takeIf { it == seriesImdb }
+                val ids = keys(video.id, imdb, video.imdbSeason, video.imdbEpisode)
+                // A duplicate identifier is ambiguous even if another alias happens to match.
+                if (ids.any { (native[it]?.size ?: 0) > 1 }) null
+                else ids.flatMap { native[it].orEmpty() }.distinctBy { it.data }.singleOrNull()
+            }
+            val counts = candidates.filterNotNull().groupingBy { it.data }.eachCount()
+            return candidates.mapIndexedNotNull { index, ep ->
+                ep?.takeIf { counts[it.data] == 1 }?.let { index to it }
+            }.toMap()
         }
 
         private fun buildAioSeries(
@@ -1385,6 +1421,13 @@ internal class ElevateMetadataSwap(
             val specialSeason = if (source.videos.any { it.season == 0 })
                 (source.videos.mapNotNull { it.season?.takeIf { n -> n > 0 } }
                     .maxOrNull() ?: 0) + 1 else null
+            val needsOriginalText = source.videos.any { video ->
+                val key = video.season?.let { season -> video.number?.let { season to it } }
+                val info = video.meta.withFallback(key?.let(tmdb::get))
+                info.name.isNullOrBlank() || info.description.isNullOrBlank()
+            }
+            val originalText = if (needsOriginalText) originalEpisodeText(response, source.videos)
+                else emptyMap()
             val episodes = source.videos.mapIndexed { index, video ->
                 val season = if (video.season == 0) specialSeason else video.season
                 val number = video.number ?: index + 1
@@ -1414,14 +1457,19 @@ internal class ElevateMetadataSwap(
                 video.streams?.let { payload.put("embeddedStreams", it.toString()) }
                 val key = video.season?.let { s -> video.number?.let { n -> s to n } }
                 val info = video.meta.withFallback(key?.let(tmdb::get))
+                val fallback = originalText[index]
+                val name = info.name?.takeIf(String::isNotBlank)
+                    ?: fallback?.name?.takeIf(String::isNotBlank)
+                val description = info.description?.takeIf(String::isNotBlank)
+                    ?: fallback?.description?.takeIf(String::isNotBlank)
                 info.name?.let { payload.put("embeddedStreamTitle", it) }
                 @Suppress("DEPRECATION_ERROR")
                 val episode = Episode(payload.toString())
                 episode.season = season
                 episode.episode = number
-                episode.name = info.name ?: "Episode $number"
+                episode.name = name ?: "Episode $number"
                 episode.posterUrl = info.poster
-                episode.description = info.description
+                episode.description = description
                 episode.score = info.rating?.let { Score.from10(it) }
                 episode.date = date(info.date)
                 episode.runTime = info.runTime
