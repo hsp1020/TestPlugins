@@ -42,8 +42,10 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
 import org.json.JSONObject
 import java.util.WeakHashMap
 
@@ -148,57 +150,33 @@ internal class ElevateActorHook(
     }
 
     private suspend fun tmdb(raw: String, movie: Boolean, locale: String,
-        season: Int?): CastResult? {
+        season: Int?, knownCreators: JSONArray?): CastResult? {
         val id = positive(raw)
         val apiKey = ElevateIdResolver.tmdbApiKey()
         if (id == null || apiKey == null) {
             return null
         }
         return try {
-            // Credits live in a separate shared cache entry, not inside details().
-            val json = (if (movie) ElevateTmdbMetadata.credits(id, true, locale)
-                else season?.let { ElevateTmdbMetadata.aggregateCredits(id, it, locale) }
-                    ?: ElevateTmdbMetadata.aggregateCredits(id, null, locale)) ?: return null
+            val (json, creators) = coroutineScope {
+                val creatorTask = if (!movie && knownCreators == null) async {
+                    ElevateTmdbMetadata.details(id, false, locale, requireCreators = true)
+                        ?.optJSONArray("created_by")
+                } else null
+                val credits = if (movie) ElevateTmdbMetadata.credits(id, true, locale)
+                    else season?.let { ElevateTmdbMetadata.aggregateCredits(id, it, locale) }
+                        ?: ElevateTmdbMetadata.aggregateCredits(id, null, locale)
+                credits to (knownCreators ?: creatorTask?.await())
+            }
+            if (json == null) return null
             withContext(Dispatchers.Default) {
                 val pairs = ArrayList<Pair<ActorData, ElevateActorPersonRef>>()
-                val crew = json.optJSONArray("crew")
-                if (crew != null) for (i in 0 until crew.length()) {
-                    val obj = crew.optJSONObject(i) ?: continue
-                    val jobs = if (movie) listOf(obj.optString("job")) else
-                        obj.optJSONArray("jobs")?.let { list ->
-                            (0 until list.length()).mapNotNull { list.optJSONObject(it)?.optString("job") }
-                        }.orEmpty()
-                    val roles = jobs.mapNotNull { job ->
-                        when {
-                            job == "Director" -> "Director"
-                            job == "Writer" || !movie && job in setOf("Screenplay", "Story", "Teleplay") -> "Writer"
-                            else -> null
-                        }
-                    }.distinct()
-                    if (roles.isEmpty()) continue
-                    val job = roles.sortedBy { if (it == "Director") 0 else 1 }.joinToString(", ")
-                    val name = obj.optString("name").takeIf(String::isNotBlank) ?: continue
-                    val personId = obj.optInt("id").takeIf { it > 0 } ?: continue
-                    val photo = obj.optString("profile_path")
-                        .takeIf { it.startsWith("/") }
+                for ((obj, job) in ElevateTmdbMetadata.representativeCrew(json, creators, movie, !movie)) {
+                    val name = obj.optString("name")
+                    val personId = obj.optInt("id")
+                    val photo = obj.optString("profile_path").takeIf { it.startsWith("/") }
                         ?.let { "https://image.tmdb.org/t/p/w185$it" } ?: noActorImage
-                    val existing = pairs.indexOfFirst { it.second.id == personId }
-                    if (existing >= 0) {
-                        val roles = listOfNotNull(pairs[existing].first.roleString, job)
-                            .flatMap { it.split(", ") }.distinct()
-                            .let { if (movie) it else it.sortedBy { role -> if (role == "Director") 0 else 1 } }
-                            .joinToString(", ")
-                        pairs[existing] = ActorData(Actor(name, photo), roleString = roles) to
-                            ElevateActorPersonRef(personId, name, photo, true)
-                    } else pairs += ActorData(Actor(name, photo), roleString = job) to
+                    pairs += ActorData(Actor(name, photo), roleString = job) to
                         ElevateActorPersonRef(personId, name, photo, true)
-                }
-                if (!movie) pairs.sortBy { row ->
-                    when (row.first.roleString) {
-                        "Director, Writer" -> 0
-                        "Director" -> 1
-                        else -> 2
-                    }
                 }
                 val cast = json.optJSONArray("cast")
                 if (cast != null) for (i in 0 until cast.length()) {
@@ -348,7 +326,13 @@ internal class ElevateActorHook(
         val attemptedTmdb = mutableSetOf<String>()
         suspend fun lookupTmdb(raw: String): CastResult? {
             val id = positive(raw) ?: return null
-            return if (attemptedTmdb.add(id)) tmdb(id, movie, locale, tmdbSeason) else null
+            if (!attemptedTmdb.add(id)) return null
+            val creators = if (movie) null else page.syncData["tmdb_creators"]?.let { raw ->
+                runCatching { JSONObject(raw) }.getOrNull()?.takeIf {
+                    it.optString("id") == id && it.optString("locale").equals(locale, true)
+                }?.optJSONArray("people")
+            }
+            return tmdb(id, movie, locale, tmdbSeason, creators)
         }
         for (candidate in options) {
             val result = when (candidate) {

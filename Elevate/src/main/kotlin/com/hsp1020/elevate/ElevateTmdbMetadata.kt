@@ -141,9 +141,32 @@ internal object ElevateTmdbMetadata {
 
     /** Full detail from the same response as /credits; no second TMDB request on cache hits. */
     suspend fun details(id: String, movie: Boolean, locale: String,
-        includeCredits: Boolean = false): JSONObject? =
+        includeCredits: Boolean = false, requireCreators: Boolean = false): JSONObject? =
         resolve(id, movie, locale, needsDetails = true,
-            needsCredits = includeCredits, prefetchCredits = includeCredits)?.details
+            needsCredits = includeCredits, prefetchCredits = includeCredits,
+            requireCreators = requireCreators)?.details
+
+    /** Series creators are work-level; cast and writer fallback retain their existing credit scope. */
+    fun representativeCrew(credits: JSONObject?, creators: JSONArray?, movie: Boolean,
+        aggregate: Boolean): List<Pair<JSONObject, String>> {
+        fun rows(array: JSONArray?) = (0 until (array?.length() ?: 0)).mapNotNull { i ->
+            array?.optJSONObject(i)?.takeIf {
+                it.optInt("id") > 0 && !it.isNull("name") && it.optString("name").isNotBlank()
+            }
+        }
+        fun jobs(person: JSONObject) = if (!aggregate) listOf(person.optString("job"))
+            else rowsOfJobs(person.optJSONArray("jobs"))
+        val primary = if (movie) rows(credits?.optJSONArray("crew"))
+            .filter { "Director" in jobs(it) } else rows(creators)
+        val role = if (movie) "Director" else "Creator"
+        if (primary.isNotEmpty()) return primary.distinctBy { it.optInt("id") }.map { it to role }
+        return rows(credits?.optJSONArray("crew")).filter { person ->
+            jobs(person).any { it == "Writer" || it == "Screenplay" || it == "Story" || it == "Teleplay" }
+        }.distinctBy { it.optInt("id") }.map { it to "Writer" }
+    }
+
+    private fun rowsOfJobs(jobs: JSONArray?) = (0 until (jobs?.length() ?: 0))
+        .mapNotNull { jobs?.optJSONObject(it)?.optString("job") }
 
     /** Second request only when preferred-language and English logos are absent. */
     suspend fun originalLogos(id: String, movie: Boolean, original: String): JSONArray? {
@@ -285,7 +308,7 @@ internal object ElevateTmdbMetadata {
     private suspend fun resolve(
         id: String, movie: Boolean, locale: String,
         needsDetails: Boolean, needsCredits: Boolean, prefetchCredits: Boolean,
-        aggregate: Boolean = false, season: Int? = null
+        aggregate: Boolean = false, season: Int? = null, requireCreators: Boolean = false
     ): Entry? {
         val number = id.toLongOrNull()?.takeIf { it > 0 } ?: return null
         val kind = if (movie) "movie" else "tv"
@@ -322,7 +345,8 @@ internal object ElevateTmdbMetadata {
                 val previous = cache[key]?.fresh(now)
                 val hasDetails = aggregate || previous?.detailLoaded == true || previous?.originalLanguage != null
                 val hasCredits = previous?.creditsLocale == normalizedLocale && previous?.credits != null
-                val hasFullDetails = previous?.detailLocale == normalizedLocale && previous?.details != null
+                val hasFullDetails = previous?.detailLocale == normalizedLocale && previous?.details != null &&
+                    (!requireCreators || previous.details.has("created_by"))
                 if (hasDetails && (!needsCredits || hasCredits) &&
                     (!needsDetails || hasFullDetails)) {
                     MetaTrace.log("TMDB_DETAIL_CACHE", "key=$key state=RAM details=$needsDetails credits=$needsCredits")
@@ -373,9 +397,10 @@ internal object ElevateTmdbMetadata {
                                     "first_air_date", "runtime", "episode_run_time",
                                     "status", "seasons", "images", "videos", "release_dates",
                                     "content_ratings", "translations", "original_language",
-                                    "original_title", "original_name")) {
+                                    "original_title", "original_name", "created_by")) {
                                     if (json.has(field)) put(field, json.get(field))
                                 }
+                                if (!movie && !has("created_by")) put("created_by", JSONArray())
                             } else null
                             val foundCredits = if (fetchCredits) {
                                 if (fetchDetails) json.optJSONObject("credits") else json

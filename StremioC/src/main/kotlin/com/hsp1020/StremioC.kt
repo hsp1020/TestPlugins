@@ -5279,7 +5279,8 @@ open class StremioC(
         val fetchedBackdrop: String? = null,
         val fetchedPoster: String? = null,
         val fetchedGenres: List<String> = emptyList(),
-        val verifiedTmdbId: String? = null
+        val verifiedTmdbId: String? = null,
+        val creators: List<TmdbCreditPerson>? = null
     )
 
     private data class ProviderArtInfo(
@@ -5855,7 +5856,8 @@ open class StremioC(
                 detailRes.genres.orEmpty().mapNotNull { it.name?.takeIf(String::isNotBlank) },
                 detailRes.id?.toString()?.takeIf { it == tmdbIdStr &&
                     finalImdbId?.let { imdb -> IMDB_ID_REGEX.matches(imdb) &&
-                        detailRes.external_ids?.imdb_id == imdb } == true }
+                        detailRes.external_ids?.imdb_id == imdb } == true },
+                detailRes.createdBy?.takeIf { !isMovie && detailRes.id?.toString() == tmdbIdStr }
             )
         }
 
@@ -6577,10 +6579,25 @@ open class StremioC(
                 finalLogo, tmdbData?.fetchedLogo, tmdbData?.fetchedLogoFallback == true
             )
             val fallbackActors = MetaTrace.timed("STREMIO_CAST_WAIT", traceKey) { creditsDeferred?.await().orEmpty() }
-            val finalActors = if (nativeActors.isEmpty()) fallbackActors
+            val sourceActors = if (nativeActors.isEmpty()) fallbackActors
                 else if (nativeActors.none { !it.crew })
                     nativeActors + fallbackActors.filter { !it.crew }
                 else nativeActors
+            val creators = if (!isAnimeMedia && tmdbType == "tv") tmdbData?.creators else null
+            val finalActors = if (isAnimeMedia) sourceActors else {
+                val creatorRows = creators.orEmpty().mapNotNull { person ->
+                    val name = person.name?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+                    val id = person.id?.takeIf { it > 0 } ?: return@mapNotNull null
+                    AioActorRow(ActorData(Actor(name, provider.getActorUrl(person.profilePath)
+                        ?: noActorImage), roleString = "Creator"), id, true)
+                }.distinctBy { it.id }
+                fun crew(role: String) = sourceActors.filter {
+                    it.crew && it.data.roleString?.split(", ")?.contains(role) == true
+                }.map { it.copy(data = it.data.copy(roleString = role)) }
+                val selected = if (isMovieForSync) crew("Director").ifEmpty { crew("Writer") }
+                    else creatorRows.ifEmpty { crew("Writer") }
+                selected + sourceActors.filter { !it.crew }
+            }
 
             fun LoadResponse.attachMappedIds() {
                 val validImdb = cleanImdbId?.takeIf { it.startsWith("tt") }
@@ -6615,6 +6632,17 @@ open class StremioC(
                     .mapNotNull { it?.trim()?.lowercase()?.takeIf { code ->
                         code.matches(Regex("[a-z]{2,3}")) && code != "und"
                     } }.firstOrNull()?.let { syncData["original_language"] = it }
+                val verifiedCreatorId = tmdbData?.verifiedTmdbId
+                if (creators != null && verifiedCreatorId != null) {
+                    syncData["tmdb_creators"] = org.json.JSONObject()
+                        .put("id", verifiedCreatorId).put("locale", StremioTmdb.language())
+                        .put("people", org.json.JSONArray().apply {
+                            creators.forEach { person ->
+                                put(org.json.JSONObject().put("id", person.id)
+                                    .put("name", person.name).put("profile_path", person.profilePath))
+                            }
+                        }).toString()
+                }
                 if (genreIds.isNotEmpty()) syncData["tmdb_animation"] = (16 in genreIds).toString()
                 val metadataSwapAllowed = StremioC.isMetadataSwapAllowed(provider.mainUrl)
                 syncData["metadata_swap_allowed"] = metadataSwapAllowed.toString()
@@ -7377,7 +7405,8 @@ private data class TmdbDetailResponse(
     @JsonProperty("videos") val videos: ResultsTrailer? = null, 
     @JsonProperty("external_ids") val external_ids: ExternalIds? = null, 
     @JsonProperty("translations") val translations: TmdbTranslations? = null,
-    @JsonProperty("vote_average") val vote_average: Double? = null
+    @JsonProperty("vote_average") val vote_average: Double? = null,
+    @JsonProperty("created_by") val createdBy: List<TmdbCreditPerson>? = null
 )
 
 private data class TmdbImages(@JsonProperty("logos") val logos: List<TmdbLogo>? = null)
