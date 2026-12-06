@@ -745,13 +745,8 @@ private class NativeDetailSearchHook(private val app: Application) : Application
         private val titleView: TextView? =
             root.resources.getIdentifier("result_title", "id", root.context.packageName)
                 .takeIf { it != 0 }?.let { root.findViewById<TextView>(it) }
-        private fun searchTitle(): String {
-            val shown = titleView?.text?.toString().orEmpty()
-            val tag = titleView?.getTag(R.id.result_title) as? Pair<*, *>
-            return (if (tag?.second == shown) tag?.first as? String ?: shown else shown).trim()
-        }
         private val click = View.OnClickListener {
-            val shown = searchTitle()
+            val shown = titleView?.text?.toString()?.trim().orEmpty()
             val argument = fragment.arguments?.getString("name")?.trim().orEmpty()
             val title = shown.ifEmpty { argument }
             val type = fragment.arguments?.getString("url")
@@ -780,7 +775,7 @@ private class NativeDetailSearchHook(private val app: Application) : Application
             if (fragment.view === root && root.isAttachedToWindow) {
                 button.setOnClickListener {
                     fragment.activity?.let { activity ->
-                        val title = searchTitle()
+                        val title = titleView?.text?.toString()?.trim().orEmpty()
                             .ifEmpty { fragment.arguments?.getString("name").orEmpty() }
                         QuickSearchFragment.pushSearch(activity, title)
                     }
