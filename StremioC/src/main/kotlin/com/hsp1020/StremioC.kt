@@ -6813,7 +6813,10 @@ open class StremioC(
             tmdbEpisodeKey: String? = null,
             mappedTmdbOnly: Boolean = false
         ): Episode { 
-            val unknownEpisode = type != "movie" && type != "series" && (episode ?: number ?: 0) <= 0
+            val preferAddon = type == "movie" || type == "series"
+            val unknownEpisode = !preferAddon && (episode ?: number ?: 0) <= 0
+            fun validText(value: String?): String? =
+                value?.takeIf { it.isNotBlank() && !it.trim().equals("null", ignoreCase = true) }
             val tmdbEp = when {
                 unknownEpisode -> null
                 mappedTmdbOnly -> tmdbEpisodeKey?.let { tmdbMetaMap[it] }
@@ -6830,9 +6833,12 @@ open class StremioC(
                     " sourceThumb=${!thumbnail.isNullOrBlank()} sourcePlot=${!(overview ?: description).isNullOrBlank()}" +
                     " tmdbThumb=${!tmdbEp?.stillPath.isNullOrBlank()} tmdbPlot=${!tmdbEp?.overview.isNullOrBlank()}" +
                     " tmdbRating=${tmdbEp?.voteAverage} tmdbAirDate=${tmdbEp?.airDate}")
-            val finalAirDate = if (unknownEpisode) null else (
-                tmdbEp?.airDate?.takeIf { it.isNotBlank() } ?: this@Video.firstAired ?: this@Video.released
-            )
+            val finalAirDate = when {
+                unknownEpisode -> null
+                preferAddon -> validText(this@Video.firstAired) ?: validText(this@Video.released)
+                    ?: validText(tmdbEp?.airDate)
+                else -> tmdbEp?.airDate?.takeIf { it.isNotBlank() } ?: this@Video.firstAired ?: this@Video.released
+            }
             val airedYearInt = finalAirDate?.split("-")?.first()?.toIntOrNull()
 
             if (displaySeason >= 21) android.util.Log.i("StremioSourceTrace",
@@ -6870,10 +6876,16 @@ open class StremioC(
                 embeddedStreams = embeddedStreamsJson(),
                 embeddedStreamTitle = title ?: name
             )) {
-                val rawTitle = this@Video.name ?: this@Video.title ?: "Episode $displayEpisode"
+                val sourceTitle = if (preferAddon)
+                    validText(this@Video.name) ?: validText(this@Video.title)
+                else this@Video.name ?: this@Video.title
+                val rawTitle = sourceTitle ?: "Episode $displayEpisode"
                 val cleanOriginalTitle = if (rawTitle.contains("📄")) rawTitle.substringAfter("📄").replace("\n", "").trim() else rawTitle.replace("\n", "").trim()
 
-                this.name = if (tmdbEp?.name != null) tmdbEp.name else cleanOriginalTitle
+                this.name = if (preferAddon)
+                    sourceTitle?.let { validText(cleanOriginalTitle) }
+                        ?: validText(tmdbEp?.name) ?: "Episode $displayEpisode"
+                else if (tmdbEp?.name != null) tmdbEp.name else cleanOriginalTitle
                 val tmdbThumb = tmdbEp?.stillPath?.takeIf(String::isNotBlank)
                     ?.let { "https://image.tmdb.org/t/p/w500$it" }
                 val originalThumb = thumbnail?.takeIf(String::isNotBlank)
@@ -6881,8 +6893,11 @@ open class StremioC(
                     tmdbThumb ?: originalThumb ?: TRANSPARENT_PIXEL
                 else originalThumb ?: tmdbThumb ?: TRANSPARENT_PIXEL
 
-                var finalEpDesc = (tmdbEp?.overview ?: this@Video.overview ?: this@Video.description)?.takeIf { it != "null" }
-                if (type != "movie" && type != "series" && !unknownEpisode) {
+                var finalEpDesc = if (preferAddon)
+                    validText(this@Video.overview) ?: validText(this@Video.description)
+                        ?: validText(tmdbEp?.overview)
+                else (tmdbEp?.overview ?: this@Video.overview ?: this@Video.description)?.takeIf { it != "null" }
+                if (!preferAddon && !unknownEpisode) {
                     finalEpDesc = if (finalEpDesc.isNullOrBlank()) cleanOriginalTitle else "$finalEpDesc<br>$cleanOriginalTitle"
                 }
 
