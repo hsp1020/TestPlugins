@@ -18,6 +18,8 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import org.json.JSONArray
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.RequestBody.Companion.toRequestBody
 import java.util.Locale
 
 /** Only active consumers share work; no background prefetch or separate persistent cache. */
@@ -25,7 +27,7 @@ internal class ElevatePlotTranslation(private val context: Context) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val gate = Semaphore(6)
     private val flights = mutableMapOf<Pair<String, String>, Flight>()
-    private class Flight(val task: Deferred<String?>, var consumers: Int = 0)
+    private class Flight(val task: Deferred<Map<String, String>>, var consumers: Int = 0)
 
     fun stop() = scope.cancel()
 
@@ -65,79 +67,128 @@ internal class ElevatePlotTranslation(private val context: Context) {
           catch (_: Exception) { null }
     }
 
-    suspend fun translate(source: String, target: String): String? {
-        if (source.isBlank()) return null
-        val key = source to target
-        val flight = synchronized(flights) {
-            (flights[key] ?: Flight(scope.async(start = CoroutineStart.LAZY) {
-                gate.withPermit { resolve(source, target) }
-            }).also { flights[key] = it }).also { it.consumers++ }
+    suspend fun translateMany(sources: Collection<String>, target: String): Map<String, String> {
+        val keys = sources.filter(String::isNotBlank).distinct().map { it to target }
+        if (keys.isEmpty()) return emptyMap()
+        val acquired = synchronized(flights) {
+            val missing = keys.filterNot(flights::containsKey)
+            if (missing.isNotEmpty()) {
+                val flight = Flight(scope.async(start = CoroutineStart.LAZY) {
+                    gate.withPermit { resolve(missing.map { it.first }, target) }
+                })
+                missing.forEach { flights[it] = flight }
+            }
+            keys.map { key -> key to checkNotNull(flights[key]) }.also { pairs ->
+                pairs.map { it.second }.distinct().forEach { it.consumers++ }
+            }
         }
+        val active = acquired.map { it.second }.distinct()
         return try {
-            flight.task.start()
-            flight.task.await()
+            active.forEach { it.task.start() }
+            val results = active.associateWith { it.task.await() }
+            acquired.mapNotNull { (key, flight) ->
+                results[flight]?.get(key.first)?.let { key.first to it }
+            }.toMap()
         } finally {
             synchronized(flights) {
-                if (--flight.consumers == 0 && flights[key] === flight) {
-                    flights.remove(key)
-                    flight.task.cancel()
+                active.forEach { flight ->
+                    if (--flight.consumers == 0) {
+                        flights.entries.removeAll { it.value === flight }
+                        flight.task.cancel()
+                    }
                 }
             }
         }
     }
 
-    private suspend fun resolve(source: String, target: String): String? {
+    private data class Chunk(val source: String, val text: String)
+
+    private suspend fun request(chunks: List<Chunk>, target: String): List<String?> {
         return try {
-            // Preserve paragraph breaks; send text rather than markup to the translator.
+            val texts = JSONArray(chunks.map { TextUtils.htmlEncode(it.text).replace("\n", "<br>") })
+            val payload = JSONArray().put(JSONArray().put(texts).put("auto").put(target)).put("wt_lib")
+            val response = app.post("https://translate-pa.googleapis.com/v1/translateHtml",
+                headers = mapOf("X-Goog-API-Key" to "AIzaSyATBXajvzQLTDHEQbcpq0Ihe0vWDHmO520"),
+                requestBody = payload.toString().toRequestBody("application/json+protobuf".toMediaType()),
+                timeout = 12L)
+            if (response.code !in 200..299) return emptyList()
+            val json = JSONArray(response.text)
+            val translations = json.optJSONArray(0) ?: return emptyList()
+            val detected = json.optJSONArray(1)
+            if (translations.length() != chunks.size) return emptyList()
+            chunks.mapIndexed { index, chunk ->
+                val value = translations.opt(index) as? String
+                if (value.isNullOrBlank()) null
+                else if (detected?.optString(index)?.let { sameLanguage(it, target) } == true) chunk.text
+                else if ('<' in value || '&' in value) value.html().toString()
+                else value
+            }
+        } catch (cancelled: CancellationException) { throw cancelled }
+          catch (_: Exception) { emptyList() }
+    }
+
+    private suspend fun resolve(sources: List<String>, target: String): Map<String, String> {
+        val results = mutableMapOf<String, String>()
+        val plainTexts = mutableMapOf<String, String>()
+        val chunks = ArrayList<Chunk>()
+        fun key(source: String) = "translateHtml\u0000$target\u0000$source"
+        suspend fun publish(source: String, plain: String, value: String, cached: Boolean) {
+            if (value.isBlank()) return
+            if (!cached)
+                ElevateMetadataDiskCache.write("plot_translation", key(source), value, 30L * 24 * 60 * 60 * 1000)
+            if (value.trim() != plain.trim())
+                results[source] = TextUtils.htmlEncode(value).replace("\n", "<br>")
+        }
+        for (source in sources) {
             val plain = if ('<' in source || '&' in source)
                 source.replace("\n", "<br>").html().toString().trim() else source.trim()
-            if (plain.isBlank()) return null
-            val key = "$target\u0000$source"
-            val cached = ElevateMetadataDiskCache.read("plot_translation", key)?.body
+            if (plain.isBlank()) continue
+            val cached = ElevateMetadataDiskCache.read("plot_translation", key(source))?.body
                 ?.takeIf { it.isNotBlank() }
-            val result = cached ?: if (detectedLanguage(plain)?.let { sameLanguage(it, target) } == true) {
-                plain
-            } else {
-                val chunks = ArrayList<String>()
-                var start = 0
-                while (start < plain.length) {
-                    var end = minOf(start + 1500, plain.length)
-                    if (end < plain.length) {
-                        val split = plain.lastIndexOfAny(charArrayOf(' ', '\n', '\t'), end - 1)
-                        if (split > start + 750) end = split + 1
-                        if (plain[end - 1].isHighSurrogate()) end--
-                    }
-                    chunks.add(plain.substring(start, end))
-                    start = end
-                }
-                val translated = ArrayList<String>(chunks.size)
-                for (chunk in chunks) {
-                    val response = app.get("https://translate.googleapis.com/translate_a/single",
-                        params = mapOf("client" to "gtx", "sl" to "auto", "tl" to target,
-                            "dt" to "t", "q" to chunk), timeout = 12L)
-                    if (response.code !in 200..299) return null
-                    val json = JSONArray(response.text)
-                    val detected = json.optString(2)
-                    if (sameLanguage(detected, target)) {
-                        translated.add(chunk)
-                    } else {
-                        val rows = json.optJSONArray(0) ?: return null
-                        val value = buildString {
-                            for (i in 0 until rows.length()) {
-                                val row = rows.optJSONArray(i) ?: continue
-                                if (!row.isNull(0)) append(row.optString(0))
-                            }
-                        }
-                        if (value.isBlank() || value.trim() == chunk.trim()) return null
-                        translated.add(value)
-                    }
-                }
-                if (chunks.size == 1) translated.first() else translated.joinToString(" ")
+            if (cached != null) {
+                publish(source, plain, cached, true)
+                continue
             }
-            if (cached == null)
-                ElevateMetadataDiskCache.write("plot_translation", key, result, 30L * 24 * 60 * 60 * 1000)
-            if (result == plain) null else TextUtils.htmlEncode(result).replace("\n", "<br>")
-        } catch (cancelled: CancellationException) { throw cancelled }
-          catch (_: Exception) { null }
+            if (plain.length >= 32 && detectedLanguage(plain)?.let { sameLanguage(it, target) } == true) {
+                publish(source, plain, plain, false)
+                continue
+            }
+            plainTexts[source] = plain
+            var start = 0
+            while (start < plain.length) {
+                var end = minOf(start + 1500, plain.length)
+                if (end < plain.length) {
+                    val split = plain.lastIndexOfAny(charArrayOf(' ', '\n', '\t'), end - 1)
+                    if (split > start + 750) end = split + 1
+                    if (plain[end - 1].isHighSurrogate()) end--
+                }
+                chunks.add(Chunk(source, plain.substring(start, end)))
+                start = end
+            }
+        }
+        val translated = mutableMapOf<String, MutableList<String>>()
+        val failed = mutableSetOf<String>()
+        var offset = 0
+        while (offset < chunks.size) {
+            var end = offset
+            var length = 0
+            while (end < chunks.size && end - offset < 20 &&
+                length + chunks[end].text.length <= 6000) {
+                length += chunks[end].text.length
+                end++
+            }
+            val batch = chunks.subList(offset, end)
+            val values = request(batch, target)
+            batch.forEachIndexed { index, chunk ->
+                val value = values.getOrNull(index)
+                if (value.isNullOrBlank()) failed.add(chunk.source)
+                else translated.getOrPut(chunk.source) { ArrayList() }.add(value)
+            }
+            offset = end
+        }
+        for ((source, values) in translated) {
+            if (source !in failed) publish(source, plainTexts.getValue(source), values.joinToString(" "), false)
+        }
+        return results
     }
 }

@@ -70,7 +70,7 @@ internal enum class ElevateFeature(
     METADATA_SWAP("Home & Library", "Metadata Swap",
         "Swap displayed detail metadata from TMDB or an AIOMetadata addon without changing playback and sync data."),
     PLOT_TRANSLATION("Home & Library", "Plot Translation",
-        "Translate content and episode descriptions into the app language."),
+        "Translate content and episode titles and descriptions into the app language, retaining original titles in parentheses."),
     PMDB_RATINGS("Home & Library", "PMDB Ratings",
         "Show PublicMetaDB ratings on home previews and detail pages without an API key."),
     EXTERNAL_DOWNLOADS("Home & Library", "External Downloads",
