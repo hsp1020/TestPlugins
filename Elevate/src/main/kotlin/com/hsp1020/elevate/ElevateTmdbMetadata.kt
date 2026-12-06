@@ -157,11 +157,12 @@ internal object ElevateTmdbMetadata {
         fun jobs(person: JSONObject) = if (!aggregate) listOf(person.optString("job"))
             else rowsOfJobs(person.optJSONArray("jobs"))
         val primary = if (movie) rows(credits?.optJSONArray("crew"))
-            .filter { "Director" in jobs(it) } else rows(creators)
+            .filter { person -> jobs(person).any { it.equals("Director", ignoreCase = true) } }
+            else rows(creators)
         val role = if (movie) "Director" else "Creator"
         if (primary.isNotEmpty()) return primary.distinctBy { it.optInt("id") }.map { it to role }
         return rows(credits?.optJSONArray("crew")).filter { person ->
-            jobs(person).any { it == "Writer" || it == "Screenplay" || it == "Story" || it == "Teleplay" }
+            jobs(person).any { it.contains("writer", ignoreCase = true) || it.contains("screenplay", ignoreCase = true) }
         }.distinctBy { it.optInt("id") }.map { it to "Writer" }
     }
 

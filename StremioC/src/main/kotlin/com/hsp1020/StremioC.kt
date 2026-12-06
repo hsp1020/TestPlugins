@@ -2136,7 +2136,9 @@ open class StremioC(
             directors = credits.crew.orEmpty()
                 .filter { it.job.equals("Director", ignoreCase = true) }.map(::person),
             writers = credits.crew.orEmpty()
-                .filter { it.job in setOf("Writer", "Screenplay", "Story", "Teleplay") }
+                .filter { person ->
+                    person.job?.let { it.contains("writer", ignoreCase = true) || it.contains("screenplay", ignoreCase = true) } == true
+                }
                 .map(::person)
         )
     }
