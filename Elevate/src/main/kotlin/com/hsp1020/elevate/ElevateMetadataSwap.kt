@@ -83,6 +83,11 @@ internal class ElevateMetadataSwap(
         )
     }
 
+    private data class EpisodeTextGap(
+        val key: Pair<Int, Int>, val number: Int,
+        val title: Boolean, val plot: Boolean
+    )
+
     private data class AddonLink(val name: String, val category: String, val url: String)
 
     private data class AioVideo(
@@ -107,7 +112,9 @@ internal class ElevateMetadataSwap(
         val tmdbAnimation: Boolean = false,
         val tmdbNonAnimation: Boolean = false,
         val tmdbSeasons: Map<Int, Int> = emptyMap(),
-        val links: List<AddonLink> = emptyList()
+        val links: List<AddonLink> = emptyList(),
+        val aioTmdbId: String? = null,
+        val aioLocale: String? = null
     ) {
         fun withFallback(other: Metadata?): Metadata {
             if (other == null) return this
@@ -527,7 +534,11 @@ internal class ElevateMetadataSwap(
             englishTitle = meta.string("english_title", "englishTitle"), videos = videos,
             originalLanguage = meta.string("original_language")
                 ?: meta.optJSONObject("_providerArt")?.string("originalLanguage"),
-            links = addonLinks(meta))
+            links = addonLinks(meta),
+            aioTmdbId = meta.string("_tmdbId")?.takeIf {
+                meta.string("_metaProvider").equals("tmdb", true)
+            },
+            aioLocale = meta.string("locale"))
     }
 
     private val prefs = application.getSharedPreferences(ElevateFeaturePrefs.FILE, Context.MODE_PRIVATE)
@@ -1718,7 +1729,7 @@ internal class ElevateMetadataSwap(
                     }
                 }
                 val aioBySeason = if (completeAio)
-                    source.episodes.entries.groupBy { it.key.first } else emptyMap()
+                    source.videos.groupBy { it.season ?: 0 } else emptyMap()
                 val seasons = if (completeAio) aioBySeason.keys.toList()
                 else mappingBase.mapNotNull { episode ->
                     episode.seasonIndex?.takeIf {
@@ -1869,24 +1880,32 @@ internal class ElevateMetadataSwap(
                         return runCatching { dateParser.parse(date)?.time?.div(86_400_000L) }
                             .getOrNull().also { parsedDays[date] = it }
                     }
+                    fun EpisodeMeta.hasNonText() = poster != null && date != null &&
+                        runTime != null && rating != null
+                    fun EpisodeMeta.isComplete() = realName != null && description != null && hasNonText()
                     val completeSourceSeasons = if (source.source == "AIO")
                         seasons.filter { appSeason ->
-                            if (completeAio) source.videos.filter {
-                                it.season == appSeason
-                            }.map { it.meta }.let { list ->
-                                list.isNotEmpty() && list.all {
-                                    it.realName != null && it.description != null &&
-                                    it.poster != null && it.date != null &&
-                                    it.runTime != null && it.rating != null
-                                }
-                            } else numbersBySeason[appSeason].orEmpty().distinct()
+                            if (completeAio) aioBySeason[appSeason]?.let { list ->
+                                list.isNotEmpty() && list.all { it.meta.isComplete() }
+                            } == true else numbersBySeason[appSeason].orEmpty().distinct()
                                 .takeIf { it.isNotEmpty() }?.all { number ->
-                                    verifiedAddon[appSeason to number]?.let {
-                                        it.realName != null && it.description != null &&
-                                            it.poster != null && it.date != null &&
-                                            it.runTime != null && it.rating != null
-                                    } == true
+                                    verifiedAddon[appSeason to number]?.isComplete() == true
                                 } == true
+                        }.toSet() else emptySet()
+                    // Configured addons do not necessarily use the app language.
+                    // Only skip local lookup with explicit locale and exact TMDB identity.
+                    val sameAioLocale = source.aioLocale?.let {
+                        Locale.forLanguageTag(it.replace('_', '-')).toLanguageTag()
+                            .equals(Locale.forLanguageTag(detailLocale).toLanguageTag(), true)
+                    } == true
+                    val textOnlySeasons = if (completeAio && !anime && sameAioLocale &&
+                        detailId != null && source.aioTmdbId == detailId)
+                        seasons.filter { appSeason ->
+                            aioBySeason[appSeason]?.let { list ->
+                                list.isNotEmpty() && list.all {
+                                    it.explicitSeason && (it.number ?: 0) > 0 && it.meta.hasNonText()
+                                } && list.map { it.number }.distinct().size == list.size
+                            } == true
                         }.toSet() else emptySet()
                     // The TMDB season counts select request candidates only, never
                     // establish an episode match without existing date/Kitsu checks.
@@ -1982,6 +2001,9 @@ internal class ElevateMetadataSwap(
                             if (appSeason in completeSourceSeasons)
                                 return@async Triple(appSeason, id to targetSeason,
                                     emptyMap<Int, EpisodeMeta>())
+                            if (appSeason in textOnlySeasons && id == detailId && appSeason == targetSeason)
+                                return@async Triple(appSeason, id to targetSeason,
+                                    aioBySeason.getValue(appSeason).associate { it.number!! to it.meta })
                             val queuedAt = SystemClock.elapsedRealtime()
                             var queueMs = -1L
                             var concurrency = 0
@@ -2029,6 +2051,16 @@ internal class ElevateMetadataSwap(
                     }
                     val responsesByTarget = responses.groupBy { it.first to it.second.first }
                     val result = LinkedHashMap<Pair<Int, Int>, EpisodeMeta>()
+                    val textGaps = linkedMapOf<Pair<String, Int>, MutableList<EpisodeTextGap>>()
+                    fun record(key: Pair<Int, Int>, target: Triple<String, Int, Int>, data: EpisodeMeta) {
+                        result[key] = data
+                        val addon = if (completeAio) source.episodes[key] else verifiedAddon[key]
+                        val title = addon?.realName == null && data.realName == null
+                        val plot = addon?.description == null && data.description == null
+                        if (title || plot)
+                            textGaps.getOrPut(target.first to target.second) { ArrayList() }
+                                .add(EpisodeTextGap(key, target.third, title, plot))
+                    }
                     val used = mutableSetOf<Triple<String, Int, Int>>()
                     var imdbKitsuLoaded = false
                     var imdbKitsu = emptyMap<Pair<Int, Int>, Int>()
@@ -2157,7 +2189,7 @@ internal class ElevateMetadataSwap(
                                 if (data != null) {
                                     used.add(Triple(targetId, mapped.first, mapped.second))
                                     matches++
-                                    result[key] = data
+                                    record(key, Triple(targetId, mapped.first, mapped.second), data)
                                 }
                             }
                             if (mapped == null) misses++
@@ -2238,7 +2270,7 @@ internal class ElevateMetadataSwap(
                                 if (sourceDay != null && candidateDay != null &&
                                     kotlin.math.abs(sourceDay - candidateDay) >= 30L) continue
                                 used.add(target)
-                                result[appSeason to number] = candidate
+                                record(appSeason to number, target, candidate)
                                 matches++
                                 misses--
                                 Log.i("ElevateSeasonAudit", "feature=TMDB_SWAP phase=EPISODE" +
@@ -2249,6 +2281,66 @@ internal class ElevateMetadataSwap(
                         Log.i("ElevateSeasonAudit", "feature=TMDB_SWAP phase=SEASON_RESULT" +
                             " season=$appSeason targetId=$targetId matched=$matches missed=$misses" +
                             " status=${if (misses == 0) "SUCCESS" else if (matches > 0) "PARTIAL" else "FAILED"}")
+                    }
+                    // Group verified episode identities by target title and season.
+                    // Split cours share requests; each language fills only missing text.
+                    if (textGaps.isNotEmpty()) {
+                        val appLanguage = Locale.forLanguageTag(detailLocale).language
+                        val patches = textGaps.entries.groupBy { it.key.first }.map { (id, groups) ->
+                            async {
+                                val original = if (id == detailId) source.originalLanguage else
+                                    seasonRequests.withPermit {
+                                        withTimeoutOrNull(10_000L) {
+                                            ElevateTmdbMetadata.originalLanguage(id, false, detailLocale)
+                                        }
+                                    }
+                                val locales = listOfNotNull(
+                                    original?.let { tmdbLocaleTag(Locale.forLanguageTag(it.replace('_', '-'))) },
+                                    "en-US"
+                                ).distinctBy { Locale.forLanguageTag(it).language }.filter {
+                                    Locale.forLanguageTag(it).language != appLanguage
+                                }
+                                groups.map { (part, gaps) ->
+                                    async {
+                                        val changed = HashMap<Pair<Int, Int>, EpisodeMeta>()
+                                        var pending: List<EpisodeTextGap> = gaps
+                                        for (locale in locales) {
+                                            if (pending.isEmpty()) break
+                                            val response = seasonRequests.withPermit {
+                                                withTimeoutOrNull(10_000L) {
+                                                    ElevateTmdbMetadata.season(id, part.second, locale)
+                                                }
+                                            } ?: break // Server failure is not a missing translation.
+                                            val values = response.optJSONArray("episodes") ?: break
+                                            val needed = pending.groupBy { it.number }
+                                            for (i in 0 until values.length()) {
+                                                val ep = values.optJSONObject(i) ?: continue
+                                                val number = ep.optInt("episode_number", -1)
+                                                val matches = needed[number] ?: continue
+                                                val title = ep.string("name")?.takeUnless {
+                                                    TmdbEpisodeName.isDefault(it, number)
+                                                }
+                                                val plot = ep.string("overview")
+                                                for (gap in matches) {
+                                                    val old = changed[gap.key] ?: result.getValue(gap.key)
+                                                    val name = old.realName ?: title?.takeIf { gap.title }
+                                                    val description = old.description ?: plot?.takeIf { gap.plot }
+                                                    if (name != old.realName || description != old.description)
+                                                        changed[gap.key] = old.copy(realName = name, description = description)
+                                                }
+                                            }
+                                            pending = pending.filter { gap ->
+                                                val value = changed[gap.key] ?: result.getValue(gap.key)
+                                                (gap.title && value.realName == null) ||
+                                                    (gap.plot && value.description == null)
+                                            }
+                                        }
+                                        changed
+                                    }
+                                }.awaitAll()
+                            }
+                        }.awaitAll()
+                        for (group in patches) for (patch in group) result.putAll(patch)
                     }
                     result
                 }
@@ -2662,7 +2754,7 @@ internal class ElevateMetadataSwap(
                         "rating", "runtime", "status", "contentRating", "certification",
                         "app_extras", "trailers", "trailerStreams", "_providerArt",
                         "original_title", "originalTitle", "english_title", "englishTitle",
-                        "original_language", "links")) {
+                        "original_language", "links", "_metaProvider", "_tmdbId", "locale")) {
                         if (data.has(field)) slim.put(field, data.get(field))
                     }
                     data.optJSONArray("videos")?.let { videos ->

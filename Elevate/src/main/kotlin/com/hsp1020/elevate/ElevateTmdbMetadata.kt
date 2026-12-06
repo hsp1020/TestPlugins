@@ -20,8 +20,10 @@ import java.util.Locale
 private val iso639Languages = Locale.getISOLanguages().toSet()
 
 /** Derive a TMDB language-region tag from Android's CLDR locale data, without a language map. */
-internal fun tmdbLanguage(context: Context): String? {
-    val locale = Locale.forLanguageTag(getCurrentLocale(context).replace('_', '-'))
+internal fun tmdbLanguage(context: Context): String? =
+    tmdbLocaleTag(Locale.forLanguageTag(getCurrentLocale(context).replace('_', '-')))
+
+internal fun tmdbLocaleTag(locale: Locale): String? {
     val language = locale.language
     if (language !in iso639Languages) return null
     val region = locale.country.ifBlank {
