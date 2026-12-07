@@ -9,6 +9,8 @@ import androidx.fragment.app.Fragment
 import androidx.fragment.app.FragmentActivity
 import androidx.fragment.app.FragmentManager
 import androidx.lifecycle.ViewModelProvider
+import com.lagradost.cloudstream3.CommonActivity
+import com.lagradost.cloudstream3.MainActivity
 import com.lagradost.cloudstream3.LoadResponse
 import com.lagradost.cloudstream3.R
 import com.lagradost.cloudstream3.app
@@ -126,12 +128,21 @@ internal class MetadataDiagnostics(private val application: Application) :
         ResultViewModel2::class.java.getDeclaredField("currentResponse").apply { isAccessible = true }
     }.getOrNull()
     private val seen = java.util.WeakHashMap<Fragment, View>()
+    private fun runtimeEvent(event: String, fields: String = "") {
+        android.util.Log.i("ElevateRuntimeAudit", "t=${MetaTrace.now()} event=$event $fields")
+    }
+    private fun observeSafely(f: Fragment, v: View) {
+        runCatching { observe(f, v) }.onFailure {
+            runtimeEvent("OBSERVER_ERROR", "screen=${System.identityHashCode(f)} type=${it.javaClass.simpleName}")
+            MetaTrace.log("CORE_OBSERVER", "error=${it.javaClass.simpleName}")
+        }
+    }
     private val callbacks = object : FragmentManager.FragmentLifecycleCallbacks() {
         override fun onFragmentCreated(fm: FragmentManager, f: Fragment, savedInstanceState: Bundle?) {
             if (detail(f)) MetaTrace.log("CORE_DETAIL", "screen=${System.identityHashCode(f)} event=CREATED")
         }
         override fun onFragmentViewCreated(fm: FragmentManager, f: Fragment, v: View, state: Bundle?) {
-            runCatching { observe(f, v) }.onFailure { MetaTrace.log("CORE_OBSERVER", "error=${it.javaClass.simpleName}") }
+            observeSafely(f, v)
         }
         override fun onFragmentViewDestroyed(fm: FragmentManager, f: Fragment) {
             if (seen.remove(f) != null) MetaTrace.log("CORE_DETAIL", "screen=${System.identityHashCode(f)} event=DESTROY")
@@ -155,22 +166,26 @@ internal class MetadataDiagnostics(private val application: Application) :
         val durationView = v.findViewById<android.widget.TextView>(R.id.result_meta_duration)
         fun runtime(event: String) {
             if (!running || f.view !== v) return
-            val page = (model.page.value as? Resource.Success<ResultData>)?.value
-            val response = runCatching { responseField?.get(model) as? LoadResponse }.getOrNull()
-            val meta = (sync?.metadata?.value as? Resource.Success)?.value
-            val providers = meta?.let { m ->
-                sync?.getSyncs()?.filterValues { it == m.id }?.keys?.joinToString(",")
-            }.orEmpty().ifBlank { "unknown" }
-            val pageText = runCatching { page?.durationText?.asString(v.context) }.getOrNull()
-            android.util.Log.i("ElevateRuntimeAudit",
-                "t=${MetaTrace.now()} screen=$screen key=${page?.url?.hashCode() ?: key} event=$event" +
-                " provider=${model.currentRepo?.api?.name} swap=${page?.syncData?.get("metadata_swap_source") ?: "native"}" +
-                " responseId=${response?.let { System.identityHashCode(it) }}" +
-                " responseKey=${response?.url?.hashCode()} responseDuration=${response?.duration}" +
-                " pageId=${page?.let { System.identityHashCode(it) }} pageDuration=${pageText ?: "null"}" +
-                " syncState=${sync?.metadata?.value?.javaClass?.simpleName} syncCandidates=$providers" +
-                " syncDuration=${meta?.duration} viewDuration=${durationView?.text}" +
-                " viewVisibility=${durationView?.visibility} fieldAvailable=${responseField != null}")
+            runCatching {
+                val page = (model.page.value as? Resource.Success<ResultData>)?.value
+                val response = runCatching { responseField?.get(model) as? LoadResponse }.getOrNull()
+                val meta = (sync?.metadata?.value as? Resource.Success)?.value
+                val providers = meta?.let { m ->
+                    sync?.getSyncs()?.filterValues { it == m.id }?.keys?.joinToString(",")
+                }.orEmpty().ifBlank { "unknown" }
+                val pageText = runCatching { page?.durationText?.asString(v.context) }.getOrNull()
+                android.util.Log.i("ElevateRuntimeAudit",
+                    "t=${MetaTrace.now()} screen=$screen key=${page?.url?.hashCode() ?: key} event=$event" +
+                    " provider=${model.currentRepo?.api?.name} swap=${page?.syncData?.get("metadata_swap_source") ?: "native"}" +
+                    " responseId=${response?.let { System.identityHashCode(it) }}" +
+                    " responseKey=${response?.url?.hashCode()} responseDuration=${response?.duration}" +
+                    " pageId=${page?.let { System.identityHashCode(it) }} pageDuration=${pageText ?: "null"}" +
+                    " syncState=${sync?.metadata?.value?.javaClass?.simpleName} syncCandidates=$providers" +
+                    " syncDuration=${meta?.duration} viewDuration=${durationView?.text}" +
+                    " viewVisibility=${durationView?.visibility} fieldAvailable=${responseField != null}")
+            }.onFailure {
+                runtimeEvent("SNAPSHOT_ERROR", "screen=$screen phase=$event type=${it.javaClass.simpleName}")
+            }
         }
         fun runtimeAfter(event: String) {
             v.post { runtime("${event}_UI_POST") }
@@ -210,15 +225,18 @@ internal class MetadataDiagnostics(private val application: Application) :
             sync.userData.observe(owner) { mark("SYNC_USER", "state=${it?.javaClass?.simpleName}") }
             sync.synced.observe(owner) { mark("SYNC_PROVIDERS", "count=${it?.size ?: 0}") }
         }
+        runtimeEvent("OBSERVER_ATTACHED", "screen=$screen fragment=${f.javaClass.simpleName}" +
+            " sync=${sync != null} durationView=${durationView != null} fieldAvailable=${responseField != null}")
     }
     private fun attach(activity: FragmentActivity) {
         if (host === activity) return
         host?.supportFragmentManager?.unregisterFragmentLifecycleCallbacks(callbacks)
         host = activity
         activity.supportFragmentManager.registerFragmentLifecycleCallbacks(callbacks, true)
+        runtimeEvent("HOST_ATTACHED", "host=${activity.javaClass.simpleName}")
         fun scan(fm: FragmentManager) {
             fm.fragments.forEach { f ->
-                f.view?.let { v -> runCatching { observe(f, v) }.onFailure { MetaTrace.log("CORE_OBSERVER", "error=${it.javaClass.simpleName}") } }
+                f.view?.let { v -> observeSafely(f, v) }
                 if (f.isAdded) scan(f.childFragmentManager)
             }
         }
@@ -230,6 +248,9 @@ internal class MetadataDiagnostics(private val application: Application) :
         prior = client.eventListenerFactory
         app.baseClient = client.newBuilder().eventListenerFactory(factory).build()
         application.registerActivityLifecycleCallbacks(this)
+        val current = CommonActivity.activity as? MainActivity
+        runtimeEvent("START", "currentHost=${current != null} fieldAvailable=${responseField != null}")
+        current?.takeUnless { it.isDestroyed || it.isFinishing }?.let(::attach)
         MetaTrace.log("DIAGNOSTICS", "event=START")
     }
     fun stop() {
@@ -245,7 +266,7 @@ internal class MetadataDiagnostics(private val application: Application) :
         }
         MetaTrace.log("DIAGNOSTICS", "event=STOP")
     }
-    override fun onActivityResumed(activity: Activity) { if (activity is FragmentActivity) attach(activity) }
+    override fun onActivityResumed(activity: Activity) { if (running && activity is MainActivity) attach(activity) }
     override fun onActivityDestroyed(activity: Activity) {
         if (host === activity) {
             host?.supportFragmentManager?.unregisterFragmentLifecycleCallbacks(callbacks)
@@ -254,7 +275,9 @@ internal class MetadataDiagnostics(private val application: Application) :
         }
     }
     override fun onActivityCreated(activity: Activity, state: Bundle?) = Unit
-    override fun onActivityStarted(activity: Activity) = Unit
+    override fun onActivityStarted(activity: Activity) {
+        if (running && activity is MainActivity) attach(activity)
+    }
     override fun onActivityPaused(activity: Activity) = Unit
     override fun onActivityStopped(activity: Activity) = Unit
     override fun onActivitySaveInstanceState(activity: Activity, state: Bundle) = Unit
