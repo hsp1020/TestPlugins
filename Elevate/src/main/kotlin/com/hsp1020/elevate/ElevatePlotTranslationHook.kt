@@ -60,9 +60,24 @@ internal class ElevatePlotTranslationHook(
         private fun adapter() = episodeList?.adapter as? EpisodeAdapter
         private val episodeTitleViews = WeakHashMap<TextView, Pair<String, String>>()
         private var rangeTitles: Map<Int, Pair<String, String>> = emptyMap()
+        // Diagnostic only: observe visible row text through the existing pre-draw callback.
+        private val auditVisible = WeakHashMap<View, String>()
+        private fun auditVisibleRows() {
+            val list = episodeList ?: return
+            val items = episodes() ?: return
+            for (i in 0 until list.childCount) {
+                val child = list.getChildAt(i)
+                val row = items.getOrNull(list.getChildAdapterPosition(child)) ?: continue
+                val title = child.findViewById<TextView>(R.id.episode_text)?.text?.toString()
+                val stamp = "${row.id}:${title?.hashCode()}:${row.description?.hashCode()}"
+                if (auditVisible.put(child, stamp) != stamp)
+                    EpisodeMetaAudit.log("VISIBLE_TITLE", "page=${page()?.url?.hashCode()} row=${row.id} title=${EpisodeMetaAudit.text(title)} modelPlot=${EpisodeMetaAudit.text(row.description)}")
+            }
+        }
         private val titleRender = android.view.ViewTreeObserver.OnPreDrawListener {
             val plotChanged = applyCachedPlot()
             applyEpisodeTitles()
+            auditVisibleRows()
             !plotChanged
         }
         private var workKey: PlotKey? = null
@@ -164,6 +179,7 @@ internal class ElevatePlotTranslationHook(
                 if (view.text.toString() == names.first) {
                     episodeTitleViews[view] = names
                     view.text = names.second
+                    EpisodeMetaAudit.log("UI_TITLE", "page=${page()?.url?.hashCode()} row=${row.id} before=${EpisodeMetaAudit.text(names.first)} after=${EpisodeMetaAudit.text(view.text.toString())}")
                 }
             }
         }
@@ -191,6 +207,7 @@ internal class ElevatePlotTranslationHook(
             }
             if (updated != items) {
                 adapter.submitList(updated)
+                updated.forEach { EpisodeMetaAudit.log("TRANSLATED_ADAPTER", "page=${page()?.url?.hashCode()} ${EpisodeMetaAudit.row(it)}") }
                 translatedAdapter = adapter
             }
             appliedVersion = episodeVersion
@@ -248,6 +265,7 @@ internal class ElevatePlotTranslationHook(
             // This LiveData is CloudStream's current range, not its complete episode index.
             val items = episodes()
             if (items.isNullOrEmpty() || !ready(fragment, true)) {
+                EpisodeMetaAudit.log("TRANSLATION_WAIT", "page=${page.url.hashCode()} count=${items?.size} ready=false_or_empty")
                 clearRange()
                 return
             }
@@ -257,8 +275,10 @@ internal class ElevatePlotTranslationHook(
                 clearRange()
                 rangeKey = selected
                 val texts = items.flatMap { listOfNotNull(it.name, it.description) }
+                items.forEach { EpisodeMetaAudit.log("TRANSLATION_RANGE_IN", "page=${page.url.hashCode()} target=$target ${EpisodeMetaAudit.row(it)}") }
                 rangeJob = scope.launch {
                     val results = translator.translateMany(texts, target)
+                    EpisodeMetaAudit.log("TRANSLATION_RANGE_DONE", "page=${page.url.hashCode()} target=$target input=${texts.size} results=${results.size} active=$active current=${rangeKey == selected}")
                     if (rangeKey == selected && active) {
                         rangeResult = results
                         appliedVersion = -1

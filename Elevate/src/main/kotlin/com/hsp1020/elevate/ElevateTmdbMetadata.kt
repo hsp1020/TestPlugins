@@ -230,16 +230,19 @@ internal object ElevateTmdbMetadata {
         val number = id.toLongOrNull()?.takeIf { it > 0 } ?: return null
         if (season !in 0..99) return null
         val key = "$number:$season:${locale.lowercase(Locale.ROOT)}"
+        EpisodeMetaAudit.log("TMDB_SEASON_ENTER", "key=$key")
         val now = System.currentTimeMillis()
         val task = synchronized(seasonCache) {
             seasonCache[key]?.takeIf {
                  now - it.first in 0 until SEASON_TTL
             }?.let {
+                EpisodeMetaAudit.log("TMDB_SEASON_RAM", "key=$key age=${now - it.first} rows=${it.second.optJSONArray("episodes")?.length()}")
                 return it.second
             }
             seasonFlights[key] ?: scope.async(start = CoroutineStart.LAZY) {
                 try {
                     ElevateMetadataDiskCache.read("tmdb_season", key)?.let { entry ->
+                        EpisodeMetaAudit.log("TMDB_SEASON_DISK", "key=$key age=${System.currentTimeMillis() - entry.at}")
                         runCatching { JSONObject(entry.body) }.getOrNull()?.let { json ->
                             synchronized(seasonCache) {
                                 seasonCache[key] = entry.at to json
@@ -253,6 +256,7 @@ internal object ElevateTmdbMetadata {
                     val response = app.get("https://api.themoviedb.org/3/tv/$number/season/$season",
                         params = mapOf("api_key" to apiKey, "language" to locale),
                         timeout = 12L)
+                    EpisodeMetaAudit.log("TMDB_SEASON_HTTP", "key=$key code=${response.code}")
                     if (response.code !in 200..299) {
                         return@async null
                     }
@@ -279,6 +283,7 @@ internal object ElevateTmdbMetadata {
         }
         task.start()
         val result = task.await()
+        EpisodeMetaAudit.log("TMDB_SEASON_DONE", "key=$key rows=${result?.optJSONArray("episodes")?.length()}")
         return result
     }
 

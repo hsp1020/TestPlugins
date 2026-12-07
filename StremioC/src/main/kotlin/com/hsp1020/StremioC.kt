@@ -5600,6 +5600,7 @@ open class StremioC(
                                         }
 
                                         seasonRes?.episodes?.forEach { ep -> if (ep.episodeNumber != null) episodeTmdbMeta["${seasonNum}_${ep.episodeNumber}"] = ep }
+                                        android.util.Log.i("EpisodeMetaAudit", "ms=${android.os.SystemClock.elapsedRealtime()} stage=STREMIO_SEASON tmdb=$tmdbIdStr season=$seasonNum locale=${StremioTmdb.language()} cache=${if (ram != null) "RAM" else if (cachedSeason != null) "DISK" else "NETWORK"} rows=${seasonRes?.episodes?.size}")
                                     }
                                 }
                                 Unit
@@ -5789,6 +5790,7 @@ open class StremioC(
             sourceStatuses: org.json.JSONArray? = null
         ): List<Episode> {
             val videos = targetVideos ?: emptyList()
+            android.util.Log.i("EpisodeMetaAudit", "ms=${android.os.SystemClock.elapsedRealtime()} stage=STREMIO_INPUT imdb=$finalImdbId tmdb=$tmdbId kitsu=$kitsuId count=${videos.size} mappings=$animeEpisodeSeasons")
 
             val maxRegularSeason = videos.mapNotNull { it.seasonNumber }.filter { it > 0 }.maxOrNull() ?: 0
             val targetSeasonForZero = maxRegularSeason + 1
@@ -5923,6 +5925,7 @@ open class StremioC(
                         else emptyList()
                     val airDateKey = dateMatches.singleOrNull()?.takeUnless { it in usedTmdb }
                     val mappedKey = directKey ?: absoluteKey ?: airDateKey
+                    android.util.Log.i("EpisodeMetaAudit", "ms=${android.os.SystemClock.elapsedRealtime()} stage=STREMIO_MAP imdb=$finalImdbId tmdb=$tmdbId S$displaySeason:E$displayEpisode sourceS=${video.seasonNumber} sourceE=${video.episode ?: video.number} date=${video.released} available=${video.available} aio=$aioCandidate diff=$aioDateDiff rejected=$rejectedAio kitsu=$kitsuAbsolute air=$dateMatches selected=$mappedKey")
                     if (mappedKey != null) usedTmdb.add(mappedKey)
                     val ep = video.toEpisode(
                         provider, type, epImdbId, episodeTmdbMeta, 
@@ -5942,6 +5945,7 @@ open class StremioC(
                         .put("available", video.available ?: org.json.JSONObject.NULL)
                         .put("released", video.released ?: org.json.JSONObject.NULL))
                     processedEpisodes.add(ep)
+                    android.util.Log.i("EpisodeMetaAudit", "ms=${android.os.SystemClock.elapsedRealtime()} stage=STREMIO_FINAL imdb=$finalImdbId tmdb=$tmdbId S$displaySeason:E$displayEpisode payload=${ep.data.hashCode()} name=${ep.name} plotLen=${ep.description?.length} plotHash=${ep.description?.hashCode()} runtime=${ep.runTime} score=${ep.score} date=${ep.date}")
                 }
             }
 
@@ -6748,6 +6752,7 @@ open class StremioC(
                 else -> tmdbMetaMap["${displaySeason}_${displayEpisode}"]
                     ?: tmdbMetaMap["${seasonNumber ?: 0}_${episode ?: number ?: 0}"]
             }
+            android.util.Log.i("EpisodeMetaAudit", "ms=${android.os.SystemClock.elapsedRealtime()} stage=STREMIO_MERGE imdb=$imdbId tmdb=$tmdbId S$displaySeason:E$displayEpisode key=$tmdbEpisodeKey preferAddon=$preferAddon sourceTitle=${this@Video.title} sourceName=${this@Video.name} sourcePlotLen=${(this@Video.overview ?: this@Video.description)?.length} sourcePlotHash=${(this@Video.overview ?: this@Video.description)?.hashCode()} sourceRuntime=${this@Video.runtime} sourceRating=${this@Video.rating} tmdbName=${tmdbEp?.name} tmdbPlotLen=${tmdbEp?.overview?.length} tmdbPlotHash=${tmdbEp?.overview?.hashCode()} tmdbRuntime=${tmdbEp?.runtime} tmdbRating=${tmdbEp?.voteAverage}")
             val finalAirDate = when {
                 unknownEpisode -> null
                 preferAddon -> validText(this@Video.firstAired) ?: validText(this@Video.released)

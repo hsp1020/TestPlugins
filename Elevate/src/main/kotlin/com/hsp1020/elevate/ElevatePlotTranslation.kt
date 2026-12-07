@@ -414,6 +414,7 @@ internal class ElevatePlotTranslation(private val context: Context, private val 
         val auto = engine == PlotTranslationEngine.Auto
         val targetBase = Locale.forLanguageTag(target).language
         suspend fun publish(source: String, plain: String, value: String, cached: Boolean, key: String) {
+            EpisodeMetaAudit.log("TRANSLATE_RESULT", "engine=$engine target=$target cached=$cached input=${EpisodeMetaAudit.text(source)} output=${EpisodeMetaAudit.text(value)}")
             if (value.isBlank()) return
             if (!cached)
                 ElevateMetadataDiskCache.write("plot_translation", key, value, 30L * 24 * 60 * 60 * 1000)
@@ -433,14 +434,17 @@ internal class ElevatePlotTranslation(private val context: Context, private val 
                 ?.takeIf { it.isNotBlank() }
             if (cached != null) {
                 publish(source, plain, cached, true, key)
+                EpisodeMetaAudit.log("TRANSLATE_CACHE", "engine=$engine target=$target input=${EpisodeMetaAudit.text(source)} output=${EpisodeMetaAudit.text(cached)}")
                 continue
             }
             if (!auto) detected = detectedLanguage(plain)
             if (detected?.let { sameLanguage(it, target) } == true) {
+                EpisodeMetaAudit.log("TRANSLATE_SKIP", "engine=$engine target=$target detected=$detected reason=SAME_LANGUAGE input=${EpisodeMetaAudit.text(source)}")
                 publish(source, plain, plain, false, key)
                 continue
             }
             pending[source] = Pending(plain, papago)
+            EpisodeMetaAudit.log("TRANSLATE_INPUT", "engine=$engine papago=$papago target=$target detected=$detected input=${EpisodeMetaAudit.text(source)}")
             val chunkLanguage = if (gemini) detected else if (papago || auto) batchLanguage(detected) else null
             appendChunks(if (papago) papagoChunks else googleChunks, source, plain, chunkLanguage)
         }
