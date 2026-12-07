@@ -39,6 +39,7 @@ internal enum class PlotTranslationEngine {
 
 /** Only active consumers share work; no background prefetch or separate persistent cache. */
 internal class ElevatePlotTranslation(private val context: Context, private val engine: PlotTranslationEngine) {
+    private val eastAsian = setOf("ko", "ja", "zh")
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val gate = Semaphore(6)
     // One shared HTTP limit for both engines, including fallback requests.
@@ -330,10 +331,8 @@ internal class ElevatePlotTranslation(private val context: Context, private val 
             // Auto selects the actual text language, not the work's original language.
             var detected = if (auto) detectedLanguage(plain) else null
             val language = detected?.let { Locale.forLanguageTag(it).language }
-            val papago = engine == PlotTranslationEngine.Papago || (auto && (
-                (targetBase == "ko" && (language == "ja" || language == "zh")) ||
-                (language == "ko" && (targetBase == "ja" || targetBase == "zh"))
-            ))
+            val papago = engine == PlotTranslationEngine.Papago ||
+                (auto && language in eastAsian && targetBase in eastAsian)
             val key = translationKey(source, target, papago)
             val cached = ElevateMetadataDiskCache.read("plot_translation", key)?.body
                 ?.takeIf { it.isNotBlank() }
