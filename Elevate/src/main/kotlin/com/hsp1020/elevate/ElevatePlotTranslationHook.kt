@@ -350,6 +350,7 @@ internal class ElevatePlotTranslationHook(
         private val episodeList = root.findViewById<RecyclerView>(R.id.result_episodes)
         private fun adapter() = episodeList?.adapter as? EpisodeAdapter
         private val episodeTitleViews = WeakHashMap<TextView, Pair<String, String>>()
+        private val episodePlotViews = WeakHashMap<TextView, PaintedText>()
         private var rangeTitles: Map<Int, Pair<String, String>> = emptyMap()
         // Diagnostic only: observe visible row text through the existing pre-draw callback.
         private val auditVisible = WeakHashMap<View, String>()
@@ -367,14 +368,17 @@ internal class ElevatePlotTranslationHook(
         }
         private val titleRender = android.view.ViewTreeObserver.OnPreDrawListener {
             val plotChanged = applyCachedPlot()
-            applyEpisodeTitles()
+            val episodeChanged = applyEpisodePresentation()
             auditVisibleRows()
-            !plotChanged
+            !plotChanged && !episodeChanged
         }
         private var workKey: PlotKey? = null
         private var rangeKey: RangeKey? = null
         private var workResult: Map<String, String> = emptyMap()
         private var rangeResult: Map<String, String> = emptyMap()
+        private var resolvedTexts: Set<String> = emptySet()
+        private var workDone = false
+        private var paused = false
         private var workJob: Job? = null
         private var rangeJob: Job? = null
         private var translatedPage: ResultData? = null
@@ -398,9 +402,14 @@ internal class ElevatePlotTranslationHook(
         }
 
         fun schedule() {
-            if (!active || scheduled) return
+            if (!active || paused || scheduled) return
             scheduled = true
             root.post(render)
+        }
+
+        fun resume() {
+            paused = false
+            schedule()
         }
 
         private fun page() = (model.page.value as? Resource.Success<ResultData>)?.value
@@ -408,12 +417,12 @@ internal class ElevatePlotTranslationHook(
 
         // Reuse the existing pre-draw pass only while an observed update is pending.
         private fun applyCachedPlot(): Boolean {
-            if (!active || !scheduled || !owner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) return false
+            if (!active || paused || !scheduled || !owner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) return false
             val key = workKey ?: return false
             val text = workResult[key.text] ?: return false
             val page = page() ?: return false
             if (page.url != key.url || page.plotText.asString(root.context).orEmpty() != key.text ||
-                translator.targetLanguage() != key.locale || !ready(fragment, false) ||
+                translator.targetLanguage() != key.locale ||
                 !fragment.isAdded || fragment.view !== root) return false
             return applyPlot(page, text)
         }
@@ -452,22 +461,47 @@ internal class ElevatePlotTranslationHook(
             }
         }
 
-        private fun applyEpisodeTitles() {
-            if (rangeTitles.isEmpty()) return
-            val list = episodeList ?: return
-            val items = episodes() ?: return
-            if (!active || !ready(fragment, true)) return
+        // Correct an already translated row before a native adapter rebind is drawn.
+        // Check both the current source and the bound episode; never paint another row's text.
+        private fun applyEpisodePresentation(): Boolean {
+            if (!active || paused || rangeResult.isEmpty() ||
+                !owner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) return false
+            val key = rangeKey ?: return false
+            if (page()?.url != key.url) return false
+            val list = episodeList ?: return false
+            val items = episodes() ?: return false
+            val bound = adapter()?.immutableCurrentList ?: return false
+            var changed = false
             for (i in 0 until list.childCount) {
                 val child = list.getChildAt(i)
-                val row = items.getOrNull(list.getChildAdapterPosition(child)) ?: continue
-                val view = child.findViewById<TextView>(R.id.episode_text) ?: continue
-                val names = rangeTitles[row.id] ?: continue
-                if (view.text.toString() == names.first) {
+                val position = list.getChildAdapterPosition(child)
+                val row = items.getOrNull(position) ?: continue
+                val current = bound.getOrNull(position) ?: continue
+                if (current.id != row.id || current.data != row.data ||
+                    EpisodeKey(row.id, row.data, row.name, row.description) !in key.episodes) continue
+                val view = child.findViewById<TextView>(R.id.episode_text)
+                val names = rangeTitles[row.id]
+                if (view != null && names != null && current.name == row.name &&
+                    view.text.toString() == names.first) {
                     episodeTitleViews[view] = names
                     view.text = names.second
-                    EpisodeMetaAudit.log("UI_TITLE", "page=${page()?.url?.hashCode()} row=${row.id} before=${EpisodeMetaAudit.text(names.first)} after=${EpisodeMetaAudit.text(view.text.toString())}")
+                    changed = true
+                    EpisodeMetaAudit.log("UI_TITLE", "page=${key.url.hashCode()} row=${row.id} before=${EpisodeMetaAudit.text(names.first)} after=${EpisodeMetaAudit.text(view.text.toString())}")
                 }
+                val source = row.description ?: continue
+                val translated = rangeResult[source] ?: continue
+                if (current.description != source) continue
+                val description = child.findViewById<TextView>(R.id.episode_descript) ?: continue
+                val text = description.text.toString()
+                val raw = source.html()
+                if (text != raw.toString()) continue
+                val shown = translated.html()
+                if (text == shown.toString()) continue
+                episodePlotViews[description] = PaintedText(raw, shown)
+                description.text = shown
+                changed = true
             }
+            return changed
         }
 
         private fun restoreEpisodeTitles() {
@@ -476,6 +510,10 @@ internal class ElevatePlotTranslationHook(
             }
             episodeTitleViews.clear()
             rangeTitles = emptyMap()
+            episodePlotViews.forEach { (view, text) ->
+                if (view.text.toString() == text.shown.toString()) view.text = text.original
+            }
+            episodePlotViews.clear()
         }
 
         private fun applyRange(items: List<ResultEpisode>) {
@@ -497,7 +535,7 @@ internal class ElevatePlotTranslationHook(
                 translatedAdapter = adapter
             }
             appliedVersion = episodeVersion
-            applyEpisodeTitles()
+            applyEpisodePresentation()
         }
 
         private fun restoreRange() {
@@ -511,6 +549,7 @@ internal class ElevatePlotTranslationHook(
             workJob = null
             workKey = null
             workResult = emptyMap()
+            workDone = false
             restorePlot()
         }
 
@@ -519,29 +558,36 @@ internal class ElevatePlotTranslationHook(
             rangeJob = null
             rangeKey = null
             rangeResult = emptyMap()
+            resolvedTexts = emptySet()
             appliedVersion = -1
             restoreEpisodeTitles()
             restoreRange()
         }
 
         private fun update() {
-            if (!active || !fragment.isAdded || fragment.view !== root ||
+            if (!active || paused || !fragment.isAdded || fragment.view !== root ||
                 !owner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) return
-            val page = page()
             val target = translator.targetLanguage()
-            if (page == null || target == null || !ready(fragment, false)) {
+            if (target == null) {
                 clearWork()
                 clearRange()
                 return
             }
+            val page = page() ?: return
+            if (workKey?.let { it.url != page.url || it.locale != target } == true) clearWork()
+            if (rangeKey?.let { it.url != page.url || it.locale != target } == true) clearRange()
+            if (!ready(fragment, false)) return
             val key = PlotKey(page.url, target, page.plotText.asString(root.context).orEmpty())
             if (workKey != key) {
                 clearWork()
                 workKey = key
+            }
+            if (!workDone && workJob?.isActive != true) {
                 workJob = scope.launch {
                     val translated = translator.translateMany(listOf(key.text), key.locale)
                     if (workKey == key && active) {
                         workResult = translated
+                        workDone = true
                         translated[key.text]?.let {
                             completedPlot = CompletedPlot(key, page.apiName.asString(root.context), it)
                         }
@@ -553,25 +599,39 @@ internal class ElevatePlotTranslationHook(
 
             // This LiveData is CloudStream's current range, not its complete episode index.
             val items = episodes()
-            if (items.isNullOrEmpty() || !ready(fragment, true)) {
+            if (items == null || !ready(fragment, true)) {
                 EpisodeMetaAudit.log("TRANSLATION_WAIT", "page=${page.url.hashCode()} count=${items?.size} ready=false_or_empty")
+                return
+            }
+            if (items.isEmpty()) {
                 clearRange()
                 return
             }
             val selected = RangeKey(page.url, target,
                 items.mapTo(HashSet()) { EpisodeKey(it.id, it.data, it.name, it.description) })
             if (rangeKey != selected) {
-                clearRange()
+                rangeJob?.cancel()
+                rangeJob = null
+                val texts = items.flatMap { listOfNotNull(it.name, it.description) }.toSet()
+                rangeResult = rangeResult.filterKeys { it in texts }
+                resolvedTexts = resolvedTexts.intersect(texts)
                 rangeKey = selected
+                appliedVersion = -1
+            }
+            if (rangeJob?.isActive != true) {
                 val texts = items.flatMap { listOfNotNull(it.name, it.description) }
-                items.forEach { EpisodeMetaAudit.log("TRANSLATION_RANGE_IN", "page=${page.url.hashCode()} target=$target ${EpisodeMetaAudit.row(it)}") }
-                rangeJob = scope.launch {
-                    val results = translator.translateMany(texts, target)
-                    EpisodeMetaAudit.log("TRANSLATION_RANGE_DONE", "page=${page.url.hashCode()} target=$target input=${texts.size} results=${results.size} active=$active current=${rangeKey == selected}")
-                    if (rangeKey == selected && active) {
-                        rangeResult = results
-                        appliedVersion = -1
-                        schedule()
+                    .filter { it.isNotBlank() && it !in resolvedTexts }.distinct()
+                if (texts.isNotEmpty()) {
+                    items.forEach { EpisodeMetaAudit.log("TRANSLATION_RANGE_IN", "page=${page.url.hashCode()} target=$target ${EpisodeMetaAudit.row(it)}") }
+                    rangeJob = scope.launch {
+                        val results = translator.translateMany(texts, target)
+                        EpisodeMetaAudit.log("TRANSLATION_RANGE_DONE", "page=${page.url.hashCode()} target=$target input=${texts.size} results=${results.size} active=$active current=${rangeKey == selected}")
+                        if (rangeKey == selected && active) {
+                            rangeResult = rangeResult + results
+                            resolvedTexts = resolvedTexts + texts
+                            appliedVersion = -1
+                            schedule()
+                        }
                     }
                 }
             }
@@ -579,17 +639,23 @@ internal class ElevatePlotTranslationHook(
         }
 
         fun pause() {
-            clearWork()
-            clearRange()
+            paused = true
+            root.removeCallbacks(render)
+            scheduled = false
+            workJob?.cancel()
+            workJob = null
+            rangeJob?.cancel()
+            rangeJob = null
         }
 
         fun stop() {
             active = false
-            root.removeCallbacks(render)
+            pause()
             root.viewTreeObserver.takeIf { it.isAlive }?.removeOnPreDrawListener(titleRender)
             model.page.removeObserver(pageObserver)
             model.episodes.removeObserver(episodeObserver)
-            pause()
+            clearWork()
+            clearRange()
         }
     }
 
@@ -606,7 +672,7 @@ internal class ElevatePlotTranslationHook(
             if (!screens.containsKey(fragment)) screens[fragment] = Screen(fragment, view).also { it.start() }
         }
         override fun onFragmentStarted(fm: FragmentManager, fragment: Fragment) {
-            screens[fragment]?.schedule()
+            screens[fragment]?.resume()
             (fragment as? GeneratorPlayer)?.let { players[it]?.start() }
         }
         override fun onFragmentStopped(fm: FragmentManager, fragment: Fragment) {
