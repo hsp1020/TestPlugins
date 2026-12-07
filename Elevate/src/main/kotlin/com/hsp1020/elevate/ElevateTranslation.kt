@@ -70,7 +70,6 @@ internal class ElevateTranslation(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     // Both features share the existing HTTP concurrency budgets.
     private val httpGate = if (gemini) geminiHttpGate else normalHttpGate
-    val supportsContextualProfileLinks: Boolean get() = engine == TranslationEngine.Google
     private val flights = mutableMapOf<Pair<String, String>, Flight>()
     private class Flight(val task: Deferred<Map<String, String>>, var consumers: Int = 0)
 
@@ -536,161 +535,93 @@ internal suspend fun translateProfileDescription(
                 else ranges.add(start to end)
             }
         }
-        // Hidden spoilers and partially overlapping styles always stay opaque.
-        val eligible = BooleanArray(ranges.size) { id ->
-            val (start, end) = ranges[id]
-            if (styled == null || original.subSequence(start, end).contains('\n')) false
-            else {
-                val members = spans.filter {
-                    styled.getSpanStart(it) < end && styled.getSpanEnd(it) > start
-                }
-                val links = members.filterIsInstance<ElevateBiographyLink>()
-                links.size == 1 && !links.single().spoiler &&
-                    members.all {
-                        it !is ParagraphStyle && styled.getSpanStart(it) == start &&
-                            styled.getSpanEnd(it) == end
-                    }
-            }
-        }
-
-        suspend fun render(contextual: Boolean, combine: Boolean): CharSequence? {
-            val paired = BooleanArray(ranges.size) { contextual && eligible[it] }
-            val masked = StringBuilder()
+        // All engines protect links, hidden spoilers and styled text with single tokens.
+        val masked = buildString {
             var offset = 0
             for ((id, range) in ranges.withIndex()) {
-                val (start, end) = range
-                masked.append(original, offset, start)
-                val token = if (contextual) id * 2 else id
-                masked.append("[P").append(token).append("]")
-                if (paired[id]) {
-                    masked.append(original, start, end)
-                    masked.append("[P").append(token + 1).append("]")
-                }
-                offset = end
+                append(original, offset, range.first)
+                append("[P").append(id).append("]")
+                offset = range.second
             }
-            masked.append(original, offset, original.length)
-
-            val pieces = ArrayList<String>()
-            for (line in masked.toString().split('\n')) {
-                var remaining = line
-                // Do not split contextual link pairs across engine chunks.
-                if (contextual && remaining.length > MAX_BATCH_CHARS) return null
-                while (remaining.length > MAX_BATCH_CHARS) {
-                    val cut = remaining.lastIndexOf(' ', MAX_BATCH_CHARS - 1)
-                    if (cut <= 0) return null
-                    pieces.add(remaining.substring(0, cut))
-                    pieces.add(" ")
-                    remaining = remaining.substring(cut + 1)
-                }
-                pieces.add(remaining)
-                pieces.add("\n")
-            }
-            if (pieces.isNotEmpty()) pieces.removeAt(pieces.lastIndex)
-            if (combine && pieces.size > 1) {
-                val blocks = ArrayList<String>()
-                val block = StringBuilder()
-                val breaks = StringBuilder()
-                for (piece in pieces) {
-                    if (piece.isBlank()) {
-                        breaks.append(piece)
-                        continue
-                    }
-                    if (block.isNotEmpty() && block.length + breaks.length + piece.length > MAX_BATCH_CHARS) {
-                        blocks.add(block.toString())
-                        block.setLength(0)
-                    }
-                    if (block.isEmpty() && breaks.isNotEmpty()) {
-                        blocks.add(breaks.toString())
-                    } else block.append(breaks)
-                    breaks.setLength(0)
-                    block.append(piece)
-                }
-                if (block.isNotEmpty()) blocks.add(block.toString())
-                if (breaks.isNotEmpty()) blocks.add(breaks.toString())
-                pieces.clear()
-                pieces.addAll(blocks)
-            }
-            val sources = pieces.map { piece ->
-                if (descriptionToken.replace(piece, "").any(Char::isLetter))
-                    TextUtils.htmlEncode(piece) else null
-            }
-            val keys = sources.filterNotNull().distinct()
-            if (keys.isEmpty()) return null
-            val results = translator.translateMany(keys, target)
-            val output = SpannableStringBuilder()
-            val positions = IntArray(ranges.size) { -1 }
-            val ends = IntArray(ranges.size) { -1 }
-            var changed = false
-            for ((index, piece) in pieces.withIndex()) {
-                val value = sources[index]?.let { results[it] }?.html()?.toString() ?: piece
-                if (combine && piece.count { it == '\n' } != value.count { it == '\n' }) return null
-                val expected = descriptionToken.findAll(piece).map { it.value }.sorted().toList()
-                val matches = descriptionToken.findAll(value).toList()
-                if (matches.map { it.value }.sorted() != expected) return null
-                changed = changed || value != piece
-                var cursor = 0
-                var i = 0
-                while (i < matches.size) {
-                    val match = matches[i++]
-                    output.append(value, cursor, match.range.first)
-                    val token = match.value.substring(2, match.value.length - 1).toIntOrNull() ?: return null
-                    if (contextual && token % 2 != 0) return null
-                    val id = if (contextual) token / 2 else token
-                    val range = ranges.getOrNull(id) ?: return null
-                    if (positions[id] >= 0) return null
-                    positions[id] = output.length
-                    cursor = match.range.last + 1
-                    if (paired[id]) {
-                        val close = matches.getOrNull(i++) ?: return null
-                        if (close.value != "[P" + (token + 1) + "]") return null
-                        val label = value.substring(cursor, close.range.first).trim()
-                        val old = original.subSequence(range.first, range.second).toString()
-                        if (!label.any(Char::isLetterOrDigit) || label.length > maxOf(32, old.length * 4) ||
-                            label.any { it in ".!?。！？" && it !in old }) return null
-                        // Reject obvious duplicate labels when the original contains only one occurrence.
-                        val unlinked = descriptionToken.replace(value, "")
-                        if (!old.equals(label, true) && label.length >= 2 &&
-                            unlinked.indexOf(label) != unlinked.lastIndexOf(label) &&
-                            piece.indexOf(old) == piece.lastIndexOf(old)) return null
-                        output.append(label)
-                        cursor = close.range.last + 1
-                    } else output.append(original.subSequence(range.first, range.second).toString())
-                    ends[id] = output.length
-                }
-                output.append(value, cursor, value.length)
-            }
-            if (!changed || positions.any { it < 0 }) return null
-            if (styled != null) {
-                for (span in spans) {
-                    val start = styled.getSpanStart(span)
-                    val end = styled.getSpanEnd(span)
-                    if (start < 0 || end <= start) continue
-                    val id = ranges.indexOfFirst { start >= it.first && end <= it.second }
-                    if (id < 0) return null
-                    val newStart = positions[id] + (if (paired[id]) 0 else start - ranges[id].first)
-                    val newEnd = if (paired[id]) ends[id] else positions[id] + end - ranges[id].first
-                    output.setSpan(span, newStart, newEnd, styled.getSpanFlags(span))
-                    if (output.getSpanStart(span) != newStart || output.getSpanEnd(span) != newEnd)
-                        return null
-                }
-            }
-            return output
+            append(original, offset, original.length)
         }
 
-        suspend fun safeRender(contextual: Boolean, combine: Boolean): CharSequence? = try {
-            render(contextual, combine)
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (_: Exception) {
-            null
+        // Keep paragraphs together up to the common limit. Never cut a token or surrogate
+        // pair; retain whitespace at block edges locally because engines may trim it.
+        val pieces = ArrayList<String>()
+        var start = 0
+        while (start < masked.length) {
+            var end = minOf(start + MAX_BATCH_CHARS, masked.length)
+            if (end < masked.length) {
+                var cut = end
+                while (cut > start + MAX_BATCH_CHARS / 2 && !masked[cut - 1].isWhitespace()) cut--
+                if (cut > start + MAX_BATCH_CHARS / 2) end = cut
+                val marker = masked.lastIndexOf("[P", end - 1)
+                if (marker >= start) {
+                    val token = descriptionToken.find(masked, marker)
+                    if (token?.range?.first == marker && token.range.last >= end) end = marker
+                }
+                if (end > start && masked[end - 1].isHighSurrogate()) end--
+                if (end <= start) return null
+            }
+            val piece = masked.substring(start, end)
+            val first = piece.indexOfFirst { !it.isWhitespace() }
+            if (first < 0) pieces.add(piece)
+            else {
+                val last = piece.indexOfLast { !it.isWhitespace() } + 1
+                if (first > 0) pieces.add(piece.substring(0, first))
+                pieces.add(piece.substring(first, last))
+                if (last < piece.length) pieces.add(piece.substring(last))
+            }
+            start = end
         }
 
-        val multiline = original.contains('\n')
-        if (eligible.any { it } && translator.supportsContextualProfileLinks) {
-            safeRender(true, multiline)?.let { return it }
-            if (multiline) safeRender(true, false)?.let { return it }
+        val sources = pieces.map { piece ->
+            if (descriptionToken.replace(piece, "").any(Char::isLetter))
+                TextUtils.htmlEncode(piece) else null
         }
-        safeRender(false, multiline) ?: if (multiline) safeRender(false, false) else null
+        val keys = sources.filterNotNull().distinct()
+        if (keys.isEmpty()) return null
+        val results = translator.translateMany(keys, target)
+        val output = SpannableStringBuilder()
+        val positions = IntArray(ranges.size) { -1 }
+        var changed = false
+        for ((index, piece) in pieces.withIndex()) {
+            val translated = sources[index]?.let { results[it] }?.html()?.toString()
+            val expected = descriptionToken.findAll(piece).map { it.value }.sorted().toList()
+            // Reject missing, duplicated or altered tokens in one check, but allow reordering.
+            // A failed block keeps its original text; never retranslate the whole description.
+            val value = translated?.takeIf {
+                descriptionToken.findAll(it).map { match -> match.value }.sorted().toList() == expected
+            } ?: piece
+            changed = changed || value != piece
+            var cursor = 0
+            for (match in descriptionToken.findAll(value)) {
+                output.append(value, cursor, match.range.first)
+                val id = match.value.substring(2, match.value.length - 1).toIntOrNull() ?: return null
+                val range = ranges.getOrNull(id) ?: return null
+                positions[id] = output.length
+                output.append(original.subSequence(range.first, range.second).toString())
+                cursor = match.range.last + 1
+            }
+            output.append(value, cursor, value.length)
+        }
+        if (!changed || positions.any { it < 0 }) return null
+        if (styled != null) {
+            for (span in spans) {
+                val start = styled.getSpanStart(span)
+                val end = styled.getSpanEnd(span)
+                if (start < 0 || end <= start) continue
+                val id = ranges.indexOfFirst { start >= it.first && end <= it.second }
+                if (id < 0) return null
+                val newStart = positions[id] + start - ranges[id].first
+                val newEnd = positions[id] + end - ranges[id].first
+                output.setSpan(span, newStart, newEnd, styled.getSpanFlags(span))
+                if (output.getSpanStart(span) != newStart || output.getSpanEnd(span) != newEnd)
+                    return null
+            }
+        }
+        output
     } catch (cancelled: CancellationException) {
         throw cancelled
     } catch (_: Exception) {
