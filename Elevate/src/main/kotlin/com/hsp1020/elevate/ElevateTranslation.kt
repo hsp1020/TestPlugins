@@ -377,6 +377,8 @@ internal class ElevateTranslation(
                     .put("responseMimeType", "application/json")
                     .put("responseSchema", schema)
                     .put("maxOutputTokens", 16384))
+            android.util.Log.i("ElevateGeminiContext",
+                "event=REQUEST target=$target items=${items.length()} types=${chunks.map { it.source.type.tag }.distinct()} context=${referenceJson ?: "none"}")
             val response = app.post(
                 "https://generativelanguage.googleapis.com/v1beta/models/" + GEMINI_MODEL + ":generateContent",
                 headers = mapOf("x-goog-api-key" to geminiKey),
