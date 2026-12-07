@@ -43,8 +43,6 @@ internal class ElevatePlotTranslation(private val context: Context, private val 
         const val MAX_BATCH_CHARS = 10_000
         const val GEMINI_MAX_ITEMS = 200
         const val GEMINI_MODEL = "gemini-3.1-flash-lite"
-        const val GEMINI_AUDIT = "ElevateGeminiAudit"
-        val geminiRequestIds = java.util.concurrent.atomic.AtomicLong()
     }
 
     private val gemini = engine == PlotTranslationEngine.Gemini
@@ -108,12 +106,6 @@ internal class ElevatePlotTranslation(private val context: Context, private val 
         if (keys.isEmpty()) return emptyMap()
         val acquired = synchronized(flights) {
             val missing = keys.filterNot(flights::containsKey)
-            if (gemini) {
-                keys.filter(flights::containsKey).forEach { (source, _) ->
-                    android.util.Log.d(GEMINI_AUDIT, "SHARED source=" + Integer.toHexString(source.hashCode()) +
-                        " target=" + target)
-                }
-            }
             if (missing.isNotEmpty()) {
                 val flight = Flight(scope.async(start = CoroutineStart.LAZY) {
                     gate.withPermit { resolve(missing.map { it.first }, target) }
@@ -283,13 +275,8 @@ internal class ElevatePlotTranslation(private val context: Context, private val 
     }
 
     private suspend fun requestGemini(chunks: List<Chunk>, target: String): List<String?> = httpGate.withPermit {
-        if (geminiKey.isBlank() || android.os.SystemClock.elapsedRealtime() < geminiBlockedUntil) {
-            android.util.Log.d(GEMINI_AUDIT, "BLOCKED items=" + chunks.size + " reason=" +
-                if (geminiKey.isBlank()) "NO_KEY" else "COOLDOWN")
+        if (geminiKey.isBlank() || android.os.SystemClock.elapsedRealtime() < geminiBlockedUntil)
             return@withPermit emptyList()
-        }
-        val requestId = geminiRequestIds.incrementAndGet()
-        val started = android.os.SystemClock.elapsedRealtime()
         try {
             val items = JSONArray()
             chunks.forEachIndexed { id, chunk ->
@@ -318,16 +305,6 @@ internal class ElevatePlotTranslation(private val context: Context, private val 
                     .put("responseMimeType", "application/json")
                     .put("responseSchema", schema)
                     .put("maxOutputTokens", 16384))
-            android.util.Log.d(GEMINI_AUDIT, "REQUEST id=" + requestId + " model=" + GEMINI_MODEL +
-                " target=" + target + " items=" + chunks.size + " chars=" + chunks.sumOf { it.text.length } +
-                " sameLanguageItems=" + chunks.count { it.language?.let { lang -> sameLanguage(lang, target) } == true })
-            chunks.forEachIndexed { id, chunk ->
-                android.util.Log.d(GEMINI_AUDIT, "SEND id=" + requestId + " item=" + id +
-                    " source=" + Integer.toHexString(chunk.source.hashCode()) + " chars=" + chunk.text.length +
-                    " detected=" + (chunk.language ?: "unknown") +
-                    " sameLanguage=" + (chunk.language?.let { sameLanguage(it, target) } == true) +
-                    " hangul=" + chunk.text.count { it in '\uAC00'..'\uD7A3' || it in '\u1100'..'\u11FF' || it in '\u3130'..'\u318F' })
-            }
             val response = app.post(
                 "https://generativelanguage.googleapis.com/v1beta/models/" + GEMINI_MODEL + ":generateContent",
                 headers = mapOf("x-goog-api-key" to geminiKey),
@@ -337,22 +314,10 @@ internal class ElevatePlotTranslation(private val context: Context, private val 
                 // Avoid a retry storm on invalid credentials or exhausted quota.
                 if (response.code == 400 || response.code == 401 || response.code == 403 || response.code == 429)
                     geminiBlockedUntil = android.os.SystemClock.elapsedRealtime() + 60_000L
-                android.util.Log.d(GEMINI_AUDIT, "HTTP_ERROR id=" + requestId + " code=" + response.code +
-                    " elapsedMs=" + (android.os.SystemClock.elapsedRealtime() - started) + " usage=unknown")
                 return@withPermit emptyList()
             }
-            val json = JSONObject(response.text)
-            val candidate = json.optJSONArray("candidates")?.optJSONObject(0)
-            val usage = json.optJSONObject("usageMetadata")
-            android.util.Log.d(GEMINI_AUDIT, "USAGE id=" + requestId + " code=" + response.code +
-                " elapsedMs=" + (android.os.SystemClock.elapsedRealtime() - started) +
-                " input=" + (usage?.optInt("promptTokenCount", -1) ?: -1) +
-                " output=" + (usage?.optInt("candidatesTokenCount", 0) ?: -1) +
-                " thinking=" + (usage?.optInt("thoughtsTokenCount", 0) ?: -1) +
-                " cachedInput=" + (usage?.optInt("cachedContentTokenCount", 0) ?: -1) +
-                " total=" + (usage?.optInt("totalTokenCount", -1) ?: -1) +
-                " finish=" + (candidate?.optString("finishReason") ?: "unknown"))
-            if (candidate == null) return@withPermit emptyList()
+            val candidate = JSONObject(response.text).optJSONArray("candidates")?.optJSONObject(0)
+                ?: return@withPermit emptyList()
             if (candidate.optString("finishReason") != "STOP") return@withPermit emptyList()
             val parts = candidate.optJSONObject("content")?.optJSONArray("parts")
                 ?: return@withPermit emptyList()
@@ -381,20 +346,9 @@ internal class ElevatePlotTranslation(private val context: Context, private val 
                     detectedLanguage(chunks[id].text)?.let { !sameLanguage(it, target) } == true) continue
                 values[id] = value
             }
-            values.forEachIndexed { id, value ->
-                val status = if (value == null) "FAILED"
-                    else if (value.trim() == chunks[id].text.trim()) "UNCHANGED" else "CHANGED"
-                android.util.Log.d(GEMINI_AUDIT, "RESULT id=" + requestId + " item=" + id +
-                    " source=" + Integer.toHexString(chunks[id].source.hashCode()) + " status=" + status)
-            }
             values
-        } catch (cancelled: CancellationException) {
-            android.util.Log.d(GEMINI_AUDIT, "CANCELLED id=" + requestId + " usage=unknown_if_no_USAGE")
-            throw cancelled
-        } catch (failure: Exception) {
-            android.util.Log.d(GEMINI_AUDIT, "ERROR id=" + requestId + " type=" + failure.javaClass.simpleName)
-            emptyList()
-        }
+        } catch (cancelled: CancellationException) { throw cancelled }
+          catch (_: Exception) { emptyList() }
     }
 
     private suspend fun request(chunks: List<Chunk>, target: String, papago: Boolean): List<String?> =
@@ -452,10 +406,7 @@ internal class ElevatePlotTranslation(private val context: Context, private val 
     private data class Pending(val plain: String, val papago: Boolean)
 
     private suspend fun resolve(sources: List<String>, target: String): Map<String, String> {
-        if (gemini && geminiKey.isBlank()) {
-            android.util.Log.d(GEMINI_AUDIT, "SKIP_NO_KEY sources=" + sources.size + " target=" + target)
-            return emptyMap()
-        }
+        if (gemini && geminiKey.isBlank()) return emptyMap()
         val results = mutableMapOf<String, String>()
         val pending = mutableMapOf<String, Pending>()
         val googleChunks = ArrayList<Chunk>()
@@ -481,27 +432,16 @@ internal class ElevatePlotTranslation(private val context: Context, private val 
             val cached = ElevateMetadataDiskCache.read("plot_translation", key)?.body
                 ?.takeIf { it.isNotBlank() }
             if (cached != null) {
-                if (gemini) android.util.Log.d(GEMINI_AUDIT, "CACHE_HIT source=" +
-                    Integer.toHexString(source.hashCode()) + " chars=" + plain.length +
-                    " target=" + target + " unchanged=" + (cached.trim() == plain.trim()))
                 publish(source, plain, cached, true, key)
                 continue
             }
             if (!auto) detected = detectedLanguage(plain)
             if (detected?.let { sameLanguage(it, target) } == true) {
-                if (gemini) android.util.Log.d(GEMINI_AUDIT, "SKIP_SAME_LANGUAGE source=" +
-                    Integer.toHexString(source.hashCode()) + " chars=" + plain.length +
-                    " detected=" + detected + " target=" + target)
                 publish(source, plain, plain, false, key)
                 continue
             }
-            val chunkLanguage = if (gemini) {
-                android.util.Log.d(GEMINI_AUDIT, "QUEUE source=" + Integer.toHexString(source.hashCode()) +
-                    " chars=" + plain.length + " detected=" + (detected ?: "unknown") +
-                    " target=" + target + " short=" + (plain.length < 32))
-                detected
-            } else if (papago || auto) batchLanguage(detected) else null
             pending[source] = Pending(plain, papago)
+            val chunkLanguage = if (gemini) detected else if (papago || auto) batchLanguage(detected) else null
             appendChunks(if (papago) papagoChunks else googleChunks, source, plain, chunkLanguage)
         }
         val translated = translateEngines(googleChunks, papagoChunks, target, !auto)
