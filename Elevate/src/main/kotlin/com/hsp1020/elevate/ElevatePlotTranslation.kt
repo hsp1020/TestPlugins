@@ -41,9 +41,8 @@ internal enum class PlotTranslationEngine {
 internal class ElevatePlotTranslation(private val context: Context, private val engine: PlotTranslationEngine) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val gate = Semaphore(6)
-    // Bound combined HTTP concurrency in Auto; Papago retains its lower limit.
+    // One shared HTTP limit for both engines, including fallback requests.
     private val httpGate = Semaphore(6)
-    private val papagoGate = Semaphore(4)
     private val flights = mutableMapOf<Pair<String, String>, Flight>()
     private class Flight(val task: Deferred<Map<String, String>>, var consumers: Int = 0)
 
@@ -177,19 +176,19 @@ internal class ElevatePlotTranslation(private val context: Context, private val 
         return end
     }
 
-    private suspend fun requestGoogle(chunks: List<Chunk>, target: String): List<String?> {
-        return try {
+    private suspend fun requestGoogle(chunks: List<Chunk>, target: String): List<String?> = httpGate.withPermit {
+        try {
             val texts = JSONArray(chunks.map { TextUtils.htmlEncode(it.text).replace("\n", "<br>") })
             val payload = JSONArray().put(JSONArray().put(texts).put("auto").put(target)).put("wt_lib")
-            val response = httpGate.withPermit { app.post("https://translate-pa.googleapis.com/v1/translateHtml",
+            val response = app.post("https://translate-pa.googleapis.com/v1/translateHtml",
                 headers = mapOf("X-Goog-API-Key" to "AIzaSyATBXajvzQLTDHEQbcpq0Ihe0vWDHmO520"),
                 requestBody = payload.toString().toRequestBody("application/json+protobuf".toMediaType()),
-                timeout = 12L) }
-            if (response.code !in 200..299) return emptyList()
+                timeout = 12L)
+            if (response.code !in 200..299) return@withPermit emptyList()
             val json = JSONArray(response.text)
-            val translations = json.optJSONArray(0) ?: return emptyList()
+            val translations = json.optJSONArray(0) ?: return@withPermit emptyList()
             val detected = json.optJSONArray(1)
-            if (translations.length() != chunks.size) return emptyList()
+            if (translations.length() != chunks.size) return@withPermit emptyList()
             chunks.mapIndexed { index, chunk ->
                 val value = translations.opt(index) as? String
                 if (value.isNullOrBlank()) null
@@ -204,18 +203,18 @@ internal class ElevatePlotTranslation(private val context: Context, private val 
     private data class PapagoReply(val text: String, val source: String)
 
     private suspend fun papagoRequest(text: String, target: String): PapagoReply? =
-        papagoGate.withPermit {
+        httpGate.withPermit {
             try {
                 val body = FormBody.Builder()
                     .add("source", "auto").add("target", target).add("text", text)
                     .add("dict", "false").add("useGlossary", "false").add("honorific", "false")
                     .build()
-                val response = httpGate.withPermit { app.post("https://papago.naver.com/api/text/translation",
+                val response = app.post("https://papago.naver.com/api/text/translation",
                     headers = mapOf("Origin" to "https://papago.naver.com",
                         "Referer" to "https://papago.naver.com/",
                         "Accept" to "application/json, text/plain, */*",
                         "User-Agent" to "Mozilla/5.0"),
-                    requestBody = body, timeout = 12L) }
+                    requestBody = body, timeout = 12L)
                 if (response.code !in 200..299) return@withPermit null
                 val json = JSONObject(response.text)
                 val value = (json.opt("translatedText") as? String)?.takeIf { it.isNotBlank() }
@@ -265,7 +264,8 @@ internal class ElevatePlotTranslation(private val context: Context, private val 
     private suspend fun request(chunks: List<Chunk>, target: String, papago: Boolean): List<String?> =
         if (papago) requestPapago(chunks, target) else requestGoogle(chunks, target)
 
-    private suspend fun translateChunks(chunks: List<Chunk>, target: String, papago: Boolean): Map<String, String> {
+    private suspend fun translateChunks(chunks: List<Chunk>, target: String, papago: Boolean,
+        retrySameEngine: Boolean): Map<String, String> {
         if (chunks.isEmpty()) return emptyMap()
         val translated = mutableMapOf<String, MutableList<String>>()
         val failed = mutableSetOf<String>()
@@ -278,7 +278,7 @@ internal class ElevatePlotTranslation(private val context: Context, private val 
                 val first = request(batch, target, papago)
                 val values = MutableList(batch.size) { first.getOrNull(it) }
                 val retry = values.indices.filter { values[it].isNullOrBlank() }
-                if (retry.isNotEmpty()) {
+                if (retrySameEngine && retry.isNotEmpty()) {
                     // Retry only unresolved chunks once; keep successful chunks in source order.
                     delay(350L)
                     val recovered = request(retry.map { batch[it] }, target, papago)
@@ -297,9 +297,22 @@ internal class ElevatePlotTranslation(private val context: Context, private val 
         return translated.filterKeys { it !in failed }.mapValues { it.value.joinToString(" ") }
     }
 
+    private suspend fun translateEngines(googleChunks: List<Chunk>, papagoChunks: List<Chunk>,
+        target: String, retrySameEngine: Boolean): Map<String, String> = when {
+        googleChunks.isEmpty() -> translateChunks(papagoChunks, target, true, retrySameEngine)
+        papagoChunks.isEmpty() -> translateChunks(googleChunks, target, false, retrySameEngine)
+        else -> coroutineScope {
+            val google = async { translateChunks(googleChunks, target, false, retrySameEngine) }
+            val papago = async { translateChunks(papagoChunks, target, true, retrySameEngine) }
+            google.await() + papago.await()
+        }
+    }
+
+    private data class Pending(val plain: String, val papago: Boolean)
+
     private suspend fun resolve(sources: List<String>, target: String): Map<String, String> {
         val results = mutableMapOf<String, String>()
-        val pending = mutableMapOf<String, Pair<String, String>>()
+        val pending = mutableMapOf<String, Pending>()
         val googleChunks = ArrayList<Chunk>()
         val papagoChunks = ArrayList<Chunk>()
         val auto = engine == PlotTranslationEngine.Auto && target == "ko"
@@ -329,22 +342,38 @@ internal class ElevatePlotTranslation(private val context: Context, private val 
                 publish(source, plain, plain, false, key)
                 continue
             }
-            pending[source] = plain to key
+            pending[source] = Pending(plain, papago)
             appendChunks(if (papago) papagoChunks else googleChunks, source, plain,
-                if (papago) batchLanguage(detected) else null)
+                if (papago || auto) batchLanguage(detected) else null)
         }
-        val translated = when {
-            googleChunks.isEmpty() -> translateChunks(papagoChunks, target, true)
-            papagoChunks.isEmpty() -> translateChunks(googleChunks, target, false)
-            else -> coroutineScope {
-                val google = async { translateChunks(googleChunks, target, false) }
-                val papago = async { translateChunks(papagoChunks, target, true) }
-                google.await() + papago.await()
-            }
-        }
+        val translated = translateEngines(googleChunks, papagoChunks, target, !auto)
         for ((source, value) in translated) {
-            val (plain, key) = pending.getValue(source)
-            publish(source, plain, value, false, key)
+            val item = pending.remove(source) ?: continue
+            publish(source, item.plain, value, false, translationKey(source, target, item.papago))
+        }
+        if (auto && pending.isNotEmpty()) {
+            // Replace the same-engine retry with one alternate-engine attempt for failed sources.
+            // Use only the alternate engine's cache key; never overwrite the preferred engine's cache.
+            val iterator = pending.iterator()
+            while (iterator.hasNext()) {
+                val (source, item) = iterator.next()
+                val key = translationKey(source, target, !item.papago)
+                val cached = ElevateMetadataDiskCache.read("plot_translation", key)?.body
+                    ?.takeIf { it.isNotBlank() }
+                if (cached != null) {
+                    publish(source, item.plain, cached, true, key)
+                    iterator.remove()
+                }
+            }
+            if (pending.isNotEmpty()) {
+                val recovered = translateEngines(
+                    papagoChunks.filter { it.source in pending },
+                    googleChunks.filter { it.source in pending }, target, false)
+                for ((source, value) in recovered) {
+                    val item = pending.getValue(source)
+                    publish(source, item.plain, value, false, translationKey(source, target, !item.papago))
+                }
+            }
         }
         return results
     }
