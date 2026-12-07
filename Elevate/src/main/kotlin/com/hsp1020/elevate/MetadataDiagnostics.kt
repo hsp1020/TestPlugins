@@ -248,7 +248,7 @@ internal class MetadataDiagnostics(private val application: Application) :
         prior = client.eventListenerFactory
         app.baseClient = client.newBuilder().eventListenerFactory(factory).build()
         application.registerActivityLifecycleCallbacks(this)
-        val current = CommonActivity.activity as? MainActivity
+        val current: FragmentActivity? = CommonActivity.activity as? MainActivity
         runtimeEvent("START", "currentHost=${current != null} fieldAvailable=${responseField != null}")
         current?.takeUnless { it.isDestroyed || it.isFinishing }?.let(::attach)
         MetaTrace.log("DIAGNOSTICS", "event=START")
