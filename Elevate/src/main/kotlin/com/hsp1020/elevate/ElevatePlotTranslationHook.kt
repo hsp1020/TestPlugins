@@ -27,7 +27,6 @@ import com.lagradost.cloudstream3.CommonActivity
 import com.lagradost.cloudstream3.MainActivity
 import com.lagradost.cloudstream3.LoadResponse
 import com.lagradost.cloudstream3.MovieLoadResponse
-import org.json.JSONObject
 import com.lagradost.cloudstream3.R
 import com.lagradost.cloudstream3.mvvm.Resource
 import com.lagradost.cloudstream3.ui.result.EpisodeAdapter
@@ -73,18 +72,8 @@ internal class ElevatePlotTranslationHook(
     private fun workReference(title: String?, sync: Map<String, String>?,
         data: String?, previous: List<String> = emptyList()): TranslationContext? {
         if (!translator.usesContext) return null
-        val names = translationContextNames(title, sync?.get("metadata_swap_original_title"),
-            sync?.get("metadata_swap_english_title"))
-        // Only use existing episode/movie payload aliases belonging to this work.
-        val payload = data?.takeIf { it.trimStart().startsWith("{") }
-            ?.let { runCatching { JSONObject(it) }.getOrNull() }
-        val payloadTitle = payload?.optString("title")
-        val aliases = translationContextNames(payloadTitle, payload?.optString("originalTitle"),
-            payload?.optString("englishTitle"))
-        val compatible = aliases.any { alias -> (names + previous).any { it.equals(alias, true) } }
-        val titles = translationContextNames(*(names + previous +
-            if (compatible) aliases else emptyList()).toTypedArray())
-        return titles.takeIf { it.isNotEmpty() }?.let { TranslationContext(workTitles = it) }
+        return translationWorkTitles(title, sync, data, previous).takeIf { it.isNotEmpty() }
+            ?.let { TranslationContext(workTitles = it) }
     }
     private data class EpisodeKey(val id: Int, val data: String, val name: String?, val description: String?)
     private data class RangeKey(val url: String, val locale: String,

@@ -63,6 +63,8 @@ import com.lagradost.cloudstream3.syncproviders.SyncIdName
 import com.lagradost.cloudstream3.newMovieSearchResponse
 import com.lagradost.cloudstream3.mvvm.Resource
 import com.lagradost.cloudstream3.ui.result.ResultData
+import com.lagradost.cloudstream3.ui.result.ResultEpisode
+import com.lagradost.cloudstream3.MovieLoadResponse
 import com.lagradost.cloudstream3.ui.result.ResultViewModel2
 import com.lagradost.cloudstream3.ui.settings.Globals.TV
 import com.lagradost.cloudstream3.ui.settings.Globals.EMULATOR
@@ -429,7 +431,8 @@ internal object ElevateActorInformation {
         val anilist: Boolean = false,
         val role: String? = null,
         val status: String? = null,
-        val people: Map<Int, String> = emptyMap()
+        val people: Map<Int, String> = emptyMap(),
+        val workTitles: List<String> = emptyList()
     )
     private fun creditPage(items: JSONArray, popularMore: Boolean, latestMore: Boolean): JSONObject =
         JSONObject().put("cast", items).put("hasNextPage", popularMore || latestMore)
@@ -473,7 +476,8 @@ internal object ElevateActorInformation {
             val credit = Credit(id, media, title, poster, date, value.optDouble("popularity", 0.0),
                 anilist, value.optString("credit_role").takeIf { it.isNotBlank() && it != "null" },
                 if (anilist) value.optString("status").takeIf { it.isNotBlank() && it != "null" } else null,
-                people)
+                people, if (anilist) translationContextNames(title, value.optString("original_title"),
+                    value.optString("english_title"), value.optString("romaji_title")) else emptyList())
             val k = media + ":" + id
             val previous = unique[k]
             if (previous == null) unique[k] = credit
@@ -482,7 +486,8 @@ internal object ElevateActorInformation {
                     poster = previous.poster ?: credit.poster,
                     role = listOfNotNull(previous.role, credit.role).flatMap { it.split(", ") }
                         .distinct().joinToString(", ").takeIf(String::isNotBlank),
-                    people = previous.people + credit.people)
+                    people = previous.people + credit.people,
+                    workTitles = translationContextNames(*(previous.workTitles + credit.workTitles).toTypedArray()))
             else if (credit.popularity > previous.popularity) unique[k] = credit
         }
         return unique.values.toList()
@@ -615,6 +620,7 @@ internal object ElevateActorInformation {
         private var currentPerson: ElevateActorPersonRef? = null
         private var currentSource: String? = null
         private var currentOrigin: String? = null
+        private var currentWorkTitles: List<String> = emptyList()
         private var scroll: ScrollView? = null
         private var bioExpanded = false
         private val creditScroll = mutableMapOf<String, Int>()
@@ -654,7 +660,14 @@ internal object ElevateActorInformation {
             } else null
             actorHistory.clear()
             resetActorPosition()
-            show(null, person, page.url)
+            val workTitles = if (person.source == ElevateActorSource.ANILIST_CHARACTER) {
+                val rows = (model.episodes.value as? Resource.Success<List<ResultEpisode>>)?.value
+                val movieData = if (rows.isNullOrEmpty()) runCatching {
+                    (responseField?.get(model) as? MovieLoadResponse)?.takeIf { it.url == page.url }?.dataUrl
+                }.getOrNull() else null
+                translationWorkTitles(page.title, page.syncData, rows?.firstOrNull()?.data ?: movieData)
+            } else emptyList()
+            show(null, person, page.url, workTitles = workTitles)
         }
 
         private fun state(): androidx.lifecycle.SavedStateHandle? =
@@ -680,6 +693,7 @@ internal object ElevateActorInformation {
                 put("photo", actor.photo)
                 put("crew", actor.preferCrew)
                 put("actorSource", actor.source.name)
+                if (currentWorkTitles.isNotEmpty()) put("workTitles", JSONArray(currentWorkTitles))
                 put("aniPopularPage", aniCreditPages[0])
                 put("aniLatestPage", aniCreditPages[1])
                 put("scroll", scroll?.scrollY ?: 0)
@@ -735,8 +749,12 @@ internal object ElevateActorInformation {
             obj.optJSONObject("creditScroll")?.let { saved ->
                 saved.keys().forEach { name -> creditScroll[name] = saved.optInt(name) }
             }
+            val titles = obj.optJSONArray("workTitles")
+            val workTitles = if (titles != null && ref.source == ElevateActorSource.ANILIST_CHARACTER)
+                translationContextNames(*(0 until titles.length()).map { titles.optString(it) }.toTypedArray())
+            else emptyList()
             show(obj.optString("source").takeIf { it.isNotBlank() && it != "null" },
-                ref, obj.optString("origin"), obj.optInt("scroll"))
+                ref, obj.optString("origin"), obj.optInt("scroll"), workTitles)
         }
 
         private fun dp(n: Int): Int = (n * fragment.resources.displayMetrics.density).toInt()
@@ -759,7 +777,8 @@ internal object ElevateActorInformation {
             orientation = LinearLayout.VERTICAL
         }
 
-        private fun show(originProvider: String?, actor: ElevateActorPersonRef, origin: String, resumeY: Int = 0) {
+        private fun show(originProvider: String?, actor: ElevateActorPersonRef, origin: String, resumeY: Int = 0,
+            workTitles: List<String> = emptyList()) {
             if (!fragment.isAdded || closed) return
             if (dialog?.isShowing == true && currentPerson == actor && currentSource == originProvider) return
             val activity = fragment.activity ?: return
@@ -784,6 +803,7 @@ internal object ElevateActorInformation {
             currentPerson = actor
             currentSource = originProvider
             currentOrigin = origin
+            currentWorkTitles = if (actor.source == ElevateActorSource.ANILIST_CHARACTER) workTitles else emptyList()
             preserve = false
 
             // Keep the same opaque window when following an actor link or returning to its parent.
@@ -1344,8 +1364,10 @@ internal object ElevateActorInformation {
                                 val translator = descriptionTranslator ?: return
                                 val target = translator.targetLanguage() ?: return
                                 val reference = if (translator.usesContext) TranslationContext(
+                                    workTitles = currentWorkTitles,
                                     personNames = translationContextNames(actor.name, creditPersonName(info),
-                                        info.optString("name"), info.optString("original_name"), info.optString("originalName")),
+                                        info.optString("name"), info.optString("original_name"), info.optString("originalName"),
+                                        info.optString("full_name")),
                                     personType = when (actor.source) {
                                         ElevateActorSource.ANILIST_CHARACTER -> "character"
                                         ElevateActorSource.ANILIST_VOICE -> "voice_actor"
@@ -1622,7 +1644,8 @@ internal object ElevateActorInformation {
                                                                 focusedCreditKey = "${title}:${credit.media}:${credit.id}"
                                                                 focusedCreditView = posterHolder
                                                                 openAniListLink(Uri.parse("https://anilist.co/$kind/$id"), widget,
-                                                                    voice = kind == "staff", knownName = name)
+                                                                    voice = kind == "staff", knownName = name,
+                                                                    workTitles = credit.workTitles)
                                                             }
                                                             override fun updateDrawState(ds: TextPaint) {
                                                                 ds.color = linkColor
@@ -1819,7 +1842,7 @@ internal object ElevateActorInformation {
         }
 
         private fun openAniListLink(uri: Uri, view: View, voice: Boolean = false,
-            knownName: String? = null): Boolean {
+            knownName: String? = null, workTitles: List<String> = emptyList()): Boolean {
             if (uri.host?.lowercase(Locale.ROOT) !in setOf("anilist.co", "www.anilist.co")) return false
             val path = uri.pathSegments
             val kind = path.firstOrNull()?.lowercase(Locale.ROOT)
@@ -1841,7 +1864,8 @@ internal object ElevateActorInformation {
                 actorHistory.add(previous)
                 resetActorPosition()
                 show(currentSource, ElevateActorPersonRef(id, knownName, null,
-                    source == ElevateActorSource.ANILIST_STAFF, source), previous.getString("origin"))
+                    source == ElevateActorSource.ANILIST_STAFF, source), previous.getString("origin"),
+                    workTitles = workTitles)
                 return true
             }
             linkJob = scope.launch {

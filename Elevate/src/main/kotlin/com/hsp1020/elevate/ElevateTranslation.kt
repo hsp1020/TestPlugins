@@ -58,6 +58,20 @@ internal fun translationContextNames(vararg names: String?): List<String> =
     names.mapNotNull { it?.trim()?.takeIf { value -> value.isNotEmpty() && !value.equals("null", true) } }
         .distinctBy { it.lowercase(Locale.ROOT) }
 
+internal fun translationWorkTitles(title: String?, sync: Map<String, String>?,
+    data: String?, previous: List<String> = emptyList()): List<String> {
+    val names = translationContextNames(title, sync?.get("metadata_swap_original_title"),
+        sync?.get("metadata_swap_english_title"))
+    // Only use existing episode/movie payload aliases belonging to this work.
+    val payload = data?.takeIf { it.trimStart().startsWith("{") }
+        ?.let { runCatching { JSONObject(it) }.getOrNull() }
+    val aliases = translationContextNames(payload?.optString("title"), payload?.optString("originalTitle"),
+        payload?.optString("englishTitle"))
+    val compatible = aliases.any { alias -> (names + previous).any { it.equals(alias, true) } }
+    return translationContextNames(*(names + previous +
+        if (compatible) aliases else emptyList()).toTypedArray())
+}
+
 internal data class TranslationContext(
     val workTitles: List<String> = emptyList(),
     val personNames: List<String> = emptyList(),
@@ -445,7 +459,9 @@ internal class ElevateTranslation(
                 val end = batchEnd(group, offset, papago)
                 val batch = group.subList(offset, end)
                 val first = request(batch, target, papago, reference)
-                val values = MutableList(batch.size) { first.getOrNull(it) }
+                val values = MutableList(batch.size) { index ->
+                    first.getOrNull(index)?.takeIf { preservesDescriptionTokens(batch[index].text, it) }
+                }
                 val retry = values.indices.filter { values[it].isNullOrBlank() }
                 if (retrySameEngine && retry.isNotEmpty() &&
                     (!gemini || android.os.SystemClock.elapsedRealtime() >= geminiBlockedUntil)) {
@@ -454,6 +470,7 @@ internal class ElevateTranslation(
                     val recovered = request(retry.map { batch[it] }, target, papago, reference)
                     retry.forEachIndexed { index, original ->
                         values[original] = recovered.getOrNull(index)
+                            ?.takeIf { preservesDescriptionTokens(batch[original].text, it) }
                     }
                 }
                 batch.forEachIndexed { index, chunk ->
@@ -490,8 +507,8 @@ internal class ElevateTranslation(
         val auto = engine == TranslationEngine.Auto
         val targetBase = Locale.forLanguageTag(target).language
         suspend fun publish(source: TranslationInput, plain: String, value: String, cached: Boolean, key: String) {
+            if (value.isBlank() || !preservesDescriptionTokens(plain, value)) return
             EpisodeMetaAudit.log("TRANSLATE_RESULT", "engine=$engine target=$target cached=$cached input=${EpisodeMetaAudit.text(source.text)} output=${EpisodeMetaAudit.text(value)}")
-            if (value.isBlank()) return
             if (!cached)
                 ElevateMetadataDiskCache.write("plot_translation", key, value, 30L * 24 * 60 * 60 * 1000)
             if (value.trim() != plain.trim())
@@ -507,7 +524,7 @@ internal class ElevateTranslation(
                 (auto && language in eastAsian && targetBase in eastAsian)
             val key = translationKey(source, target, papago)
             val cached = ElevateMetadataDiskCache.read("plot_translation", key)?.body
-                ?.takeIf { it.isNotBlank() }
+                ?.takeIf { it.isNotBlank() && preservesDescriptionTokens(plain, it) }
             if (cached != null) {
                 publish(source, plain, cached, true, key)
                 EpisodeMetaAudit.log("TRANSLATE_CACHE", "engine=$engine target=$target input=${EpisodeMetaAudit.text(source.text)} output=${EpisodeMetaAudit.text(cached)}")
@@ -524,7 +541,7 @@ internal class ElevateTranslation(
             if (auto) {
                 val alternateKey = translationKey(source, target, !papago)
                 val alternate = ElevateMetadataDiskCache.read("plot_translation", alternateKey)?.body
-                    ?.takeIf { it.isNotBlank() }
+                    ?.takeIf { it.isNotBlank() && preservesDescriptionTokens(plain, it) }
                 if (alternate != null) {
                     publish(source, plain, alternate, true, alternateKey)
                     continue
@@ -548,7 +565,7 @@ internal class ElevateTranslation(
                 val (source, item) = iterator.next()
                 val key = translationKey(source, target, !item.papago)
                 val cached = ElevateMetadataDiskCache.read("plot_translation", key)?.body
-                    ?.takeIf { it.isNotBlank() }
+                    ?.takeIf { it.isNotBlank() && preservesDescriptionTokens(item.plain, it) }
                 if (cached != null) {
                     publish(source, item.plain, cached, true, key)
                     iterator.remove()
@@ -571,6 +588,11 @@ internal class ElevateTranslation(
 internal abstract class ElevateBiographyLink(val spoiler: Boolean, val spoilerIndex: Int? = null) : ClickableSpan()
 
 private val descriptionToken = Regex("\\[P\\d+\\]")
+
+private fun preservesDescriptionTokens(source: String, value: String): Boolean =
+    if ("[P" !in source && "[P" !in value) true else
+        descriptionToken.findAll(source).map { it.value }.sorted().toList() ==
+            descriptionToken.findAll(value).map { it.value }.sorted().toList()
 
 // Preserve original line separators and block-edge whitespace locally for every engine.
 // Styled ranges have already been replaced with indivisible placeholders.
@@ -625,10 +647,7 @@ private fun profileDescriptionValue(piece: String, translated: String?): String 
     val value = translated?.html()?.toString()?.replace(profileLineBreak, " ")?.trim()
         ?.takeIf { it.isNotBlank() } ?: return piece
     // Keep each line's tokens intact; a failed line retains its source without retranslation.
-    val expected = descriptionToken.findAll(piece).map { it.value }.sorted().toList()
-    return value.takeIf {
-        descriptionToken.findAll(it).map { match -> match.value }.sorted().toList() == expected
-    } ?: piece
+    return value.takeIf { preservesDescriptionTokens(piece, it) } ?: piece
 }
 
 /** Plain hidden biographies share one request batch while preserving their own line layout. */

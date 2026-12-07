@@ -145,6 +145,10 @@ internal object ElevateAniListActors {
         }
         return JSONObject().apply {
             put("name", node.name())
+            node.optJSONObject("name")?.let { names ->
+                put("original_name", names.string("native"))
+                put("full_name", names.string("full"))
+            }
             put("photo", node.photo())
             put("biography", node.string("description"))
             put("birthday", date(node.optJSONObject("dateOfBirth")))
@@ -236,6 +240,11 @@ internal object ElevateAniListActors {
                     put("id", media.optInt("id"))
                     put("media_type", if (movie) "movie" else "tv")
                     put(if (movie) "title" else "name", title)
+                    media.optJSONObject("title")?.let { titles ->
+                        put("original_title", titles.string("native"))
+                        put("english_title", titles.string("english"))
+                        put("romaji_title", titles.string("romaji"))
+                    }
                     put("poster_path", media.optJSONObject("coverImage")?.let {
                         it.string("large") ?: it.string("medium")
                     })
