@@ -1717,7 +1717,7 @@ internal class ElevateMetadataSwap(
                 val seasonMappings = if (imdb != null && anime && regularSeasons.isNotEmpty()) {
                     // Keep verified AIO ranges. Retry only seasons without a reliable
                     // season/range claim, with bounded concurrent fallback lookups.
-                    val fallbackLimiter = Semaphore(4)
+                    val fallbackLimiter = Semaphore(5)
                     regularSeasons.map { season ->
                         async(Dispatchers.IO) {
                             val initial = initialSeasonMappings[season]

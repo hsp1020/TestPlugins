@@ -60,7 +60,7 @@ internal class ElevateMdbRatings(
 ) : Application.ActivityLifecycleCallbacks {
     private val main = Handler(Looper.getMainLooper())
     private val io = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val semaphore = Semaphore(3)
+    private val semaphore = Semaphore(5)
     private var host: FragmentActivity? = null
     private var previewModel: ResultViewModel2? = null
     private var previewObserver: Observer<Resource<ResultData>?>? = null

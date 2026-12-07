@@ -61,6 +61,7 @@ internal object ElevateAnimeIdResolver {
     }
     private val verifiedFlights = mutableMapOf<String, Deferred<VerifiedEpisode?>>()
     private val limiter = Semaphore(10)
+    private val kitsuLimiter = Semaphore(5)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val flights = mutableMapOf<String, Deferred<Mapping?>>()
     // Only transport is shared; every caller still validates and caches its own mapping.
@@ -471,8 +472,10 @@ internal object ElevateAnimeIdResolver {
                 try {
                     withTimeoutOrNull(10_000L) {
                         val source = if (imdb) key else "kitsu:$key"
-                        val response = limiter.withPermit {
-                            app.get("https://anime-kitsu.strem.fun/meta/series/$source.json", timeout = 8L)
+                        val response = kitsuLimiter.withPermit {
+                            limiter.withPermit {
+                                app.get("https://anime-kitsu.strem.fun/meta/series/$source.json", timeout = 8L)
+                            }
                         }
                         val root = compactKitsu(JSONObject(response.text), imdb)
                         val body = root.toString()
