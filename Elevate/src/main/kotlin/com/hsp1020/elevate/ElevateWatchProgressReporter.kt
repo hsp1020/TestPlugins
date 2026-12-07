@@ -197,9 +197,6 @@ internal class ElevateWatchProgressReporter(private val application: Application
         }
 
         if (!approvedRuntime(item, current)) {
-            Log.i("ElevateSeasonAudit", "feature=PROGRESS phase=BLOCK" +
-                " reason=RUNTIME event=$event expectedMs=${item.expectedDurationMs}" +
-                " actualMs=${current?.duration}")
             return
         }
         val target = progressEndpointBase() ?: run {
@@ -656,11 +653,6 @@ internal class ElevateWatchProgressReporter(private val application: Application
                 else matchedEpisode?.runTime
             ) ?: item.expectedDurationMs
         )
-        Log.i("ElevateSeasonAudit", "feature=PROGRESS phase=DOWNLOAD_ID" +
-            " app=S${file.season}:E${file.episode} imdb=${ids["imdb"]}" +
-            " imdbInput=S${imdbNumbers?.first}:E${imdbNumbers?.second}" +
-            " expectedMs=${resolved.expectedDurationMs}" +
-            " status=${if (ids.isEmpty()) "UNVERIFIED" else "READY"}")
         downloadedMappings[cacheKey] = now to resolved
         if (downloadedMappings.size > 20)
             downloadedMappings.remove(downloadedMappings.keys.first())
@@ -669,20 +661,15 @@ internal class ElevateWatchProgressReporter(private val application: Application
 
     private suspend fun send(report: Report) {
         if (!ElevateFeaturePrefs.enabled(application, ElevateFeature.WATCH_PROGRESS_SYNC)) {
-            Log.i("ElevateSeasonAudit", "feature=PROGRESS phase=BLOCK reason=FEATURE_OFF")
             return
         }
         val item = report.item.offline?.let { resolveDownloaded(report.item) ?: run {
-            Log.i("ElevateSeasonAudit", "feature=PROGRESS phase=BLOCK reason=DOWNLOAD_ID_UNVERIFIED")
             return
         } } ?: report.item
         if (!ElevateWatchProgressRules.approvedRuntime(report.duration, item.expectedDurationMs)) {
-            Log.i("ElevateSeasonAudit", "feature=PROGRESS phase=BLOCK reason=RUNTIME" +
-                " event=${report.event} expectedMs=${item.expectedDurationMs} actualMs=${report.duration}")
             return
         }
         if (item.progressAllowed == false) {
-            Log.i("ElevateSeasonAudit", "feature=PROGRESS phase=BLOCK reason=CATALOG_OFF")
             return
         }
         val ids = item.ids.toMutableMap()
@@ -691,10 +678,6 @@ internal class ElevateWatchProgressReporter(private val application: Application
         }
         val originalSeason = item.imdbNumbers?.first ?: item.season
         val originalEpisode = item.imdbNumbers?.second ?: item.episode
-        Log.i("ElevateSeasonAudit", "feature=PROGRESS phase=INPUT event=${report.event}" +
-            " imdb=${ids["imdb"]} original=$original app=S${item.season}:E${item.episode}" +
-            " imdb=S${item.imdbNumbers?.first}:E${item.imdbNumbers?.second}" +
-            " preferKitsu=${item.preferKitsu} allowed=${item.progressAllowed}")
         val verified = if (item.anime && !item.movie && originalEpisode != null &&
             originalEpisode > 0)
             ElevateAnimeIdResolver.verifiedEpisode(ids["imdb"], originalSeason,
@@ -709,9 +692,6 @@ internal class ElevateWatchProgressReporter(private val application: Application
             // Unverified title-wide IDs must not preempt original IMDb S/E.
             ids.remove("kitsu"); ids.remove("mal"); ids.remove("anilist")
         }
-        Log.i("ElevateSeasonAudit", "feature=PROGRESS phase=MAPPING" +
-            " status=${if (verified != null) "MATCH" else "UNVERIFIED"}" +
-            " via=${verified?.via} kitsu=${verified?.mapping?.kitsu} local=${verified?.localEpisode}")
         if (ids["imdb"]?.matches(Regex("tt[0-9]+")) != true &&
             ids["tmdb"]?.toLongOrNull()?.let { it > 0L } != true) {
             ids["simkl"]?.let { ids.putAll(resolveSimkl(it, item.movie)) }
@@ -765,16 +745,11 @@ internal class ElevateWatchProgressReporter(private val application: Application
                 ?: item.episode
         val videoId = if (item.movie) base else {
             if (episode == null || episode <= 0 || season == null || season < 0) {
-                Log.i("ElevateSeasonAudit", "feature=PROGRESS phase=BLOCK reason=INVALID_SEASON_EPISODE" +
-                    " base=$base season=$season episode=$episode")
                 return
             }
             if (base.startsWith("kitsu:") || base.startsWith("mal:")) base + ":" + episode
             else base + ":" + season + ":" + episode
         }
-        Log.i("ElevateSeasonAudit", "feature=PROGRESS phase=OUTPUT" +
-            " status=READY event=${report.event} base=$base season=$season episode=$episode" +
-            " videoId=$videoId via=${verified?.via ?: "ORIGINAL_OR_FALLBACK"}")
         val body = JSONObject()
             .put("id", UUID.randomUUID().toString())
             .put("event", report.event)
@@ -799,9 +774,6 @@ internal class ElevateWatchProgressReporter(private val application: Application
         )
         val status = response.code
         response.okhttpResponse.close()
-        Log.i("ElevateSeasonAudit", "feature=PROGRESS phase=HTTP" +
-            " event=${report.event} videoId=$videoId code=$status" +
-            " status=${if (status in 200..299) "SUCCESS" else "FAILED"}")
         if (status !in 200..299) throw IllegalStateException("PROGRESS_HTTP_$status")
     }
 }

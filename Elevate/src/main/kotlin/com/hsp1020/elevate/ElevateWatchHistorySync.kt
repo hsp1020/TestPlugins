@@ -3,7 +3,6 @@ package com.hsp1020.elevate
 import android.app.Activity
 import android.app.Application
 import android.os.Bundle
-import android.util.Log
 import android.view.View
 import android.view.ViewGroup
 import android.widget.*
@@ -2185,9 +2184,6 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
                 } catch(e:Exception) {
                     false
                 }
-                Log.i("ElevateSeasonAudit", "feature=HISTORY phase=WRITE_RESULT season=$sn" +
-                    " provider=$prefix id=$id status=${if (result) "VERIFIED" else if (writeAcceptedButUnconfirmed) "PENDING" else "FAILED"}" +
-                    " watched=${draft.watched} state=${draft.status}")
                 if(result || writeAcceptedButUnconfirmed) {
                     try {
                         withContext(Dispatchers.IO) { refreshAfterVerifiedWrite(tracker,prefix) }

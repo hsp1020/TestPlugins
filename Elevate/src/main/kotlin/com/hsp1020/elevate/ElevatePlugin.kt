@@ -1,10 +1,7 @@
 package com.hsp1020.elevate
 
 import android.app.Activity
-import android.app.ActivityManager
-import android.app.ApplicationExitInfo
 import android.os.Build
-import android.os.Process
 import android.util.Log
 import com.lagradost.cloudstream3.ui.player.PlayerView
 import com.lagradost.cloudstream3.ui.player.AbstractPlayerFragment
@@ -124,7 +121,6 @@ class ElevatePlugin : Plugin() {
 
     override fun load(context: Context) {
         val application = context.applicationContext as? Application ?: return
-        logProcessExitHistoryOnce(application)
         val token = generation.incrementAndGet()
         openSettings = { ctx ->
             val host = ctx as? FragmentActivity
@@ -195,98 +191,6 @@ class ElevatePlugin : Plugin() {
                 android.util.Log.e("Elevate", "Feature initialization failed", failure)
             }
         }
-    }
-
-    /** One diagnostic snapshot per app process; plugin reloads in the same process do not repeat it. */
-    private fun logProcessExitHistoryOnce(application: Application) {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return
-        val pid = Process.myPid()
-        val processKey = "$pid:${Process.getStartElapsedRealtime()}"
-        val prefs = application.getSharedPreferences("ElevateExitHistory", Context.MODE_PRIVATE)
-        val processName = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P)
-            Application.getProcessName() else application.applicationInfo.processName
-        val processType = if (processName == application.packageName) "MAIN" else "SECONDARY"
-        val previousKey = prefs.getString("logged_process", null)
-        // Java system properties are process-wide, including across plugin class loaders.
-        // Saved preferences alone may contain an older PID after a hot plugin reload.
-        val marker = "${application.packageName}.ElevateExitHistory.processKey"
-        val alreadyLoggedHere = synchronized(System.getProperties()) {
-            if (System.getProperty(marker) == processKey) true
-            else {
-                System.setProperty(marker, processKey)
-                false
-            }
-        }
-        if (alreadyLoggedHere || previousKey == processKey) {
-            if (previousKey != processKey) {
-                prefs.edit().putString("logged_process", processKey).apply()
-            }
-            Log.i("ElevateExitHistory", "PROCESS_REUSE pid=$pid process=$processName " +
-                "processType=$processType reason=PLUGIN_RELOAD_SAME_PID")
-            return
-        }
-        val previousPid = previousKey?.substringBefore(':') ?: "none"
-        val startType = when {
-            previousKey == null -> "FIRST_OBSERVED"
-            previousPid == pid.toString() -> "PID_REUSED_NEW_PROCESS"
-            else -> "NEW_PID_SINCE_PREVIOUS_LOAD"
-        }
-        Log.i("ElevateExitHistory", "PROCESS_START pid=$pid process=$processName " +
-            "processType=$processType startType=$startType previousPid=$previousPid " +
-            "startElapsedMs=${Process.getStartElapsedRealtime()} cause=UNKNOWN_UNTIL_EXIT_HISTORY")
-        prefs.edit().putString("logged_process", processKey).apply()
-
-        Thread({
-            try {
-                val manager = application.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
-                val records = manager.getHistoricalProcessExitReasons(application.packageName, 0, 0)
-                Log.i("ElevateExitHistory", "currentPid=$pid historyCount=${records.size} (newest first; PSS/RSS are last samples, not peak memory)")
-                records.take(32).forEachIndexed { index, info ->
-                    val reason = when (info.reason) {
-                        ApplicationExitInfo.REASON_EXIT_SELF -> "EXIT_SELF"
-                        ApplicationExitInfo.REASON_SIGNALED -> "SIGNALED"
-                        ApplicationExitInfo.REASON_LOW_MEMORY -> "LOW_MEMORY"
-                        ApplicationExitInfo.REASON_CRASH -> "CRASH"
-                        ApplicationExitInfo.REASON_CRASH_NATIVE -> "CRASH_NATIVE"
-                        ApplicationExitInfo.REASON_ANR -> "ANR"
-                        ApplicationExitInfo.REASON_INITIALIZATION_FAILURE -> "INITIALIZATION_FAILURE"
-                        ApplicationExitInfo.REASON_PERMISSION_CHANGE -> "PERMISSION_CHANGE"
-                        ApplicationExitInfo.REASON_EXCESSIVE_RESOURCE_USAGE -> "EXCESSIVE_RESOURCE_USAGE"
-                        ApplicationExitInfo.REASON_USER_REQUESTED -> "USER_REQUESTED"
-                        ApplicationExitInfo.REASON_USER_STOPPED -> "USER_STOPPED"
-                        ApplicationExitInfo.REASON_DEPENDENCY_DIED -> "DEPENDENCY_DIED"
-                        ApplicationExitInfo.REASON_OTHER -> "OTHER"
-                        ApplicationExitInfo.REASON_FREEZER -> "FREEZER"
-                        ApplicationExitInfo.REASON_PACKAGE_STATE_CHANGE -> "PACKAGE_STATE_CHANGE"
-                        ApplicationExitInfo.REASON_PACKAGE_UPDATED -> "PACKAGE_UPDATED"
-                        else -> "UNKNOWN"
-                    }
-                    val time = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS Z", java.util.Locale.US)
-                        .format(java.util.Date(info.timestamp))
-                    val description = info.description?.replace('\n', ' ')?.replace('\r', ' ')?.take(240) ?: "-"
-                    val reasonType = when (info.reason) {
-                        ApplicationExitInfo.REASON_CRASH, ApplicationExitInfo.REASON_CRASH_NATIVE -> "CRASH"
-                        ApplicationExitInfo.REASON_ANR -> "ANR"
-                        ApplicationExitInfo.REASON_LOW_MEMORY,
-                        ApplicationExitInfo.REASON_EXCESSIVE_RESOURCE_USAGE -> "SYSTEM_RESOURCE"
-                        ApplicationExitInfo.REASON_EXIT_SELF -> "SELF_EXIT"
-                        ApplicationExitInfo.REASON_SIGNALED -> "SIGNAL"
-                        ApplicationExitInfo.REASON_USER_REQUESTED,
-                        ApplicationExitInfo.REASON_USER_STOPPED -> "USER_ACTION"
-                        else -> "OTHER_OR_UNKNOWN"
-                    }
-                    val exitedType = if (info.processName == application.packageName) "MAIN" else "SECONDARY"
-                    Log.i("ElevateExitHistory",
-                        "exit[$index] pid=${info.pid} process=${info.processName} processType=$exitedType " +
-                            "matchesPreviousPid=${info.pid.toString() == previousPid} time=$time " +
-                            "timestampMs=${info.timestamp} reasonType=$reasonType " +
-                            "reason=$reason(${info.reason}) status=${info.status} " +
-                            "importance=${info.importance} pssKb=${info.pss} rssKb=${info.rss} description=$description")
-                }
-            } catch (failure: Throwable) {
-                Log.w("ElevateExitHistory", "Unable to query process exit history", failure)
-            }
-        }, "ElevateExitHistory").start()
     }
 
     private fun enabled(feature: ElevateFeature): Boolean =
@@ -806,12 +710,7 @@ private class NativeDetailSearchHook(private val app: Application) : Application
             val shown = titleView?.text?.toString()?.trim().orEmpty()
             val argument = fragment.arguments?.getString("name")?.trim().orEmpty()
             val title = shown.ifEmpty { argument }
-            val type = fragment.arguments?.getString("url")
-                ?.substringAfter("/meta/", "")?.substringBefore('/')
-            if (!type.isNullOrBlank() && type != "movie" && type != "series")
-                android.util.Log.i("StremioQuickSearchTrace",
-                    "phase=ELEVATE_SEARCH_CLICK type=$type displayedTitle=$shown" +
-                        " argumentName=$argument query=$title")
+
             openSearch(fragment, root, title)
         }
         private val tree = root.viewTreeObserver

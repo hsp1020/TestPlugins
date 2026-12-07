@@ -391,8 +391,6 @@ internal class ElevateTranslation(
                     .put("responseMimeType", "application/json")
                     .put("responseSchema", schema)
                     .put("maxOutputTokens", 16384))
-            android.util.Log.i("ElevateGeminiContext",
-                "event=REQUEST target=$target items=${items.length()} types=${chunks.map { it.source.type.tag }.distinct()} context=${referenceJson ?: "none"}")
             val response = app.post(
                 "https://generativelanguage.googleapis.com/v1beta/models/" + GEMINI_MODEL + ":generateContent",
                 headers = mapOf("x-goog-api-key" to geminiKey),
@@ -509,7 +507,6 @@ internal class ElevateTranslation(
         suspend fun publish(source: TranslationInput, plain: String, value: String, cached: Boolean,
             key: String, persist: Boolean = true) {
             if (value.isBlank() || !preservesDescriptionTokens(plain, value)) return
-            EpisodeMetaAudit.log("TRANSLATE_RESULT", "engine=$engine target=$target cached=$cached input=${EpisodeMetaAudit.text(source.text)} output=${EpisodeMetaAudit.text(value)}")
             if (!cached && persist)
                 ElevateMetadataDiskCache.write("plot_translation", key, value, 30L * 24 * 60 * 60 * 1000)
             if (value.trim() != plain.trim())
@@ -528,12 +525,10 @@ internal class ElevateTranslation(
                 ?.takeIf { it.isNotBlank() && preservesDescriptionTokens(plain, it) }
             if (cached != null) {
                 publish(source, plain, cached, true, key)
-                EpisodeMetaAudit.log("TRANSLATE_CACHE", "engine=$engine target=$target input=${EpisodeMetaAudit.text(source.text)} output=${EpisodeMetaAudit.text(cached)}")
                 continue
             }
             if (!auto) detected = detectedLanguage(plain)
             if (detected?.let { sameLanguage(it, target) } == true) {
-                EpisodeMetaAudit.log("TRANSLATE_SKIP", "engine=$engine target=$target detected=$detected reason=SAME_LANGUAGE input=${EpisodeMetaAudit.text(source.text)}")
                 publish(source, plain, plain, false, key, persist = false)
                 continue
             }
@@ -549,7 +544,6 @@ internal class ElevateTranslation(
                 }
             }
             pending[source] = Pending(plain, papago)
-            EpisodeMetaAudit.log("TRANSLATE_INPUT", "engine=$engine papago=$papago target=$target detected=$detected input=${EpisodeMetaAudit.text(source.text)}")
             val chunkLanguage = if (gemini) detected else if (papago || auto) batchLanguage(detected) else null
             appendChunks(if (papago) papagoChunks else googleChunks, source, plain, chunkLanguage)
         }

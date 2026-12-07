@@ -2985,20 +2985,6 @@ open class StremioC(
         return@coroutineScope loadRes
     }
 
-    private fun traceSource(traceId: String, phase: String, details: String) {
-        android.util.Log.i("StremioSourceTrace", "trace=$traceId phase=$phase $details")
-    }
-
-    private fun tracePayload(payload: Map<String, Any?>): String =
-        listOf("tvtype", "type", "id", "imdbId", "imdb_id", "tmdbId",
-            "season", "episode", "imdbSeason", "imdbEpisode", "isKitsu",
-            "isAnime", "anilistId", "aniId", "malId", "kitsuId",
-            "year", "airedYear", "firstAired", "airedDate", "date", "lastSeason",
-            "title", "orgTitle", "jpTitle")
-            .joinToString(" ") { key ->
-                "$key=${if (payload.containsKey(key)) payload[key] else "<absent>"}"
-            }
-
     private fun isOriginalImdbEpisode(loadData: LoadData): Boolean =
         loadData.originalAnimeId == null &&
             loadData.id?.substringBefore(':')?.let { IMDB_ID_REGEX.matches(it) } == true &&
@@ -3008,26 +2994,15 @@ open class StremioC(
         loadData.imdbSeason?.takeIf { it == 0 } ?: loadData.season
 
     override suspend fun loadLinks(data: String, isCasting: Boolean, subtitleCallback: (SubtitleFile) -> Unit, callback: (ExtractorLink) -> Unit): Boolean {
-        val traceId = SystemClock.elapsedRealtimeNanos().toString(36)
         if (!isAddonEnabled()) {
-            traceSource(traceId, "EXIT", "reason=ADDON_DISABLED")
             return false
         }
         val loadData = try { parseJson<LoadData>(data) } catch (e: Exception) {
-            traceSource(traceId, "EXIT", "reason=INVALID_LOAD_DATA error=${e.javaClass.simpleName}")
             null
         } ?: run {
             return false
         }
         if (loadData.type.equals("collection", true)) return false
-        traceSource(traceId, "ENTRY",
-            "source=CloudStream type=${loadData.type} id=${loadData.id} imdbId=${loadData.imdbId}" +
-            " tmdbId=${loadData.tmdbId} S=${loadData.season} E=${loadData.episode}" +
-            " imdbS=${loadData.imdbSeason} imdbE=${loadData.imdbEpisode}" +
-            " originalAnimeId=${loadData.originalAnimeId} mal=${loadData.malId}" +
-            " anilist=${loadData.anilistId} kitsu=${loadData.kitsuId}" +
-            " aired=${loadData.firstAired} airedYear=${loadData.airedYear}" +
-            " isAnime=${loadData.isAnime} embedded=${!loadData.embeddedStreams.isNullOrBlank()}")
 
         val legacyPrimaryId = if (loadData.id?.startsWith("tmdb:") == true && !loadData.imdbId.isNullOrBlank()) {
             loadData.imdbId
@@ -3058,13 +3033,6 @@ open class StremioC(
             else loadData.imdbSeason?.takeIf { it >= 0 } ?: loadData.season?.takeIf { it >= 0 } ?: 1
         val globalEpisode = if (actualIsMovie) null else if (originalImdbEpisode) loadData.episode
             else loadData.imdbEpisode?.takeIf { it > 0 } ?: loadData.episode?.takeIf { it > 0 } ?: 1
-        traceSource(traceId, "NORMALIZE",
-            "primaryId=$primaryId legacyPrimaryId=$legacyPrimaryId globalId=$globalId" +
-            " targetType=$targetType integrationType=$integrationTargetType" +
-            " movie=$actualIsMovie orig=S${loadData.season}:E${loadData.episode}" +
-            " imdb=S${loadData.imdbSeason}:E${loadData.imdbEpisode}" +
-            " global=S$globalSeason:E$globalEpisode" +
-            " globalSource=${if (loadData.imdbSeason != null || loadData.imdbEpisode != null) "IMDB_FIELDS" else "DISPLAY_OR_DEFAULT"}")
 
         val seenLinks = Collections.synchronizedSet(mutableSetOf<Triple<String, String, Map<String, String>>>())
 
@@ -3082,8 +3050,6 @@ open class StremioC(
                 addon.name.trim().takeIf { it.isNotEmpty() }?.let { add(it.lowercase()) }
             }
         }
-        val uniqueLinks = java.util.concurrent.atomic.AtomicInteger(0)
-        val duplicateLinks = java.util.concurrent.atomic.AtomicInteger(0)
         val wrappedCallback: (ExtractorLink) -> Unit = { link ->
             val sourceKey = link.source
                 .removeSuffix("🧲")
@@ -3094,14 +3060,7 @@ open class StremioC(
                 link.quality = Qualities.Unknown.value
             }
             if (seenLinks.add(Triple(link.url, link.referer, link.headers.toMap()))) {
-                val count = uniqueLinks.incrementAndGet()
-                traceSource(traceId, "LINK_ACCEPT",
-                    "source=${link.source} quality=${link.quality} ordinal=$count")
                 callback(link)
-            } else {
-                val count = duplicateLinks.incrementAndGet()
-                traceSource(traceId, "LINK_DUPLICATE",
-                    "source=${link.source} ordinal=$count")
             }
         }
 
@@ -3265,19 +3224,12 @@ open class StremioC(
 
             val animeIdRequest = subId.startsWith("anilist:", ignoreCase = true)
             if (!requestedSubtitleUrls.add(subtitleRequestUrl)) {
-                traceSource(traceId, "STREMIO_SUBTITLE_SKIP",
-                    "type=$requestType id=$subId reason=DUPLICATE")
                 return
             }
-            traceSource(traceId, "STREMIO_SUBTITLE_REQUEST",
-                "source=${preferredName ?: addonUrl.toHttpUrlOrNull()?.host}" +
-                " type=$requestType id=$subId input=S$season:E$episode group=$group")
             runSuspendCatching {
                 val response = customSession.get(subtitleRequestUrl, timeout = if (animeIdRequest) 50L else 15L)
                 val text = response.text
                 val res = if (text.isNotBlank()) parseJson<SubtitlesResponse>(text) else null
-                traceSource(traceId, "STREMIO_SUBTITLE_RESPONSE",
-                    "type=$requestType id=$subId count=${res?.subtitles?.size ?: 0}")
                 val addonSource = preferredName?.takeIf { it.isNotBlank() }
                     ?: getActualStremioAddonName(addonUrl)
                     ?: name.takeIf { addonUrl == currentMainUrl && !it.equals("StremioC", true) }
@@ -3288,26 +3240,17 @@ open class StremioC(
                 } }
             }.onFailure { error ->
                 if (error is CancellationException) throw error
-                traceSource(traceId, "STREMIO_SUBTITLE_ERROR",
-                    "type=$requestType id=$subId error=${error.javaClass.simpleName}")
             }
 
         }
 
         coroutineScope {
         val animeRouteDeferred = async(Dispatchers.IO, start = CoroutineStart.LAZY) {
-            if (!actualIsMovie) resolveAnimeEpisodeRoute(loadData, traceId) else null
+            if (!actualIsMovie) resolveAnimeEpisodeRoute(loadData) else null
         }
         val mappingDeferred = async(Dispatchers.IO, start = CoroutineStart.LAZY) {
             val route = animeRouteDeferred.await()
             val mapped = route?.mapping
-            traceSource(traceId, "AIO_MAPPING",
-                "via=${route?.via} found=${mapped != null}" +
-                " imdb=${mapped?.imdbId} kitsu=${route?.kitsuId ?: mapped?.kitsuId}" +
-                " mal=${mapped?.malId} al=${mapped?.aniListId} animeE=${route?.episode}" +
-                " absolute=${route?.absolute}" +
-                " tmdb=${mapped?.tmdbId}:${mapped?.tmdbSeason}:${mapped?.tmdbEpisode}" +
-                " tvdb=${mapped?.tvdbSeason} ranges=${mapped?.tvdbRanges?.size ?: 0}")
             mapped
         }
 
@@ -3323,11 +3266,6 @@ open class StremioC(
                 ?: (loadData.originalAnimeId ?: loadData.id)?.takeIf { it.startsWith("anilist:") }
                     ?.substringAfter(':')?.substringBefore(':')?.toIntOrNull()
             val animeEpisode = route?.episode
-            traceSource(traceId, "ANILIST_SUBTITLE_ID",
-                "addon=${preferredName ?: addonUrl.toHttpUrlOrNull()?.host}" +
-                " via=${route?.via} al=$aniListId E=$animeEpisode absolute=${route?.absolute}" +
-                " original=S${loadData.season}:E${loadData.episode}" +
-                " status=${if (aniListId == null || animeEpisode == null) "SKIP_UNVERIFIED" else "READY"}")
             if (aniListId == null || animeEpisode == null) return
             val animeType = animeSubtitleRequestType(addonUrl) ?: return
             fetchStremioSubtitles(
@@ -3372,11 +3310,6 @@ open class StremioC(
                 id.isBlank() -> null
                 else -> type to (buildStremioId(type, id, season, episode) ?: id)
             }
-            traceSource(traceId, "STREMIO_ROUTE",
-                "inputType=$type inputId=$id input=S$season:E$episode" +
-                " originalFirst=$originalFirst mappedId=$mappedId" +
-                " outputType=${result?.first} outputId=${result?.second}" +
-                " originalAnimeId=${loadData.originalAnimeId}")
             return result
         }
         // Keep stream callbacks in each addon's response order, regardless of preparation time.
@@ -3424,9 +3357,6 @@ open class StremioC(
             if (!actualIsMovie && (season == null || episode == null)) return@coroutineScope
             val type = if (actualIsMovie) "movie" else "series"
             val id = if (actualIsMovie) imdb else "$imdb:$season:$episode"
-            traceSource(traceId, "CINE_INLINE_ROUTE",
-                "animeRoute=$animeRoute type=$type id=$id" +
-                " payload=${tracePayload(payload)}")
             integrationAddons.filter { it.fromCineStream && it.cineInlineSubtitles }.map { addon ->
                 async(Dispatchers.IO) {
                     cineSubtitleLimiter.withPermit {
@@ -3436,18 +3366,11 @@ open class StremioC(
                             ?.let { "?$it" } ?: ""
                         val requestUrl = "$base/stream/$type/${id.urlEncode()}.json$suffix"
                         if (!cineSubtitleRequests.add(requestUrl)) {
-                            traceSource(traceId, "CINE_INLINE_SKIP",
-                                "source=${addon.name} id=$id reason=DUPLICATE")
                             return@withPermit
                         }
-                        traceSource(traceId, "CINE_INLINE_REQUEST",
-                            "source=${addon.name} type=$type id=$id")
                         runSuspendCatching {
                             val text = customSession.get(requestUrl, timeout = 30L).text
                             val response = if (text.isNotBlank()) parseJson<StreamsResponse>(text) else null
-                            traceSource(traceId, "CINE_INLINE_RESPONSE",
-                                "source=${addon.name} id=$id streams=${response?.streams?.size ?: 0}" +
-                                " subtitles=${response?.streams?.sumOf { it.subtitles.size } ?: 0}")
                             response?.streams.orEmpty().forEach { stream ->
                                 if (stream.url == null && stream.infoHash == null &&
                                     stream.externalUrl == null && stream.ytId == null) return@forEach
@@ -3460,8 +3383,6 @@ open class StremioC(
                             }
                         }.onFailure { error ->
                             if (error is CancellationException) throw error
-                            traceSource(traceId, "CINE_INLINE_ERROR",
-                                "source=${addon.name} id=$id error=${error.javaClass.simpleName}")
                         }
                     }
                 }
@@ -3482,9 +3403,6 @@ open class StremioC(
                         val count = emitOrderedAddonStreams(namedStreams, name,
                             stremioSubtitleFrom(currentMainUrl), extractorSubtitleFrom(currentMainUrl),
                             "embedded", addonUrl = currentMainUrl)
-                        traceSource(traceId, "STREMIO_EMBEDDED",
-                            "source=$name streams=${namedStreams.size} emitted=$count" +
-                            " input=S${loadData.season}:E${loadData.episode}")
                     }
                 }
             },
@@ -3493,29 +3411,16 @@ open class StremioC(
                 if (cleanBaseUrl.isNotBlank() && request != null) {
                     suspend fun fetchMainStreams(route: Pair<String, String>): Int =
                         runSuspendCatching {
-                            val startedAt = SystemClock.elapsedRealtime()
-                            traceSource(traceId, "STREMIO_MAIN_REQUEST",
-                                "source=$name type=${route.first} id=${route.second}" +
-                                " original=S${loadData.season}:E${loadData.episode}")
                             val streamRequestUrl = "$cleanBaseUrl/stream/${route.first}/${route.second.urlEncode()}.json$querySuffix"
                             val response = customSession.get(streamRequestUrl, timeout = 30L)
                             val text = response.text
-                            val res = parseTracedStreams(text, traceId, name,
-                                route.first, route.second, response.code,
-                                response.headers.firstOrNull { it.first.equals("Content-Type", true) }?.second)
+                            val res = parseStreams(text)
                             val emitted = emitOrderedAddonStreams(res?.streams, name,
                                 stremioSubtitleFrom(currentMainUrl), extractorSubtitleFrom(currentMainUrl),
                                 "main", addonUrl = currentMainUrl)
-                            traceSource(traceId, "STREMIO_MAIN_RESPONSE",
-                                "source=$name type=${route.first} id=${route.second}" +
-                                " streams=${res?.streams?.size ?: 0} emitted=$emitted" +
-                                " elapsedMs=${SystemClock.elapsedRealtime() - startedAt}")
                             emitted
                         }.onFailure { error ->
                             if (error is CancellationException) throw error
-                            traceSource(traceId, "STREMIO_MAIN_ERROR",
-                                "source=$name type=${route.first} id=${route.second}" +
-                                " error=${error.javaClass.simpleName}")
                         }.getOrDefault(0)
 
                     val originalLinks = fetchMainStreams(request)
@@ -3526,9 +3431,6 @@ open class StremioC(
                             mappedAnimeStremioId()?.let { "series" to it }
                         }
                         if (fallbackRequest != null && fallbackRequest != request) {
-                            traceSource(traceId, "STREMIO_MAIN_FALLBACK",
-                                "from=${request.first}:${request.second}" +
-                                " to=${fallbackRequest.first}:${fallbackRequest.second}")
                             fetchMainStreams(fallbackRequest)
                         }
                     }
@@ -3571,31 +3473,18 @@ open class StremioC(
                                 runAllAsync({
                                     if (request != null && base.isNotBlank()) {
                                         suspend fun fetchExtraStreams(route: Pair<String, String>): Int = runSuspendCatching {
-                                            val startedAt = SystemClock.elapsedRealtime()
-                                            traceSource(traceId, "STREMIO_EXTRA_REQUEST",
-                                                "source=$source type=${route.first} id=${route.second}" +
-                                                " original=S${loadData.season}:E${loadData.episode}")
                                             val requestUrl = "$base/stream/${route.first}/${route.second.urlEncode()}.json$suffix"
                                             val response = customSession.get(requestUrl, timeout = 30L)
                                             val text = response.text
-                                            val streams = parseTracedStreams(text, traceId, source,
-                                                route.first, route.second, response.code,
-                                                response.headers.firstOrNull { it.first.equals("Content-Type", true) }?.second)
+                                            val streams = parseStreams(text)
                                             val emitted = emitOrderedAddonStreams(streams?.streams, source,
                                                 stremioSubtitleFrom(addonUrl), extractorSubtitleFrom(addonUrl),
                                                 "extra", addon.name, addonUrl, streamsAddonEnabled, subtitlesAddonEnabled)
                                             val resultCount = if (streamsAddonEnabled) emitted
                                                 else streams?.streams?.count { it.subtitles.isNotEmpty() } ?: 0
-                                            traceSource(traceId, "STREMIO_EXTRA_RESPONSE",
-                                                "source=$source type=${route.first} id=${route.second}" +
-                                                " streams=${streams?.streams?.size ?: 0} emitted=$resultCount" +
-                                                " elapsedMs=${SystemClock.elapsedRealtime() - startedAt}")
                                             resultCount
                                         }.onFailure { error ->
                                             if (error is CancellationException) throw error
-                                            traceSource(traceId, "STREMIO_EXTRA_ERROR",
-                                                "source=$source type=${route.first} id=${route.second}" +
-                                                " error=${error.javaClass.simpleName}")
                                         }.getOrDefault(0)
                                         val originalLinks = fetchExtraStreams(request)
                                         if (extraType != "movie" && extraType != "series" && originalLinks == 0) {
@@ -3605,9 +3494,6 @@ open class StremioC(
                                                 mappedAnimeStremioId()?.let { "series" to it }
                                             }
                                             if (fallback != null && fallback != request) {
-                                                traceSource(traceId, "STREMIO_EXTRA_FALLBACK",
-                                                    "source=$source from=${request.first}:${request.second}" +
-                                                    " to=${fallback.first}:${fallback.second}")
                                                 fetchExtraStreams(fallback)
                                             }
                                         }
@@ -3645,7 +3531,7 @@ open class StremioC(
                 }
             },
             {
-                invokeCineStream(loadData, integrationTargetType, globalId, globalSeason, globalEpisode, isCasting, integratedSubtitleFrom(1), wrappedCallback, mappingDeferred, animeRouteDeferred, ::fetchCineInlineSubtitles, traceId)
+                invokeCineStream(loadData, integrationTargetType, globalId, globalSeason, globalEpisode, isCasting, integratedSubtitleFrom(1), wrappedCallback, mappingDeferred, animeRouteDeferred, ::fetchCineInlineSubtitles)
             },
             {
                 invokeTmdbStremioIntegrationFallback(
@@ -3657,12 +3543,11 @@ open class StremioC(
                     { sub, url, group -> stremioSubtitleFrom(url, group)(sub) },
                     { sub, url, group -> extractorSubtitleFrom(url, group)(sub) },
                     wrappedCallback,
-                    traceId,
                     mappingDeferred.await(), animeRouteDeferred.await()
                 )
             },
             {
-                invokeStreamPlay(loadData, integrationTargetType, globalId, globalSeason, globalEpisode, isCasting, integratedSubtitleFrom(2), wrappedCallback, mappingDeferred, animeRouteDeferred, traceId)
+                invokeStreamPlay(loadData, integrationTargetType, globalId, globalSeason, globalEpisode, isCasting, integratedSubtitleFrom(2), wrappedCallback, mappingDeferred, animeRouteDeferred)
             },
             {
                 if (isCatalogIntegrationEnabled("vixsrc_integration_enabled", currentMainUrl)) {
@@ -3681,7 +3566,6 @@ open class StremioC(
         mappingDeferred.cancel()
         animeRouteDeferred.cancel()
         }
-        traceSource(traceId, "EXIT", "reason=COMPLETE uniqueLinks=$uniqueLinks duplicateLinks=$duplicateLinks")
         return true
     }
 
@@ -3802,7 +3686,7 @@ open class StremioC(
     }
 
     private suspend fun fetchAnimeSeasonMapping(
-        loadData: LoadData, traceId: String? = null, tvdbLookupId: Int? = null
+        loadData: LoadData, tvdbLookupId: Int? = null
     ): AnimeSeasonMapping? {
         val aniListLookupId = loadData.originalAnimeId?.takeIf { it.startsWith("anilist:") }
             ?.removePrefix("anilist:")?.substringBefore(':')?.toIntOrNull()?.takeIf { it > 0 }
@@ -3846,12 +3730,6 @@ open class StremioC(
                 (if (season != null) "&season=$season" else "") +
                 (if (episode != null) "&episode=$episode" else "")
         }
-        if (traceId != null) traceSource(traceId, "AIO_QUERY",
-            "query=$query requested=S$season:E$episode" +
-            " byKitsu=$byKitsu byMal=$byMal byAniList=$byAniList" +
-            " originalAnimeId=${loadData.originalAnimeId}" +
-            " inputImdb=$imdbId inputKitsu=$kitsuId inputMal=$malLookupId inputAl=$aniListLookupId" +
-            " lookupTvdb=$tvdbLookupId")
         val memoryAnime = stremioCacheMemoryRead(animeMappingCache[query], METADATA_CACHE_TTL)
         val cachedAnime = memoryAnime ?: MetadataDiskCache.read("anime", query)?.let { (json, stamp) ->
             runCatching { parseJson<AnimeSeasonMapping>(json) }.getOrNull()?.let { value ->
@@ -3861,14 +3739,8 @@ open class StremioC(
             }
         }
         if (cachedAnime != null) {
-            if (traceId != null) traceSource(traceId, "AIO_CACHE_HIT",
-                "query=$query cache=${if (memoryAnime != null) "RAM" else "DISK"}" +
-                " imdb=${cachedAnime.first.imdbId} kitsu=${cachedAnime.first.kitsuId}" +
-                " mal=${cachedAnime.first.malId} al=${cachedAnime.first.aniListId}" +
-                " tmdb=${cachedAnime.first.tmdbId}")
             return cachedAnime.first
         }
-        if (traceId != null) traceSource(traceId, "AIO_CACHE_MISS", "query=$query")
         val noMappingStamp = animeNoMappingCache[query]
         if (noMappingStamp != null) {
             val age = System.currentTimeMillis() - noMappingStamp
@@ -3892,9 +3764,6 @@ open class StremioC(
         for (host in hosts) {
             var acceptedResponse = false
             var noMapping = false
-            val requestStarted = SystemClock.elapsedRealtime()
-            if (traceId != null) traceSource(traceId, "AIO_HOST_REQUEST",
-                "host=$host season=$season episode=$episode")
             val outcome = runSuspendCatching {
             val response = run {
                 fetchSharedAnimeText("https://$host/api/v1/anime?$query")
@@ -3931,29 +3800,17 @@ open class StremioC(
             }
             if (tvdbLookupId == null && query.startsWith("idType=imdbId&") && imdbId != null &&
                 resolvedImdb != imdbId && data.get("imdb")?.get("id").textOrNull() != imdbId) {
-                if (traceId != null) traceSource(traceId, "AIO_ID_REJECT",
-                    "query=$query reason=IMDB_ID_MISMATCH expected=$imdbId got=$resolvedImdb")
                 return@runSuspendCatching null
             }
             if (tvdbLookupId != null &&
                 (ids.get("thetvdbId").intOrNull() != tvdbLookupId ||
                     data.get("tvdb")?.get("seasonNumber").intOrNull() != season)) {
-                if (traceId != null) traceSource(traceId, "AIO_ID_REJECT",
-                    "query=$query reason=TVDB_SEASON_OR_ID_MISMATCH" +
-                    " expectedId=$tvdbLookupId gotId=${ids.get("thetvdbId").intOrNull()}" +
-                    " expectedSeason=$season gotSeason=${data.get("tvdb")?.get("seasonNumber").intOrNull()}")
                 return@runSuspendCatching null
             }
             if (resolvedKitsu == null && ids.get("malId").intOrNull() == null &&
                 ids.get("anilistId").intOrNull() == null) {
                 return@runSuspendCatching null
             }
-            if (traceId != null) traceSource(traceId, "AIO_ID_VERIFY",
-                "query=$query host=$host imdb=$resolvedImdb" +
-                " alternativeImdb=${data.get("imdb")?.get("id").textOrNull()}" +
-                " kitsu=$resolvedKitsu mal=${ids.get("malId").intOrNull()}" +
-                " al=${ids.get("anilistId").intOrNull()}" +
-                " tmdb=${ids.get("themoviedbId").intOrNull()} accepted=true")
 
             val tvdbRanges = data.get("episodeMappings")?.takeIf { it.isArray }
                 ?.mapNotNull { row ->
@@ -4029,12 +3886,6 @@ open class StremioC(
                 return null
             }
             val mapping = outcome.getOrNull()
-            if (traceId != null) traceSource(traceId, "AIO_HOST_RESULT",
-                "host=$host accepted=$acceptedResponse mapped=${mapping != null}" +
-                " season=$season sourceTmdbS=${mapping?.tmdbSeason}" +
-                " ranges=${mapping?.tmdbRanges?.size ?: 0}" +
-                " elapsedMs=${SystemClock.elapsedRealtime() - requestStarted}" +
-                " error=${outcome.exceptionOrNull()?.javaClass?.simpleName}")
             if (acceptedResponse && mapping == null) return null
             if (mapping != null) {
                 animeMappingCache[query] = mapping to System.currentTimeMillis()
@@ -4065,7 +3916,7 @@ open class StremioC(
 
     private suspend fun resolveKitsuFranchiseFallback(
         seedKitsuId: String?, tvdbId: Int?, seedTvdbSeason: Int?,
-        season: Int, episode: Int, traceId: String
+        season: Int, episode: Int
     ): AnimeEpisodeRoute? {
         val seed = seedKitsuId?.toIntOrNull()?.takeIf { it > 0 }?.toString() ?: return null
         val expectedTvdb = tvdbId?.takeIf { it > 0 } ?: return null
@@ -4076,8 +3927,6 @@ open class StremioC(
         }
         val visited = mutableSetOf(seed)
         var frontier = listOf(seed)
-        traceSource(traceId, "KITSU_FRANCHISE_START",
-            "seed=$seed tvdb=$expectedTvdb target=S$season:E$episode preferred=$preferred")
 
         // Traverse both relation directions; use priority only for lookup order.
         // At each depth, never select a candidate before evaluating its siblings.
@@ -4090,7 +3939,6 @@ open class StremioC(
                     val lookup = "kitsu:$id"
                     val mapping = fetchAnimeSeasonMapping(
                         LoadData(id = lookup, originalAnimeId = lookup, kitsuId = id, isAnime = true),
-                        traceId
                     )
                     val local = mapping?.takeIf {
                         it.kitsuId == id && it.tvdbId == expectedTvdb &&
@@ -4106,9 +3954,6 @@ open class StremioC(
                                 item.get("id").textOrNull() == "kitsu:$id:$number"
                         }?.singleOrNull()
                     }
-                    traceSource(traceId, "KITSU_FRANCHISE_CHECK",
-                        "depth=$depth kitsu=$id tvdb=${mapping?.tvdbId}:" +
-                        "S${mapping?.tvdbSeason} localE=$local episodeMatch=${video != null}")
                     if (video != null) matches.add(AnimeEpisodeRoute(
                         mapping, id, local, video.get("absoluteEpisode").intOrNull()?.takeIf { it > 0 },
                         "KITSU_FRANCHISE"
@@ -4131,14 +3976,10 @@ open class StremioC(
                 }
             }
             if (matches.size > 1) {
-                traceSource(traceId, "KITSU_FRANCHISE_RESULT",
-                    "status=AMBIGUOUS depth=$depth candidates=${matches.size}")
                 return null
             }
             if (matches.size == 1) {
                 val found = matches.single()
-                traceSource(traceId, "KITSU_FRANCHISE_RESULT",
-                    "status=MATCH depth=$depth kitsu=${found.kitsuId} localE=${found.episode}")
                 return found
             }
             if (depth == 3) break
@@ -4148,8 +3989,6 @@ open class StremioC(
             for ((id, _) in ordered) {
                 if (id in visited) continue
                 if (visited.size > 12) {
-                    traceSource(traceId, "KITSU_FRANCHISE_RESULT",
-                        "status=LIMIT depth=$depth visited=${visited.size}")
                     return null
                 }
                 visited.add(id)
@@ -4158,12 +3997,10 @@ open class StremioC(
             if (next.isEmpty()) break
             frontier = next
         }
-        traceSource(traceId, "KITSU_FRANCHISE_RESULT",
-            "status=MISS visited=${visited.size}")
         return null
     }
 
-    private suspend fun resolveAnimeEpisodeRoute(loadData: LoadData, traceId: String): AnimeEpisodeRoute? {
+    private suspend fun resolveAnimeEpisodeRoute(loadData: LoadData): AnimeEpisodeRoute? {
         if (!(loadData.isAnime || loadData.originalAnimeId != null || loadData.anilistId != null ||
                 loadData.malId != null || loadData.kitsuId != null || isLibraryAnimeId(loadData.id) ||
                 (loadData.isCartoon && loadData.isAsian)) || loadData.episode == null) return null
@@ -4178,15 +4015,11 @@ open class StremioC(
             loadData.imdbEpisode ?: loadData.episode)?.takeIf { it > 0 }
         val imdb = listOf(loadData.id, loadData.imdbId)
             .firstNotNullOfOrNull { it?.substringBefore(':')?.takeIf { key -> IMDB_ID_REGEX.matches(key) } }
-        traceSource(traceId, "ANIME_ID_INPUT",
-            "origin=$origin imdb=$imdb app=S${loadData.season}:E${loadData.episode}" +
-            " imdbInput=S${loadData.imdbSeason}:E${loadData.imdbEpisode}" +
-            " lookup=S$season:E$episode source=$source:$sourceId")
         // The input MAL/Kitsu/AniList identity already uses its title-local episode.
         if (source != null && sourceId != null) {
             val id = "$source:$sourceId"
             val mapped = fetchAnimeSeasonMapping(loadData.copy(
-                id = id, originalAnimeId = id, imdbId = null, isAnime = true), traceId)
+                id = id, originalAnimeId = id, imdbId = null, isAnime = true))
             val valid = when (source) {
                 "kitsu" -> mapped?.kitsuId == sourceId.toString()
                 "mal" -> mapped?.malId == sourceId
@@ -4195,16 +4028,11 @@ open class StremioC(
             val route = AnimeEpisodeRoute(if (valid) mapped else null,
                 if (source == "kitsu") sourceId.toString() else if (valid) mapped?.kitsuId else null,
                 loadData.episode.takeIf { it > 0 }, loadData.absoluteEpisode, "ORIGINAL_$source")
-            traceSource(traceId, "ANIME_ID_RESULT",
-                "via=${route.via} valid=$valid kitsu=${route.kitsuId}" +
-                " mal=${route.mapping?.malId} al=${route.mapping?.aniListId}" +
-                " localE=${route.episode} absolute=null")
             return route
         }
         var found: Triple<String, Int, Int?>? = null
         if (imdb != null && season != null && episode != null) {
             val url = "https://anime-kitsu.strem.fun/meta/series/$imdb.json"
-            traceSource(traceId, "KITSU_IMDB_LOOKUP", "url=$url input=S$season:E$episode")
             val fetched = runSuspendCatching {
                 val videos = parseJson<JsonNode>(fetchSharedAnimeText(url)).get("meta")?.get("videos")
                 if (videos == null || !videos.isArray) emptyList<Triple<String, Int, Int?>>()
@@ -4224,41 +4052,25 @@ open class StremioC(
             }
             val matches = fetched.getOrNull().orEmpty()
             found = matches.singleOrNull()
-            traceSource(traceId, "KITSU_IMDB_RESULT",
-                "imdb=$imdb input=S$season:E$episode count=${matches.size}" +
-                " kitsu=${found?.first} kitsuE=${found?.second} absolute=${found?.third}" +
-                " error=${fetched.exceptionOrNull()?.javaClass?.simpleName}" +
-                " status=${if (matches.size > 1) "AMBIGUOUS" else if (matches.isEmpty()) "MISS" else "EXACT"}")
         }
         if (found != null) {
             val kitsu = found.first
             val local = found.second
             val lookup = "kitsu:$kitsu"
             val mapped = fetchAnimeSeasonMapping(LoadData(id = lookup, originalAnimeId = lookup,
-                kitsuId = kitsu, season = 1, episode = local, isAnime = true), traceId)
+                kitsuId = kitsu, season = 1, episode = local, isAnime = true))
             val valid = mapped?.kitsuId == kitsu
             if (season == 0 && !valid) {
-                traceSource(traceId, "ANIME_ID_RESULT",
-                    "via=SPECIAL_UNVERIFIED reason=KITSU_AIO_MISMATCH" +
-                    " imdb=$imdb S0:E$episode kitsu=$kitsu localE=$local" +
-                    " resolvedKitsu=${mapped?.kitsuId}")
                 return AnimeEpisodeRoute(null, null, null, null, "SPECIAL_UNVERIFIED")
             }
             val route = AnimeEpisodeRoute(if (valid) mapped else null, kitsu, local,
                 found.third, "KITSU_IMDB")
-            traceSource(traceId, "ANIME_ID_RESULT",
-                "via=KITSU_IMDB valid=$valid sourceImdb=$imdb mappedImdb=${mapped?.imdbId}" +
-                " kitsu=$kitsu mal=${route.mapping?.malId} al=${route.mapping?.aniListId}" +
-                " localE=$local absolute=${route.absolute}" +
-                " tmdb=${route.mapping?.tmdbId}:${route.mapping?.tmdbSeason}:${route.mapping?.tmdbEpisode}")
             return route
         }
         if (originalImdb && season == 0) {
-            traceSource(traceId, "ANIME_ID_RESULT",
-                "via=SPECIAL_UNVERIFIED reason=NO_EXACT_KITSU imdb=$imdb S0:E$episode")
             return AnimeEpisodeRoute(null, null, null, null, "SPECIAL_UNVERIFIED")
         }
-        val mapped = fetchAnimeSeasonMapping(loadData, traceId)
+        val mapped = fetchAnimeSeasonMapping(loadData)
         val converted = if (season != null && episode != null) mapped?.tvdbRanges
             ?.mapNotNull { range ->
                 val absolute = episode.toLong() - range.offset.toLong()
@@ -4277,37 +4089,25 @@ open class StremioC(
         if (local == null && imdb != null && season != null && episode != null) {
             val fallbackMapping = if (mapped?.tvdbId != null) mapped else fetchAnimeSeasonMapping(
                 loadData.copy(season = null, episode = null, imdbSeason = null, imdbEpisode = null),
-                traceId
             )
             val tvdbId = mapped?.tvdbId ?: fallbackMapping?.tvdbId
-            traceSource(traceId, "AIO_TVDB_FALLBACK",
-                "imdb=$imdb input=S$season:E$episode tvdbId=$tvdbId" +
-                " reason=${if (tvdbId == null) "NO_TVDB_ID" else "NO_VERIFIED_IMDB_EPISODE"}")
             if (tvdbId != null) {
                 val tvdb = fetchAnimeSeasonMapping(
                     loadData.copy(imdbSeason = season, imdbEpisode = episode),
-                    traceId, tvdbLookupId = tvdbId
+                    tvdbLookupId = tvdbId
                 )
                 // Local episode numbering is safe only with explicit non-absolute TVDB order.
                 val tvdbEpisode = if (tvdb?.tvdbSeason == season &&
                     tvdb.tvdbId == tvdbId && tvdb.tvdbAbsoluteOrder == false) {
                     (episode - (tvdb.tvdbFromEpisode ?: 1) + 1).takeIf { it > 0 }
                 } else null
-                traceSource(traceId, "AIO_TVDB_VERIFY",
-                    "requested=$tvdbId:S$season:E$episode" +
-                    " result=${tvdb?.tvdbId}:S${tvdb?.tvdbSeason}" +
-                    " absoluteOrder=${tvdb?.tvdbAbsoluteOrder}" +
-                    " fromEpisode=${tvdb?.tvdbFromEpisode}" +
-                    " kitsu=${tvdb?.kitsuId} mal=${tvdb?.malId} al=${tvdb?.aniListId}" +
-                    " localE=$tvdbEpisode" +
-                    " status=${if (tvdbEpisode != null && tvdb?.kitsuId != null) "MATCH" else "UNVERIFIED"}")
                 val kitsuId = tvdb?.kitsuId
                 if (tvdbEpisode != null && kitsuId != null && kitsuEpisodeExists(kitsuId, tvdbEpisode)) {
                     val lookup = "kitsu:$kitsuId"
                     val fromKitsu = fetchAnimeSeasonMapping(LoadData(
                         id = lookup, originalAnimeId = lookup, kitsuId = kitsuId,
                         season = 1, episode = tvdbEpisode, isAnime = true
-                    ), traceId)
+                    ))
                     val matches = fromKitsu?.kitsuId == kitsuId &&
                         fromKitsu.tvdbId == tvdbId &&
                         fromKitsu.tvdbSeason == season &&
@@ -4316,31 +4116,17 @@ open class StremioC(
                         (fromKitsu.malId == null || tvdb.malId == null ||
                             fromKitsu.malId == tvdb.malId)
                     val selected = if (matches) fromKitsu!! else tvdb
-                    traceSource(traceId, "AIO_KITSU_RECHECK",
-                        "kitsu=$kitsuId sourceTvdb=$tvdbId:S$season:E$episode" +
-                        " matched=$matches alternateImdb=${fromKitsu?.alternateImdbId}" +
-                        " altSeason=${fromKitsu?.imdbSeason}" +
-                        " altFromEpisode=${fromKitsu?.alternateImdbFromEpisode}" +
-                        " selected=${if (matches) "KITSU" else "TVDB"}")
                     val route = AnimeEpisodeRoute(selected, kitsuId, tvdbEpisode, null, "AIO_TVDB_LOOKUP")
-                    traceSource(traceId, "ANIME_ID_RESULT",
-                        "via=${route.via} originalImdb=$imdb:S$season:E$episode" +
-                        " kitsu=$kitsuId mal=${selected.malId} al=${selected.aniListId}" +
-                        " localE=$tvdbEpisode altImdb=${selected.alternateImdbId}" +
-                        " altSeason=${selected.imdbSeason}")
                     return route
                 }
             }
             val franchise = withTimeoutOrNull(15000L) {
                 resolveKitsuFranchiseFallback(
                     mapped?.kitsuId ?: fallbackMapping?.kitsuId, tvdbId,
-                    mapped?.tvdbSeason ?: fallbackMapping?.tvdbSeason, season, episode, traceId
+                    mapped?.tvdbSeason ?: fallbackMapping?.tvdbSeason, season, episode
                 )
             }
             if (franchise != null) {
-                traceSource(traceId, "ANIME_ID_RESULT",
-                    "via=KITSU_FRANCHISE originalImdb=$imdb:S$season:E$episode" +
-                    " kitsu=${franchise.kitsuId} localE=${franchise.episode}")
                 return franchise
             }
         }
@@ -4348,12 +4134,6 @@ open class StremioC(
         val route = AnimeEpisodeRoute(if (verified) mapped else null,
             if (verified) mapped?.kitsuId else null,
             local, converted?.second, if (verified) "AIO_TVDB" else "UNVERIFIED")
-        traceSource(traceId, "ANIME_ID_RESULT",
-            "via=${route.via} imdb=$imdb S$season E$episode range=${converted?.first}" +
-            " kitsu=${route.kitsuId} mal=${if (local != null) mapped?.malId else null}" +
-            " al=${if (local != null) mapped?.aniListId else null}" +
-            " localE=${route.episode} absolute=${route.absolute}" +
-            " status=${if (local == null) "SKIP_UNVERIFIED" else "VERIFIED"}")
         return route
     }
 
@@ -4697,19 +4477,15 @@ open class StremioC(
         stremioSubtitleCallback: (SubtitleFile, String, Int) -> Unit,
         extractorSubtitleCallback: (SubtitleFile, String, Int) -> Unit,
         callback: (ExtractorLink) -> Unit,
-        traceId: String,
         mapping: AnimeSeasonMapping?,
         route: AnimeEpisodeRoute?
     ) {
         if (targetType != "movie" && targetType != "series") {
-            traceSource(traceId, "STREMIO_TMDB_FALLBACK_SKIP", "reason=TYPE type=$targetType")
             return
         }
 
         val media = integrationData(loadData, targetType, globalId, globalSeason, globalEpisode, mapping, route)
         if (!media.imdbId.isNullOrBlank() && (media.isMovie || media.imdbSeason != null && media.imdbEpisode != null)) {
-            traceSource(traceId, "STREMIO_TMDB_FALLBACK_SKIP",
-                "reason=IMDB_PRESENT id=${media.imdbId} input=S${loadData.season}:E${loadData.episode}")
             return
         }
 
@@ -4724,8 +4500,6 @@ open class StremioC(
             "tmdb:$tmdbId"
         }
         val encodedId = stremioId.urlEncode()
-        traceSource(traceId, "STREMIO_TMDB_FALLBACK_ROUTE",
-            "type=$targetType id=$stremioId source=S${loadData.season}:E${loadData.episode}")
         val addons = getIntegrationStremioAddons(loadData.addonUrl)
         if (addons.isEmpty()) return
 
@@ -4741,10 +4515,6 @@ open class StremioC(
                             ?.let { "?$it" }
                             ?: ""
 
-                        val startedAt = SystemClock.elapsedRealtime()
-                        traceSource(traceId, "STREMIO_TMDB_ADDON_REQUEST",
-                            "source=${addon.name} category=${if (addon.subtitleOnly) "subtitle" else "stream"}" +
-                            " type=$targetType id=$stremioId")
                         if (addon.subtitleOnly) {
                             val requestUrl = "$cleanBaseUrl/subtitles/$targetType/${encodedId}.json$querySuffix"
                             val text = customSession.get(requestUrl, timeout = 15L).text
@@ -4754,10 +4524,6 @@ open class StremioC(
                                     stremioSubtitleCallback(subFile, addon.url, if (addon.fromCineStream) 1 else 2)
                                 }
                             }
-                            traceSource(traceId, "STREMIO_TMDB_ADDON_RESPONSE",
-                                "source=${addon.name} type=$targetType id=$stremioId" +
-                                " subtitles=${res?.subtitles?.size ?: 0}" +
-                                " elapsedMs=${SystemClock.elapsedRealtime() - startedAt}")
                         } else {
                             val requestUrl = "$cleanBaseUrl/stream/$targetType/${encodedId}.json$querySuffix"
                             val response = customSession.get(requestUrl, timeout = 30L)
@@ -4777,16 +4543,9 @@ open class StremioC(
                                     addonUrl = addon.url
                                 )
                             }
-                            traceSource(traceId, "STREMIO_TMDB_ADDON_RESPONSE",
-                                "source=${addon.name} type=$targetType id=$stremioId" +
-                                " streams=${res?.streams?.size ?: 0}" +
-                                " elapsedMs=${SystemClock.elapsedRealtime() - startedAt}")
                         }
                     }.onFailure { error ->
                         if (error is CancellationException) throw error
-                        traceSource(traceId, "STREMIO_TMDB_ADDON_ERROR",
-                            "source=${addon.name} type=$targetType id=$stremioId" +
-                            " error=${error.javaClass.simpleName}")
                     }
                 }
             }.awaitAll()
@@ -4805,36 +4564,21 @@ open class StremioC(
         mappingDeferred: Deferred<AnimeSeasonMapping?>?,
         animeRouteDeferred: Deferred<AnimeEpisodeRoute?>,
         inlineSubtitleLoader: suspend (Map<String, Any?>) -> Unit,
-        traceId: String
     ) {
         if (!isCatalogIntegrationEnabled("cinestream_integration_enabled", loadData.addonUrl)) {
-            traceSource(traceId, "CINE_SKIP", "reason=DISABLED")
             return
         }
         if (targetType != "movie" && targetType != "series") {
-            traceSource(traceId, "CINE_SKIP", "reason=TYPE type=$targetType")
             return
         }
 
         try {
             val cineStreamProvider = getCineStreamProvider() ?: run {
-                traceSource(traceId, "CINE_SKIP", "reason=PROVIDER_MISSING")
                 return
             }
             val media = integrationData(loadData, targetType, globalId, globalSeason, globalEpisode,
                 mappingDeferred?.await(), animeRouteDeferred.await())
             val originalSpecial = media.originalImdbEpisode && media.imdbSeason == 0
-            traceSource(traceId, "CINE_MEDIA",
-                "input=S${loadData.season}:E${loadData.episode}" +
-                " imdbInput=S${loadData.imdbSeason}:E${loadData.imdbEpisode}" +
-                " global=S$globalSeason:E$globalEpisode" +
-                " mapped=${media.hasSeasonMapping}" +
-                " resolved=S${media.season}:E${media.episode}" +
-                " imdb=S${media.imdbSeason}:E${media.imdbEpisode}" +
-                " tmdb=S${media.tmdbSeason}:E${media.tmdbEpisode}" +
-                " imdbId=${media.imdbId} tmdbId=${media.tmdbId}" +
-                " mal=${media.malId} anilist=${media.aniListId} kitsu=${media.kitsuId}" +
-                " animeE=${media.animeEpisode} via=${media.animeVia}")
             val linksFound = java.util.concurrent.atomic.AtomicInteger(0)
             val trackedCallback: (ExtractorLink) -> Unit = { link ->
                 linksFound.incrementAndGet()
@@ -4848,27 +4592,15 @@ open class StremioC(
                 try {
                     val payload = cinePayload(loadData, targetType, media, animeRoute,
                         japaneseTitle, standardImdbRoute)
-                    val route = if (animeRoute) "ANIME" else if (standardImdbRoute) "IMDB" else "STANDARD"
-                    val startedAt = SystemClock.elapsedRealtime()
-                    traceSource(traceId, "CINE_REQUEST",
-                        "route=$route japaneseTitle=$japaneseTitle ${tracePayload(payload)}")
                     supervisorScope {
                         launch { inlineSubtitleLoader(payload) }
                         withIntegratedSource("cine") { cineStreamProvider.loadLinks(
                             payload.toJson(), isCasting, subtitleCallback, trackedCallback
                         ) }
                     }
-                    traceSource(traceId, "CINE_DONE",
-                        "route=$route japaneseTitle=$japaneseTitle" +
-                        " totalLinks=${linksFound.get()} elapsedMs=${SystemClock.elapsedRealtime() - startedAt}")
                 } catch (e: CancellationException) {
-                    traceSource(traceId, "CINE_CANCEL",
-                        "animeRoute=$animeRoute standardImdbRoute=$standardImdbRoute")
                     throw e
                 } catch (e: Exception) {
-                    traceSource(traceId, "CINE_ERROR",
-                        "animeRoute=$animeRoute standardImdbRoute=$standardImdbRoute" +
-                        " error=${e.javaClass.simpleName}")
                 }
             }
 
@@ -4905,11 +4637,8 @@ open class StremioC(
                 withTimeoutOrNull(60000L) { callCine(animeRoute = false) }
             }
         } catch (e: CancellationException) {
-            traceSource(traceId, "CINE_CANCEL", "stage=INTEGRATION")
             throw e
         } catch (e: Exception) {
-            traceSource(traceId, "CINE_ERROR",
-                "stage=INTEGRATION error=${e.javaClass.simpleName}")
         }
     }
 
@@ -4924,14 +4653,11 @@ open class StremioC(
         callback: (ExtractorLink) -> Unit,
         mappingDeferred: Deferred<AnimeSeasonMapping?>?,
         animeRouteDeferred: Deferred<AnimeEpisodeRoute?>,
-        traceId: String
     ) {
         if (!isCatalogIntegrationEnabled("streamplay_integration_enabled", loadData.addonUrl)) {
-            traceSource(traceId, "STREAMPLAY_SKIP", "reason=DISABLED")
             return
         }
         if (targetType != "movie" && targetType != "series") {
-            traceSource(traceId, "STREAMPLAY_SKIP", "reason=TYPE type=$targetType")
             return
         }
 
@@ -4940,36 +4666,15 @@ open class StremioC(
                 mappingDeferred?.await(), animeRouteDeferred.await())
             val originalSpecial = media.originalImdbEpisode && media.imdbSeason == 0
             val streamPlayProvider = getStreamPlayProvider()
-            traceSource(traceId, "STREAMPLAY_PROVIDER",
-                "general=${streamPlayProvider != null} isAnime=${media.isAnime}" +
-                " hasMapping=${media.hasSeasonMapping} source=S${loadData.season}:E${loadData.episode}")
-            traceSource(traceId, "STREAMPLAY_MEDIA",
-                "input=S${loadData.season}:E${loadData.episode}" +
-                " imdbInput=S${loadData.imdbSeason}:E${loadData.imdbEpisode}" +
-                " global=S$globalSeason:E$globalEpisode mapped=${media.hasSeasonMapping}" +
-                " resolved=S${media.season}:E${media.episode}" +
-                " imdb=S${media.imdbSeason}:E${media.imdbEpisode}" +
-                " tmdb=S${media.tmdbSeason}:E${media.tmdbEpisode}" +
-                " imdbId=${media.imdbId} tmdbId=${media.tmdbId}" +
-                " mal=${media.malId} anilist=${media.aniListId} kitsu=${media.kitsuId}" +
-                " animeE=${media.animeEpisode} via=${media.animeVia}")
             suspend fun callStreamPlay(route: String, payload: Map<String, Any?>) {
                 val provider = streamPlayProvider ?: return
-                val startedAt = SystemClock.elapsedRealtime()
-                traceSource(traceId, "STREAMPLAY_REQUEST",
-                    "route=$route ${tracePayload(payload)}")
                 try {
                     withIntegratedSource("streamplay") {
                         provider.loadLinks(payload.toJson(), isCasting, subtitleCallback, callback)
                     }
-                    traceSource(traceId, "STREAMPLAY_DONE",
-                        "route=$route elapsedMs=${SystemClock.elapsedRealtime() - startedAt}")
                 } catch (e: CancellationException) {
-                    traceSource(traceId, "STREAMPLAY_CANCEL", "route=$route")
                     throw e
                 } catch (e: Exception) {
-                    traceSource(traceId, "STREAMPLAY_ERROR",
-                        "route=$route error=${e.javaClass.simpleName}")
                     throw e
                 }
             }
@@ -5013,20 +4718,12 @@ open class StremioC(
                                 "isCartoon" to loadData.isCartoon
                             )
                             withTimeoutOrNull(60000L) {
-                                val startedAt = SystemClock.elapsedRealtime()
-                                traceSource(traceId, "STREAMPLAY_ANIME_REQUEST",
-                                    "route=DEDICATED ${tracePayload(animePayload)}")
                                 withIntegratedSource("anime") { animeProvider.loadLinks(animePayload.toJson(), isCasting, subtitleCallback, callback
                                 ) }
-                                traceSource(traceId, "STREAMPLAY_ANIME_DONE",
-                                    "route=DEDICATED elapsedMs=${SystemClock.elapsedRealtime() - startedAt}")
                             }
                         } catch (e: CancellationException) {
-                            traceSource(traceId, "STREAMPLAY_ANIME_CANCEL", "route=DEDICATED")
                             throw e
                         } catch (e: Exception) {
-                            traceSource(traceId, "STREAMPLAY_ANIME_ERROR",
-                                "route=DEDICATED error=${e.javaClass.simpleName}")
                         }
                     }
                 }
@@ -5035,10 +4732,6 @@ open class StremioC(
                         try {
                             if (media.animeEpisode != null ||
                                 (!originalSpecial && loadData.originalAnimeId == null && (media.season ?: 1) <= 1)) withTimeoutOrNull(60000L) {
-                                traceSource(traceId, "STREAMPLAY_AUTO_ID",
-                                    "expectedAniList=${media.aniListId} expectedMal=${media.malId}" +
-                                    " animeE=${media.animeEpisode ?: media.episode}" +
-                                    " note=STREAMPLAY2_RE_RESOLVES_IDS")
                                 callStreamPlay("ANIME", streamPlayPayload(loadData, targetType, media))
                             }
                         } catch (e: CancellationException) {
@@ -5081,11 +4774,8 @@ open class StremioC(
                 dedicatedAnime?.await()
             }
         } catch (e: CancellationException) {
-            traceSource(traceId, "STREAMPLAY_CANCEL", "stage=INTEGRATION")
             throw e
         } catch (e: Exception) {
-            traceSource(traceId, "STREAMPLAY_ERROR",
-                "stage=INTEGRATION error=${e.javaClass.simpleName}")
         }
     }
 
@@ -5694,7 +5384,6 @@ open class StremioC(
                                         }
 
                                         seasonRes?.episodes?.forEach { ep -> if (ep.episodeNumber != null) episodeTmdbMeta["${seasonNum}_${ep.episodeNumber}"] = ep }
-                                        android.util.Log.i("EpisodeMetaAudit", "ms=${android.os.SystemClock.elapsedRealtime()} stage=STREMIO_SEASON tmdb=$tmdbIdStr season=$seasonNum locale=${StremioTmdb.language()} cache=${if (ram != null) "RAM" else if (cachedSeason != null) "DISK" else "NETWORK"} rows=${seasonRes?.episodes?.size}")
                                     }
                                 }
                                 Unit
@@ -5887,7 +5576,6 @@ open class StremioC(
             kitsuImdbRows: Map<Pair<Int, Int>, KitsuImdbEpisode> = emptyMap()
         ): List<Episode> {
             val videos = targetVideos ?: emptyList()
-            android.util.Log.i("EpisodeMetaAudit", "ms=${android.os.SystemClock.elapsedRealtime()} stage=STREMIO_INPUT imdb=$finalImdbId tmdb=$tmdbId kitsu=$kitsuId count=${videos.size} mappings=$animeEpisodeSeasons")
 
             val maxRegularSeason = videos.mapNotNull { it.seasonNumber }.filter { it > 0 }.maxOrNull() ?: 0
             val targetSeasonForZero = maxRegularSeason + 1
@@ -6050,7 +5738,6 @@ open class StremioC(
                         else emptyList()
                     val airDateKey = dateMatches.singleOrNull()?.takeUnless { it in usedTmdb }
                     val mappedKey = directKey ?: absoluteKey ?: airDateKey
-                    android.util.Log.i("EpisodeMetaAudit", "ms=${android.os.SystemClock.elapsedRealtime()} stage=STREMIO_MAP imdb=$finalImdbId tmdb=$tmdbId S$displaySeason:E$displayEpisode sourceS=${video.seasonNumber} sourceE=${video.episode ?: video.number} date=${video.released} available=${video.available} aio=$aioCandidate diff=$aioDateDiff rejected=$rejectedAio kitsu=$kitsuAbsolute air=$dateMatches selected=$mappedKey")
                     if (mappedKey != null) usedTmdb.add(mappedKey)
                     val localKitsuId = mapping?.kitsuId ?: kitsuId
                     val exactKitsuImdb = if (titleScoped && localKitsuId != null &&
@@ -6079,7 +5766,6 @@ open class StremioC(
                         .put("firstAired", video.firstAired ?: org.json.JSONObject.NULL)
                         .put("absolute", video.absoluteEpisode ?: org.json.JSONObject.NULL))
                     processedEpisodes.add(ep)
-                    android.util.Log.i("EpisodeMetaAudit", "ms=${android.os.SystemClock.elapsedRealtime()} stage=STREMIO_FINAL imdb=$finalImdbId tmdb=$tmdbId S$displaySeason:E$displayEpisode payload=${ep.data.hashCode()} name=${ep.name} plotLen=${ep.description?.length} plotHash=${ep.description?.hashCode()} runtime=${ep.runTime} score=${ep.score} date=${ep.date}")
                 }
             }
 
@@ -6416,11 +6102,6 @@ open class StremioC(
                 ?.takeIf { it.isNotBlank() }
                 ?: (if (nonstandardType) originalName else tmdbData?.fetchedTitle)
                     ?.takeIf { it.isNotBlank() } ?: "Unknown Content"
-            if (nonstandardType) android.util.Log.i("StremioQuickSearchTrace",
-                "phase=META_TITLE type=$finalType key=${provider.getUnifiedMetaUrl(finalType ?: "other", this@CatalogEntry.id ?: "").hashCode()}" +
-                    " metaName=${detailedEntry.name} metaTitle=${detailedEntry.title}" +
-                    " catalogName=${this@CatalogEntry.name} catalogTitle=${this@CatalogEntry.title}" +
-                    " tmdbTitle=${tmdbData?.fetchedTitle} resultTitle=$finalName")
             val finalAddonDescription = sequenceOf(detailedEntry.description, detailedEntry.overview,
                 this@CatalogEntry.description, this@CatalogEntry.overview)
                 .firstOrNull { !it.isNullOrBlank() }
@@ -6909,7 +6590,6 @@ open class StremioC(
                 else -> tmdbMetaMap["${displaySeason}_${displayEpisode}"]
                     ?: tmdbMetaMap["${seasonNumber ?: 0}_${episode ?: number ?: 0}"]
             }
-            android.util.Log.i("EpisodeMetaAudit", "ms=${android.os.SystemClock.elapsedRealtime()} stage=STREMIO_MERGE imdb=$imdbId tmdb=$tmdbId S$displaySeason:E$displayEpisode key=$tmdbEpisodeKey preferAddon=$preferAddon sourceTitle=${this@Video.title} sourceName=${this@Video.name} sourcePlotLen=${(this@Video.overview ?: this@Video.description)?.length} sourcePlotHash=${(this@Video.overview ?: this@Video.description)?.hashCode()} sourceRuntime=${this@Video.runtime} sourceRating=${this@Video.rating} tmdbName=${tmdbEp?.name} tmdbPlotLen=${tmdbEp?.overview?.length} tmdbPlotHash=${tmdbEp?.overview?.hashCode()} tmdbRuntime=${tmdbEp?.runtime} tmdbRating=${tmdbEp?.voteAverage}")
             val finalAirDate = when {
                 unknownEpisode -> null
                 preferAddon -> validText(this@Video.firstAired) ?: validText(this@Video.released)
@@ -6994,37 +6674,8 @@ open class StremioC(
         }
     }
 
-    /** Diagnose unsuccessful stream parsing without recording URLs or response values. */
-    private fun parseTracedStreams(
-        body: String, traceId: String, source: String, type: String, id: String,
-        status: Int, contentType: String?
-    ): StreamsResponse? {
-        if (body.isBlank()) return null
-        return try {
-            parseJson<StreamsResponse>(body)
-        } catch (error: Exception) {
-            val root = runCatching { parseJson<JsonNode>(body) }.getOrNull()
-            val streams = root?.get("streams")
-            val first = streams?.takeIf { it.isArray && it.size() > 0 }?.get(0)
-            fun keys(node: JsonNode?): String = node?.takeIf { it.isObject }?.fieldNames()
-                ?.asSequence()?.take(12)?.joinToString(",") { it.take(32) } ?: "-"
-            val mapping = error as? com.fasterxml.jackson.databind.JsonMappingException
-            val path = mapping?.path?.joinToString(".") {
-                it.fieldName ?: "[${it.index}]"
-            }?.take(160) ?: "-"
-            val location = (error as? com.fasterxml.jackson.core.JsonProcessingException)?.location
-            traceSource(traceId, "STREMIO_STREAM_PARSE_DIAG",
-                "source=$source type=$type id=$id status=$status" +
-                " mime=${contentType?.substringBefore(';')?.take(60)} chars=${body.length}" +
-                " leadingCode=${body.firstOrNull { !it.isWhitespace() }?.code}" +
-                " root=${root?.nodeType ?: "INVALID_JSON"} rootKeys=${keys(root)}" +
-                " streams=${streams?.nodeType ?: "MISSING"} count=${if (streams?.isArray == true) streams.size() else -1}" +
-                " first=${first?.nodeType ?: "NONE"} firstKeys=${keys(first)}" +
-                " error=${error.javaClass.simpleName} cause=${error.cause?.javaClass?.simpleName}" +
-                " path=$path line=${location?.lineNr} col=${location?.columnNr}")
-            throw error
-        }
-    }
+    private fun parseStreams(body: String): StreamsResponse? =
+        if (body.isBlank()) null else parseJson<StreamsResponse>(body)
 
     private data class StreamsResponse(@JsonProperty("streams") val streams: List<Stream>)    
     private data class SubtitlesResponse(@JsonProperty("subtitles") val subtitles: List<Subtitle>?)

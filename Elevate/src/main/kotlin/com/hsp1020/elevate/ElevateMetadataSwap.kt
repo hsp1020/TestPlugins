@@ -87,11 +87,6 @@ internal class ElevateMetadataSwap(
         )
     }
 
-    private fun auditMeta(value: EpisodeMeta?): String = if (value == null) "null" else
-        "name=${EpisodeMetaAudit.text(value.name)} real=${EpisodeMetaAudit.text(value.realName)}" +
-            " plot=${EpisodeMetaAudit.text(value.description)} runtime=${value.runTime}" +
-            " rating=${value.rating} date=${value.date} poster=${value.poster?.hashCode()}"
-
     private data class EpisodeTextGap(
         val key: Pair<Int, Int>, val number: Int,
         val title: Boolean, val plot: Boolean, val unavailable: Boolean
@@ -244,7 +239,6 @@ internal class ElevateMetadataSwap(
         val realName = name?.takeUnless { TmdbEpisodeName.isDefault(it, number) }
             ?: if (!tmdb) string("name")?.takeUnless { TmdbEpisodeName.isDefault(it, number) }
                 else null
-        EpisodeMetaAudit.log("PARSE_TEXT", "tmdb=$tmdb number=$number name=${EpisodeMetaAudit.text(name)} real=${EpisodeMetaAudit.text(realName)}")
         return EpisodeMeta(
             name,
             string("overview", "description"), still,
@@ -530,8 +524,6 @@ internal class ElevateMetadataSwap(
         }
         val (actors, people) = if (includeActors) addonActors(meta, preserveCrew) else null to null
         val videos = addonVideos(meta)
-        EpisodeMetaAudit.log("AIO_INPUT", "id=${EpisodeMetaAudit.id(meta.string("id"))} imdb=${meta.string("imdb_id")} tmdb=${meta.string("_tmdbId")} provider=${meta.string("_metaProvider")} locale=${meta.string("locale")} count=${videos.size}")
-        videos.forEach { v -> EpisodeMetaAudit.log("AIO_VIDEO", "id=${EpisodeMetaAudit.id(v.id)} S${v.season}:E${v.number} imdb=${v.imdbSeason}:${v.imdbEpisode} abs=${v.absoluteEpisode} ${auditMeta(v.meta)}") }
         return Metadata(title, meta.string("description", "overview"),
             meta.string("poster"), meta.string("background", "backdrop"),
             sequenceOf(meta.string("logo"), meta.string("logoUrl"),
@@ -1075,8 +1067,6 @@ internal class ElevateMetadataSwap(
                 }
                 is Resource.Success -> {
                     val list = state.value
-                    EpisodeMetaAudit.log("HOST_OBSERVER", "page=${original?.url?.hashCode()} rebuilt=$aioRebuilt rebuilding=$rebuildingHost same=${list === swappedEpisodes} count=${list.size}")
-                    list.forEach { EpisodeMetaAudit.log("HOST_OBSERVED_ROW", "page=${original?.url?.hashCode()} ${EpisodeMetaAudit.row(it)}") }
                     if (list === swappedEpisodes) return@Observer
                     if (rebuildingHost || aioRebuilt) {
                         // Preserve the host's rebuilt episode list across sync/PiP refreshes.
@@ -1200,7 +1190,6 @@ internal class ElevateMetadataSwap(
             val live = episodeField?.get(model) as?
                 MutableLiveData<Resource<List<ResultEpisode>>?> ?: return
             finalPlotEpisodes = items.takeIf { finalForTranslation }
-            items.forEach { EpisodeMetaAudit.log("LIVE_PUBLISH", "page=${original?.url?.hashCode()} final=$finalForTranslation ${EpisodeMetaAudit.row(it)}") }
             live.value = Resource.Success(items)
         }
 
@@ -1263,7 +1252,6 @@ internal class ElevateMetadataSwap(
             val featureOn = prefs.getBoolean(ElevateFeature.METADATA_SWAP.name, false)
             val policy = page.syncData["metadata_swap_allowed"]
             val provider = prefs.getString(ElevateFeaturePrefs.METADATA_SWAP_PROVIDER, "TMDB")
-            EpisodeMetaAudit.log("SWAP_ENTRY", "page=${page.url.hashCode()} generation=$generation enabled=$featureOn policy=$policy provider=$provider")
             val includeActors = !ElevateFeaturePrefs.enabled(
                 application, ElevateFeature.ACTOR_INFORMATION)
             if (!featureOn || policy == "false") {
@@ -1376,7 +1364,6 @@ internal class ElevateMetadataSwap(
                     null to null
                 }
                 val current = resolved.first
-                EpisodeMetaAudit.log("SWAP_SOURCE", "page=${page.url.hashCode()} generation=$generation source=${current?.source} tmdb=${resolved.second} originalLanguage=${current?.originalLanguage} seasons=${current?.tmdbSeasons} videos=${current?.videos?.size}")
                 if (current == null) {
                     if (generation == serial && original === page) resetMappingPrefetch()
                     if (generation != serial || original !== page || !fragment.isAdded) {
@@ -1508,7 +1495,6 @@ internal class ElevateMetadataSwap(
                     ?: info.name ?: originalName
                 val description = info.description?.takeIf(String::isNotBlank)
                     ?: fallback?.description?.takeIf(String::isNotBlank)
-                EpisodeMetaAudit.log("AIO_MERGE", "page=${response.url.hashCode()} key=$key id=${EpisodeMetaAudit.id(video.id)} addon=[${auditMeta(video.meta)}] tmdb=[${auditMeta(key?.let(tmdb::get))}] finalName=${EpisodeMetaAudit.text(name)} finalPlot=${EpisodeMetaAudit.text(description)} runtime=${info.runTime} rating=${info.rating}")
                 info.name?.let { payload.put("embeddedStreamTitle", it) }
                 @Suppress("DEPRECATION_ERROR")
                 val episode = Episode(payload.toString())
@@ -1666,7 +1652,6 @@ internal class ElevateMetadataSwap(
                     byDay[d + it].orEmpty()
                 }, requireDate = true) }
                 val selected = exact ?: mapped ?: kitsu ?: direct ?: airDate
-                EpisodeMetaAudit.log("ADDON_MATCH", "imdb=$imdb key=$key imdbPair=$imdbPair target=$target absolute=$absolute exact=${exact?.index} mapped=${mapped?.index} kitsu=${kitsu?.index} direct=${direct?.index} air=${airDate?.index} selected=${selected?.value?.let { EpisodeMetaAudit.id(it.id) }} day=$day candidateDay=${selected?.let { dates[it.index] }}")
                 if (selected != null) {
                     used += selected.index
                     mappedEpisodes[key] = selected.value.meta
@@ -1683,8 +1668,6 @@ internal class ElevateMetadataSwap(
         private fun updateEpisodes() {
             val source = metadata ?: return
             val baseRef = originalEpisodes
-            val auditPage = original?.url?.hashCode()
-            EpisodeMetaAudit.log("EP_ENTRY", "page=$auditPage source=${source.source} originalLanguage=${source.originalLanguage} locale=$detailLocale nativeCount=${baseRef?.size} sourceCount=${source.videos.size}")
             val completeAio = source.source == "AIO" && source.videos.isNotEmpty() &&
                 original?.syncData?.get("metadata_swap_allowed") == "true"
             if (source.source == "AIO" && source.videos.isEmpty()) {
@@ -1713,8 +1696,6 @@ internal class ElevateMetadataSwap(
                 val mappingBase = if (completeAio) base else withContext(Dispatchers.Default) {
                     logicalEpisodes(base)
                 }
-                EpisodeMetaAudit.log("EP_BEGIN", "page=$auditPage generation=$generation completeAio=$completeAio count=${mappingBase.size}")
-                mappingBase.forEach { EpisodeMetaAudit.log("EP_NATIVE", "page=$auditPage generation=$generation ${EpisodeMetaAudit.row(it)}") }
                 if (generation != serial || metadata !== source) return@launch
                 val ids = ElevateMediaIdentity.collect(nativeResponse,
                     extraSync = original?.syncData, urls = listOfNotNull(original?.url))
@@ -1862,7 +1843,6 @@ internal class ElevateMetadataSwap(
                     verifiedAddonEpisodes(mappingBase, source, seasonMappings, imdb, anime,
                         specialSeason, sourceStatuses, titleScoped)
                 else emptyMap()
-                EpisodeMetaAudit.log("EP_PLAN", "page=$auditPage generation=$generation anime=$anime imdb=$imdb direct=$directMapping initial=$initialSeasonMappings selected=$seasonMappings seasons=$seasons special=$specialSeason numbers=$numbersBySeason absolute=$absoluteByEpisode skip=$skipFallback addonMatched=${verifiedAddon.keys}")
                 val tmdbEpisodes = withContext(Dispatchers.IO) {
                     val dateParser = java.text.SimpleDateFormat("yyyy-MM-dd", Locale.ROOT).apply {
                         isLenient = false
@@ -1986,9 +1966,7 @@ internal class ElevateMetadataSwap(
                             Triple(sourceSeason, it, id)
                         }
                     }.distinct()
-                    EpisodeMetaAudit.log("SEASON_BATCH", "page=$auditPage requests=$requests complete=$completeSourceSeasons textOnly=$textOnlySeasons")
                     val responses = requests.map { (appSeason, targetSeason, id) ->
-                        EpisodeMetaAudit.log("SEASON_PLAN", "page=$auditPage appSeason=$appSeason target=$id:$targetSeason complete=$completeSourceSeasons textOnly=$textOnlySeasons locale=$detailLocale")
                         async(Dispatchers.IO) {
                             if (appSeason in completeSourceSeasons)
                                 return@async Triple(appSeason, id to targetSeason,
@@ -2012,7 +1990,6 @@ internal class ElevateMetadataSwap(
                                             ?.let { it to ep.episodeMeta(true) }
                                     }
                                 }.toMap()
-                            EpisodeMetaAudit.log("SEASON_RESULT", "page=$auditPage appSeason=$appSeason target=$id:$targetSeason locale=$detailLocale rows=${byNumber.size} numbers=${byNumber.keys}")
                             Triple(appSeason, id to targetSeason, byNumber)
                         }
                     }.awaitAll()
@@ -2038,7 +2015,6 @@ internal class ElevateMetadataSwap(
                             ?.withoutDefaultAt(target.third)
                         val title = addon?.realName == null && data.realName == null
                         val plot = addon?.description == null && data.description == null
-                        EpisodeMetaAudit.log("MATCH_RECORD", "page=$auditPage key=$key target=$target titleGap=$title plotGap=$plot addon=[${auditMeta(addon)}] tmdb=[${auditMeta(data)}]")
                         if (title || plot)
                             textGaps.getOrPut(target.first to target.second) { ArrayList() }
                                 .add(EpisodeTextGap(key, target.third, title, plot, key in skipFallback))
@@ -2073,7 +2049,6 @@ internal class ElevateMetadataSwap(
                             }
                             val changed = HashMap<Pair<Int, Int>, EpisodeMeta>()
                             var pending = gaps
-                            EpisodeMetaAudit.log("TEXT_BEGIN", "page=$auditPage part=$part original=$original app=$detailLocale locales=$locales gaps=$gaps")
                             for ((localeIndex, locale) in locales.withIndex()) {
                                 if (pending.isEmpty()) break
                                 // Preserve every possible title lookup. When only unavailable plots
@@ -2082,7 +2057,6 @@ internal class ElevateMetadataSwap(
                                     gap.unavailable && (!gap.title ||
                                         (changed[gap.key] ?: snapshot.getValue(gap.key)).realName != null)
                                 }
-                                EpisodeMetaAudit.log("TEXT_REQUEST", "page=$auditPage part=$part locale=$locale pending=$pending cachedOnly=$cachedOnly")
                                 val response = if (cachedOnly) {
                                     val existing = synchronized(textResponses) {
                                         textResponses[Triple(id, part.second, locale)]
@@ -2101,12 +2075,10 @@ internal class ElevateMetadataSwap(
                                     }
                                 }.await()
                                 if (response == null) {
-                                    EpisodeMetaAudit.log("TEXT_STOP", "page=$auditPage part=$part locale=$locale reason=NULL_RESPONSE")
                                     break
                                 }
                                 val values = response.optJSONArray("episodes")
                                 if (values == null) {
-                                    EpisodeMetaAudit.log("TEXT_STOP", "page=$auditPage part=$part locale=$locale reason=NO_EPISODES")
                                     break
                                 }
                                 val needed = pending.groupBy { it.number }
@@ -2118,7 +2090,6 @@ internal class ElevateMetadataSwap(
                                         TmdbEpisodeName.isDefault(it, number)
                                     }
                                     val plot = ep.string("overview")
-                                    EpisodeMetaAudit.log("TEXT_ROW", "page=$auditPage part=$part locale=$locale targetE=$number rawTitle=${EpisodeMetaAudit.text(ep.string("name"))} real=${EpisodeMetaAudit.text(title)} plot=${EpisodeMetaAudit.text(plot)}")
                                     for (gap in matches) {
                                         val old = changed[gap.key] ?: snapshot.getValue(gap.key)
                                         val name = old.realName ?: title?.takeIf { gap.title }
@@ -2132,14 +2103,8 @@ internal class ElevateMetadataSwap(
                                     (gap.title && value.realName == null) ||
                                         (gap.plot && value.description == null)
                                 }
-                                EpisodeMetaAudit.log("TEXT_LANGUAGE_DONE", "page=$auditPage part=$part locale=$locale remaining=$pending patched=${changed.keys}")
                             }
-                            EpisodeMetaAudit.log("TEXT_DONE", "page=$auditPage part=$part remaining=$pending changed=${changed.keys}")
                             changed
-                        }.also { task ->
-                            task.invokeOnCompletion { cause ->
-                                EpisodeMetaAudit.log("TEXT_JOB_END", "page=$auditPage part=$part cause=${cause?.javaClass?.simpleName ?: "OK"}")
-                            }
                         }
                     }
                     // The mapping coroutine alone owns result, used and textGaps.
@@ -2281,7 +2246,6 @@ internal class ElevateMetadataSwap(
                             val airDateKey = airDateCandidates.singleOrNull()
                                 ?.takeUnless { Triple(targetId, it.first, it.second) in used }
                             val mapped = aioKey ?: kitsuKey ?: airDateKey
-                            EpisodeMetaAudit.log("TMDB_MAP", "page=$auditPage key=$key special=$isSpecial targetId=$targetId from=$fromEpisode sourceFrom=$sourceFromEpisode sourceDate=$sourceDate absolute=$absolute range=$range aio=$aioTarget dateDiff=$dateDiff rejected=$dateRejected aioKey=$aioKey kitsuAbsolute=$kitsuAbsolute kitsuKey=$kitsuKey airCandidates=$airDateCandidates selected=$mapped targetSeasons=${targets.keys}")
                             if (mapped != null) {
                                 val data = targets[mapped.first]?.get(mapped.second)
                                 if (data != null) {
@@ -2299,7 +2263,6 @@ internal class ElevateMetadataSwap(
                             numbersBySeason[appSeason].orEmpty().distinct().sorted().filter {
                                 result[appSeason to it] == null && (appSeason to it) !in skipFallback
                             } else emptyList()
-                        EpisodeMetaAudit.log("TVDB_DECISION", "page=$auditPage appSeason=$appSeason anime=$anime special=$isSpecial missing=$missing tvdb=${initialSeasonMappings[appSeason]?.tvdb}")
                         if (missing.isNotEmpty()) {
                             scheduleTextPatches()
                             val tvdbId = tvdbMapping!!.tvdb!!
@@ -2314,12 +2277,10 @@ internal class ElevateMetadataSwap(
                                     }
                                 }.awaitAll()
                             }.orEmpty()
-                            EpisodeMetaAudit.log("TVDB_BATCH_DONE", "page=$auditPage appSeason=$appSeason requested=${missing.size} returned=${verified.size}")
                             val additionalSeasons = targets.map { (season, episodes) ->
                                 (targetId to season) to episodes
                             }.toMap().toMutableMap()
                             for ((number, exact) in verified) {
-                                EpisodeMetaAudit.log("TVDB_RESULT", "page=$auditPage S$appSeason:E$number mapping=$exact")
                                 if (exact?.tvdbFromEpisode == null || exact.tmdb == null ||
                                     exact.tmdbSeason == null || exact.tmdbFromEpisode == null) continue
                                 if (titleScoped && mapping?.kitsu != null && exact.kitsu != mapping.kitsu)
@@ -2352,7 +2313,6 @@ internal class ElevateMetadataSwap(
                                 val sourceDate = originalEpisodeDate(appSeason to number)
                                 val sourceDay = dayOf(sourceDate)
                                 val candidateDay = dayOf(candidate.date)
-                                EpisodeMetaAudit.log("TVDB_DATE", "page=$auditPage S$appSeason:E$number target=$target sourceDay=$sourceDay candidateDay=$candidateDay")
                                 if (sourceDay != null && candidateDay != null &&
                                     kotlin.math.abs(sourceDay - candidateDay) >= 30L) continue
                                 used.add(target)
@@ -2362,13 +2322,11 @@ internal class ElevateMetadataSwap(
                     }
                     scheduleTextPatches()
                     for (patch in earlyTextJobs.awaitAll()) result.putAll(patch)
-                    result.forEach { (key, value) -> EpisodeMetaAudit.log("EP_RESOLVED", "page=$auditPage key=$key ${auditMeta(value)}") }
                     result
                 }
                 if (generation != serial || metadata !== source || !fragment.isAdded ||
                     (completeAio && originalEpisodes !== baseRef) ||
                     (!completeAio && pendingHostBase != base)) {
-                    EpisodeMetaAudit.log("EP_DISCARD", "page=$auditPage generation=$generation current=$serial sourceSame=${metadata === source} fragmentAdded=${fragment.isAdded} baseSame=${originalEpisodes === baseRef}")
                     return@launch
                 }
                 if (completeAio) {
@@ -2381,8 +2339,6 @@ internal class ElevateMetadataSwap(
                             rebuiltSeries = rebuilt
                             responseField?.set(model, rebuilt)
                             val published = rebuildHostEpisodes(model, rebuilt)
-                            EpisodeMetaAudit.log("REBUILD", "page=$auditPage published=$published count=${rebuilt.episodes.size}")
-                            rebuilt.episodes.forEach { ep -> EpisodeMetaAudit.log("REBUILD_ROW", "page=$auditPage S${ep.season}:E${ep.episode} name=${EpisodeMetaAudit.text(ep.name)} plot=${EpisodeMetaAudit.text(ep.description)} runtime=${ep.runTime} score=${ep.score}") }
                             if (published) {
                                 aioRebuilt = true
                             } else {
@@ -2412,7 +2368,6 @@ internal class ElevateMetadataSwap(
                         val info = (if (source.source == "AIO") addon?.withFallback(tmdb) ?: tmdb
                             else tmdb)
                         if (info == null) return@map episode
-                        EpisodeMetaAudit.log("HOST_MERGE", "page=$auditPage key=$key native=[${EpisodeMetaAudit.row(episode)}] addon=[${auditMeta(addon)}] tmdb=[${auditMeta(tmdb)}] merged=[${auditMeta(info)}]")
                         // Keep the original field whenever the TMDB value is missing.
                         episode.copy(
                             name = info.realName
@@ -2436,10 +2391,6 @@ internal class ElevateMetadataSwap(
                 resolvedHostBase = base
                 resolvedHostResult = indexedResult
                 publishHostEpisodes(indexedResult)
-            }.also { task ->
-                task.invokeOnCompletion { cause ->
-                    EpisodeMetaAudit.log("EP_JOB_END", "page=$auditPage generation=$generation cause=${cause?.javaClass?.simpleName ?: "OK"}")
-                }
             }
         }
 

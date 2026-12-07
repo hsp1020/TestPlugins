@@ -1294,14 +1294,9 @@ internal object ElevateSkipRepository {
             val response = app.get(url, timeout = 7L)
             val status = response.code
             val raw = response.text
-            android.util.Log.i("ElevateSeasonAudit", "feature=SKIP phase=HTTP" +
-                " trace=$trace source=$source code=$status" +
-                " status=${if (status in 200..299) "OK" else "FAILED"}")
             if (status in 200..299) JSONObject(raw) else null
         } catch (ex: CancellationException) { throw ex }
           catch (ex: Exception) {
-              android.util.Log.i("ElevateSeasonAudit", "feature=SKIP phase=HTTP" +
-                " trace=$trace source=$source status=ERROR type=${ex.javaClass.simpleName}")
               null
           }
 
@@ -1336,12 +1331,6 @@ internal object ElevateSkipRepository {
             else -> ElevateAnimeIdResolver.resolveEpisode(
                 null, i.mal, i.anilist, i.kitsu, i.season, i.episode, trace)
         }
-        android.util.Log.i("ElevateSeasonAudit", "feature=SKIP phase=MAPPING trace=$trace" +
-            " imdb=${i.imdb} original=$original app=S${i.season}:E${i.episode}" +
-            " imdb=S${i.imdbSeason}:E${i.imdbEpisode}" +
-            " status=${if (result == null) "UNVERIFIED" else "MATCH"}" +
-            " kitsu=${result?.kitsu} mal=${result?.mal} al=${result?.anilist}" +
-            " local=${result?.episode}")
         return result
     }
 
@@ -1598,10 +1587,6 @@ internal object ElevateSkipRepository {
                     timeout = 7L)
                 val body = JSONObject(response.text)
                 val errors = body.optJSONArray("errors")
-                android.util.Log.i("ElevateSeasonAudit", "feature=SKIP phase=HTTP" +
-                    " trace=$trace source=AnimeSkip stage=$stage code=${response.code}" +
-                    " errors=${errors?.length() ?: 0}" +
-                    " status=${if (response.code in 200..299 && (errors?.length() ?: 0) == 0) "OK" else "FAILED"}")
                 if (response.code in 200..299 && (errors?.length() ?: 0) == 0)
                     body.node("data") else null
             } catch (ex: CancellationException) { throw ex }
@@ -1716,14 +1701,9 @@ internal object ElevateSkipRepository {
         try {
             val result = withTimeoutOrNull(8_000L) { block() }
 
-            android.util.Log.i("ElevateSeasonAudit", "feature=SKIP phase=PROVIDER" +
-                " trace=$trace source=$name count=${result?.size ?: 0}" +
-                " status=${if (result == null) "TIMEOUT" else if (result.isEmpty()) "EMPTY" else "MATCH"}")
             result.orEmpty()
         } catch (ex: CancellationException) { throw ex }
           catch (ex: Exception) {
-              android.util.Log.i("ElevateSeasonAudit", "feature=SKIP phase=PROVIDER" +
-                " trace=$trace source=$name status=ERROR type=${ex.javaClass.simpleName}")
               emptyList()
           }
 
@@ -1735,15 +1715,9 @@ internal object ElevateSkipRepository {
             !ElevateWatchProgressRules.approvedRuntime(i.duration, expectedDurationMs))
             return@withContext emptyList()
         val now = System.currentTimeMillis()
-        android.util.Log.i("ElevateSeasonAudit", "feature=SKIP phase=INPUT trace=$trace" +
-            " imdb=${i.imdb} app=S${i.season}:E${i.episode}" +
-            " imdb=S${i.imdbSeason}:E${i.imdbEpisode}" +
-            " original=${i.original} offline=$preferLocal duration=${i.duration}")
         if (preferLocal) {
             CloudStreamApp.context?.let { ElevateOfflineMedia.stamps(it, i) }
                 ?.let {
-                    android.util.Log.i("ElevateSeasonAudit",
-                        "feature=SKIP phase=RESULT trace=$trace status=OFFLINE_CACHE count=${it.size}")
                     return@withContext it
                 }
         }
@@ -1761,9 +1735,6 @@ internal object ElevateSkipRepository {
                     .also { resultCache[i.key] = it }
             } else cached
             val result = selected(current, i)
-            android.util.Log.i("ElevateSeasonAudit", "feature=SKIP phase=RESULT trace=$trace" +
-                " status=CACHE count=${result.size}" +
-                " sources=${result.groupingBy { it.source }.eachCount()}")
             if (preferLocal && result.isNotEmpty() && i.duration > 0L)
                 CloudStreamApp.context?.let { ElevateOfflineMedia.putStamps(it, i, result) }
             return@withContext result
@@ -1812,9 +1783,6 @@ internal object ElevateSkipRepository {
             }
         } ?: CachedStamps(emptyList(), emptyList(), emptyList(), null, emptyList(), 0L)
         val result = selected(fetched, i)
-        android.util.Log.i("ElevateSeasonAudit", "feature=SKIP phase=RESULT trace=$trace" +
-            " status=${if (result.isNotEmpty()) "MATCH" else "EMPTY"} count=${result.size}" +
-            " sources=${result.groupingBy { it.source }.eachCount()}")
         if (resultCache.size >= 400) resultCache.clear()
         resultCache[i.key] = fetched.copy(until = now + if (result.isEmpty()) MISS else DAY)
         if (result.isNotEmpty() && i.duration > 0L)

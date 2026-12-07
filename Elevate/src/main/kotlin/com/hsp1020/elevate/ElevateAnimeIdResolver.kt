@@ -455,13 +455,11 @@ internal object ElevateAnimeIdResolver {
         if (!imdb && key.toLongOrNull()?.let { it > 0 } != true) return null
         val flight = synchronized(kitsuCache) {
             kitsuCache[key]?.takeIf { System.currentTimeMillis() - it.at in 0 until it.ttl }?.let {
-                EpisodeMetaAudit.log("KITSU_CACHE", "key=$key source=RAM age=${System.currentTimeMillis() - it.at} ttl=${it.ttl}")
                 return it.root
             }
             kitsuFlights[key] ?: scope.async(start = CoroutineStart.LAZY) {
                 ElevateMetadataDiskCache.read("kitsu", key)?.let { disk ->
                     runCatching { compactKitsu(JSONObject(disk.body), imdb) }.getOrNull()?.let { root ->
-                        EpisodeMetaAudit.log("KITSU_CACHE", "key=$key source=DISK age=${System.currentTimeMillis() - disk.at}")
                         val body = root.toString()
                         if (body != disk.body)
                             ElevateMetadataDiskCache.write("kitsu", key, body, disk.ttlMs, disk.at)
@@ -480,7 +478,6 @@ internal object ElevateAnimeIdResolver {
                             }
                         }
                         val root = compactKitsu(JSONObject(response.text), imdb)
-                        EpisodeMetaAudit.log("KITSU_HTTP", "key=$key http=${response.code} videos=${root.optJSONObject("meta")?.optJSONArray("videos")?.length()}")
                         val body = root.toString()
                         val missing = response.code in setOf(200, 404) && root.optString("err") == "not found"
                         if (response.code != 200 && !missing) {
@@ -578,12 +575,10 @@ internal object ElevateAnimeIdResolver {
             (if (allowTrackerOnly) ":watch-history" else "") +
             (if (allowSplitSeasons) ":episode-mapping" else "")
         val now = System.currentTimeMillis()
-        EpisodeMetaAudit.log("RESOLVE_ENTER", "key=$key")
         synchronized(cache) {
             cache[key]?.takeIf {
                  now - it.first in 0 until (if (it.second == null) MISSING_TTL else POSITIVE_TTL)
             }?.let {
-                EpisodeMetaAudit.log("RESOLVE_RAM", "key=$key age=${now - it.first} mapping=${it.second}")
                 return it.second
             }
         }
@@ -598,7 +593,6 @@ internal object ElevateAnimeIdResolver {
             }
             flights[key] ?: scope.async(start = CoroutineStart.LAZY) {
                 val disk = ElevateMetadataDiskCache.read("anime_mapping", key)
-                EpisodeMetaAudit.log("RESOLVE_DISK", "key=$key hit=${disk != null} age=${disk?.let { System.currentTimeMillis() - it.at }}")
                 if (disk?.body == "null") {
                     synchronized(cache) { cache[key] = disk.at to null }
                     return@async null
@@ -618,7 +612,6 @@ internal object ElevateAnimeIdResolver {
 
                         val root = if (host == "DISK" && diskRoot != null) diskRoot else try {
                             val (code, body) = mappingHttp(url)
-                            EpisodeMetaAudit.log("RESOLVE_HTTP", "key=$key host=$host code=$code bytes=${body.length}")
                             if (code !in 200..299) {
                                 continue
                             }
@@ -629,7 +622,6 @@ internal object ElevateAnimeIdResolver {
                           }
                         if (!root.optBoolean("success") ||
                             root.optString("detail") != "OK") {
-                            EpisodeMetaAudit.log("RESOLVE_REJECT", "key=$key host=$host reason=API_UNSUCCESSFUL")
                             continue
                         }
                         if (root.opt("success") == true && root.has("data") && root.isNull("data") &&
@@ -644,7 +636,6 @@ internal object ElevateAnimeIdResolver {
                             continue
                         }
                         val ids = data.optJSONObject("mappings")
-                        EpisodeMetaAudit.log("RESOLVE_RAW", "key=$key host=$host mappings=$ids imdb=${data.optJSONObject("imdb")} tvdb=${data.optJSONObject("tvdb")} tmdb=${data.optJSONObject("tmdb")} ranges=${data.optJSONArray("episodeMappings")}")
                         if (ids == null || ids.length() == 0) {
                             continue
                         }
@@ -743,7 +734,6 @@ internal object ElevateAnimeIdResolver {
         } catch (e: CancellationException) { throw e }
           catch (_: Exception) { null }
                 if (found != null || noMapping) {
-                    EpisodeMetaAudit.log("RESOLVE_ACCEPT", "key=$key mapping=$found noMapping=$noMapping")
                     synchronized(cache) {
                         cache[key] = (if (found != null) acceptedAt else System.currentTimeMillis()) to found
                     }
@@ -761,7 +751,6 @@ internal object ElevateAnimeIdResolver {
 
         flight.start()
         val result = flight.await()
-        EpisodeMetaAudit.log("RESOLVE_RESULT", "key=$key mapping=$result")
         return result
     }
 }
