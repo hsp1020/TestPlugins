@@ -9,8 +9,13 @@ import androidx.fragment.app.Fragment
 import androidx.fragment.app.FragmentActivity
 import androidx.fragment.app.FragmentManager
 import androidx.lifecycle.ViewModelProvider
+import com.lagradost.cloudstream3.LoadResponse
+import com.lagradost.cloudstream3.R
 import com.lagradost.cloudstream3.app
 import com.lagradost.cloudstream3.mvvm.Resource
+import com.lagradost.cloudstream3.ui.result.ResultData
+import com.lagradost.cloudstream3.ui.result.ResultFragmentPhone
+import com.lagradost.cloudstream3.ui.result.ResultFragmentTv
 import com.lagradost.cloudstream3.ui.result.ResultViewModel2
 import com.lagradost.cloudstream3.ui.result.SyncViewModel
 import okhttp3.*
@@ -117,6 +122,9 @@ internal class MetadataDiagnostics(private val application: Application) :
         override fun callEnd(call: Call) = event("END")
         override fun callFailed(call: Call, ioe: IOException) = event("FAIL", "error=${ioe.javaClass.simpleName} cancelled=${call.isCanceled()}")
     }
+    private val responseField = runCatching {
+        ResultViewModel2::class.java.getDeclaredField("currentResponse").apply { isAccessible = true }
+    }.getOrNull()
     private val seen = java.util.WeakHashMap<Fragment, View>()
     private val callbacks = object : FragmentManager.FragmentLifecycleCallbacks() {
         override fun onFragmentCreated(fm: FragmentManager, f: Fragment, savedInstanceState: Bundle?) {
@@ -130,11 +138,10 @@ internal class MetadataDiagnostics(private val application: Application) :
             detailActive = seen.isNotEmpty()
         }
     }
-    private fun detail(f: Fragment): Boolean = f.javaClass.name.endsWith("ResultFragmentPhone") ||
-        f.javaClass.name.endsWith("ResultFragmentTv")
+    private fun detail(f: Fragment): Boolean = f is ResultFragmentPhone || f is ResultFragmentTv
     private fun observe(f: Fragment, v: View) {
         if (!detail(f) || seen[f] === v) return
-        val owner = f.viewLifecycleOwner
+        val owner = f.viewLifecycleOwner.isolatedElevateOwner()
         seen[f] = v
         detailActive = true
         val screen = System.identityHashCode(f)
@@ -144,12 +151,40 @@ internal class MetadataDiagnostics(private val application: Application) :
         fun mark(stage: String, value: String) {
             if (running) MetaTrace.log("CORE_$stage", "screen=$screen key=$key ms=${MetaTrace.now() - started} $value")
         }
+        val sync = if (f is ResultFragmentPhone) ViewModelProvider(f)[SyncViewModel::class.java] else null
+        val durationView = v.findViewById<android.widget.TextView>(R.id.result_meta_duration)
+        fun runtime(event: String) {
+            if (!running || f.view !== v) return
+            val page = (model.page.value as? Resource.Success<ResultData>)?.value
+            val response = runCatching { responseField?.get(model) as? LoadResponse }.getOrNull()
+            val meta = (sync?.metadata?.value as? Resource.Success)?.value
+            val providers = meta?.let { m ->
+                sync?.getSyncs()?.filterValues { it == m.id }?.keys?.joinToString(",")
+            }.orEmpty().ifBlank { "unknown" }
+            val pageText = runCatching { page?.durationText?.asString(v.context) }.getOrNull()
+            android.util.Log.i("ElevateRuntimeAudit",
+                "t=${MetaTrace.now()} screen=$screen key=${page?.url?.hashCode() ?: key} event=$event" +
+                " provider=${model.currentRepo?.api?.name} swap=${page?.syncData?.get("metadata_swap_source") ?: "native"}" +
+                " responseId=${response?.let { System.identityHashCode(it) }}" +
+                " responseKey=${response?.url?.hashCode()} responseDuration=${response?.duration}" +
+                " pageId=${page?.let { System.identityHashCode(it) }} pageDuration=${pageText ?: "null"}" +
+                " syncState=${sync?.metadata?.value?.javaClass?.simpleName} syncCandidates=$providers" +
+                " syncDuration=${meta?.duration} viewDuration=${durationView?.text}" +
+                " viewVisibility=${durationView?.visibility} fieldAvailable=${responseField != null}")
+        }
+        fun runtimeAfter(event: String) {
+            v.post { runtime("${event}_UI_POST") }
+            v.doOnPreDraw { runtime("${event}_PRE_DRAW") }
+        }
         mark("DETAIL", "event=VIEW_CREATED")
+        runtime("VIEW_CREATED")
         model.page.observe(owner) { value ->
             if (value is Resource.Success) key = value.value.url.hashCode()
             val actors = if (value is Resource.Success) value.value.actors?.size ?: 0 else 0
             mark("PAGE", "state=${value?.javaClass?.simpleName} provider=${model.currentRepo?.api?.name} actors=$actors")
+            runtime("PAGE_${value?.javaClass?.simpleName}")
             if (value is Resource.Success) {
+                runtimeAfter("PAGE")
                 v.post { if (f.view === v) mark("PAGE", "event=UI_POST") }
                 v.doOnPreDraw { if (f.view === v) mark("PAGE", "event=PRE_DRAW") }
             }
@@ -166,9 +201,12 @@ internal class MetadataDiagnostics(private val application: Application) :
         model.trailers.observe(owner) { value -> mark("TRAILERS", "count=${value?.size ?: 0}") }
         model.seasonSelections.observe(owner) { value -> mark("SEASONS", "count=${value?.size ?: 0}") }
         model.selectedSeasonIndex.observe(owner) { value -> mark("SEASON_SELECTED", "index=$value") }
-        if (f.javaClass.name.endsWith("ResultFragmentPhone")) {
-            val sync = ViewModelProvider(f)[SyncViewModel::class.java]
-            sync.metadata.observe(owner) { mark("SYNC_METADATA", "state=${it?.javaClass?.simpleName}") }
+        if (sync != null) {
+            sync.metadata.observe(owner) {
+                mark("SYNC_METADATA", "state=${it?.javaClass?.simpleName}")
+                runtime("SYNC_${it?.javaClass?.simpleName}")
+                runtimeAfter("SYNC")
+            }
             sync.userData.observe(owner) { mark("SYNC_USER", "state=${it?.javaClass?.simpleName}") }
             sync.synced.observe(owner) { mark("SYNC_PROVIDERS", "count=${it?.size ?: 0}") }
         }
