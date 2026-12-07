@@ -399,7 +399,6 @@ internal class ElevateSkipController(private val application: Application) :
         }
         val linksObserver = Observer<VideoLive<Set<VideoLink>>> {
 
-            suppressCoreSkip()
             armSkipGuard()
             refresh()
             retryPlayerAttach()
