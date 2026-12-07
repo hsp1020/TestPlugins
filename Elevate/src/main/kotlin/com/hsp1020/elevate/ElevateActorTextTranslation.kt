@@ -116,7 +116,7 @@ internal object ElevateActorTextTranslation {
             override fun afterTextChanged(s: Editable?) = Unit
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
                 if (writing) return
-                original = snapshot(s.orEmpty())
+                original = snapshot(s ?: "")
                 version++
                 done = false
                 translated = false
