@@ -101,14 +101,6 @@ internal data class ElevateActorPersonRef(
 )
 
 internal object ElevateActorInformation {
-    private var descriptionTranslator: ElevatePlotTranslation? = null
-    private val descriptionRefresh = linkedSetOf<() -> Unit>()
-
-    internal fun setDescriptionTranslator(value: ElevatePlotTranslation?) {
-        if (descriptionTranslator === value) return
-        descriptionTranslator = value
-        descriptionRefresh.toList().forEach { it() }
-    }
     // Keep only active detail handoffs, isolated by Activity and original back-stack entry.
     private val retained = WeakHashMap<FragmentActivity, MutableMap<String, Controller>>()
     private val responseField = runCatching {
@@ -528,7 +520,7 @@ internal object ElevateActorInformation {
             if (start >= end || (spoiler == null &&
                     (uri.scheme?.lowercase(Locale.ROOT) !in setOf("http", "https") ||
                         uri.host.isNullOrBlank()))) continue
-            text.setSpan(object : ElevateBiographyLink(spoiler != null) {
+            text.setSpan(object : ClickableSpan() {
                 override fun onClick(widget: View) {
                     if (spoiler != null) {
                         reveal(spoiler)
@@ -1089,21 +1081,12 @@ internal object ElevateActorInformation {
                 }
             }
             if (!reuse) windowDialog.requestWindowFeature(Window.FEATURE_NO_TITLE)
-            var descriptionJob: kotlinx.coroutines.Job? = null
-            var refreshDescription: (() -> Unit)? = null
-            fun clearDescription() {
-                descriptionJob?.cancel()
-                descriptionJob = null
-                refreshDescription?.let { descriptionRefresh.remove(it) }
-                refreshDescription = null
-            }
             val pageJobs = arrayOfNulls<kotlinx.coroutines.Job>(2)
             fun cancelPages() {
                 pageJobs.forEach { it?.cancel() }
                 pageJobs.fill(null)
             }
             releaseContent = {
-                clearDescription()
                 cancelPages()
                 scrollListeners.forEach { (view, listener) ->
                     view.viewTreeObserver.takeIf { it.isAlive }?.removeOnScrollChangedListener(listener)
@@ -1187,7 +1170,6 @@ internal object ElevateActorInformation {
             var ticket = 0
             fun begin() {
                 requestJob?.cancel()
-                clearDescription()
                 cancelPages()
                 // Remove obsolete strip observers only on a full retry, not on pagination.
                 val iterator = scrollListeners.iterator()
@@ -1225,18 +1207,8 @@ internal object ElevateActorInformation {
                             val bio = first.optString("biography")
                             if (!anilist && bio.isBlank() && !language.startsWith("en", true)) {
                                 val english = runCatching { cached(actor.id, "", "en-US", key) }.getOrNull()
-                                if (english != null && english.optString("biography").isNotBlank()) {
+                                if (english != null && english.optString("biography").isNotBlank())
                                     first.put("biography", english.optString("biography"))
-                                    val aliases = JSONArray()
-                                    for (profile in listOf(first, english)) {
-                                        profile.optString("name").takeIf { it.isNotBlank() && it != "null" }
-                                            ?.let { aliases.put(it) }
-                                        profile.optJSONArray("also_known_as")?.let { values ->
-                                            for (i in 0 until values.length()) aliases.put(values.optString(i))
-                                        }
-                                    }
-                                    first.put("also_known_as", aliases)
-                                }
                             }
                             Result.success(first)
                         } catch (e: CancellationException) { throw e }
@@ -1272,7 +1244,6 @@ internal object ElevateActorInformation {
                     val work = async(Dispatchers.IO) { MetaTrace.timed("ACTOR_WORK", personTrace) { loadWork(initial) } }
                     var summaryView: TextView? = null
                     fun renderProfile(personResult: Result<JSONObject>) {
-                        clearDescription()
                         val summary = summaryView
                         details.removeViews(1, details.childCount - 1)
                         personResult.onSuccess { info ->
@@ -1301,51 +1272,22 @@ internal object ElevateActorInformation {
                                 extras.forEach { details.addView(fact(it)) }
                             }
                             profileLoaded = true
-                            val rawAbout = info.optString("biography").takeIf { it.isNotBlank() && it != "null" }
-                            val about = rawAbout ?: "No biography available."
-                            val translateAbout = rawAbout != null
-                            val displayName = actorNameLabel.text.toString()
-                            val aliases = linkedSetOf(displayName, actor.name, info.optString("name"))
-                            info.optJSONArray("also_known_as")?.let { values ->
-                                for (i in 0 until values.length()) aliases.add(values.optString(i))
-                            }
-                            val revealed = mutableSetOf<Int>()
-                            fun renderBiography() {
-                                descriptionJob?.cancel()
-                                descriptionJob = null
-                                if (!isCurrent() || generation != ticket) return
-                                val original = if (anilist) anilistBiography(about, revealed,
-                                    activity.colorFromAttribute(R.attr.colorPrimary),
-                                    { uri, view -> openAniListLink(uri, view) }) { index ->
-                                    revealed.add(index)
-                                    renderBiography()
-                                    updateBiographyToggle()
-                                } else about
-                                biography.text = original
-                                if (anilist) biography.movementMethod = LinkMovementMethod.getInstance()
-                                if (!translateAbout) return
-                                val translator = descriptionTranslator ?: return
-                                val target = translator.targetLanguage() ?: return
-                                descriptionJob = scope.launch {
-                                    val translated = translateProfileDescription(original, translator, target, displayName, aliases)
-                                    if (translated != null && isCurrent() && generation == ticket &&
-                                        descriptionTranslator === translator && translator.targetLanguage() == target) {
-                                        biography.text = translated
+                            val about = info.optString("biography").takeIf { it.isNotBlank() && it != "null" }
+                                ?: "No biography available."
+                            if (anilist) {
+                                val revealed = mutableSetOf<Int>()
+                                fun renderBiography() {
+                                    biography.text = anilistBiography(about, revealed,
+                                        activity.colorFromAttribute(R.attr.colorPrimary),
+                                        { uri, view -> openAniListLink(uri, view) }) { index ->
+                                        revealed.add(index)
+                                        renderBiography()
                                         updateBiographyToggle()
-                                        biography.doOnPreDraw {
-                                            if (isCurrent() && generation == ticket) updateBiographyToggle()
-                                        }
                                     }
+                                    biography.movementMethod = LinkMovementMethod.getInstance()
                                 }
-                            }
-                            if (translateAbout) {
-                                refreshDescription = {
-                                    renderBiography()
-                                    updateBiographyToggle()
-                                }
-                                descriptionRefresh.add(checkNotNull(refreshDescription))
-                            }
-                            renderBiography()
+                                renderBiography()
+                            } else biography.text = about
                             biographyReady = true
                             updateBiographyToggle()
                             biography.doOnPreDraw {

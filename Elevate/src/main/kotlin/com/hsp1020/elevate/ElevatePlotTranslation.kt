@@ -44,7 +44,7 @@ internal class ElevatePlotTranslation(private val context: Context, private val 
     private val gate = Semaphore(6)
     // One shared HTTP limit for both engines, including fallback requests.
     private val httpGate = Semaphore(6)
-    private val flights = mutableMapOf<Triple<String, String, PlotTranslationEngine>, Flight>()
+    private val flights = mutableMapOf<Pair<String, String>, Flight>()
     private class Flight(val task: Deferred<Map<String, String>>, var consumers: Int = 0)
 
     fun stop() = scope.cancel()
@@ -89,24 +89,14 @@ internal class ElevatePlotTranslation(private val context: Context, private val 
           catch (_: Exception) { null }
     }
 
-    // Contextual link markers must never reach Papago, including Auto fallback.
-    suspend fun prefersGoogleDescription(text: String, target: String): Boolean =
-        kotlinx.coroutines.withContext(Dispatchers.IO) {
-            engine == PlotTranslationEngine.Google || (engine == PlotTranslationEngine.Auto &&
-                !(detectedLanguage(text)?.let { Locale.forLanguageTag(it).language } in eastAsian &&
-                    Locale.forLanguageTag(target).language in eastAsian))
-        }
-
-    suspend fun translateMany(sources: Collection<String>, target: String,
-        googleOnly: Boolean = false): Map<String, String> {
-        val mode = if (googleOnly) PlotTranslationEngine.Google else engine
-        val keys = sources.filter(String::isNotBlank).distinct().map { Triple(it, target, mode) }
+    suspend fun translateMany(sources: Collection<String>, target: String): Map<String, String> {
+        val keys = sources.filter(String::isNotBlank).distinct().map { it to target }
         if (keys.isEmpty()) return emptyMap()
         val acquired = synchronized(flights) {
             val missing = keys.filterNot(flights::containsKey)
             if (missing.isNotEmpty()) {
                 val flight = Flight(scope.async(start = CoroutineStart.LAZY) {
-                    gate.withPermit { resolve(missing.map { it.first }, target, mode) }
+                    gate.withPermit { resolve(missing.map { it.first }, target) }
                 })
                 missing.forEach { flights[it] = flight }
             }
@@ -321,12 +311,12 @@ internal class ElevatePlotTranslation(private val context: Context, private val 
 
     private data class Pending(val plain: String, val papago: Boolean)
 
-    private suspend fun resolve(sources: List<String>, target: String, mode: PlotTranslationEngine): Map<String, String> {
+    private suspend fun resolve(sources: List<String>, target: String): Map<String, String> {
         val results = mutableMapOf<String, String>()
         val pending = mutableMapOf<String, Pending>()
         val googleChunks = ArrayList<Chunk>()
         val papagoChunks = ArrayList<Chunk>()
-        val auto = mode == PlotTranslationEngine.Auto
+        val auto = engine == PlotTranslationEngine.Auto
         val targetBase = Locale.forLanguageTag(target).language
         suspend fun publish(source: String, plain: String, value: String, cached: Boolean, key: String) {
             if (value.isBlank()) return
@@ -341,7 +331,7 @@ internal class ElevatePlotTranslation(private val context: Context, private val 
             // Auto selects the actual text language, not the work's original language.
             var detected = if (auto) detectedLanguage(plain) else null
             val language = detected?.let { Locale.forLanguageTag(it).language }
-            val papago = mode == PlotTranslationEngine.Papago ||
+            val papago = engine == PlotTranslationEngine.Papago ||
                 (auto && language in eastAsian && targetBase in eastAsian)
             val key = translationKey(source, target, papago)
             val cached = ElevateMetadataDiskCache.read("plot_translation", key)?.body
@@ -359,7 +349,7 @@ internal class ElevatePlotTranslation(private val context: Context, private val 
             appendChunks(if (papago) papagoChunks else googleChunks, source, plain,
                 if (papago || auto) batchLanguage(detected) else null)
         }
-        val translated = translateEngines(googleChunks, papagoChunks, target, !auto && engine != PlotTranslationEngine.Auto)
+        val translated = translateEngines(googleChunks, papagoChunks, target, !auto)
         for ((source, value) in translated) {
             val item = pending.remove(source) ?: continue
             publish(source, item.plain, value, false, translationKey(source, target, item.papago))

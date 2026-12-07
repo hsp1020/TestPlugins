@@ -325,13 +325,11 @@ internal class ElevatePlotTranslationHook(
     }
 
     fun start() {
-        ElevateActorInformation.setDescriptionTranslator(translator)
         application.registerActivityLifecycleCallbacks(this)
         (CommonActivity.activity as? MainActivity)?.let(::attach)
     }
 
     fun stop() {
-        ElevateActorInformation.setDescriptionTranslator(null)
         application.unregisterActivityLifecycleCallbacks(this)
         detach()
         scope.cancel()
