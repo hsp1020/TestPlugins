@@ -415,7 +415,15 @@ internal class ElevateActorHook(
 
         private fun bindAnimeNames(card: View, actor: ActorData, adapter: ActorAdaptor) {
             animeNames[card] = true
-            if (actor.voiceActor == null) {
+            // Native recycled cards do not restore the voice name visibility.
+            val voice = actor.voiceActor
+            card.findViewById<View>(R.id.voice_actor_name)?.visibility =
+                if (voice != null) View.VISIBLE else View.GONE
+            val secondaryImage = if (voice != null && adapter.inverted[actor] == true &&
+                !voice.image.isNullOrBlank()) actor.actor.image else voice?.image
+            card.findViewById<View>(R.id.voice_actor_image_holder)?.visibility =
+                if (!secondaryImage.isNullOrEmpty()) View.VISIBLE else View.GONE
+            if (voice == null) {
                 for (id in listOf(R.id.actor_name, R.id.voice_actor_name, R.id.actor_extra)) {
                     card.findViewById<View>(id)?.apply {
                         setOnClickListener(null)
