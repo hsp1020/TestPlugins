@@ -43,8 +43,7 @@ internal object ElevateAniListActors {
     fun remainingLimitSeconds(): Long =
         ((blockedUntil - SystemClock.elapsedRealtime() + 999L) / 1000L).coerceAtLeast(0L)
 
-    private suspend fun query(query: String): JSONObject = MetaTrace.timed("ANILIST_TOTAL", query.hashCode().toString()) { requestMutex.withLock {
-        MetaTrace.log("ANILIST_LOCK", "key=${query.hashCode()} event=ACQUIRED blockedSeconds=${remainingLimitSeconds()}")
+    private suspend fun query(query: String): JSONObject = requestMutex.withLock {
         fun limitError() = RateLimited(remainingLimitSeconds().coerceAtLeast(1L))
         if (isLimited()) throw limitError()
         val response = app.post("https://graphql.anilist.co", data = mapOf("query" to query),
@@ -61,10 +60,10 @@ internal object ElevateAniListActors {
         }
         if (response.code == 429) throw limitError()
         check(response.code in 200..299) { "AniList HTTP ${response.code}" }
-        val root = MetaTrace.timed("ANILIST_JSON", query.hashCode().toString()) { JSONObject(body) }
+        val root = JSONObject(body)
         root.optJSONObject("data") ?: error(
             root.optJSONArray("errors")?.optJSONObject(0)?.string("message") ?: "AniList data unavailable")
-    } }
+    }
 
     private fun JSONObject.ref(source: ElevateActorSource, crew: Boolean = false): ElevateActorPersonRef? {
         val id = optInt("id").takeIf { it > 0 } ?: return null

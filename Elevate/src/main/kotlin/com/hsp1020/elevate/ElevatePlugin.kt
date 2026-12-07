@@ -107,7 +107,6 @@ class ElevatePlugin : Plugin() {
     private var metadataSwap: ElevateMetadataSwap? = null
     private var plotTranslation: ElevatePlotTranslationHook? = null
     private var thumbnailRatios: OriginalThumbnailRatioHook? = null
-    private var metadataDiagnostics: MetadataDiagnostics? = null
     private var httpResponseGuard: ElevateHttpResponseGuard? = null
     private var nativeEpisodeOverlay: NativeEpisodeOverlayHook? = null
     private var compactPlayerControls: CompactPlayerControls? = null
@@ -138,7 +137,6 @@ class ElevatePlugin : Plugin() {
             app = application
             ElevateJavaAllocationProfile.initialize(application)
             playbackTrace = ElevatePlaybackTrace(application).also { it.start() }
-            metadataDiagnostics = MetadataDiagnostics(application).also { it.start() }
             try {
                 val preferences = application.getSharedPreferences(ElevateFeaturePrefs.FILE, Context.MODE_PRIVATE)
                 featurePrefs = preferences
@@ -657,8 +655,6 @@ class ElevatePlugin : Plugin() {
         thumbnailRatios = null
         httpResponseGuard?.stop()
         httpResponseGuard = null
-        metadataDiagnostics?.stop()
-        metadataDiagnostics = null
         nativeEpisodeOverlay?.stop()
         nativeEpisodeOverlay = null
         compactPlayerControls?.stop()

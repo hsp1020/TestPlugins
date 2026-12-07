@@ -207,7 +207,7 @@ private object MetadataDiskCache {
     suspend fun read(kind: String, key: String): Pair<String, Long>? =
         readWithTtl(kind, key)?.let { it.json to it.timestamp }
 
-    suspend fun readWithTtl(kind: String, key: String): Entry? = MetaTrace.timed("STREMIO_DISK_READ_$kind", key.hashCode().toString()) { withContext(Dispatchers.IO) {
+    suspend fun readWithTtl(kind: String, key: String): Entry? = withContext(Dispatchers.IO) {
         // Writers publish complete files using atomic rename. Reading a completed
         // file does not need the writer's global eviction/quota monitor.
         val file = directory()?.let { target(it, kind, key) } ?: return@withContext null
@@ -257,8 +257,6 @@ private object MetadataDiskCache {
         }
     }
 
-    }
-
     suspend fun write(kind: String, key: String, json: String, ttlMs: Long = TTL_MS,
         at: Long = System.currentTimeMillis()) {
         if ((kind == "meta" || kind == "kitsu") && ttlMs <= 0L) {
@@ -290,49 +288,43 @@ private object MetadataDiskCache {
                     return@withContext
                 }
                 val file = target(dir, kind, key)
-                val queued = android.os.SystemClock.elapsedRealtime()
-                var acquired = queued
-                try {
-                    synchronized(lock) {
-                        acquired = android.os.SystemClock.elapsedRealtime()
-                        if (!cleanedOldTemps) {
-                            cleanedOldTemps = true
-                            val cutoff = System.currentTimeMillis() - 10L * 60 * 1000
-                            dir.listFiles()?.filter { it.isFile && it.name.endsWith(".tmp") &&
-                                it != temp && it.lastModified() < cutoff }?.forEach { it.delete() }
-                        }
-                        if (temp.renameTo(file)) {
-                            writesSinceQuotaCheck++
-                            val due = !quotaChecked ||
-                                writesSinceQuotaCheck >= QUOTA_CHECK_WRITES ||
-                                acquired - lastQuotaCheckAtMs >= QUOTA_CHECK_MS
-                            if (due) {
-                                val files = dir.listFiles()?.filter {
-                                    it.name.endsWith(".gz") && it.isFile
-                                }.orEmpty()
-                                var totalBytes = 0L
-                                var kindCount = 0
-                                val lengths = LongArray(files.size)
-                                val prefix = "${kind}_"
-                                for ((index, entry) in files.withIndex()) {
-                                    val length = entry.length()
-                                    lengths[index] = length
-                                    totalBytes += length
-                                    if (entry.name.startsWith(prefix)) kindCount++
-                                }
-                                val trimNeeded = totalBytes > MAX_BYTES ||
-                                    kindCount > (entryLimits[kind] ?: Int.MAX_VALUE)
-                                if (trimNeeded) trim(files, lengths)
-                                quotaChecked = true
-                                writesSinceQuotaCheck = 0
-                                lastQuotaCheckAtMs = android.os.SystemClock.elapsedRealtime()
-
-                            }
-                        }
-
+                synchronized(lock) {
+                    val acquired = android.os.SystemClock.elapsedRealtime()
+                    if (!cleanedOldTemps) {
+                        cleanedOldTemps = true
+                        val cutoff = System.currentTimeMillis() - 10L * 60 * 1000
+                        dir.listFiles()?.filter { it.isFile && it.name.endsWith(".tmp") &&
+                            it != temp && it.lastModified() < cutoff }?.forEach { it.delete() }
                     }
-                } finally {
-                    MetaTrace.log("STREMIO_DISK_LOCK", "kind=$kind key=${key.hashCode()} waitMs=${acquired - queued} holdMs=${android.os.SystemClock.elapsedRealtime() - acquired}")
+                    if (temp.renameTo(file)) {
+                        writesSinceQuotaCheck++
+                        val due = !quotaChecked ||
+                            writesSinceQuotaCheck >= QUOTA_CHECK_WRITES ||
+                            acquired - lastQuotaCheckAtMs >= QUOTA_CHECK_MS
+                        if (due) {
+                            val files = dir.listFiles()?.filter {
+                                it.name.endsWith(".gz") && it.isFile
+                            }.orEmpty()
+                            var totalBytes = 0L
+                            var kindCount = 0
+                            val lengths = LongArray(files.size)
+                            val prefix = "${kind}_"
+                            for ((index, entry) in files.withIndex()) {
+                                val length = entry.length()
+                                lengths[index] = length
+                                totalBytes += length
+                                if (entry.name.startsWith(prefix)) kindCount++
+                            }
+                            val trimNeeded = totalBytes > MAX_BYTES ||
+                                kindCount > (entryLimits[kind] ?: Int.MAX_VALUE)
+                            if (trimNeeded) trim(files, lengths)
+                            quotaChecked = true
+                            writesSinceQuotaCheck = 0
+                            lastQuotaCheckAtMs = android.os.SystemClock.elapsedRealtime()
+
+                        }
+                    }
+
                 }
             } catch (error: Exception) {
             } finally {
@@ -1323,10 +1315,10 @@ open class StremioC(
                 metadataTextFlights[url]
                     ?: addonMetaScope.async(start = CoroutineStart.LAZY) {
                     try {
-                        val response = MetaTrace.timed("STREMIO_SHARED_HTTP", url.hashCode().toString()) { customSession.get(url) }
+                        val response = customSession.get(url)
                         if (url.contains("/find/") && response.code != 200)
                             throw IllegalStateException("TMDB find HTTP ${response.code}")
-                        val text = MetaTrace.timed("STREMIO_SHARED_BODY", url.hashCode().toString()) { response.text }
+                        val text = response.text
                         text
                     } catch (error: Throwable) {
                         throw error
@@ -1338,7 +1330,7 @@ open class StremioC(
                     it.start()
                 }
             }
-            return MetaTrace.timed("STREMIO_SHARED_AWAIT", url.hashCode().toString()) { task.await() }
+            return task.await()
         }
 
         private suspend fun fetchSharedAnimeText(url: String): String {
@@ -1351,15 +1343,12 @@ open class StremioC(
                         ))
                         val text = response.text
                         if (url.contains("/api/v1/anime?")) {
-                            MetaTrace.log("AIO_RESPONSE_HTTP",
-                                "host=${url.substringAfter("://").substringBefore('/')} query=${url.substringAfter('?')} code=${response.code} bytes=${text.toByteArray(Charsets.UTF_8).size}")
                             if (response.code !in 200..299) throw IllegalStateException("AIO HTTP ${response.code}")
                         } else if (url.startsWith("https://anime-kitsu.strem.fun/")) {
                             val notFound = response.code in setOf(200, 404) &&
                                 runCatching { parseJson<JsonNode>(text).get("err")?.asText() == "not found" }.getOrDefault(false)
                             if (response.code != 200 && !notFound)
                                 throw IllegalStateException("Kitsu HTTP ${response.code}")
-                            MetaTrace.log("KITSU_RESPONSE", "key=${url.hashCode()} code=${response.code} noMapping=$notFound")
                         }
                         text
                     } catch (error: Throwable) {
@@ -1372,7 +1361,7 @@ open class StremioC(
                     it.start()
                 }
             }
-            return MetaTrace.timed("STREMIO_ANIME_AWAIT", url.hashCode().toString()) { task.await() }
+            return task.await()
         }
 
         private fun cacheAddonMetaInRam(url: String, text: String, ttlMs: Long, stamp: Long = System.currentTimeMillis()) {
@@ -1538,8 +1527,6 @@ open class StremioC(
             val storageKey = addonMetaStorageKey(url)
             // The catalog's own Metadata Sync switch controls its original meta cache.
             val skipCache = isMetadataSwapAllowed(url.substringBefore("/meta/"))
-            val metaKey = url.hashCode().toString()
-            MetaTrace.log("STREMIO_ADDON_CACHE", "key=$metaKey bypass=$skipCache force=$forceRefresh")
             if (skipCache) {
                 invalidateAddonMetaInRam(storageKey)
                 MetadataDiskCache.invalidate("meta", storageKey)
@@ -1550,33 +1537,30 @@ open class StremioC(
             } else null
             if (!forceRefresh && !skipCache) {
                 cachedAddonMetaInRam(storageKey)?.let {
-                    MetaTrace.log("STREMIO_ADDON_CACHE", "key=$metaKey state=RAM")
                     return it
                 }
                 MetadataDiskCache.readWithTtl("meta", storageKey)?.let {
                     cacheAddonMetaInRam(storageKey, it.json, it.ttlMs, it.timestamp)
-                    MetaTrace.log("STREMIO_ADDON_CACHE", "key=$metaKey state=DISK")
                     return it.json
                 }
             }
             val flightKey = (if (skipCache) "uncached|" else if (forceRefresh) "force|" else "normal|") + storageKey
             val flight = synchronized(addonMetaFlights) {
-                MetaTrace.log("STREMIO_ADDON_CACHE", "key=$metaKey state=${if (addonMetaFlights[flightKey] != null) "JOIN" else "MISS"}")
                 addonMetaFlights[flightKey]
                     ?: addonMetaScope.async(start = CoroutineStart.LAZY) {
                     try {
-                        val response = MetaTrace.timed("STREMIO_ADDON_HTTP", metaKey) { customSession.get(url, headers = if (forceRefresh)
-                            mapOf("Cache-Control" to "no-cache") else emptyMap()) }
+                        val response = customSession.get(url, headers = if (forceRefresh)
+                            mapOf("Cache-Control" to "no-cache") else emptyMap())
                         if (response.code !in 200..299) {
                             throw IllegalStateException("Stremio meta HTTP " + response.code)
                         }
-                        val body = MetaTrace.timed("STREMIO_ADDON_BODY", metaKey) { response.text }
+                        val body = response.text
                         if (skipCache || isMetadataSwapAllowed(url.substringBefore("/meta/"))) {
                             // The caller still parses the metadata once for the LoadResponse.
                             // Avoid a second JSON tree and validation allocation just for caching.
                             return@async body
                         }
-                        val root = MetaTrace.timed("STREMIO_ADDON_CACHE_PARSE", metaKey) { parseJson<JsonNode>(body) }
+                        val root = parseJson<JsonNode>(body)
                         fun header(name: String): String? = response.headers
                             .firstOrNull { it.first.equals(name, ignoreCase = true) }?.second
                         val policy = header("Cache-Control")
@@ -1611,12 +1595,11 @@ open class StremioC(
                 }
             }
             return try {
-                MetaTrace.timed("STREMIO_ADDON_AWAIT", metaKey) { flight.await() }
+                flight.await()
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
                 if (forceRefresh && previous != null) {
-                    MetaTrace.log("STREMIO_ADDON_CACHE", "key=$metaKey state=STALE_FALLBACK error=${error.javaClass.simpleName}")
                     previous
                 } else throw error
             }
@@ -1646,7 +1629,6 @@ open class StremioC(
         private val aioAnimeSession by lazy {
             val base = app.baseClient
             val client = base.newBuilder()
-                .stremioMetaTiming(base.eventListenerFactory, "anime")
                 .protocols(listOf(Protocol.HTTP_1_1))
                 .connectTimeout(1_500, TimeUnit.MILLISECONDS)
                 .readTimeout(2_500, TimeUnit.MILLISECONDS)
@@ -1661,7 +1643,6 @@ open class StremioC(
         val customSession by lazy {
             val base = app.baseClient
             val newClient = base.newBuilder()
-                .stremioMetaTiming(base.eventListenerFactory, "meta")
                 .protocols(listOf(Protocol.HTTP_1_1))
                 .connectTimeout(15, TimeUnit.SECONDS)
                 .readTimeout(20, TimeUnit.SECONDS)
@@ -1950,7 +1931,6 @@ open class StremioC(
             stremioCacheMemoryRead(it, if (it.first == null) MISSING_MAPPING_TTL else METADATA_CACHE_TTL)
         }
         if (fromRam?.first == null && fromRam != null) {
-            MetaTrace.log("STREMIO_FIND_CACHE", "key=$imdbId state=RAM_NO_MAPPING")
             return null
         }
         val cachedFind = fromRam ?: MetadataDiskCache.read("find", cacheKey)?.let { (encoded, stamp) ->
@@ -1963,10 +1943,8 @@ open class StremioC(
         }
         if (cachedFind == null) MetadataDiskCache.read("missing_find", cacheKey)?.takeIf { it.first == "null" }?.let {
             tmdbFindCache[cacheKey] = null to it.second
-            MetaTrace.log("STREMIO_FIND_CACHE", "key=$imdbId state=DISK_NO_MAPPING")
             return null
         }
-        MetaTrace.log("STREMIO_FIND_CACHE", "key=$imdbId state=${if (fromRam != null) "RAM" else if (cachedFind != null) "DISK" else "MISS"}")
         val result: Pair<String, String>? = if (cachedFind != null) {
             cachedFind.first
         } else {
@@ -1982,9 +1960,7 @@ open class StremioC(
                     "tv" -> emptyArray("tv_results")
                     else -> emptyArray("movie_results") && emptyArray("tv_results")
                 }
-                val findRes = MetaTrace.timed("STREMIO_FIND_JSON", imdbId) {
-                    if (text.isNotBlank()) parseJson<TmdbFindResponse>(text) else null
-                }
+                val findRes = if (text.isNotBlank()) parseJson<TmdbFindResponse>(text) else null
                 when (mediaType) {
                     "movie" -> findRes?.movie_results?.firstOrNull()?.id
                         ?.let { it.toString() to "movie" }
@@ -2002,7 +1978,6 @@ open class StremioC(
             } else if (noMapping) {
                 tmdbFindCache[cacheKey] = null to System.currentTimeMillis()
                 MetadataDiskCache.write("missing_find", cacheKey, "null")
-                MetaTrace.log("STREMIO_FIND_CACHE", "key=$imdbId state=NO_MAPPING ttl=15m")
             }
             fetchedFind
         }
@@ -2032,19 +2007,17 @@ open class StremioC(
                 }
             }
         }
-        MetaTrace.log("STREMIO_PREFETCH_CACHE", "key=$tmdbId state=${if (fromRam != null) "RAM" else if (cached != null) "DISK" else "MISS"}")
         val result: TmdbDetailResponse? = if (cached != null) {
             cached.first
         } else {
             runSuspendCatching {
                 val text = run { fetchSharedMetadataText(detailUrl) }
                 val fetched = run {
-                    MetaTrace.timed("STREMIO_DETAIL_JSON", "tmdb") { if (text.isNotBlank()) parseJson<TmdbDetailResponse>(text) else null }
+                    if (text.isNotBlank()) parseJson<TmdbDetailResponse>(text) else null
                 }
                 if (fetched != null) {
                     tmdbDetailsCache[detailUrl] = Pair(fetched, System.currentTimeMillis())
                     MetadataDiskCache.write("detail", detailUrl, text)
-                } else {
                 }
                 fetched
             }.getOrNull()
@@ -2699,19 +2672,7 @@ open class StremioC(
         val forceRefresh = requested?.queryParameter("__stremioc_refresh") == "1"
         val effectiveUrl = if (forceRefresh) requested!!.newBuilder()
             .removeAllQueryParameters("__stremioc_refresh").build().toString() else url
-        val startedAt = SystemClock.elapsedRealtime()
-        android.util.Log.i("MetaLoadTiming", "phase=LOAD_START key=${effectiveUrl.hashCode()}")
-        var outcome = "OK"
-        return try {
-            loadInternal(effectiveUrl, forceRefresh).also { result ->
-            }
-        } catch (error: Throwable) {
-            outcome = error.javaClass.simpleName
-            throw error
-        } finally {
-            android.util.Log.i("MetaLoadTiming",
-                "phase=LOAD_END key=${effectiveUrl.hashCode()} elapsedMs=${SystemClock.elapsedRealtime() - startedAt} outcome=$outcome")
-        }
+        return loadInternal(effectiveUrl, forceRefresh)
     }
 
     private suspend fun loadInternal(url: String, forceRefresh: Boolean = false): LoadResponse = coroutineScope {
@@ -2767,7 +2728,6 @@ open class StremioC(
                 }.getOrNull()
             }
 
-        val loadKey = url.hashCode().toString()
         val parsedUrlHint = parseDetailUrlHint(url)
         val requestedAnimeId = parsedUrlHint?.id?.takeIf { isLibraryAnimeId(it) }
         val rememberedHint = detailLoadHints[url]?.takeIf { cached ->
@@ -2829,12 +2789,12 @@ open class StremioC(
         val res: CatalogEntry = if (url.startsWith("{")) {
             run { parseJson<CatalogEntry>(url) }
         } else {
-            val responseText = MetaTrace.timed("STREMIO_PRIMARY_META", loadKey) { fetchAddonMetaText(url, forceRefresh) }
+            val responseText = fetchAddonMetaText(url, forceRefresh)
             try {
                 run {
-                    val rootNode = MetaTrace.timed("STREMIO_PRIMARY_JSON", loadKey) { parseJson<JsonNode>(responseText) }
+                    val rootNode = parseJson<JsonNode>(responseText)
                     val metaNode = if (rootNode.has("meta")) rootNode.get("meta") else rootNode
-                    val parsedEntry = MetaTrace.timed("STREMIO_PRIMARY_BIND", loadKey) { parseJson<CatalogEntry>(metaNode.toString()) }
+                    val parsedEntry = parseJson<CatalogEntry>(metaNode.toString())
                         ?: throw IllegalStateException("Failed to bind JSON to CatalogEntry")
                     if (rootNode.has("meta") && metaNode.isObject) {
                         initialMetaFromResponse = parsedEntry
@@ -2964,7 +2924,7 @@ open class StremioC(
             null
         }
 
-        val preFetchedTmdbDetail = speculativeTmdbDetail ?: MetaTrace.timed("STREMIO_TMDB_PREFETCH_WAIT", loadKey) { normalTmdbDeferred?.await() }
+        val preFetchedTmdbDetail = speculativeTmdbDetail ?: normalTmdbDeferred?.await()
 
         val collectionDeferred: Deferred<List<TmdbMedia>>? = if (targetTmdbMediaType == "movie") {
             preFetchedTmdbDetail?.belongs_to_collection?.id?.let { collectionId ->
@@ -2988,7 +2948,7 @@ open class StremioC(
 
         val resolvedIdHolder = arrayOf<String?>(null, null)
 
-        val loadRes = MetaTrace.timed("STREMIO_BUILD_RESPONSE", loadKey) { res.toLoadResponse(
+        val loadRes = res.toLoadResponse(
             provider = this@StremioC,
             imdbId = finalProcessedId,
             addonDeferred = addonDeferred,
@@ -3005,7 +2965,7 @@ open class StremioC(
             resolvedTmdbMediaType = resolvedTmdbMediaType,
             resolvedIdHolder = resolvedIdHolder,
             requestedAnimeId = requestedAnimeId
-        ) }
+        )
 
         if (url != loadRes.url) {
             animeAudioByUrl[loadRes.url]?.let { animeAudioByUrl[url] = it }
@@ -3728,7 +3688,6 @@ open class StremioC(
         kitsuEpisodeCache[id]?.let {
             stremioCacheMemoryRead(it, if (it.first.isEmpty()) MISSING_MAPPING_TTL else METADATA_CACHE_TTL)
                 ?.first?.let { cached ->
-                    MetaTrace.log("KITSU_CACHE", "key=$id state=RAM empty=${cached.isEmpty()}")
                     return cached
                 }
         }
@@ -3758,12 +3717,10 @@ open class StremioC(
             val ttl = if (episodes.isEmpty()) MISSING_MAPPING_TTL else METADATA_CACHE_TTL
             if (disk != null) {
                 if (body != disk.first) MetadataDiskCache.write("kitsu", id, body, ttl, disk.second)
-                MetaTrace.log("KITSU_CACHE", "key=$id state=DISK empty=${episodes.isEmpty()}")
             } else {
                 MetadataDiskCache.write("kitsu", id, body, ttl)
-                MetaTrace.log("KITSU_CACHE", "key=$id state=WRITE ttl=${if (episodes.isEmpty()) "15m" else "24h"}")
             }
-        } else MetaTrace.log("KITSU_CACHE", "key=$id state=SKIP_UNVERIFIED")
+        }
         return episodes.orEmpty()
     }
 
@@ -3773,7 +3730,6 @@ open class StremioC(
         kitsuImdbEpisodeCache[imdb]?.let {
             stremioCacheMemoryRead(it, if (it.first.isEmpty()) MISSING_MAPPING_TTL else METADATA_CACHE_TTL)
                 ?.first?.let { cached ->
-                    MetaTrace.log("KITSU_CACHE", "key=$imdb state=RAM empty=${cached.isEmpty()}")
                     return cached
                 }
         }
@@ -3805,12 +3761,10 @@ open class StremioC(
             val ttl = if (episodes.isEmpty()) MISSING_MAPPING_TTL else METADATA_CACHE_TTL
             if (disk != null) {
                 if (body != disk.first) MetadataDiskCache.write("kitsu", imdb, body, ttl, disk.second)
-                MetaTrace.log("KITSU_CACHE", "key=$imdb state=DISK empty=${episodes.isEmpty()}")
             } else {
                 MetadataDiskCache.write("kitsu", imdb, body, ttl)
-                MetaTrace.log("KITSU_CACHE", "key=$imdb state=WRITE ttl=${if (episodes.isEmpty()) "15m" else "24h"}")
             }
-        } else MetaTrace.log("KITSU_CACHE", "key=$imdb state=SKIP_UNVERIFIED")
+        }
         return episodes.orEmpty()
     }
 
@@ -3886,14 +3840,12 @@ open class StremioC(
         if (noMappingStamp != null) {
             val age = System.currentTimeMillis() - noMappingStamp
             if (age >= 0L && age < 15L * 60 * 1000) {
-                MetaTrace.log("AIO_NO_MAPPING_CACHE", "query=$query cache=RAM")
                 return null
             }
             animeNoMappingCache.remove(query)
         }
         MetadataDiskCache.read("missing_anime", query)?.takeIf { it.first == "null" }?.let {
             animeNoMappingCache[query] = it.second
-            MetaTrace.log("AIO_NO_MAPPING_CACHE", "query=$query cache=DISK")
             return null
         }
         val hosts = listOf(
@@ -3915,14 +3867,6 @@ open class StremioC(
                 fetchSharedAnimeText("https://$host/api/v1/anime?$query")
             }
             val root = run { parseJson<JsonNode>(response) }
-            val probeData = root.get("data")
-            val probeMappings = probeData?.get("mappings")
-            MetaTrace.log("AIO_RESPONSE_FIELDS", "host=$host query=$query success=${root.get("success")}" +
-                " detail=${root.get("detail")?.asText()?.take(160)} data=${probeData?.nodeType ?: "MISSING"}" +
-                " mappings=${probeMappings?.nodeType ?: "MISSING"} count=${probeMappings?.size() ?: 0}" +
-                if (response.length <= 256 && (probeData == null || probeData.isNull ||
-                    probeMappings == null || probeMappings.size() == 0))
-                    " body=${root.toString()}" else "")
             if (root.get("success")?.asBoolean() != true || root.get("detail").textOrNull() != "OK") {
                 return@runSuspendCatching null
             }
@@ -4005,8 +3949,6 @@ open class StremioC(
             }
             val seasonMismatch = !byKitsu && !byMal && !byAniList &&
                 season != null && season > 1 && mappedSeason != season
-            if (seasonMismatch) android.util.Log.i("MetaEpisodeMap",
-                "phase=AIO_SEASON_UNRESOLVED season=$season mappedSeason=$mappedSeason ranges=${tmdbRanges.size} host=$host")
             val tmdb = data.get("tmdb")
             val first = tmdb?.get("fromEpisode").intOrNull()
                 ?.takeIf { it > 0 && !seasonMismatch }
@@ -4053,14 +3995,11 @@ open class StremioC(
             )
             }
             if (noMapping) {
-                MetaTrace.log("AIO_NO_MAPPING", "host=$host query=$query retry=false cache=15m")
                 animeNoMappingCache[query] = System.currentTimeMillis()
                 MetadataDiskCache.write("missing_anime", query, "null")
                 return null
             }
             val mapping = outcome.getOrNull()
-            if (mapping == null) android.util.Log.i("MetaEpisodeMap",
-                "phase=${if (acceptedResponse) "AIO_ACCEPT_UNUSABLE" else "AIO_RETRY"} season=$season host=$host reason=${if (acceptedResponse) "ID_OR_MAPPING_UNUSABLE" else if (outcome.isFailure) "HTTP_OR_PARSE_ERROR" else "INVALID_RESPONSE"} elapsedMs=${SystemClock.elapsedRealtime() - requestStarted}")
             if (traceId != null) traceSource(traceId, "AIO_HOST_RESULT",
                 "host=$host accepted=$acceptedResponse mapped=${mapping != null}" +
                 " season=$season sourceTmdbS=${mapping?.tmdbSeason}" +
@@ -4069,7 +4008,6 @@ open class StremioC(
                 " error=${outcome.exceptionOrNull()?.javaClass?.simpleName}")
             if (acceptedResponse && mapping == null) return null
             if (mapping != null) {
-                android.util.Log.i("MetaEpisodeMap", "phase=AIO_ACCEPT season=$season host=$host ranges=${mapping.tmdbRanges.size} kitsu=${mapping.kitsuId} elapsedMs=${SystemClock.elapsedRealtime() - requestStarted}")
                 animeMappingCache[query] = mapping to System.currentTimeMillis()
                 MetadataDiskCache.write("anime", query, mapping.toJson())
                 return mapping
@@ -5555,7 +5493,6 @@ open class StremioC(
                 "append_to_response" to detailAppend, "include_image_language" to tmdbLogoLanguages(),
                 *videoLanguages)
             val cacheKey = detailUrl
-            val detailLookupStarted = SystemClock.elapsedRealtime()
             val fromRam = stremioCacheMemoryRead(tmdbDetailsCache[cacheKey], METADATA_CACHE_TTL)
             val cached = fromRam ?: MetadataDiskCache.read("detail", cacheKey)?.let { (json, stamp) ->
                 runCatching { parseJson<TmdbDetailResponse>(json) }.getOrNull()?.let { value ->
@@ -5569,18 +5506,15 @@ open class StremioC(
             } else {
                 val text = run { fetchSharedMetadataText(detailUrl) }
                 val fetched = run {
-                    MetaTrace.timed("STREMIO_DETAIL_JSON", "tmdb") { if (text.isNotBlank()) parseJson<TmdbDetailResponse>(text) else null }
+                    if (text.isNotBlank()) parseJson<TmdbDetailResponse>(text) else null
                 }
                 if (fetched != null) {
                     tmdbDetailsCache[cacheKey] = Pair(fetched, System.currentTimeMillis())
                     MetadataDiskCache.write("detail", cacheKey, text)
-                } else {
                 }
                 fetched
             }
 
-            android.util.Log.i("MetaLoadTiming",
-                "phase=DETAIL id=$tmdbIdStr cache=${if (preFetchedDetail != null) "PREFETCH" else if (fromRam != null) "RAM" else if (cached != null) "DISK" else "NETWORK"} elapsedMs=${SystemClock.elapsedRealtime() - detailLookupStarted} success=${detailRes != null}")
             if (detailRes == null) {
                 
                 return FetchedTmdbData(null, null, null, emptyList(), null, null, null, null, null, emptyMap(), emptyList(), null, null, null)
@@ -5596,8 +5530,6 @@ open class StremioC(
             val episodeTmdbMeta = ConcurrentHashMap<String, TmdbEpisode>()
 
             val langCode = StremioTmdb.language()
-            val seasonBatchStarted = SystemClock.elapsedRealtime()
-            val activeSeasons = java.util.concurrent.atomic.AtomicInteger(0)
 
             coroutineScope {
                 val shouldFocusEpisodes = tmdbMediaType == "tv"
@@ -5637,65 +5569,40 @@ open class StremioC(
                     }
                     if (targetVideos.orEmpty().any { it.seasonNumber == 0 })
                         requiredSeasons = (requiredSeasons + 0).distinct()
-                    android.util.Log.i("MetaLoadTiming",
-                        "phase=SEASONS_START id=$tmdbIdStr count=${requiredSeasons.size}")
                     requiredSeasons.map { seasonNum ->
-                        val queuedAt = SystemClock.elapsedRealtime()
                         async(Dispatchers.IO) {
-                            var queueMs = -1L
-                            var httpMs = -1L
-                            var cacheSource = "MISS"
-                            var status = "EMPTY"
-                            var concurrency = 0
-                            try {
-                                StremioC.networkSemaphore.withPermit {
-                                    queueMs = SystemClock.elapsedRealtime() - queuedAt
-                                    concurrency = activeSeasons.incrementAndGet()
-                                    try {
-                                        val completed = withTimeoutOrNull(10000L) {
-                                            runSuspendCatching {
-                                                val seasonUrl = provider.buildTmdbUrl("/tv/$tmdbIdStr/season/$seasonNum")
-                                                val seasonCacheKey = seasonUrl
-                                                val ram = stremioCacheMemoryRead(tmdbSeasonCache[seasonCacheKey], SEASON_CACHE_TTL)
-                                                val cachedSeason = ram ?: MetadataDiskCache.read("season", seasonCacheKey)?.let { (json, stamp) ->
-                                                    runCatching { parseJson<TmdbSeasonDetail>(json) }.getOrNull()?.let { value ->
-                                                        Pair(value, stamp).also {
-                                                            tmdbSeasonCache[seasonCacheKey] = it
-                                                        }
-                                                    }
+                            StremioC.networkSemaphore.withPermit {
+                                withTimeoutOrNull(10000L) {
+                                    runSuspendCatching {
+                                        val seasonUrl = provider.buildTmdbUrl("/tv/$tmdbIdStr/season/$seasonNum")
+                                        val seasonCacheKey = seasonUrl
+                                        val ram = stremioCacheMemoryRead(tmdbSeasonCache[seasonCacheKey], SEASON_CACHE_TTL)
+                                        val cachedSeason = ram ?: MetadataDiskCache.read("season", seasonCacheKey)?.let { (json, stamp) ->
+                                            runCatching { parseJson<TmdbSeasonDetail>(json) }.getOrNull()?.let { value ->
+                                                Pair(value, stamp).also {
+                                                    tmdbSeasonCache[seasonCacheKey] = it
                                                 }
-                                                cacheSource = if (ram != null) "RAM" else if (cachedSeason != null) "DISK" else "MISS"
-                                                val seasonRes = if (cachedSeason != null) {
-                                                    cachedSeason.first
-                                                } else {
-                                                    val httpStarted = SystemClock.elapsedRealtime()
-                                                    val fetchedSeasonText = try {
-                                                        fetchSharedMetadataText(seasonUrl)
-                                                    } finally {
-                                                        httpMs = SystemClock.elapsedRealtime() - httpStarted
-                                                    }
-                                                    val fetchedSeason = run {
-                                                        MetaTrace.timed("STREMIO_SEASON_JSON", "$tmdbIdStr:$seasonNum") { if (fetchedSeasonText.isNotBlank()) parseJson<TmdbSeasonDetail>(fetchedSeasonText) else null }
-                                                    }
-                                                    if (fetchedSeason != null) {
-                                                        tmdbSeasonCache[seasonCacheKey] = Pair(fetchedSeason, System.currentTimeMillis())
-                                                        MetadataDiskCache.write("season", seasonCacheKey, fetchedSeasonText)
-                                                    }
-                                                    fetchedSeason
-                                                }
-                                                status = if (seasonRes != null) "OK" else "EMPTY"
-                                                seasonRes?.episodes?.forEach { ep -> if (ep.episodeNumber != null) episodeTmdbMeta["${seasonNum}_${ep.episodeNumber}"] = ep }
                                             }
-                                            true
                                         }
-                                        if (completed == null) status = "TIMEOUT"
-                                    } finally {
-                                        activeSeasons.decrementAndGet()
+
+                                        val seasonRes = if (cachedSeason != null) {
+                                            cachedSeason.first
+                                        } else {
+                                            val fetchedSeasonText = fetchSharedMetadataText(seasonUrl)
+                                            val fetchedSeason = run {
+                                                if (fetchedSeasonText.isNotBlank()) parseJson<TmdbSeasonDetail>(fetchedSeasonText) else null
+                                            }
+                                            if (fetchedSeason != null) {
+                                                tmdbSeasonCache[seasonCacheKey] = Pair(fetchedSeason, System.currentTimeMillis())
+                                                MetadataDiskCache.write("season", seasonCacheKey, fetchedSeasonText)
+                                            }
+                                            fetchedSeason
+                                        }
+
+                                        seasonRes?.episodes?.forEach { ep -> if (ep.episodeNumber != null) episodeTmdbMeta["${seasonNum}_${ep.episodeNumber}"] = ep }
                                     }
                                 }
-                            } finally {
-                                android.util.Log.i("MetaLoadTiming",
-                                    "phase=SEASON id=$tmdbIdStr season=$seasonNum cache=$cacheSource queueMs=$queueMs httpMs=$httpMs totalMs=${SystemClock.elapsedRealtime() - queuedAt} concurrent=$concurrency status=$status")
+                                Unit
                             }
                         }
                     }
@@ -5718,10 +5625,8 @@ open class StremioC(
                     parts
                 }
 
-                val collectionParts = MetaTrace.timed("STREMIO_COLLECTION_WAIT", tmdbIdStr) { collectionDeferred.await() }
-                MetaTrace.timed("STREMIO_SEASONS_WAIT", tmdbIdStr) { episodeDeferred?.awaitAll() }
-                if (shouldFocusEpisodes) android.util.Log.i("MetaLoadTiming",
-                    "phase=SEASONS_END id=$tmdbIdStr count=${episodeDeferred?.size ?: 0} episodes=${episodeTmdbMeta.size} elapsedMs=${SystemClock.elapsedRealtime() - seasonBatchStarted}")
+                val collectionParts = collectionDeferred.await()
+                episodeDeferred?.awaitAll()
 
                 // No per-recommendation Simkl or TMDB detail calls: use lightweight rows
                 // from the two existing responses and keep collection ordering native.
@@ -5753,7 +5658,7 @@ open class StremioC(
                 detailRes.recommendations?.results.orEmpty().forEachIndexed { idx, media ->
                     addTmdb(media, null, idx)
                 }
-                val awaitedSimklRows = MetaTrace.timed("STREMIO_SIMKL_RECOMMEND_WAIT", tmdbIdStr) { withTimeoutOrNull(StremioC.SIMKL_RECOMMENDATION_WAIT_MS) {
+                val awaitedSimklRows = withTimeoutOrNull(StremioC.SIMKL_RECOMMENDATION_WAIT_MS) {
                     try {
                         simklJob?.await() ?: emptyList()
                     } catch (e: CancellationException) {
@@ -5763,9 +5668,7 @@ open class StremioC(
                         emptyList()
                     }
                 }
-                }
                 val simklRows = awaitedSimklRows.orEmpty()
-                MetaTrace.log("STREMIO_RECOMMENDATIONS", "key=$tmdbIdStr tmdb=${detailRes.recommendations?.results.orEmpty().size} collection=${collectionParts.size} simkl=${simklRows.size} timeout=${awaitedSimklRows == null}")
                 fetchedRecommendations = candidates.values.toList()
                 
             }
@@ -5780,13 +5683,11 @@ open class StremioC(
                     ?: detailRes.content_ratings?.results?.firstOrNull { it.iso_3166_1 == "US" }?.rating
             }
 
-            val fetchedTrailers = MetaTrace.timed("STREMIO_TRAILER_SELECT", tmdbIdStr) { collectStremioTrailers(
+            val fetchedTrailers = collectStremioTrailers(
                 detailRes.videos?.results.orEmpty()
                     .filter { it.site.equals("YouTube", true) }
                     .map { StremioTrailerCandidate(it.key, it.name, it.type, it.language, it.region, it.publishedAt) }
             )
-
-            }
             val translationData = detailRes.translations?.translations?.firstOrNull { 
                 it.iso_3166_1 == "US" || it.iso_639_1 == "en" 
             }?.data
@@ -6023,13 +5924,6 @@ open class StremioC(
                     val airDateKey = dateMatches.singleOrNull()?.takeUnless { it in usedTmdb }
                     val mappedKey = directKey ?: absoluteKey ?: airDateKey
                     if (mappedKey != null) usedTmdb.add(mappedKey)
-                    if (displaySeason >= 21) android.util.Log.i("MetaEpisodeMap",
-                        "phase=STREMIOC_REQUEST app=S$displaySeason:E$displayEpisode" +
-                            " special=$isSpecial absolute=$absolute aio=$aioCandidate aioDateDiff=$aioDateDiff" +
-                            " aioRejected30d=$rejectedAio kitsuAbsolute=$kitsuAbsolute" +
-                            " kitsuCandidates=${kitsuMatches.size} dateCandidates=${dateMatches.size}" +
-                            " finalTmdb=$mappedKey method=${if (directKey != null) "AIO" else if (absoluteKey != null) "KITSU" else if (airDateKey != null) "AIRDATE" else "FAIL"}" +
-                            " reason=${if (mappedKey != null) "MATCH" else if (rejectedAio) "AIRDATE_30D" else if (aioEpisode == null) "AIO_EPISODE_MISSING" else "AMBIGUOUS_OR_DUPLICATE"}")
                     val ep = video.toEpisode(
                         provider, type, epImdbId, episodeTmdbMeta, 
                         displaySeason, displayEpisode, showTitle, tmdbId, 
@@ -6072,8 +5966,7 @@ open class StremioC(
             resolvedIdHolder: Array<String?>? = null,
             requestedAnimeId: String? = null
         ): LoadResponse = coroutineScope {
-            val traceKey = id?.hashCode()?.toString() ?: "unknown"
-            val syncedEntry = MetaTrace.timed("STREMIO_SECONDARY_META_WAIT", traceKey) { addonDeferred?.await() }
+            val syncedEntry = addonDeferred?.await()
             val detailedEntry = syncedEntry ?: this@CatalogEntry
             val fullMetadataSync = StremioC.isMetadataSwapAllowed(provider.mainUrl)
             val nonstandardType =
@@ -6254,7 +6147,7 @@ open class StremioC(
             var detailSyncMapping = if (useImdbSyncMapping && addonAnime) startImdbMapping() else null
 
             if (findApiDeferred != null) {
-                val findResult = MetaTrace.timed("STREMIO_TMDB_FIND_WAIT", traceKey) { findApiDeferred.await() }
+                val findResult = findApiDeferred.await()
                 if (findResult != null && (nonstandardType || findResult.second == tmdbType)) {
                     if (nonstandardType) {
                         // Keep the IMDb find result's ID and type together.
@@ -6309,7 +6202,6 @@ open class StremioC(
                 videoSeasons.mapNotNull { season ->
                     val sourceEpisodes = finalVideos.orEmpty().filter { it.seasonNumber == season }
                     if (sourceEpisodes.isNotEmpty() && sourceEpisodes.all { it.skipMetadataFallback() }) {
-                        MetaTrace.log("STREMIO_SEASON_MAPPING_SKIP", "key=$traceKey season=$season count=${sourceEpisodes.size} reason=SOURCE_UNAVAILABLE")
                         return@mapNotNull null
                     }
                     val directId = originalAnimeId?.takeIf { videoSeasons.size == 1 }
@@ -6352,7 +6244,7 @@ open class StremioC(
                             } != null
                         } != true
                 }) async(Dispatchers.IO) {
-                    MetaTrace.timed("STREMIO_KITSU_EARLY", traceKey) { provider.fetchKitsuImdbEpisodes(earlyKitsuImdb) }
+                    provider.fetchKitsuImdbEpisodes(earlyKitsuImdb)
                 } else null
             var tmdbData: FetchedTmdbData? = null
             if (tmdbType != null && tmdbIdStr != null &&
@@ -6455,12 +6347,6 @@ open class StremioC(
             val isAnimeFromMetadata = originalAnimeId != null || fetchedMalId != null || provider.isLibraryAnimeId(finalImdbId) || finalGenre?.contains("Anime") == true || (countries.any { it.contains("JP", true) } && isCartoon)
             val genreIds = tmdbData?.fetchedGenreIds.orEmpty().ifEmpty { earlyGenreIds }
             val confirmedNonAnime = !addonAnime && genreIds.isNotEmpty() && 16 !in genreIds
-            MetaTrace.log("STREMIO_ANIME_CLASSIFY", "imdb=$finalImdbId tmdb=$tmdbIdStr" +
-                " addonAnime=$addonAnime tmdbGenres=$genreIds decision=${when {
-                    confirmedNonAnime -> "NON_ANIME"
-                    addonAnime || 16 in genreIds -> "ANIMATION_CANDIDATE"
-                    else -> "UNKNOWN"
-                }}")
             if (useImdbSyncMapping && detailSyncMapping == null && !confirmedNonAnime)
                 detailSyncMapping = startImdbMapping()
             // Kitsu's IMDb lookup uses the source videos and TMDB episode metadata,
@@ -6497,11 +6383,9 @@ open class StremioC(
                 }
             }
             val kitsuImdbDeferred = earlyKitsu ?: if (needsKitsu) async(Dispatchers.IO) {
-                MetaTrace.timed("STREMIO_KITSU_IMDB", traceKey) {
-                    provider.fetchKitsuImdbEpisodes(finalImdbId)
-                }
+                provider.fetchKitsuImdbEpisodes(finalImdbId)
             } else null
-            val imdbSyncMapping = MetaTrace.timed("STREMIO_SYNC_MAPPING_WAIT", traceKey) { detailSyncMapping?.await() }
+            val imdbSyncMapping = detailSyncMapping?.await()
             val isAnimeMedia = isAnimeFromMetadata || imdbSyncMapping != null
             val originalTrackerId = originalAnimeId?.substringAfter(':')?.substringBefore(':')
                 ?.toIntOrNull()?.takeIf { it > 0 }
@@ -6527,9 +6411,9 @@ open class StremioC(
                     throw e
                 } catch (_: Exception) { emptyList() }
             } else emptyList()
-            val recommendationsForPage = MetaTrace.timed("STREMIO_RECOMMEND_MERGE", traceKey) { mergeRecommendations(
+            val recommendationsForPage = mergeRecommendations(
                 provider, relations, tmdbRecommendations, readySimklRows, tmdbIdStr
-            ) }
+            )
 
             resolvedIdHolder?.let {
                 it[0] = cleanImdbId
@@ -6581,7 +6465,7 @@ open class StremioC(
             val finalLogoFallback = stremioLogoNeedsTitle(
                 finalLogo, tmdbData?.fetchedLogo, tmdbData?.fetchedLogoFallback == true
             )
-            val fallbackActors = MetaTrace.timed("STREMIO_CAST_WAIT", traceKey) { creditsDeferred?.await().orEmpty() }
+            val fallbackActors = creditsDeferred?.await().orEmpty()
             val sourceActors = if (nativeActors.isEmpty()) fallbackActors
                 else if (nativeActors.none { !it.crew })
                     nativeActors + fallbackActors.filter { !it.crew }
@@ -6612,7 +6496,6 @@ open class StremioC(
                 tmdbData?.verifiedTmdbId?.takeIf { it == cleanTmdbId }?.let { id ->
                     syncData["metadata_tmdb_id"] = id
                     tmdbType?.let { syncData["metadata_tmdb_type"] = it }
-                    MetaTrace.log("STREMIO_TMDB_ID_HINT", "id=$id type=$tmdbType imdb=$validImdb")
                 }
 
                 if (this@CatalogEntry.id?.let { IMDB_ID_REGEX.matches(it) } != true || canSyncAnimeTrackers) {
@@ -6719,9 +6602,7 @@ open class StremioC(
 
             } else {
                 val representativeRunTime = stremioRuntimeMinutes(detailedEntry.runtime ?: this@CatalogEntry.runtime)
-                val kitsuImdb = MetaTrace.timed("STREMIO_KITSU_IMDB_WAIT", traceKey) {
-                    kitsuImdbDeferred?.await().orEmpty()
-                }
+                val kitsuImdb = kitsuImdbDeferred?.await().orEmpty()
                 val kitsuEpisodes = (videoSeasons +
                     (if (finalVideos.orEmpty().any { it.seasonNumber == 0 }) listOf(0)
                     else emptyList())).distinct().mapNotNull { season ->
@@ -6736,7 +6617,7 @@ open class StremioC(
                     } else null
                 }.toMap()
                 val sourceStatuses = if (hasSourceVideos) org.json.JSONArray() else null
-                val finalEpisodes = MetaTrace.timed("STREMIO_EPISODE_MAP", traceKey) { processEpisodes(
+                val finalEpisodes = processEpisodes(
                     provider, 
                     cleanImdbId, 
                     tmdbData?.episodeTmdbMeta ?: emptyMap(), 
@@ -6756,7 +6637,7 @@ open class StremioC(
                     finalYear, 
                     originalAnimeId,
                     animeEpisodeSeasons, kitsuEpisodes, sourceStatuses
-                ) }.onEach { episode ->
+                ).onEach { episode ->
                     if (episode.runTime == null) episode.runTime = representativeRunTime
                 }
                 val metaUrl = provider.getUnifiedMetaUrl(finalType ?: "series", this@CatalogEntry.id ?: "")
@@ -6867,16 +6748,6 @@ open class StremioC(
                 else -> tmdbMetaMap["${displaySeason}_${displayEpisode}"]
                     ?: tmdbMetaMap["${seasonNumber ?: 0}_${episode ?: number ?: 0}"]
             }
-            val traceTmdbKey = if (displaySeason < 21 || unknownEpisode) null else if (mappedTmdbOnly)
-                tmdbEpisodeKey else listOf(
-                    "${displaySeason}_${displayEpisode}",
-                    "${seasonNumber ?: 0}_${episode ?: number ?: 0}"
-                ).firstOrNull { tmdbMetaMap.containsKey(it) }
-            if (displaySeason >= 21) android.util.Log.i("MetaEpisodeMap",
-                "phase=STREMIOC_MAP app=S$displaySeason:E$displayEpisode tmdbKey=$traceTmdbKey mappedOnly=$mappedTmdbOnly found=${tmdbEp != null}" +
-                    " sourceThumb=${!thumbnail.isNullOrBlank()} sourcePlot=${!(overview ?: description).isNullOrBlank()}" +
-                    " tmdbThumb=${!tmdbEp?.stillPath.isNullOrBlank()} tmdbPlot=${!tmdbEp?.overview.isNullOrBlank()}" +
-                    " tmdbRating=${tmdbEp?.voteAverage} tmdbAirDate=${tmdbEp?.airDate}")
             val finalAirDate = when {
                 unknownEpisode -> null
                 preferAddon -> validText(this@Video.firstAired) ?: validText(this@Video.released)
@@ -6885,12 +6756,6 @@ open class StremioC(
             }
             val airedYearInt = finalAirDate?.split("-")?.first()?.toIntOrNull()
 
-            if (displaySeason >= 21) android.util.Log.i("StremioSourceTrace",
-                "phase=EPISODE_CREATE id=$id video=S${seasonNumber}:E${episode ?: number}" +
-                    " display=S$displaySeason:E$displayEpisode" +
-                    " imdb=S$imdbSeason:E$imdbEpisode originalAnimeId=$originalAnimeId" +
-                    " tmdbKey=$tmdbEpisodeKey mappedTmdbOnly=$mappedTmdbOnly" +
-                    " aired=$finalAirDate isAnime=$isAnime")
             return provider.newEpisode(LoadData(
                 type = type, 
                 id = id, 
@@ -6956,10 +6821,6 @@ open class StremioC(
                 episodeRating?.let { this.score = Score.from10(it) }
 
                 finalAirDate?.takeIf { it.isNotBlank() }?.let { this.addDate(it) }
-                if (displaySeason >= 21) android.util.Log.i("MetaEpisodeMap",
-                    "phase=STREMIOC_FINAL app=S$displaySeason:E$displayEpisode tmdbKey=$traceTmdbKey" +
-                        " finalThumb=${!this.posterUrl.isNullOrBlank()} finalPlot=${!this.description.isNullOrBlank()}" +
-                        " finalRating=$episodeRating finalAirDate=$finalAirDate")
             }
         }
     }
