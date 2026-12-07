@@ -1225,8 +1225,18 @@ internal object ElevateActorInformation {
                             val bio = first.optString("biography")
                             if (!anilist && bio.isBlank() && !language.startsWith("en", true)) {
                                 val english = runCatching { cached(actor.id, "", "en-US", key) }.getOrNull()
-                                if (english != null && english.optString("biography").isNotBlank())
+                                if (english != null && english.optString("biography").isNotBlank()) {
                                     first.put("biography", english.optString("biography"))
+                                    val aliases = JSONArray()
+                                    for (profile in listOf(first, english)) {
+                                        profile.optString("name").takeIf { it.isNotBlank() && it != "null" }
+                                            ?.let { aliases.put(it) }
+                                        profile.optJSONArray("also_known_as")?.let { values ->
+                                            for (i in 0 until values.length()) aliases.put(values.optString(i))
+                                        }
+                                    }
+                                    first.put("also_known_as", aliases)
+                                }
                             }
                             Result.success(first)
                         } catch (e: CancellationException) { throw e }
@@ -1294,6 +1304,11 @@ internal object ElevateActorInformation {
                             val rawAbout = info.optString("biography").takeIf { it.isNotBlank() && it != "null" }
                             val about = rawAbout ?: "No biography available."
                             val translateAbout = rawAbout != null
+                            val displayName = actorNameLabel.text.toString()
+                            val aliases = linkedSetOf(displayName, actor.name, info.optString("name"))
+                            info.optJSONArray("also_known_as")?.let { values ->
+                                for (i in 0 until values.length()) aliases.add(values.optString(i))
+                            }
                             val revealed = mutableSetOf<Int>()
                             fun renderBiography() {
                                 descriptionJob?.cancel()
@@ -1312,7 +1327,7 @@ internal object ElevateActorInformation {
                                 val translator = descriptionTranslator ?: return
                                 val target = translator.targetLanguage() ?: return
                                 descriptionJob = scope.launch {
-                                    val translated = translateProfileDescription(original, translator, target)
+                                    val translated = translateProfileDescription(original, translator, target, displayName, aliases)
                                     if (translated != null && isCurrent() && generation == ticket &&
                                         descriptionTranslator === translator && translator.targetLanguage() == target) {
                                         biography.text = translated

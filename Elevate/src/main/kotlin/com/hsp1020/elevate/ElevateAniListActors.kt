@@ -125,7 +125,7 @@ internal object ElevateAniListActors {
     private fun profileFields(source: ElevateActorSource): String {
         val extra = if (root(source) == "Staff")
             "dateOfDeath { year month day } homeTown primaryOccupations yearsActive" else ""
-        return "$PERSON description(asHtml: true) dateOfBirth { year month day } age bloodType $extra"
+        return "id name { userPreferred full native alternative } image { large medium } description(asHtml: true) dateOfBirth { year month day } age bloodType $extra"
     }
 
     suspend fun profile(id: Int, source: ElevateActorSource): JSONObject {
@@ -146,6 +146,15 @@ internal object ElevateAniListActors {
         }
         return JSONObject().apply {
             put("name", node.name())
+            val aliases = JSONArray()
+            node.optJSONObject("name")?.let { names ->
+                for (key in listOf("userPreferred", "full", "native"))
+                    names.string(key)?.let { aliases.put(it) }
+                names.optJSONArray("alternative")?.let { values ->
+                    for (i in 0 until values.length()) aliases.put(values.optString(i))
+                }
+            }
+            put("also_known_as", aliases)
             put("photo", node.photo())
             put("biography", node.string("description"))
             put("birthday", date(node.optJSONObject("dateOfBirth")))

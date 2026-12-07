@@ -13,8 +13,68 @@ internal abstract class ElevateBiographyLink(val spoiler: Boolean) : ClickableSp
 
 private val descriptionToken = Regex("\\[P\\d+\\]")
 
+private data class ProfileNameMatch(val start: Int, val end: Int)
+
+// Only match aliases actually provided by the profile. A single surname is inferred
+// from a full name that occurs in this description, not from nationality or locale.
+private fun profileNameMatches(text: String, aliases: Collection<String>): List<ProfileNameMatch> {
+    val names = aliases.map(String::trim)
+        .filter { it.length >= 2 && it != "null" && it.length <= 120 && it.any(Char::isLetter) }
+        .distinctBy { it.lowercase(java.util.Locale.ROOT) }
+    if (names.isEmpty()) return emptyList()
+    val separator = Regex("[\\s\\-‐‑–]+")
+    val components = names.associateWith { separator.split(it).filter(String::isNotBlank) }
+    val shortCandidates = components.values.filter { it.size >= 2 }.flatMap {
+        // Use both name orders, but only case-sensitive, title-cased standalone forms.
+        listOf(it.first(), it.last())
+    }.filter { it.length >= 3 && it.first().isUpperCase() && it.all(Char::isLetter) }.toSet()
+    fun pattern(name: String, ignoreCase: Boolean): Regex {
+        val body = separator.split(name).joinToString("[\\s\\-‐‑–]+") { Regex.escape(it) }
+        val expression = "(?<![\\p{L}\\p{M}\\p{N}])" + body + "(?![\\p{L}\\p{M}\\p{N}])"
+        return if (ignoreCase) Regex(expression, RegexOption.IGNORE_CASE) else Regex(expression)
+    }
+    val full = ArrayList<ProfileNameMatch>()
+    val anchored = linkedMapOf<String, Int>()
+    for (name in names.sortedByDescending { it.length }) {
+        val parts = components.getValue(name)
+        if (parts.size == 1 && shortCandidates.any { it.equals(name, true) }) continue
+        for (match in pattern(name, true).findAll(text)) {
+            val start = match.range.first
+            val end = match.range.last + 1
+            if (full.any { start < it.end && end > it.start }) continue
+            full.add(ProfileNameMatch(start, end))
+            if (parts.size >= 2) {
+                for (part in listOf(parts.first(), parts.last())) {
+                    if (part in shortCandidates) anchored[part] = minOf(anchored[part] ?: end, end)
+                }
+            }
+        }
+    }
+
+    // An adjacent capitalized word can be another full name (e.g. Lee Min-ho).
+    // Reject the entire ambiguous shorthand rather than guessing the referent.
+    val nextName = Regex("^\\h+\\p{Lu}[\\p{L}\\p{M}\\-‐‑–]+")
+    val previousName = Regex("\\p{Lu}[\\p{L}\\p{M}\\-‐‑–]+\\h+$")
+    for ((short, anchor) in anchored) {
+        val occurrences = pattern(short, false).findAll(text).filter { match ->
+            full.none { match.range.first < it.end && match.range.last + 1 > it.start }
+        }.toList()
+        if (occurrences.any { match ->
+                val left = text.substring(maxOf(0, match.range.first - 80), match.range.first)
+                val right = text.substring(match.range.last + 1, minOf(text.length, match.range.last + 81))
+                previousName.containsMatchIn(left) || nextName.containsMatchIn(right)
+            }) continue
+        val afterAnchor = occurrences.filter { it.range.first >= anchor }
+        // Repeated standalone usage following a full-name anchor is stronger evidence.
+        if (afterAnchor.size < 2) continue
+        afterAnchor.forEach { full.add(ProfileNameMatch(it.range.first, it.range.last + 1)) }
+    }
+    return full.sortedBy { it.start }
+}
+
 internal suspend fun translateProfileDescription(
-    original: CharSequence, translator: ElevatePlotTranslation, target: String
+    original: CharSequence, translator: ElevatePlotTranslation, target: String,
+    displayName: String, aliases: Collection<String>
 ): CharSequence? {
     if (original.isBlank() || descriptionToken.containsMatchIn(original)) return null
     return try {
@@ -34,10 +94,34 @@ internal suspend fun translateProfileDescription(
                 else ranges.add(start to end)
             }
         }
+        val ownNames = profileNameMatches(original.toString(), aliases)
+        val replacements = HashMap<Pair<Int, Int>, String>()
+        if (displayName.isNotBlank()) {
+            for (match in ownNames) {
+                val range = match.start to match.end
+                val overlaps = ranges.filter { range.first < it.second && range.second > it.first }
+                // Never modify part of a link, style or hidden spoiler.
+                if (overlaps.isEmpty()) {
+                    ranges.add(range)
+                    replacements[range] = displayName
+                } else if (overlaps.size == 1 && overlaps.single() == range &&
+                    styled != null && spans.none {
+                        styled.getSpanStart(it) < range.second && styled.getSpanEnd(it) > range.first &&
+                            (it is ElevateBiographyLink ||
+                                styled.getSpanStart(it) != range.first || styled.getSpanEnd(it) != range.second ||
+                                it is ParagraphStyle)
+                    }) {
+                    replacements[range] = displayName
+                }
+            }
+        }
+        ranges.sortBy { it.first }
+
         // Hidden spoilers and partially overlapping styles always stay opaque.
         val eligible = BooleanArray(ranges.size) { id ->
             val (start, end) = ranges[id]
-            if (styled == null || original.subSequence(start, end).contains('\n')) false
+            if (styled == null || ranges[id] in replacements ||
+                original.subSequence(start, end).contains('\n')) false
             else {
                 val members = spans.filter {
                     styled.getSpanStart(it) < end && styled.getSpanEnd(it) > start
@@ -51,7 +135,7 @@ internal suspend fun translateProfileDescription(
             }
         }
 
-        suspend fun render(contextual: Boolean): CharSequence? {
+        suspend fun render(contextual: Boolean, combine: Boolean): CharSequence? {
             val paired = BooleanArray(ranges.size) { contextual && eligible[it] }
             val masked = StringBuilder()
             var offset = 0
@@ -84,6 +168,30 @@ internal suspend fun translateProfileDescription(
                 pieces.add("\n")
             }
             if (pieces.isNotEmpty()) pieces.removeAt(pieces.lastIndex)
+            if (combine && pieces.size > 1) {
+                val blocks = ArrayList<String>()
+                val block = StringBuilder()
+                val breaks = StringBuilder()
+                for (piece in pieces) {
+                    if (piece.isBlank()) {
+                        breaks.append(piece)
+                        continue
+                    }
+                    if (block.isNotEmpty() && block.length + breaks.length + piece.length > 1400) {
+                        blocks.add(block.toString())
+                        block.setLength(0)
+                    }
+                    if (block.isEmpty() && breaks.isNotEmpty()) {
+                        blocks.add(breaks.toString())
+                    } else block.append(breaks)
+                    breaks.setLength(0)
+                    block.append(piece)
+                }
+                if (block.isNotEmpty()) blocks.add(block.toString())
+                if (breaks.isNotEmpty()) blocks.add(breaks.toString())
+                pieces.clear()
+                pieces.addAll(blocks)
+            }
             val sources = pieces.map { piece ->
                 if (descriptionToken.replace(piece, "").any(Char::isLetter))
                     TextUtils.htmlEncode(piece) else null
@@ -104,6 +212,7 @@ internal suspend fun translateProfileDescription(
             var changed = false
             for ((index, piece) in pieces.withIndex()) {
                 val value = sources[index]?.let { results[it] }?.html()?.toString() ?: piece
+                if (combine && piece.count { it == '\n' } != value.count { it == '\n' }) return null
                 val expected = descriptionToken.findAll(piece).map { it.value }.sorted().toList()
                 val matches = descriptionToken.findAll(value).toList()
                 if (matches.map { it.value }.sorted() != expected) return null
@@ -134,7 +243,7 @@ internal suspend fun translateProfileDescription(
                             piece.indexOf(old) == piece.lastIndexOf(old)) return null
                         output.append(label)
                         cursor = close.range.last + 1
-                    } else output.append(original.subSequence(range.first, range.second).toString())
+                    } else output.append(replacements[range] ?: original.subSequence(range.first, range.second).toString())
                     ends[id] = output.length
                 }
                 output.append(value, cursor, value.length)
@@ -147,8 +256,9 @@ internal suspend fun translateProfileDescription(
                     if (start < 0 || end <= start) continue
                     val id = ranges.indexOfFirst { start >= it.first && end <= it.second }
                     if (id < 0) return null
-                    val newStart = positions[id] + (if (paired[id]) 0 else start - ranges[id].first)
-                    val newEnd = if (paired[id]) ends[id] else positions[id] + end - ranges[id].first
+                    val resized = paired[id] || ranges[id] in replacements
+                    val newStart = positions[id] + (if (resized) 0 else start - ranges[id].first)
+                    val newEnd = if (resized) ends[id] else positions[id] + end - ranges[id].first
                     output.setSpan(span, newStart, newEnd, styled.getSpanFlags(span))
                     if (output.getSpanStart(span) != newStart || output.getSpanEnd(span) != newEnd)
                         return null
@@ -159,19 +269,21 @@ internal suspend fun translateProfileDescription(
             return output
         }
 
-        suspend fun safeRender(contextual: Boolean): CharSequence? = try {
-            render(contextual)
+        suspend fun safeRender(contextual: Boolean, combine: Boolean): CharSequence? = try {
+            render(contextual, combine)
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: Exception) {
             null
         }
 
+        val multiline = original.contains('\n')
         if (eligible.any { it } && translator.prefersGoogleDescription(original.toString(), target)) {
-            safeRender(true)?.let { return it }
+            safeRender(true, multiline)?.let { return it }
+            if (multiline) safeRender(true, false)?.let { return it }
             android.util.Log.d("ElevateCharacterTranslation", "FALLBACK contextual target=" + target)
         }
-        safeRender(false)
+        safeRender(false, multiline) ?: if (multiline) safeRender(false, false) else null
     } catch (cancelled: CancellationException) {
         throw cancelled
     } catch (_: Exception) {
