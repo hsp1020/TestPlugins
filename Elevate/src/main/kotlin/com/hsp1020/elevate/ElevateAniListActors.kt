@@ -100,7 +100,7 @@ internal object ElevateAniListActors {
             crewRoles.indexOfFirst { it in roles }
         }.map { (ref, roles) ->
             ActorData(Actor(ref.name, ref.photo),
-                roleString = crewRoles.filter { it in roles }.joinToString(", ")) to ref
+                roleString = crewRoles.first { it in roles }) to ref
         }
         return creators + characters
     }
