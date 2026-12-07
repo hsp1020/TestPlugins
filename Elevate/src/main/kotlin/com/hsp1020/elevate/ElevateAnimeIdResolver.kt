@@ -582,9 +582,9 @@ internal object ElevateAnimeIdResolver {
         field: String, id: String, season: Int?, allowTrackerOnly: Boolean = false,
         trace: String? = null, allowSplitSeasons: Boolean = false, episode: Int? = null
     ): Mapping? {
-        val key = field + ":" + id + (season?.let { ":$it" } ?: "") +
-            (episode?.let { ":episode=$it" } ?: "") +
-            (if (allowTrackerOnly) ":watch-history" else "") +
+        val queryKey = field + ":" + id + (season?.let { ":$it" } ?: "") +
+            (episode?.let { ":episode=$it" } ?: "")
+        val key = queryKey + (if (allowTrackerOnly) ":watch-history" else "") +
             (if (allowSplitSeasons) ":episode-mapping" else "")
         val caller = ElevateAniListAudit.owner()
         val now = System.currentTimeMillis()
@@ -610,7 +610,23 @@ internal object ElevateAnimeIdResolver {
                 ElevateAniListAudit.mapping("ANIME", key, "JOIN", caller)
             } ?: scope.async(ElevateAniListAudit.context(caller), start = CoroutineStart.LAZY) {
                 ElevateAniListAudit.mapping("ANIME", key, "MISS", caller)
-                val disk = ElevateMetadataDiskCache.read("anime_mapping", key)
+                val ownDisk = ElevateMetadataDiskCache.read("anime_mapping", key)
+                // Same HTTP query, different acceptance policy: reuse only positive
+                // source data and run this caller's existing validation below.
+                val disk = ownDisk ?: sequenceOf(queryKey, "$queryKey:watch-history",
+                    "$queryKey:episode-mapping").filter { it != key }.let { keys ->
+                    var candidate: ElevateMetadataDiskCache.Entry? = null
+                    for (other in keys) {
+                        val entry = ElevateMetadataDiskCache.read("anime_mapping", other)
+                        if (entry != null && entry.body != "null") {
+                            candidate = entry
+                            break
+                        }
+                    }
+                    candidate
+                }
+                if (ownDisk == null && disk != null)
+                    ElevateAniListAudit.mapping("ANIME", key, "DISK_POLICY_REUSE", caller)
                 if (disk?.body == "null") {
                     ElevateAniListAudit.mapping("ANIME", key, "DISK_NEGATIVE", caller)
                     synchronized(cache) { cache[key] = disk.at to null }

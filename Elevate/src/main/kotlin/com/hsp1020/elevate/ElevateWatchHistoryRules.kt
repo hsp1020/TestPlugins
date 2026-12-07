@@ -3,6 +3,7 @@ package com.hsp1020.elevate
 /** Pure, deterministic safety rules shared by the season-history UI and JVM regression tests. */
 internal object ElevateWatchHistoryRules {
     internal enum class MediaMode { MOVIE, GENERAL_SERIES, SINGLE_ANIME, SEASONAL_ANIME }
+    val animePrefixes = setOf("mal", "anilist", "kitsu")
 
     fun mode(movie: Boolean, anime: Boolean, seasons: Int): MediaMode = when {
         movie -> MediaMode.MOVIE
@@ -42,9 +43,8 @@ internal object ElevateWatchHistoryRules {
     fun verifiedSyncIds(raw: Map<String, String>, trusted: Map<String, String>,
         speculative: Boolean): Map<String, String> {
         if (!speculative) return raw
-        val animeKeys = setOf("mal", "anilist", "kitsu")
-        return raw.filterKeys { it !in animeKeys } +
-            trusted.filterKeys { it in animeKeys }
+        return raw.filterKeys { it !in animePrefixes } +
+            trusted.filterKeys { it in animePrefixes }
     }
 
     /** StremioC selects the first valid IMDb, TVDB, Trakt or TMDB season. */

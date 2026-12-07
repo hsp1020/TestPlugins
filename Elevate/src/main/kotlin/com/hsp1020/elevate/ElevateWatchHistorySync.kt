@@ -124,7 +124,7 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
     ) {
         private companion object {
             val IMDb = Regex("tt\\d+")
-            val allowed = setOf("mal", "anilist", "kitsu", "simkl")
+            val allowed = ElevateWatchHistoryRules.animePrefixes + "simkl"
             val titles = mapOf("mal" to "MAL", "anilist" to "AniList",
                 "kitsu" to "Kitsu", "simkl" to "Simkl")
 
@@ -180,7 +180,7 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
 
         private suspend fun simklSeasonRead(
             repo: com.lagradost.cloudstream3.syncproviders.SyncRepo,
-            id: String, requested: Int
+            id: String, requested: Int, initialStatus: SimklApi.SimklSyncStatus? = null
         ): SimklSeasonSnapshot? {
             val headers = SimklApi.getHeaders(repo.authToken() ?: return null) +
                 mapOf("content-type" to "application/json")
@@ -235,8 +235,10 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
                 // season catalog. Never synthesize episode numbers from a
                 // different provider's displayed episode count.
                 val fallback = if (!malformed && chosen == null) {
-                    ElevateAniListAudit.tracker("SIMKL_FALLBACK_STATUS", repo.idPrefix, id)
-                    val state = ElevateAniListAudit.owned("ELEVATE_HISTORY") { repo.status(id) }.getOrNull() as? SimklApi.SimklSyncStatus
+                    val state = initialStatus ?: run {
+                        ElevateAniListAudit.tracker("SIMKL_FALLBACK_STATUS", repo.idPrefix, id)
+                        ElevateAniListAudit.owned("ELEVATE_HISTORY") { repo.status(id) }.getOrNull() as? SimklApi.SimklSyncStatus
+                    }
                     val episodes = state?.episodeConstructor?.getEpisodes()
                         ?.filter { it.season == requested && it.episode > 0 }
                         ?.map { it.episode }
@@ -1233,7 +1235,7 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
             }
             animePage = ElevateMediaIdentity.anime(response, null, mediaIds) ||
                 seasonEpisodeIds.values.any { ids ->
-                    ids.keys.any { it == "mal" || it == "anilist" || it == "kitsu" }
+                    ids.keys.any { it in ElevateWatchHistoryRules.animePrefixes }
                 }
             // Keep source IDs for verification; never publish unverified anime IDs.
             rawSyncs = LinkedHashMap(page.syncData).apply {
@@ -1346,7 +1348,7 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
                                 }
                         }
                         if (direct != null) direct else if (imdb == null && tmdb == null) null else {
-                            val candidates = listOf("mal", "anilist", "kitsu")
+                            val candidates = ElevateWatchHistoryRules.animePrefixes
                             var verified: ElevateAnimeIdResolver.Mapping? = null
                             for (prefix in candidates) {
                                 val id = originalLocalIds[prefix] ?:
@@ -1452,7 +1454,7 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
                                 effectiveIds.imdb, sn, episode, feature = "HISTORY"
                             )?.mapping
                         } else {
-                            val original = listOf("mal", "anilist", "kitsu")
+                            val original = ElevateWatchHistoryRules.animePrefixes
                                 .firstNotNullOfOrNull { prefix ->
                                     localIds[prefix]?.let { prefix to it }
                                 }
@@ -1506,7 +1508,7 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
                             } else {
                                 // A single source ID can be mapped only when the AIO
                                 // response explicitly identifies the selected season.
-                                val candidates = listOf("mal", "anilist", "kitsu")
+                                val candidates = ElevateWatchHistoryRules.animePrefixes
                                 var verified: ElevateAnimeIdResolver.Mapping? = null
                                 for (prefix in candidates) {
                                     val value = localIds[prefix]
@@ -1588,17 +1590,14 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
                 val replies = matched.map { repo ->
                     async(Dispatchers.IO) {
                         val id = ids.getValue(repo.idPrefix)
-                        ElevateAniListAudit.tracker("STATUS", repo.idPrefix, id, sn)
-                        val state = ElevateAniListAudit.owned("ELEVATE_HISTORY") { repo.status(id) }
-
-                        val meta = if (repo.idPrefix == "mal" || repo.idPrefix == "kitsu")
-                            null else {
-                                ElevateAniListAudit.tracker("LOAD", repo.idPrefix, id, sn)
-                                ElevateAniListAudit.owned("ELEVATE_HISTORY") { repo.load(id) }
-                            }
-                        val remote = state.getOrNull()
+                        // The season-local Simkl snapshot supplies all displayed fields.
+                        // Other trackers already expose their status and episode count.
+                        val remote = if (seasonAwareAnime && repo.idPrefix == "simkl") null else {
+                            ElevateAniListAudit.tracker("STATUS", repo.idPrefix, id, sn)
+                            ElevateAniListAudit.owned("ELEVATE_HISTORY") { repo.status(id) }.getOrNull()
+                        }
                         val simklExact = if (generalSimkl && repo.idPrefix == "simkl")
-                            simklSeasonRead(repo, id, sn) else null
+                            simklSeasonRead(repo, id, sn, remote as? SimklApi.SimklSyncStatus) else null
                         if (generalSimkl && repo.idPrefix == "simkl" && simklExact != null)
                             simklSeasonReplies["simkl"] = simklExact
                         val animeExact = if (seasonAwareAnime &&
@@ -1611,14 +1610,11 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
                             generalSimkl && repo.idPrefix == "simkl" -> simklExact?.available?.size
                             seasonAwareAnime && repo.idPrefix == "simkl" ->
                                 animeExact?.mapped?.size
-                            else -> meta?.getOrNull()?.totalEpisodes?.takeIf { it > 0 }
-                                ?: remote?.maxEpisodes?.takeIf { it > 0 }
+                            else -> remote?.maxEpisodes?.takeIf { it > 0 }
                         }
                         var origin = if (simklExact != null) "simkl-season-episode-keys"
                             else if (animeExact != null) "simkl-anime-tvdb-episode-map"
                             else if (repo.idPrefix == "simkl" && multi) "unverified"
-                            else if (meta?.getOrNull()?.totalEpisodes?.let { it > 0 } == true)
-                                "provider-metadata"
                             else if (total != null) "provider-status" else "unknown"
                         if (repo.idPrefix == "kitsu") {
                             for (host in listOf("https://kitsu.io/api/edge", "https://kitsu.app/api/edge")) {
@@ -2227,7 +2223,7 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
                                 if(draft.status==SyncWatchType.NONE && draft.explicitNone)
                                     null else draft.score)
                             tracker.draft = tracker.baseline?.snapshot()
-                        } else if(prefix in setOf("mal", "kitsu", "anilist") &&
+                        } else if(prefix in ElevateWatchHistoryRules.animePrefixes &&
                             draft.status==SyncWatchType.NONE && draft.explicitNone) {
                             tracker.baseline=Draft(SyncWatchType.NONE,0,null)
                             tracker.draft=tracker.baseline?.snapshot()

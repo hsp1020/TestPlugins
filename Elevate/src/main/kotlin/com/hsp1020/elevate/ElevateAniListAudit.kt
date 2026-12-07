@@ -90,7 +90,17 @@ internal object ElevateAniListAudit {
 
     private val factory = EventListener.Factory { call ->
         if (active && provider(call.request()) != null) {
-            callers[call] = runCatching { owner() }.getOrDefault("UNKNOWN")
+            val caller = runCatching { owner() }.getOrDefault("UNKNOWN")
+            callers[call] = if (caller == "UNKNOWN" && provider(call.request()) == "ANILIST") {
+                val origin = Thread.currentThread().stackTrace.asSequence()
+                    .map { it.className }.filterNot { name ->
+                        name.contains("ElevateAniListAudit") ||
+                            listOf("java.", "javax.", "dalvik.", "android.", "androidx.",
+                                "kotlin.", "kotlinx.", "okhttp3.", "okio.",
+                                "com.lagradost.nicehttp.").any { name.startsWith(it) }
+                    }.distinct().take(8).joinToString(",").ifBlank { "-" }
+                "$caller origin=$origin"
+            } else caller
         }
         priorFactory?.create(call) ?: EventListener.NONE
     }

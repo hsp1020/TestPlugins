@@ -55,6 +55,7 @@ internal class ElevateWatchProgressReporter(private val application: Application
     private var player: Media3Player? = null
     private var active: Item? = null
     private var lastEvent: String? = null
+    private var lastReport: Report? = null
     private var lastPosition = 0L
     private var lastDuration = 0L
 
@@ -204,6 +205,8 @@ internal class ElevateWatchProgressReporter(private val application: Application
         }
         val openingSession = event == "start" && lastEvent == null
         val (pos, duration) = playbackPosition(current)
+        val report = Report(item, event, pos, duration, target, played)
+        if (event == "start" && !allowRepeat && report == lastReport) return
         lastPosition = pos
         lastDuration = duration
         lastEvent = event
@@ -212,7 +215,7 @@ internal class ElevateWatchProgressReporter(private val application: Application
             seekCompletionPending = true
             seekPlaybackStartedAtMs = SystemClock.elapsedRealtime()
         }
-        val report = Report(item, event, pos, duration, target, played)
+        lastReport = report
         if (queue.trySend(report).isFailure) {
 
             senderScope.launch { runCatching { queue.send(report) } }
@@ -243,6 +246,7 @@ internal class ElevateWatchProgressReporter(private val application: Application
         lastSeekReportAtMs = 0L
         active = next
         lastEvent = null
+        lastReport = null
         lastPosition = 0L
         lastDuration = 0L
         seekCompletionPending = false
@@ -550,6 +554,7 @@ internal class ElevateWatchProgressReporter(private val application: Application
         model = null
         active = null
         lastEvent = null
+        lastReport = null
         lastPosition = 0L
         lastDuration = 0L
         approvedDurationMs = 0L
