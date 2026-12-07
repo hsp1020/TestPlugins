@@ -528,7 +528,7 @@ internal object ElevateActorInformation {
             if (start >= end || (spoiler == null &&
                     (uri.scheme?.lowercase(Locale.ROOT) !in setOf("http", "https") ||
                         uri.host.isNullOrBlank()))) continue
-            text.setSpan(object : ClickableSpan() {
+            text.setSpan(object : ElevateBiographyLink(spoiler != null) {
                 override fun onClick(widget: View) {
                     if (spoiler != null) {
                         reveal(spoiler)
@@ -1293,45 +1293,44 @@ internal object ElevateActorInformation {
                             profileLoaded = true
                             val rawAbout = info.optString("biography").takeIf { it.isNotBlank() && it != "null" }
                             val about = rawAbout ?: "No biography available."
-                            if (anilist) {
-                                val revealed = mutableSetOf<Int>()
-                                fun renderBiography() {
-                                    descriptionJob?.cancel()
-                                    descriptionJob = null
-                                    if (!isCurrent() || generation != ticket) return
-                                    val original = anilistBiography(about, revealed,
-                                        activity.colorFromAttribute(R.attr.colorPrimary),
-                                        { uri, view -> openAniListLink(uri, view) }) { index ->
-                                        revealed.add(index)
-                                        renderBiography()
+                            val translateAbout = rawAbout != null
+                            val revealed = mutableSetOf<Int>()
+                            fun renderBiography() {
+                                descriptionJob?.cancel()
+                                descriptionJob = null
+                                if (!isCurrent() || generation != ticket) return
+                                val original = if (anilist) anilistBiography(about, revealed,
+                                    activity.colorFromAttribute(R.attr.colorPrimary),
+                                    { uri, view -> openAniListLink(uri, view) }) { index ->
+                                    revealed.add(index)
+                                    renderBiography()
+                                    updateBiographyToggle()
+                                } else about
+                                biography.text = original
+                                if (anilist) biography.movementMethod = LinkMovementMethod.getInstance()
+                                if (!translateAbout) return
+                                val translator = descriptionTranslator ?: return
+                                val target = translator.targetLanguage() ?: return
+                                descriptionJob = scope.launch {
+                                    val translated = translateProfileDescription(original, translator, target)
+                                    if (translated != null && isCurrent() && generation == ticket &&
+                                        descriptionTranslator === translator && translator.targetLanguage() == target) {
+                                        biography.text = translated
                                         updateBiographyToggle()
-                                    }
-                                    biography.text = original
-                                    biography.movementMethod = LinkMovementMethod.getInstance()
-                                    if (actor.source != ElevateActorSource.ANILIST_CHARACTER || rawAbout == null) return
-                                    val translator = descriptionTranslator ?: return
-                                    val target = translator.targetLanguage() ?: return
-                                    descriptionJob = scope.launch {
-                                        val translated = translateAniListDescription(original, translator, target)
-                                        if (translated != null && isCurrent() && generation == ticket &&
-                                            descriptionTranslator === translator && translator.targetLanguage() == target) {
-                                            biography.text = translated
-                                            updateBiographyToggle()
-                                            biography.doOnPreDraw {
-                                                if (isCurrent() && generation == ticket) updateBiographyToggle()
-                                            }
+                                        biography.doOnPreDraw {
+                                            if (isCurrent() && generation == ticket) updateBiographyToggle()
                                         }
                                     }
                                 }
-                                if (actor.source == ElevateActorSource.ANILIST_CHARACTER && rawAbout != null) {
-                                    refreshDescription = {
-                                        renderBiography()
-                                        updateBiographyToggle()
-                                    }
-                                    descriptionRefresh.add(checkNotNull(refreshDescription))
+                            }
+                            if (translateAbout) {
+                                refreshDescription = {
+                                    renderBiography()
+                                    updateBiographyToggle()
                                 }
-                                renderBiography()
-                            } else biography.text = about
+                                descriptionRefresh.add(checkNotNull(refreshDescription))
+                            }
+                            renderBiography()
                             biographyReady = true
                             updateBiographyToggle()
                             biography.doOnPreDraw {
