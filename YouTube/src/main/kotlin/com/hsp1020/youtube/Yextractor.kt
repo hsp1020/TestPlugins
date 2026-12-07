@@ -563,8 +563,9 @@ open class YoutubeExtractor : ExtractorApi() {
             val watchUrl = "https://www.youtube.com/watch?v=$videoId"
             val context = CloudStreamApp.context
             val prefs = context?.getSharedPreferences("YouTube", android.content.Context.MODE_PRIVATE)
-            val langCode = Loc.currentLanguage()
-            val countryCode = java.util.Locale.getDefault().country.ifEmpty { "US" }
+            val requestLocale = Loc.requestLocale()
+            val langCode = requestLocale.language
+            val countryCode = requestLocale.country
             val visitorData = prefs?.getString("yt_visitor_data", null) ?: "_Mk3UVhY40g"
 
             val cacheValid = cachedPlayerId.isNotEmpty() && System.currentTimeMillis() - lastCacheTime < CACHE_TTL
@@ -688,7 +689,7 @@ open class YoutubeExtractor : ExtractorApi() {
                         val safariHeaders = mapOf(
                             "User-Agent" to SAFARI_USER_AGENT,
                             "Accept-Language" to "$langCode,en-US;q=0.9,en;q=0.8",
-                            "Cookie" to "CONSENT=YES+fx.456722336; PREF=f6=40000000&hl=$langCode;"
+                            "Cookie" to "CONSENT=YES+fx.456722336; PREF=f6=40000000&hl=$langCode&gl=$countryCode;"
                         )
                         val html = app.get(watchUrl, headers = safariHeaders).text
                         val marker = "ytInitialPlayerResponse = "

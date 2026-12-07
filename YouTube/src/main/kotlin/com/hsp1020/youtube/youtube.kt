@@ -63,7 +63,7 @@ class YoutubeProvider(
     )
 
     private data class ChipBootstrapSnapshot(
-        val language: String,
+        val locale: Loc.RequestLocale,
         val apiKey: String,
         val clientVersion: String,
         val visitorData: String?,
@@ -72,7 +72,7 @@ class YoutubeProvider(
     )
 
     private data class PreparedHomePage(
-        val language: String,
+        val locale: Loc.RequestLocale,
         val items: List<SearchResponse>,
         val nextToken: String?,
         val createdAtMs: Long
@@ -141,18 +141,18 @@ class YoutubeProvider(
             channelSortModes[normalizedChannelUrl(url)] = mode
         }
 
-        private fun channelCacheKey(channel: String, tab: String, lang: String, limit: Int): String =
-            "${normalizedChannelUrl(channel)}/$tab|$lang|$limit|${channelSortMode(channel).name}"
+        private fun channelCacheKey(channel: String, tab: String, lang: String): String =
+            "${normalizedChannelUrl(channel)}/$tab|$lang|${channelSortMode(channel).name}"
 
-        internal fun channelLoadedPages(url: String, tab: String, lang: String, limit: Int): Int =
+        internal fun channelLoadedPages(url: String, tab: String, lang: String): Int =
             synchronized(channelTabCache) {
-                channelTabCache[channelCacheKey(url, tab, lang, limit)]?.pagesFetched ?: 0
+                channelTabCache[channelCacheKey(url, tab, lang)]?.pagesFetched ?: 0
             }
 
-        internal fun channelHasMorePages(url: String, tab: String, lang: String, limit: Int): Boolean =
+        internal fun channelHasMorePages(url: String, tab: String, lang: String): Boolean =
             synchronized(channelTabCache) {
-                val cached = channelTabCache[channelCacheKey(url, tab, lang, limit)]
-                cached != null && cached.pagesFetched < limit && !cached.nextToken.isNullOrBlank()
+                val cached = channelTabCache[channelCacheKey(url, tab, lang)]
+                cached != null && !cached.nextToken.isNullOrBlank()
             }
 
         private val providerScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
@@ -192,7 +192,8 @@ class YoutubeProvider(
             val episodes: List<Episode>,
             val savedAtMs: Long,
             val pagesFetched: Int,
-            val nextToken: String?
+            val nextToken: String?,
+            val recentTokens: Set<String>
         )
         private val channelTabCache = Collections.synchronizedMap(
             object : LinkedHashMap<String, CachedChannelTab>(12, 0.75f, true) {
@@ -208,7 +209,7 @@ class YoutubeProvider(
         private var startupFirstDirectRequestAtMs: Long = 0L
 
         private data class ChipBootstrapInFlight(
-            val language: String,
+            val locale: Loc.RequestLocale,
             val deferred: kotlinx.coroutines.Deferred<ChipBootstrapSnapshot?>
         )
 
@@ -358,10 +359,14 @@ class YoutubeProvider(
 
     private var isSearchContext = false
 
-    class YouTubeInterceptor(private val provider: YoutubeProvider) : Interceptor {
+    class YouTubeInterceptor(
+        private val provider: YoutubeProvider,
+        private val locale: Loc.RequestLocale? = null
+    ) : Interceptor {
         private val prefs get() = provider.appPrefs
 
         override fun intercept(chain: Interceptor.Chain): Response {
+            val requestLocale = locale ?: Loc.requestLocale()
             val request = chain.request()
             val urlStr = request.url.toString()
             val isSearchRequest = urlStr.contains("/results") || urlStr.contains("/v1/search")
@@ -375,9 +380,9 @@ class YoutubeProvider(
             }
 
             if (!isSearchRequest) {
-                val (cookies, sapisidVal) = YoutubeUtils.buildCookiesAndExtractSapisid(prefs, provider.lang, "_Mk3UVhY40g", isSearch = false)
+                val (cookies, sapisidVal) = YoutubeUtils.buildCookiesAndExtractSapisid(prefs, requestLocale.language, "_Mk3UVhY40g", isSearch = false, country = requestLocale.country)
                 requestBuilder.addHeader("Cookie", cookies)
-                requestBuilder.addHeader("Accept-Language", "${provider.lang},en-US;q=0.9,en;q=0.8")
+                requestBuilder.addHeader("Accept-Language", "${requestLocale.key},${requestLocale.language};q=0.9,en;q=0.8")
 
                 if (!sapisidVal.isNullOrBlank()) {
                     try {
@@ -390,11 +395,18 @@ class YoutubeProvider(
                     }
                 }
             } else {
-                val (cookies, _) = YoutubeUtils.buildCookiesAndExtractSapisid(prefs, provider.lang, "_Mk3UVhY40g", isSearch = true)
+                val (cookies, _) = YoutubeUtils.buildCookiesAndExtractSapisid(prefs, requestLocale.language, "_Mk3UVhY40g", isSearch = true, country = requestLocale.country)
                 requestBuilder.addHeader("Cookie", cookies)
-                requestBuilder.addHeader("Accept-Language", "${provider.lang},en-US;q=0.9,en;q=0.8")
+                requestBuilder.addHeader("Accept-Language", "${requestLocale.key},${requestLocale.language};q=0.9,en;q=0.8")
             }
 
+            if (!request.url.encodedPath.startsWith("/youtubei/") &&
+                !request.url.encodedPath.startsWith("/api/") && request.method == "GET" &&
+                (request.url.host == "www.youtube.com" || request.url.host == "youtube.com")) {
+                requestBuilder.url(request.url.newBuilder()
+                    .setQueryParameter("hl", requestLocale.language)
+                    .setQueryParameter("gl", requestLocale.country).build())
+            }
             return chain.proceed(requestBuilder.build())
         }
     }
@@ -537,8 +549,8 @@ class YoutubeProvider(
         return out
     }
 
-    private fun readPersistedChips(): List<CachedChip> {
-        val cachedJson = appPrefs?.getString(YoutubeSectionStore.chipsKey(lang), "[]") ?: "[]"
+    private fun readPersistedChips(locale: Loc.RequestLocale): List<CachedChip> {
+        val cachedJson = appPrefs?.getString(YoutubeSectionStore.regionalChipsKey(locale), "[]") ?: "[]"
         return try {
             mapper.readValue<List<CachedChip>>(cachedJson)
         } catch (_: Exception) {
@@ -546,13 +558,13 @@ class YoutubeProvider(
         }
     }
 
-    private suspend fun fetchAndPrepareHomeBootstrap(requestLang: String): HomeBootstrapPayload? {
+    private suspend fun fetchAndPrepareHomeBootstrap(requestLocale: Loc.RequestLocale): HomeBootstrapPayload? {
         return youtubePayloadSemaphore.withPermit {
             currentCoroutineContext().ensureActive()
             val freshUrl = "$mainUrl/?t=${System.currentTimeMillis()}"
             val html = app.get(
                 freshUrl,
-                interceptor = ytInterceptor,
+                interceptor = YouTubeInterceptor(this, requestLocale),
                 headers = mapOf("Cache-Control" to "no-cache", "Pragma" to "no-cache")
             ).textLarge
             currentCoroutineContext().ensureActive()
@@ -593,15 +605,15 @@ class YoutubeProvider(
         }
     }
 
-    private suspend fun refreshChipBootstrap(requestLang: String): ChipBootstrapSnapshot? {
+    private suspend fun refreshChipBootstrap(requestLocale: Loc.RequestLocale): ChipBootstrapSnapshot? {
         val now = System.currentTimeMillis()
         val current = sharedChipBootstrapSnapshot
         val fallback = current?.takeIf {
-            it.language == requestLang && now - it.createdAtMs <= chipBootstrapStaleFallbackMs
+            it.locale == requestLocale && now - it.createdAtMs <= chipBootstrapStaleFallbackMs
         }
 
         try {
-            val payload = fetchAndPrepareHomeBootstrap(requestLang)
+            val payload = fetchAndPrepareHomeBootstrap(requestLocale)
             if (payload == null || payload.apiKey.isBlank() || payload.chips.isEmpty()) {
                 return fallback
             }
@@ -615,12 +627,12 @@ class YoutubeProvider(
                 ?.putString("yt_client_version", payload.clientVersion)
                 ?.apply()
 
-            mergeAndSaveChips(payload.chips.map { CachedChip(it.key, it.value) }, requestLang)
+            mergeAndSaveChips(payload.chips.map { CachedChip(it.key, it.value) }, requestLocale)
 
             val mergedFreshChips = LinkedHashMap<String, String>()
             val previous = sharedChipBootstrapSnapshot
             if (previous != null &&
-                previous.language == requestLang &&
+                previous.locale == requestLocale &&
                 System.currentTimeMillis() - previous.createdAtMs <= chipBootstrapStaleFallbackMs
             ) {
                 mergedFreshChips.putAll(previous.chips)
@@ -629,7 +641,7 @@ class YoutubeProvider(
 
             val createdAt = System.currentTimeMillis()
             val snapshot = ChipBootstrapSnapshot(
-                language = requestLang,
+                locale = requestLocale,
                 apiKey = payload.apiKey,
                 clientVersion = payload.clientVersion,
                 visitorData = payload.visitorData,
@@ -637,7 +649,7 @@ class YoutubeProvider(
                 createdAtMs = createdAt
             )
             sharedPreparedHomePage = PreparedHomePage(
-                language = requestLang,
+                locale = requestLocale,
                 items = payload.homeItems,
                 nextToken = payload.homeNextToken,
                 createdAtMs = createdAt
@@ -652,12 +664,11 @@ class YoutubeProvider(
         }
     }
 
-    private suspend fun ensureChipBootstrap(): ChipBootstrapSnapshot? {
-        val requestLang = lang
+    private suspend fun ensureChipBootstrap(requestLocale: Loc.RequestLocale): ChipBootstrapSnapshot? {
         val now = System.currentTimeMillis()
         val cached = sharedChipBootstrapSnapshot
         if (cached != null &&
-            cached.language == requestLang &&
+            cached.locale == requestLocale &&
             now - cached.createdAtMs <= chipBootstrapTtlMs
         ) {
             return cached
@@ -667,7 +678,7 @@ class YoutubeProvider(
             val lockedNow = System.currentTimeMillis()
             val lockedCached = sharedChipBootstrapSnapshot
             if (lockedCached != null &&
-                lockedCached.language == requestLang &&
+                lockedCached.locale == requestLocale &&
                 lockedNow - lockedCached.createdAtMs <= chipBootstrapTtlMs
             ) {
                 return@synchronized null
@@ -675,15 +686,15 @@ class YoutubeProvider(
 
             val existing = sharedChipBootstrapInFlight
             if (existing != null &&
-                existing.language == requestLang &&
+                existing.locale == requestLocale &&
                 existing.deferred.isActive
             ) {
                 existing.deferred
             } else {
                 val created = providerScope.async {
-                    refreshChipBootstrap(requestLang)
+                    refreshChipBootstrap(requestLocale)
                 }
-                sharedChipBootstrapInFlight = ChipBootstrapInFlight(requestLang, created)
+                sharedChipBootstrapInFlight = ChipBootstrapInFlight(requestLocale, created)
                 created.invokeOnCompletion {
                     synchronized(chipBootstrapCoordinatorLock) {
                         if (sharedChipBootstrapInFlight?.deferred === created) {
@@ -697,7 +708,7 @@ class YoutubeProvider(
 
         if (deferred == null) {
             return sharedChipBootstrapSnapshot?.takeIf {
-                it.language == requestLang &&
+                it.locale == requestLocale &&
                     System.currentTimeMillis() - it.createdAtMs <= chipBootstrapTtlMs
             }
         }
@@ -709,14 +720,15 @@ class YoutubeProvider(
         apiKey: String?,
         clientVersion: String?,
         visitorData: String?,
-        chips: Map<String, String>
+        chips: Map<String, String>,
+        requestLocale: Loc.RequestLocale
     ) {
         if (apiKey.isNullOrBlank() || clientVersion.isNullOrBlank() || chips.isEmpty()) return
 
         val merged = LinkedHashMap<String, String>()
         val previous = sharedChipBootstrapSnapshot
         if (previous != null &&
-            previous.language == lang &&
+            previous.locale == requestLocale &&
             System.currentTimeMillis() - previous.createdAtMs <= chipBootstrapStaleFallbackMs
         ) {
             merged.putAll(previous.chips)
@@ -724,7 +736,7 @@ class YoutubeProvider(
         merged.putAll(chips)
 
         sharedChipBootstrapSnapshot = ChipBootstrapSnapshot(
-            language = lang,
+            locale = requestLocale,
             apiKey = apiKey,
             clientVersion = clientVersion,
             visitorData = visitorData,
@@ -1345,7 +1357,8 @@ class YoutubeProvider(
         val clientContext = linkedMapOf<String, Any>(
             "clientName" to "WEB",
             "clientVersion" to bootstrap.clientVersion,
-            "hl" to bootstrap.language,
+            "hl" to bootstrap.locale.language,
+            "gl" to bootstrap.locale.country,
             "platform" to "DESKTOP"
         )
         if (!bootstrap.visitorData.isNullOrBlank()) {
@@ -1369,7 +1382,7 @@ class YoutubeProvider(
                 apiUrl,
                 json = payload,
                 headers = headers,
-                interceptor = ytInterceptor
+                interceptor = YouTubeInterceptor(this, bootstrap.locale)
             )
             currentCoroutineContext().ensureActive()
             rawResponse.textLarge
@@ -1415,9 +1428,9 @@ class YoutubeProvider(
         }
     }
 
-    private fun mergeAndSaveChips(newChips: List<CachedChip>, language: String) {
+    private fun mergeAndSaveChips(newChips: List<CachedChip>, locale: Loc.RequestLocale) {
         val prefs = appPrefs ?: return
-        val key = YoutubeSectionStore.chipsKey(language)
+        val key = YoutubeSectionStore.regionalChipsKey(locale)
         val existingJson = prefs.getString(key, "[]") ?: "[]"
         val existingChips = runCatching {
             mapper.readValue<List<CachedChip>>(existingJson)
@@ -1427,7 +1440,15 @@ class YoutubeProvider(
         existingChips.forEach { merged[it.name] = it }
         newChips.forEach { merged[it.name] = it }
         runCatching {
-            prefs.edit().putString(key, mapper.writeValueAsString(merged.values.toList())).apply()
+            val json = mapper.writeValueAsString(merged.values.toList())
+            // The original per-language catalog remains available for saved section layouts.
+            val layoutKey = YoutubeSectionStore.chipsKey(locale.language)
+            val layoutChips = runCatching {
+                mapper.readValue<List<CachedChip>>(prefs.getString(layoutKey, "[]") ?: "[]")
+            }.getOrDefault(emptyList()).associateByTo(LinkedHashMap()) { it.name }
+            merged.forEach { (name, chip) -> layoutChips[name] = chip }
+            prefs.edit().putString(key, json)
+                .putString(layoutKey, mapper.writeValueAsString(layoutChips.values.toList())).apply()
         }.onFailure { logError(it) }
     }
 
@@ -2474,16 +2495,19 @@ class YoutubeProvider(
 
     override val mainPage: List<MainPageData>
         get() {
-            val currentLang = lang
+            val requestLocale = Loc.requestLocale()
+            val currentLang = requestLocale.language
+            val regionalChipsJson = appPrefs?.getString(YoutubeSectionStore.regionalChipsKey(requestLocale), null)
             val currentCustomSectionsJson = listOf(
                 appPrefs?.getString("custom_homepages_v3", "[]"),
                 appPrefs?.getString(YoutubeSectionStore.chipsKey(currentLang), "[]"),
+                regionalChipsJson,
                 appPrefs?.getString(YoutubeSectionStore.layoutKey(currentLang), "[]")
             ).joinToString("\u001F") { it ?: "[]" }
 
             val fastCached = sharedCachedMainPageList
             if (fastCached != null &&
-                currentLang == sharedLastLang &&
+                requestLocale.key == sharedLastLang &&
                 currentCustomSectionsJson == sharedLastCustomSectionsJson
             ) {
                 return fastCached
@@ -2492,7 +2516,7 @@ class YoutubeProvider(
             return synchronized(mainPageCacheLock) {
                 val lockedCached = sharedCachedMainPageList
                 if (lockedCached != null &&
-                    currentLang == sharedLastLang &&
+                    requestLocale.key == sharedLastLang &&
                     currentCustomSectionsJson == sharedLastCustomSectionsJson
                 ) {
                     return@synchronized lockedCached
@@ -2501,7 +2525,8 @@ class YoutubeProvider(
                 val customSections = getCustomHomepages()
                 val list = mutableListOf<MainPageData>()
 
-                val cachedChipsJson = appPrefs?.getString(YoutubeSectionStore.chipsKey(currentLang), "[]") ?: "[]"
+                val cachedChipsJson = regionalChipsJson
+                    ?: appPrefs?.getString(YoutubeSectionStore.chipsKey(currentLang), "[]") ?: "[]"
                 val cachedChipsMap = try {
                     mapper.readValue<List<CachedChip>>(cachedChipsJson).associateBy { it.name }
                 } catch (e: Exception) {
@@ -2540,13 +2565,13 @@ class YoutubeProvider(
                     .filter { it.isEnabled }
                     .map { section ->
                         val url = YoutubeUtils.urlDecode(section.url)
-                        "$currentLang|${if (url == "Home") mainUrl else url}"
+                        "${requestLocale.key}|${if (url == "Home") mainUrl else url}"
                     }.toSet()
                 synchronized(directMainPageLock) {
                     directMainPageCache.keys.retainAll(activeKeys)
                 }
 
-                sharedLastLang = currentLang
+                sharedLastLang = requestLocale.key
                 sharedLastCustomSectionsJson = currentCustomSectionsJson
                 sharedCachedMainPageList = list
                 list
@@ -2570,8 +2595,8 @@ class YoutubeProvider(
         savedContinuationToken = null
     }
 
-    private fun homeCacheKey(requestData: String): String =
-        "$lang|${if (requestData == "Home") mainUrl else requestData}"
+    private fun homeCacheKey(requestData: String, locale: Loc.RequestLocale): String =
+        "${locale.key}|${if (requestData == "Home") mainUrl else requestData}"
 
     private fun getCachedHomePage(cacheKey: String): DirectPageResult? {
         val now = System.currentTimeMillis()
@@ -2600,24 +2625,24 @@ class YoutubeProvider(
         }
     }
 
-    private fun getFreshPreparedHomePage(): PreparedHomePage? {
+    private fun getFreshPreparedHomePage(requestLocale: Loc.RequestLocale): PreparedHomePage? {
         val prepared = sharedPreparedHomePage ?: return null
         val age = System.currentTimeMillis() - prepared.createdAtMs
         return prepared.takeIf {
-            it.language == lang && age in 0L..PREPARED_HOME_REUSE_MS
+            it.locale == requestLocale && age in 0L..PREPARED_HOME_REUSE_MS
         }
     }
 
-    private suspend fun loadDirectPage1(requestData: String): DirectPageResult? {
+    private suspend fun loadDirectPage1(requestData: String, requestLocale: Loc.RequestLocale): DirectPageResult? {
         val targetUrl = if (requestData == "Home") mainUrl else requestData
-        val cacheKey = homeCacheKey(requestData)
+        val cacheKey = homeCacheKey(requestData, requestLocale)
         getCachedHomePage(cacheKey)?.let { return it }
         awaitStartupDirectRequestSettle()
         return youtubePayloadSemaphore.withPermit {
             currentCoroutineContext().ensureActive()
             val html = app.get(
                 targetUrl,
-                interceptor = ytInterceptor,
+                interceptor = YouTubeInterceptor(this, requestLocale),
                 headers = mapOf("Cache-Control" to "no-cache", "Pragma" to "no-cache")
             ).textLarge
             currentCoroutineContext().ensureActive()
@@ -2645,12 +2670,12 @@ class YoutubeProvider(
             if (requestData == "Home") {
                 val chips = extractChipTokens(initialData)
                 if (chips.isNotEmpty()) {
-                    mergeAndSaveChips(chips.map { CachedChip(it.key, it.value) }, lang)
+                    mergeAndSaveChips(chips.map { CachedChip(it.key, it.value) }, requestLocale)
                     publishChipBootstrapFromHome(
                         savedApiKey,
                         savedClientVersion,
                         savedVisitorData,
-                        chips
+                        chips, requestLocale
                     )
                 }
             }
@@ -2675,7 +2700,7 @@ class YoutubeProvider(
             storeCachedHomePage(cacheKey, result)
             if (requestData == "Home") {
                 sharedPreparedHomePage = PreparedHomePage(
-                    language = lang,
+                    locale = requestLocale,
                     items = result.items,
                     nextToken = result.nextToken,
                     createdAtMs = System.currentTimeMillis()
@@ -2790,10 +2815,9 @@ class YoutubeProvider(
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
         val rawRequestData = request.data
         val requestData = YoutubeUtils.urlDecode(rawRequestData)
-        val maxPages = appPrefs?.getInt("channel_pages_limit", 36) ?: 36
-        if (page > maxPages) {
-            return newHomePageResponse(request, emptyList(), hasNext = false)
-        }
+        val requestLocale = Loc.requestLocale()
+        val ytInterceptor = YouTubeInterceptor(this, requestLocale)
+        val continuationKey = homeCacheKey(requestData, requestLocale)
 
         val results = mutableListOf<SearchResponse>()
         val seenIds = mutableSetOf<String>()
@@ -2803,24 +2827,24 @@ class YoutubeProvider(
         try {
             if (isChip) {
                 if (page == 1) {
-                    val cached = getCachedHomePage(homeCacheKey(requestData))
+                    val cached = getCachedHomePage(continuationKey)
                     if (cached != null) {
                         results.addAll(cached.items)
                         nextContinuation = cached.nextToken
                         if (!cached.nextToken.isNullOrBlank()) {
-                            val session = chipCatalogSessions["$lang|$requestData"]
-                            if (session == null || session.bootstrap.language != lang) {
-                                ensureChipBootstrap()?.let { bootstrap ->
+                            val session = chipCatalogSessions[continuationKey]
+                            if (session == null || session.bootstrap.locale != requestLocale) {
+                                ensureChipBootstrap(requestLocale)?.let { bootstrap ->
                                     val restored = ChipCatalogSession(bootstrap)
                                     restored.pageTokens[2] = cached.nextToken
-                                    chipCatalogSessions["$lang|$requestData"] = restored
+                                    chipCatalogSessions[continuationKey] = restored
                                 }
                             }
                         }
                     } else {
-                        val bootstrap = ensureChipBootstrap()
+                        val bootstrap = ensureChipBootstrap(requestLocale)
                         if (bootstrap != null) {
-                            val persistedChips = readPersistedChips()
+                            val persistedChips = readPersistedChips(requestLocale)
                             val chipName: String?
                             val tokenToUse: String?
 
@@ -2833,14 +2857,14 @@ class YoutubeProvider(
                                 val legacyToken = requestData.removePrefix("chip_")
                                 chipName = persistedChips.firstOrNull { it.token == legacyToken }?.name
                                 val freshToken = chipName?.let { bootstrap.chips[it] }
-                                tokenToUse = freshToken ?: legacyToken
+                                tokenToUse = freshToken ?: persistedChips.firstOrNull { it.token == legacyToken }?.token
                             }
 
                             if (!tokenToUse.isNullOrBlank()) {
                                 val browse = executeChipBrowseAndProcess(bootstrap, tokenToUse, requestData, 1)
                                 if (browse != null) {
                                     results.addAll(browse.items)
-                                    val nextToken = browse.nextToken
+                                    val nextToken = browse.nextToken?.takeUnless { it == tokenToUse }
                                     nextContinuation = nextToken
                                     
 
@@ -2849,9 +2873,9 @@ class YoutubeProvider(
                                         if (!nextToken.isNullOrBlank()) {
                                             newSession.pageTokens[2] = nextToken
                                         }
-                                        chipCatalogSessions["$lang|$requestData"] = newSession
+                                        chipCatalogSessions[continuationKey] = newSession
                                         storeCachedHomePage(
-                                            homeCacheKey(requestData),
+                                            continuationKey,
                                             DirectPageResult(results.toList(), nextToken)
                                         )
                                     }
@@ -2861,17 +2885,18 @@ class YoutubeProvider(
                         }
                     }
                 } else {
-                    val session = chipCatalogSessions["$lang|$requestData"]
+                    val session = chipCatalogSessions[continuationKey]
                     val tokenToUse = session?.pageTokens?.get(page)
                     if (session != null && !tokenToUse.isNullOrBlank()) {
                         val browse = executeChipBrowseAndProcess(session.bootstrap, tokenToUse, requestData, page)
                         if (browse != null) {
                             results.addAll(browse.items)
-                            val nextToken = browse.nextToken
+                            val nextToken = browse.nextToken?.takeUnless { it == tokenToUse || session.pageTokens.any { (index, token) -> index <= page && token == it } }
                             nextContinuation = nextToken
                             
                             if (!nextToken.isNullOrBlank()) {
                                 session.pageTokens[page + 1] = nextToken
+                                session.pageTokens.keys.removeIf { it < page - 100 }
                             } else {
                                 session.pageTokens.remove(page + 1)
                             }
@@ -2881,8 +2906,8 @@ class YoutubeProvider(
                 }
             } else if (page == 1) {
                 if (requestData == "Home") {
-                    val prepared = getFreshPreparedHomePage()
-                    val cached = if (prepared == null) getCachedHomePage(homeCacheKey(requestData)) else null
+                    val prepared = getFreshPreparedHomePage(requestLocale)
+                    val cached = if (prepared == null) getCachedHomePage(continuationKey) else null
                     if (prepared != null) {
                         results.addAll(prepared.items)
                         nextContinuation = prepared.nextToken
@@ -2890,14 +2915,14 @@ class YoutubeProvider(
                         results.addAll(cached.items)
                         nextContinuation = cached.nextToken
                     } else {
-                        ensureChipBootstrap()
+                        ensureChipBootstrap(requestLocale)
                         currentCoroutineContext().ensureActive()
-                        val refreshed = getFreshPreparedHomePage()
+                        val refreshed = getFreshPreparedHomePage(requestLocale)
                         if (refreshed != null) {
                             results.addAll(refreshed.items)
                             nextContinuation = refreshed.nextToken
                         } else {
-                            val direct = loadDirectPage1(requestData)
+                            val direct = loadDirectPage1(requestData, requestLocale)
                             if (direct != null) {
                                 results.addAll(direct.items)
                                 nextContinuation = direct.nextToken
@@ -2905,14 +2930,14 @@ class YoutubeProvider(
                         }
                     }
                 } else {
-                    val direct = loadDirectPage1(requestData)
+                    val direct = loadDirectPage1(requestData, requestLocale)
                     if (direct != null) {
                         results.addAll(direct.items)
                         nextContinuation = direct.nextToken
                     }
                 }
             } else {
-                var tokenToUse = getSavedContinuationToken(requestData)
+                var tokenToUse = getSavedContinuationToken(continuationKey)
 
                 if (!tokenToUse.isNullOrBlank() && results.isEmpty()) {
                     val apiKey = savedApiKey ?: appPrefs?.getString("yt_api_key", null)
@@ -2929,7 +2954,8 @@ class YoutubeProvider(
                             "client" to mapOf(
                                 "clientName" to "WEB",
                                 "clientVersion" to cVersion,
-                                "hl" to lang,
+                                "hl" to requestLocale.language,
+                                "gl" to requestLocale.country,
                                 "platform" to "DESKTOP"
                             )
                         ),
@@ -2963,7 +2989,7 @@ class YoutubeProvider(
                             isSearch = false,
                             playlistId = playlistId
                         )
-                        nextContinuation = findTokenRecursive(response)
+                        nextContinuation = findTokenRecursive(response)?.takeUnless { it == tokenToUse }
                     }
                 }
             }
@@ -2975,7 +3001,7 @@ class YoutubeProvider(
         }
 
         if (!isChip) {
-            saveContinuationToken(requestData, nextContinuation)
+            saveContinuationToken(continuationKey, nextContinuation)
         }
 
         if (requestData.contains("history", ignoreCase = true)) {
@@ -3013,10 +3039,9 @@ class YoutubeProvider(
     }
 
     override suspend fun search(query: String, page: Int): SearchResponseList? {
-        val maxPages = appPrefs?.getInt("channel_pages_limit", 36) ?: 36
-        if (page > maxPages) {
-            return newSearchResponseList(emptyList(), false)
-        }
+        val requestLocale = Loc.requestLocale()
+        val ytInterceptor = YouTubeInterceptor(this, requestLocale)
+        val continuationKey = "search_token_${requestLocale.key}|$query"
 
         val results = mutableListOf<SearchResponse>()
         if (page == 1) {
@@ -3038,7 +3063,7 @@ class YoutubeProvider(
         
         try {
             if (page == 1) {
-                saveContinuationToken("search_token_$lang", null)
+                saveContinuationToken(continuationKey, null)
                 val encoded = URLEncoder.encode(actualQuery, "utf-8")
                 val url = "$mainUrl/results?search_query=$encoded$spParam"
                 val html = app.get(url, interceptor = ytInterceptor).text
@@ -3054,10 +3079,10 @@ class YoutubeProvider(
                 if (initialData != null) {
                     processRecursive(initialData, results, seenIds, playlistMode, isSearch = true)
                     val localContToken = findTokenRecursive(initialData)
-                    saveContinuationToken("search_token_$lang", localContToken)
+                    saveContinuationToken(continuationKey, localContToken)
                 }
             } else {
-                val tokenToUse = getSavedContinuationToken("search_token_$lang")
+                val tokenToUse = getSavedContinuationToken(continuationKey)
                 if (!tokenToUse.isNullOrBlank()) {
                     val apiKey = savedApiKey ?: appPrefs?.getString("yt_api_key", null)
                     val vData = savedVisitorData ?: appPrefs?.getString("yt_visitor_data", null) ?: ""
@@ -3067,8 +3092,8 @@ class YoutubeProvider(
                             "client" to mapOf(
                                 "clientName" to "WEB",
                                 "clientVersion" to "2.20240101.00",
-                                "hl" to lang,
-                                "gl" to "US",
+                                "hl" to requestLocale.language,
+                                "gl" to requestLocale.country,
                                 "visitorData" to vData
                             )
                         ),
@@ -3083,12 +3108,12 @@ class YoutubeProvider(
                             ?: response["onResponseReceivedCommands"] 
                             ?: response
                         processRecursive(actions, results, seenIds, playlistMode, isSearch = true)
-                        val localContToken = findTokenRecursive(response)
-                        saveContinuationToken("search_token_$lang", localContToken)
+                        val localContToken = findTokenRecursive(response)?.takeUnless { it == tokenToUse }
+                        saveContinuationToken(continuationKey, localContToken)
                     }
                 }
             }
-            return newSearchResponseList(results, !getSavedContinuationToken("search_token_$lang").isNullOrBlank())
+            return newSearchResponseList(results, !getSavedContinuationToken(continuationKey).isNullOrBlank())
         } catch (e: Exception) {
             return newSearchResponseList(emptyList(), false)
         }
@@ -3564,7 +3589,7 @@ class YoutubeProvider(
 
     internal fun cacheChannelResponse(url: String, page: TvSeriesLoadResponse) {
         if (directPageCache.size >= 16) directPageCache.clear()
-        directPageCache[url] = page
+        directPageCache["${Loc.requestLocale().key}|$url"] = page
     }
 
     private data class NativeChannelSort(val label: String, val token: String)
@@ -3612,29 +3637,26 @@ class YoutubeProvider(
         }.takeIf { it.size >= 3 }?.take(3)
     }
 
-    private fun rememberChannelSortLabels(channel: String, data: Map<String, Any>?) {
+    private fun rememberChannelSortLabels(channel: String, data: Map<String, Any>?, locale: Loc.RequestLocale) {
         val labels = nativeChannelSort(data)?.map { it.label } ?: return
-        val key = "${normalizedChannelUrl(channel)}|$lang"
+        val key = "${normalizedChannelUrl(channel)}|${locale.key}"
         channelSortLabels[key] = labels
     }
 
-    /** One-shot detail cache, valid for the entire playback regardless of duration. */
-    internal fun channelPageLimit(): Int =
-        appPrefs?.getInt("channel_pages_limit", 36) ?: 36
-
     internal fun channelLoadedPages(url: String, tab: String): Int =
-        Companion.channelLoadedPages(url, tab, lang, channelPageLimit())
+        Companion.channelLoadedPages(url, tab, Loc.requestLocale().key)
 
     internal fun channelHasMorePages(url: String, tab: String): Boolean =
-        Companion.channelHasMorePages(url, tab, lang, channelPageLimit())
+        Companion.channelHasMorePages(url, tab, Loc.requestLocale().key)
 
     internal suspend fun loadChannelPages(url: String, targetPages: Int, tab: String): TvSeriesLoadResponse? =
         loadPage(url, direct = false, channelTargetPages = targetPages,
             channelExpansionTab = tab) as? TvSeriesLoadResponse
 
     override suspend fun load(url: String): LoadResponse {
-        val cached = directPageCache.remove(url)
-        val response = cached ?: loadPage(url, direct = false)
+        val requestLocale = Loc.requestLocale()
+        val cached = directPageCache.remove("${requestLocale.key}|$url")
+        val response = cached ?: loadPage(url, direct = false, requestLocale = requestLocale)
         if (url.contains("/shorts/") && response is TvSeriesLoadResponse) {
             YoutubeUtils.extractYoutubeId(url)?.let { videoId ->
                 val episode = response.episodes.firstOrNull {
@@ -3678,15 +3700,16 @@ class YoutubeProvider(
     /** Supply a network-free detail fallback for Back, for both videos and Shorts. */
     internal fun cacheDirectReturnPage(url: String, page: TvSeriesLoadResponse) {
         if (directPageCache.size >= 16) directPageCache.clear()
-        directPageCache[url] = page
+        directPageCache["${Loc.requestLocale().key}|$url"] = page
     }
 
     /** Fetch HTML metadata only after stream links resolve; never block initial playback. */
     internal suspend fun prefetchDirectDetails(url: String): TvSeriesLoadResponse? {
-        val page = loadPage(url, direct = true)
+        val requestLocale = Loc.requestLocale()
+        val page = loadPage(url, direct = true, requestLocale = requestLocale)
             as? TvSeriesLoadResponse ?: return null
         if (directPageCache.size >= 16) directPageCache.clear()
-        directPageCache[url] = page
+        directPageCache["${requestLocale.key}|$url"] = page
         return page
     }
 
@@ -3696,8 +3719,10 @@ class YoutubeProvider(
 
     private suspend fun loadPage(
         url: String, direct: Boolean, channelTargetPages: Int = 2,
-        channelExpansionTab: String? = null
+        channelExpansionTab: String? = null,
+        requestLocale: Loc.RequestLocale = Loc.requestLocale()
     ): LoadResponse {
+        val ytInterceptor = YouTubeInterceptor(this, requestLocale)
         if (url.contains("/shorts/")) {
             val videoId = YoutubeUtils.extractYoutubeId(url) ?: "video"
             val useSearchList = url.contains("ctx=search")
@@ -3868,16 +3893,15 @@ class YoutubeProvider(
                 }
 
                 val channelUrl = "$cleanUrl/videos"
-                val maxPagesLimit = channelPageLimit()
-                val pageTarget = channelTargetPages.coerceIn(1, maxPagesLimit.coerceAtLeast(1))
-                val headerKey = "${normalizedChannelUrl(cleanUrl)}|$lang"
+                val pageTarget = channelTargetPages.coerceAtLeast(1)
+                val headerKey = "${normalizedChannelUrl(cleanUrl)}|${requestLocale.key}"
                 // Expansion reuses metadata only when both tab caches are still valid
                 // for the current channel, language, and sort order.
                 val cachedHeader = if (channelExpansionTab == "videos" || channelExpansionTab == "shorts") {
                     val now = System.currentTimeMillis()
                     val tabsValid = synchronized(channelTabCache) {
                         listOf("videos", "shorts").all { tab ->
-                            val cached = channelTabCache[channelCacheKey(cleanUrl, tab, lang, maxPagesLimit)]
+                            val cached = channelTabCache[channelCacheKey(cleanUrl, tab, requestLocale.key)]
                             cached != null && cached.episodes.isNotEmpty() &&
                                 (now - cached.savedAtMs) in 0L..(
                                     if (cached.nextToken.isNullOrBlank()) CHANNEL_TAB_REUSE_MS
@@ -3900,7 +3924,7 @@ class YoutubeProvider(
                 val data = if (response != null) {
                     extractChannelInitialData(html) ?: throw ErrorLoadingException("Failed to extract channel data")
                 } else null
-                if (data != null) rememberChannelSortLabels(cleanUrl, data)
+                if (data != null) rememberChannelSortLabels(cleanUrl, data, requestLocale)
                 val channelTabs = (safeGet(data, "contents", "twoColumnBrowseResultsRenderer", "tabs")
                     ?: safeGet(data, "contents", "singleColumnBrowseResultsRenderer", "tabs")) as? List<*>
                 fun channelTabTitle(suffix: String): String? = channelTabs?.firstNotNullOfOrNull { tab ->
@@ -4002,7 +4026,7 @@ class YoutubeProvider(
                 suspend fun fetchTab(tabUrl: String): List<Episode> {
                     val baseTabUrl = tabUrl.substringBefore("?")
                     val tabName = if (baseTabUrl.endsWith("/shorts")) "shorts" else "videos"
-                    val cacheKey = channelCacheKey(cleanUrl, tabName, lang, maxPagesLimit)
+                    val cacheKey = channelCacheKey(cleanUrl, tabName, requestLocale.key)
                     val startedMs = System.currentTimeMillis()
                     val snapshot = synchronized(channelTabCache) {
                         channelTabCache[cacheKey]?.let { item ->
@@ -4027,6 +4051,7 @@ class YoutubeProvider(
                     var cacheable = true
                     var pagesFetchedLocal = snapshot?.pagesFetched ?: 1
                     var currentToken: String? = snapshot?.nextToken
+                    val requestedTokens = LinkedHashSet(snapshot?.recentTokens.orEmpty())
                     try {
                         if (snapshot == null) {
                         // The channel header already fetched and parsed /videos.
@@ -4130,7 +4155,7 @@ class YoutubeProvider(
                                     "$mainUrl/youtubei/v1/browse?key=$apiKey",
                                     json = mapOf("context" to mapOf("client" to mapOf(
                                         "clientName" to "WEB", "clientVersion" to clientVersion,
-                                        "hl" to lang, "gl" to "US",
+                                        "hl" to requestLocale.language, "gl" to requestLocale.country,
                                         "visitorData" to (visitorData ?: ""), "platform" to "DESKTOP"
                                     )), "continuation" to token),
                                     headers = mapOf(
@@ -4175,6 +4200,10 @@ class YoutubeProvider(
 
                         }
                         while (!currentToken.isNullOrBlank() && pagesFetchedLocal < tabPageTarget && !apiKey.isNullOrBlank()) {
+                            if (!requestedTokens.add(currentToken)) {
+                                currentToken = null
+                                break
+                            }
                             try {
                                 pagesFetchedLocal += 1
                                 val apiUrl = "$mainUrl/youtubei/v1/browse?key=$apiKey"
@@ -4183,8 +4212,8 @@ class YoutubeProvider(
                                         "client" to mapOf(
                                             "clientName" to "WEB",
                                             "clientVersion" to clientVersion,
-                                            "hl" to lang,
-                                            "gl" to "US",
+                                            "hl" to requestLocale.language,
+                                            "gl" to requestLocale.country,
                                             "visitorData" to (visitorData ?: ""),
                                             "platform" to "DESKTOP"
                                         )
@@ -4210,6 +4239,7 @@ class YoutubeProvider(
                                 }
                                 extractVideosFromItems(javaContinuationItems, tabEpisodes, baseTabUrl.endsWith("/shorts"))
                                 currentToken = findContinuationFromItems(javaContinuationItems)
+                                    ?.takeUnless { it in requestedTokens }
                             } catch (e: Exception) {
                                 cacheable = false
                                 break
@@ -4231,7 +4261,7 @@ class YoutubeProvider(
                         synchronized(channelTabCache) {
                             channelTabCache[cacheKey] = CachedChannelTab(
                                 tabEpisodes.map { it.copy() }, System.currentTimeMillis(),
-                                pagesFetchedLocal, currentToken
+                                pagesFetchedLocal, currentToken, requestedTokens.toList().takeLast(32).toSet()
                             )
                         }
                     }
@@ -4605,6 +4635,8 @@ class YoutubeProvider(
     ): Boolean {
         val videoId = YoutubeUtils.extractYoutubeId(data) ?: data
         val isShort = data.contains("/shorts/")
+        val requestLocale = Loc.requestLocale()
+        val ytInterceptor = YouTubeInterceptor(this, requestLocale)
 
         val fullUrl = "https://www.youtube.com/watch?v=$videoId"
 
@@ -4633,7 +4665,7 @@ class YoutubeProvider(
                 val payload = mapOf(
                     "videoId" to videoId,
                     "context" to mapOf(
-                        "client" to mapOf("clientName" to "WEB", "clientVersion" to "2.20240725.01.00", "hl" to lang)
+                        "client" to mapOf("clientName" to "WEB", "clientVersion" to "2.20240725.01.00", "hl" to requestLocale.language, "gl" to requestLocale.country)
                     )
                 )
                 val webHeaders = mapOf(

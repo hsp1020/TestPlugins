@@ -44,7 +44,8 @@ object YoutubeUtils {
         prefs: SharedPreferences?, 
         lang: String, 
         fallbackVisitor: String,
-        isSearch: Boolean = false
+        isSearch: Boolean = false,
+        country: String = Loc.requestLocale().country
     ): Pair<String, String?> {
         val cookieBuilder = java.lang.StringBuilder()
         val visitor = prefs?.getString("VISITOR_INFO1_LIVE", null)
@@ -65,7 +66,7 @@ object YoutubeUtils {
                 }
             }
         }
-        cookieBuilder.append("PREF=f6=40000000&hl=$lang; CONSENT=YES+fx.456722336;")
+        cookieBuilder.append("PREF=f6=40000000&hl=$lang&gl=$country; CONSENT=YES+fx.456722336;")
         return Pair(cookieBuilder.toString(), sapisidVal)
     }
 

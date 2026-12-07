@@ -47,6 +47,7 @@ data class CustomSection(
 internal object YoutubeSectionStore {
     private val mapper = jacksonObjectMapper()
     fun chipsKey(language: String) = "yt_cached_chips_$language"
+    fun regionalChipsKey(locale: Loc.RequestLocale) = chipsKey(locale.key)
     fun layoutKey(language: String) = "yt_chip_layout_$language"
     private fun isChip(url: String) = url.startsWith("chip_name_")
 
@@ -144,7 +145,6 @@ class YoutubeSettingsBottomSheet(private val sharedPref: SharedPreferences) : Bo
     class PrefsFragment(private val sharedPref: SharedPreferences) : PreferenceFragmentCompat() {
 
         private val KEY_VISITOR = "VISITOR_INFO1_LIVE"
-        private val KEY_PAGES = "channel_pages_limit"
         private val KEY_PLAYLIST_TAG = "playlist_search_tag"
         
         private val KEY_DOWNLOADER_TYPE = "downloader_app_type"
@@ -156,7 +156,6 @@ class YoutubeSettingsBottomSheet(private val sharedPref: SharedPreferences) : Bo
         private lateinit var loginStatusPref: Preference
         private lateinit var visitorPref: EditTextPreference
         private lateinit var clearPref: Preference
-        private lateinit var pagesPref: SeekBarPreference
         private lateinit var playlistTagPref: EditTextPreference
         private lateinit var homeCategory: PreferenceCategory
         private lateinit var manageChannelsPref: Preference
@@ -279,26 +278,6 @@ class YoutubeSettingsBottomSheet(private val sharedPref: SharedPreferences) : Bo
 
             customCategory = PreferenceCategory(ctx)
             preferenceScreen.addPreference(customCategory)
-
-            pagesPref = SeekBarPreference(ctx).apply {
-                key = KEY_PAGES
-                min = 1; max = 100
-                setDefaultValue(6)
-                showSeekBarValue = true
-                setOnPreferenceChangeListener { _, newVal ->
-                    val pagesVal = newVal as Int
-                    sharedPref.edit().putInt(KEY_PAGES, pagesVal).apply()
-                    defaultPrefs.edit().putInt(KEY_PAGES, pagesVal).apply()
-                    true
-                }
-            }
-            val currentPages = if (sharedPref.contains(KEY_PAGES)) {
-                sharedPref.getInt(KEY_PAGES, 6)
-            } else {
-                defaultPrefs.getInt(KEY_PAGES, 6)
-            }
-            pagesPref.value = currentPages
-            customCategory.addPreference(pagesPref)
 
             playlistTagPref = EditTextPreference(ctx).apply {
                 key = KEY_PLAYLIST_TAG
@@ -463,8 +442,6 @@ class YoutubeSettingsBottomSheet(private val sharedPref: SharedPreferences) : Bo
 
             clearPref.title = Loc.getString(sharedPref, "logout_btn")
 
-            pagesPref.title = Loc.getString(sharedPref, "pages_limit")
-            pagesPref.summary = Loc.getString(sharedPref, "pages_sum")
 
             playlistTagPref.title = Loc.getString(sharedPref, "playlist_tag")
             playlistTagPref.dialogTitle = Loc.getString(sharedPref, "tag_hint")

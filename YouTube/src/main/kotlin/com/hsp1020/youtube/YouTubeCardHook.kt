@@ -1416,7 +1416,7 @@ internal class YouTubeCardHook(private val app: Application) : Application.Activ
             val owner = fragment ?: return
             if (screens[owner] !== this || !root.isAttachedToWindow) return
             val provider = APIHolder.getApiFromNameNull("YouTube") as? YoutubeProvider ?: return
-            val labels = YoutubeProvider.channelSortLabels(pageUrl, provider.lang) ?: return
+            val labels = YoutubeProvider.channelSortLabels(pageUrl, Loc.requestLocale().key) ?: return
             if (labels.size != 3) return
             fun label(mode: YoutubeProvider.ChannelSortMode): String = when (mode) {
                 YoutubeProvider.ChannelSortMode.LATEST -> labels[0]
@@ -1471,7 +1471,6 @@ internal class YouTubeCardHook(private val app: Application) : Application.Activ
                                     // the page depth from the previously selected sort.
                                     val cachedPages = provider.channelLoadedPages(pageUrl, "videos")
                                     val targetPages = cachedPages.coerceAtLeast(2)
-                                        .coerceAtMost(provider.channelPageLimit())
                                     val response = withContext(Dispatchers.IO) {
                                         provider.loadChannelPages(pageUrl, targetPages, "videos")
                                     }
@@ -1618,7 +1617,7 @@ internal class YouTubeCardHook(private val app: Application) : Application.Activ
                 model.selectedRangeIndex.value!! >= 0
             if (!initialExpansion && model.selectedRangeIndex.value != ranges.lastIndex) return
             if (initialExpansion) channelInitialExpansionStarted.add(tab)
-            val nextPages = (loadedPages + 5).coerceAtMost(provider.channelPageLimit())
+            val nextPages = loadedPages + 5
             if (nextPages <= loadedPages) return
             val requestedMode = YoutubeProvider.channelSortMode(pageUrl)
             channelLoading = true

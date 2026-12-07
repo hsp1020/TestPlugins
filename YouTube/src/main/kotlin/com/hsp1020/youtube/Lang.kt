@@ -5,16 +5,34 @@ import androidx.preference.PreferenceManager
 import com.lagradost.cloudstream3.CloudStreamApp
 import com.lagradost.cloudstream3.R
 import com.lagradost.cloudstream3.ui.settings.getCurrentLocale
+import android.icu.util.ULocale
 import java.util.Locale
 
 object Loc {
-    fun currentLanguage(): String {
-        val context = CloudStreamApp.context ?: return Locale.getDefault().language.ifBlank { "en" }
+    private fun currentLocale(): Locale {
+        val context = CloudStreamApp.context ?: return Locale.getDefault()
         val saved = PreferenceManager.getDefaultSharedPreferences(context)
             .getString(context.getString(R.string.locale_key), null)
         val languageTag = (saved?.takeIf { it.isNotBlank() } ?: getCurrentLocale(context))
             .replace('_', '-')
-        return Locale.forLanguageTag(languageTag).language.ifBlank { "en" }
+        return Locale.forLanguageTag(languageTag)
+    }
+
+    fun currentLanguage(): String = currentLocale().language.ifBlank { "en" }
+
+    data class RequestLocale(val language: String, val country: String) {
+        val key: String get() = "$language-$country"
+    }
+
+    fun requestLocale(): RequestLocale {
+        val locale = currentLocale()
+        val language = locale.language.ifBlank { "en" }
+        val country = locale.country.ifBlank {
+            // Keep CloudStream's pt / pt-BR distinction, as in StremioC and Elevate.
+            if (language == "pt") "PT"
+            else ULocale.addLikelySubtags(ULocale.forLocale(locale)).country
+        }.takeIf { it.length == 2 } ?: "US"
+        return RequestLocale(language, country)
     }
 
     val availableLanguages = listOf(
@@ -72,8 +90,6 @@ object Loc {
             "player_engine" to "محرك التشغيل",
             "player_advanced" to "متقدم (1080p/4K + ترجمة تلقائية)",
             "player_classic" to "كلاسيكي (مدمج CloudStream)",
-            "pages_limit" to "عدد صفحات تحميل القناة",
-            "pages_sum" to "عدد الصفحات التي يتم جلبها عند فتح قناة",
             "playlist_tag" to "وسم بحث القوائم",
             "tag_hint" to "اكتب الوسم الذي تريده (مثال: {p})",
             "current" to "الحالي: ",
@@ -119,8 +135,6 @@ object Loc {
             "player_engine" to "Player Engine",
             "player_advanced" to "Advanced (1080p/4K + Auto-Translate)",
             "player_classic" to "Classic (CloudStream Built-in)",
-            "pages_limit" to "Channel Pages Limit",
-            "pages_sum" to "Pages fetched when opening a channel",
             "playlist_tag" to "Playlist Search Tag",
             "tag_hint" to "Enter tag (e.g. {p} or playlist:)",
             "current" to "Current: ",
@@ -172,8 +186,6 @@ object Loc {
             "player_engine" to "Oynatıcı Motoru",
             "player_advanced" to "Gelişmiş (1080p/4K + Oto-Çeviri)",
             "player_classic" to "Klasik (Bulut Akışı Yerleşik)",
-            "pages_limit" to "Kanal Sayfa Sınırı",
-            "pages_sum" to "Bir kanal açıldığında getirilen sayfalar",
             "playlist_tag" to "Oynatma Listesi Arama Etiketi",
             "tag_hint" to "Etiket girin (örn. {p})",
             "current" to "Geçerli: ",
@@ -219,8 +231,6 @@ object Loc {
             "player_engine" to "Motor del reproductor",
             "player_advanced" to "Avanzado (1080p/4K + Auto-Traducción)",
             "player_classic" to "Clásico (Integrado)",
-            "pages_limit" to "Límite de páginas del canal",
-            "pages_sum" to "Páginas obtenidas al abrir un canal",
             "playlist_tag" to "Etiqueta de búsqueda de Playlist",
             "tag_hint" to "Introduce etiqueta (ej. {p})",
             "current" to "Actual: ",
@@ -267,8 +277,6 @@ object Loc {
             "player_engine" to "Player-Engine",
             "player_advanced" to "Erweitert (1080p/4K + Auto-Übersetzung)",
             "player_classic" to "Klassisch (CloudStream integriert)",
-            "pages_limit" to "Seitenlimit für Kanäle",
-            "pages_sum" to "Seiten, die beim Öffnen eines Kanals abgerufen werden",
             "playlist_tag" to "Playlist-Such-Tag",
             "tag_hint" to "Tag eingeben (z.B. {p})",
             "current" to "Aktuell: ",
@@ -314,8 +322,6 @@ object Loc {
             "player_engine" to "Moteur de lecteur",
             "player_advanced" to "Avancé (1080p/4K + Traduction auto)",
             "player_classic" to "Classique (Intégré à CloudStream)",
-            "pages_limit" to "Limite de pages par chaîne",
-            "pages_sum" to "Pages récupérées à l'ouverture d'une chaîne",
             "playlist_tag" to "Tag de recherche de playlist",
             "tag_hint" to "Entrez le tag (ex: {p})",
             "current" to "Actuel : ",
@@ -361,8 +367,6 @@ object Loc {
             "player_engine" to "プレーヤーエンジン",
             "player_advanced" to "高度（1080p/4K + 自動翻訳）",
             "player_classic" to "クラシック（CloudStream内蔵）",
-            "pages_limit" to "チャンネルのページ数制限",
-            "pages_sum" to "チャンネルを開いたときに取得されるページ数",
             "playlist_tag" to "再生リスト検索タグ",
             "tag_hint" to "タグを入力（例：{p}）",
             "current" to "現在：",
@@ -408,8 +412,6 @@ object Loc {
             "player_engine" to "Движок плеера",
             "player_advanced" to "Продвинутый (1080p/4K + автоперевод)",
             "player_classic" to "Классический (встроенный в CloudStream)",
-            "pages_limit" to "Лимит страниц канала",
-            "pages_sum" to "Количество страниц, загружаемых при открытии канала",
             "playlist_tag" to "Тег для поиска плейлистов",
             "tag_hint" to "Введите тег (например, {p})",
             "current" to "Текущий: ",
@@ -455,8 +457,6 @@ object Loc {
             "player_engine" to "Mecanismo do Player",
             "player_advanced" to "Avançado (1080p/4K + Tradução Automática)",
             "player_classic" to "Clássico (Integrado ao CloudStream)",
-            "pages_limit" to "Limite de Páginas do Canal",
-            "pages_sum" to "Páginas buscadas ao abrir um canal",
             "playlist_tag" to "Tag de Pesquisa de Playlist",
             "tag_hint" to "Digite a tag (ex: {p})",
             "current" to "Atual: ",
@@ -502,8 +502,6 @@ object Loc {
             "player_engine" to "Motore del Lettore",
             "player_advanced" to "Avanzato (1080p/4K + Traduzione Automatica)",
             "player_classic" to "Classico (Integrato in CloudStream)",
-            "pages_limit" to "Limite Pagine Canale",
-            "pages_sum" to "Pagine caricate all'apertura di un canale",
             "playlist_tag" to "Tag Ricerca Playlist",
             "tag_hint" to "Inserisci tag (es. {p})",
             "current" to "Attuale: ",
@@ -549,8 +547,6 @@ object Loc {
             "player_engine" to "Mesin Pemutar",
             "player_advanced" to "Lanjutan (1080p/4K + Terjemahan Otomatis)",
             "player_classic" to "Klasik (Bawaan CloudStream)",
-            "pages_limit" to "Batas Halaman Saluran",
-            "pages_sum" to "Halaman yang diambil saat membuka saluran",
             "playlist_tag" to "Tag Pencarian Playlist",
             "tag_hint" to "Masukkan tag (mis. {p})",
             "current" to "Saat ini: ",
@@ -596,8 +592,6 @@ object Loc {
             "player_engine" to "Silnik odtwarzacza",
             "player_advanced" to "Zaawansowany (1080p/4K + Autotłumaczenie)",
             "player_classic" to "Klasyczny (Wbudowany w CloudStream)",
-            "pages_limit" to "Limit stron kanału",
-            "pages_sum" to "Strony pobierane przy otwieraniu kanału",
             "playlist_tag" to "Tag wyszukiwania playlist",
             "tag_hint" to "Wprowadź tag (np. {p})",
             "current" to "Obecny: ",
@@ -645,8 +639,6 @@ object Loc {
             "player_engine" to "موتور پخش‌کننده",
             "player_advanced" to "پیشرفته (1080p/4K + ترجمه خودکار)",
             "player_classic" to "کلاسیک (درون‌ساخت CloudStream)",
-            "pages_limit" to "محدودیت صفحات کانال",
-            "pages_sum" to "صفحاتی که هنگام باز کردن کانال دریافت می‌شوند",
             "playlist_tag" to "برچسب جستجوی لیست پخش",
             "tag_hint" to "برچسب را وارد کنید (مثال: {p})",
             "current" to "فعلی: ",
@@ -692,8 +684,6 @@ object Loc {
             "player_engine" to "प्लेयर इंजन",
             "player_advanced" to "उन्नत (1080p/4K + स्वतः-अनुवाद)",
             "player_classic" to "क्लासिक (CloudStream बिल्ट-इन)",
-            "pages_limit" to "चैनल पेज सीमा",
-            "pages_sum" to "चैनल खोलने पर प्राप्त पेज",
             "playlist_tag" to "प्लेलिस्ट खोज टैग",
             "tag_hint" to "टैग दर्ज करें (जैसे {p})",
             "current" to "वर्तमान: ",
@@ -739,8 +729,6 @@ object Loc {
             "player_engine" to "플레이어 엔진",
             "player_advanced" to "고급 (1080p/4K + 자동 번역)",
             "player_classic" to "클래식 (CloudStream 내장)",
-            "pages_limit" to "채널 페이지 제한",
-            "pages_sum" to "채널을 열 때 가져오는 페이지",
             "playlist_tag" to "재생 목록 검색 태그",
             "tag_hint" to "태그 입력 (예: {p})",
             "current" to "현재: ",
@@ -788,8 +776,6 @@ object Loc {
             "player_engine" to "播放器引擎",
             "player_advanced" to "高级 (1080p/4K + 自动翻译)",
             "player_classic" to "经典 (CloudStream 内置)",
-            "pages_limit" to "频道页面限制",
-            "pages_sum" to "打开频道时获取的页面",
             "playlist_tag" to "播放列表搜索标签",
             "tag_hint" to "输入标签 (例如 {p})",
             "current" to "当前: ",
@@ -836,8 +822,6 @@ object Loc {
             "player_engine" to "প্লেয়ার ইঞ্জিন",
             "player_advanced" to "উন্নত (1080p/4K + স্বয়ংক্রিয় অনুবাদ)",
             "player_classic" to "ক্লাসিক (ক্লাউডস্ট্রিম বিল্ট-ইন)",
-            "pages_limit" to "চ্যানেল পৃষ্ঠা সীমা",
-            "pages_sum" to "একটি চ্যানেল খোলার সময় আনা পৃষ্ঠাগুলি",
             "playlist_tag" to "প্লেলিস্ট অনুসন্ধান ট্যাগ",
             "tag_hint" to "ট্যাগ লিখুন (যেমন {p})",
             "current" to "বর্তমান: ",
@@ -883,8 +867,6 @@ object Loc {
             "player_engine" to "Přehrávač",
             "player_advanced" to "Pokročilý (1080p/4K + auto. překlad)",
             "player_classic" to "Klasický (vestavěný CloudStream)",
-            "pages_limit" to "Limit stránek kanálu",
-            "pages_sum" to "Stránky načtené při otevření kanálu",
             "playlist_tag" to "Značka vyhledávání playlistu",
             "tag_hint" to "Zadejte značku (např. {p})",
             "current" to "Aktuální: ",
@@ -930,8 +912,6 @@ object Loc {
             "player_engine" to "Afspillermotor",
             "player_advanced" to "Avanceret (1080p/4K + automatisk oversættelse)",
             "player_classic" to "Klassisk (CloudStream indbygget)",
-            "pages_limit" to "Grænse for kanalsider",
-            "pages_sum" to "Sider hentet, når en kanal åbnes",
             "playlist_tag" to "Søgemærke for afspilningsliste",
             "tag_hint" to "Indtast tag (f.eks. {p})",
             "current" to "Nuværende: ",
@@ -977,8 +957,6 @@ object Loc {
             "player_engine" to "Speler-engine",
             "player_advanced" to "Geavanceerd (1080p/4K + auto-vertaling)",
             "player_classic" to "Klassiek (CloudStream ingebouwd)",
-            "pages_limit" to "Limiet kanaalpagina's",
-            "pages_sum" to "Pagina's opgehaald bij het openen van een kanaal",
             "playlist_tag" to "Zoektag afspeellijst",
             "tag_hint" to "Voer tag in (bijv. {p})",
             "current" to "Huidig: ",
@@ -1024,8 +1002,6 @@ object Loc {
             "player_engine" to "Soittimen moottori",
             "player_advanced" to "Edistynyt (1080p/4K + automaattikäännös)",
             "player_classic" to "Klassinen (CloudStream sisäänrakennettu)",
-            "pages_limit" to "Kanavasivujen rajoitus",
-            "pages_sum" to "Sivut, jotka haetaan kanavaa avattaessa",
             "playlist_tag" to "Soittolistan hakutunniste",
             "tag_hint" to "Syötä tunniste (esim. {p})",
             "current" to "Nykyinen: ",
@@ -1071,8 +1047,6 @@ object Loc {
             "player_engine" to "Μηχανή αναπαραγωγής",
             "player_advanced" to "Για προχωρημένους (1080p/4K + Αυτόματη μετάφραση)",
             "player_classic" to "Κλασικό (Ενσωματωμένο CloudStream)",
-            "pages_limit" to "Όριο σελίδων καναλιού",
-            "pages_sum" to "Σελίδες που ανακτώνται κατά το άνοιγμα ενός καναλιού",
             "playlist_tag" to "Ετικέτα αναζήτησης λίστας",
             "tag_hint" to "Εισαγωγή ετικέτας (π.χ. {p})",
             "current" to "Τρέχον: ",
@@ -1118,8 +1092,6 @@ object Loc {
             "player_engine" to "Spillermotor",
             "player_advanced" to "Avansert (1080p/4K + auto-oversettelse)",
             "player_classic" to "Klassisk (CloudStream innebygd)",
-            "pages_limit" to "Grense for kanalsider",
-            "pages_sum" to "Sider hentet når du åpner en kanal",
             "playlist_tag" to "Søketag for spilleliste",
             "tag_hint" to "Skriv inn tag (f.eks. {p})",
             "current" to "Gjeldende: ",
@@ -1165,8 +1137,6 @@ object Loc {
             "player_engine" to "پلیر انجن",
             "player_advanced" to "پرمختللی (1080p/4K + اتومات ژباړه)",
             "player_classic" to "کلاسیک (کلاوډ سټریم جوړ شوی)",
-            "pages_limit" to "د چینل پاڼو محدودیت",
-            "pages_sum" to "هغه پاڼې چې د چینل خلاصولو پر مهال ترلاسه کیږي",
             "playlist_tag" to "د پلې لیست لټون ټاګ",
             "tag_hint" to "ټاګ دننه کړئ (لکه {p})",
             "current" to "اوسنی: ",
@@ -1212,8 +1182,6 @@ object Loc {
             "player_engine" to "Motor Player",
             "player_advanced" to "Avansat (1080p/4K + Traducere automată)",
             "player_classic" to "Clasic (Integrat CloudStream)",
-            "pages_limit" to "Limită pagini canal",
-            "pages_sum" to "Pagini preluate la deschiderea unui canal",
             "playlist_tag" to "Etichetă căutare playlist",
             "tag_hint" to "Introduceți eticheta (ex. {p})",
             "current" to "Curent: ",
@@ -1259,8 +1227,6 @@ object Loc {
             "player_engine" to "Spelarmotor",
             "player_advanced" to "Avancerad (1080p/4K + auto-översättning)",
             "player_classic" to "Klassisk (CloudStream inbyggd)",
-            "pages_limit" to "Gräns för kanalsidor",
-            "pages_sum" to "Sidor som hämtas när en kanal öppnas",
             "playlist_tag" to "Söktagg för spellista",
             "tag_hint" to "Ange tagg (t.ex. {p})",
             "current" to "Nuvarande: ",
@@ -1306,8 +1272,6 @@ object Loc {
             "player_engine" to "Рушій плеєра",
             "player_advanced" to "Просунутий (1080p/4K + Автопереклад)",
             "player_classic" to "Класичний (вбудований у CloudStream)",
-            "pages_limit" to "Ліміт сторінок каналу",
-            "pages_sum" to "Сторінки, які завантажуються під час відкриття каналу",
             "playlist_tag" to "Тег пошуку списків",
             "tag_hint" to "Введіть тег (наприклад, {p})",
             "current" to "Поточний: ",
@@ -1353,8 +1317,6 @@ object Loc {
             "player_engine" to "پلیئر انجن",
             "player_advanced" to "ایڈوانسڈ (1080p/4K + آٹو ٹرانسلیٹ)",
             "player_classic" to "کلاسک (کلاؤڈ اسٹریم بلٹ ان)",
-            "pages_limit" to "چینل کے صفحات کی حد",
-            "pages_sum" to "چینل کھولتے وقت حاصل کیے گئے صفحات",
             "playlist_tag" to "پلے لسٹ سرچ ٹیگ",
             "tag_hint" to "ٹیگ درج کریں (جیسے {p})",
             "current" to "موجودہ: ",
@@ -1400,8 +1362,6 @@ object Loc {
             "player_engine" to "بزوێنەری پلەیەر",
             "player_advanced" to "پێشکەوتوو (1080p/4K + وەرگێڕانی خۆکار)",
             "player_classic" to "کلاسیک (ناوخۆیی CloudStream)",
-            "pages_limit" to "سنووری لاپەڕەکانی کەناڵ",
-            "pages_sum" to "لاپەڕەکان کە لە کاتی کردنەوەی کەناڵێکدا وەردەگیرێن",
             "playlist_tag" to "تاگی گەڕانی لیستی پەخش",
             "tag_hint" to "تاگ بنووسە (بۆ نموونە {p})",
             "current" to "ئێستا: ",
