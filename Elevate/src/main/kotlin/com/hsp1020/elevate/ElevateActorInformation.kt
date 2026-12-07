@@ -1343,13 +1343,23 @@ internal object ElevateActorInformation {
                                 if (!translateAbout) return
                                 val translator = descriptionTranslator ?: return
                                 val target = translator.targetLanguage() ?: return
+                                val reference = if (translator.usesContext) TranslationContext(
+                                    personNames = translationContextNames(actor.name, creditPersonName(info),
+                                        info.optString("name"), info.optString("original_name"), info.optString("originalName")),
+                                    personType = when (actor.source) {
+                                        ElevateActorSource.ANILIST_CHARACTER -> "character"
+                                        ElevateActorSource.ANILIST_VOICE -> "voice_actor"
+                                        ElevateActorSource.ANILIST_STAFF -> "staff"
+                                        ElevateActorSource.TMDB -> if (actor.preferCrew) "staff" else "actor"
+                                    }
+                                ) else null
                                 descriptionJob = scope.launch {
                                     // Translate the body and every hidden section at initial render.
                                     // Plain spoiler sections share one batch; styled sections use the
                                     // existing span-preserving translator. Revealing never calls this.
                                     val translated = coroutineScope {
                                         val body = async {
-                                            translateProfileDescription(original.body, translator, target)
+                                            translateProfileDescription(original.body, translator, target, reference)
                                                 ?: original.body
                                         }
                                         val plain = original.spoilers.filterValues { part ->
@@ -1357,12 +1367,12 @@ internal object ElevateActorInformation {
                                         }
                                         val plainJob = async {
                                             try {
-                                                translatePlainProfileDescriptions(plain, translator, target)
+                                                translatePlainProfileDescriptions(plain, translator, target, reference)
                                             } catch (cancelled: CancellationException) { throw cancelled }
                                             catch (_: Exception) { plain }
                                         }
                                         val styled = original.spoilers.filterKeys { it !in plain }.map { (id, part) ->
-                                            async { id to (translateProfileDescription(part, translator, target) ?: part) }
+                                            async { id to (translateProfileDescription(part, translator, target, reference) ?: part) }
                                         }
                                         BiographyParts(body.await(), plainJob.await() + styled.awaitAll().toMap())
                                     }

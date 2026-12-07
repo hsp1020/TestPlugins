@@ -54,6 +54,24 @@ internal enum class TranslationType(val tag: String, val instruction: String) {
 
 internal data class TranslationInput(val text: String, val type: TranslationType)
 
+internal fun translationContextNames(vararg names: String?): List<String> =
+    names.mapNotNull { it?.trim()?.takeIf { value -> value.isNotEmpty() && !value.equals("null", true) } }
+        .distinctBy { it.lowercase(Locale.ROOT) }
+
+internal data class TranslationContext(
+    val workTitles: List<String> = emptyList(),
+    val personNames: List<String> = emptyList(),
+    val personType: String? = null
+) {
+    fun json(): JSONObject = JSONObject().apply {
+        if (workTitles.isNotEmpty()) put("workTitles", JSONArray(workTitles))
+        if (personNames.isNotEmpty()) {
+            put("personNames", JSONArray(personNames))
+            personType?.let { put("personType", it) }
+        }
+    }
+}
+
 private const val MAX_BATCH_CHARS = 10_000
 
 /** Only active consumers share work; no background prefetch or separate persistent cache. */
@@ -70,6 +88,7 @@ internal class ElevateTranslation(
     }
 
     private val gemini = engine == TranslationEngine.Gemini
+    val usesContext: Boolean get() = gemini
     private val geminiKey = if (gemini)
         context.getSharedPreferences(ElevateFeaturePrefs.FILE, Context.MODE_PRIVATE)
             .getString(geminiKeyPreference, "").orEmpty().trim()
@@ -79,7 +98,7 @@ internal class ElevateTranslation(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     // Both features share the existing HTTP concurrency budgets.
     private val httpGate = if (gemini) geminiHttpGate else normalHttpGate
-    private val flights = mutableMapOf<Pair<TranslationInput, String>, Flight>()
+    private val flights = mutableMapOf<Triple<TranslationInput, String, TranslationContext?>, Flight>()
     private class Flight(val task: Deferred<Map<TranslationInput, String>>, var consumers: Int = 0)
 
     fun stop() = scope.cancel()
@@ -125,23 +144,25 @@ internal class ElevateTranslation(
     }
 
     suspend fun translateMany(sources: Collection<String>, target: String,
-        type: TranslationType): Map<String, String> =
-        translateTyped(sources.map { TranslationInput(it, type) }, target)
+        type: TranslationType, reference: TranslationContext? = null): Map<String, String> =
+        translateTyped(sources.map { TranslationInput(it, type) }, target, reference)
             .mapKeys { it.key.text }
 
-    suspend fun translateTyped(sources: Collection<TranslationInput>, target: String): Map<TranslationInput, String> {
+    suspend fun translateTyped(sources: Collection<TranslationInput>, target: String,
+        reference: TranslationContext? = null): Map<TranslationInput, String> {
         if (engine == TranslationEngine.None) return emptyMap()
         // Only Gemini distinguishes translation roles; retain Google/Papago deduplication.
         val inputs = sources.filter { it.text.isNotBlank() }.distinct().associateWith {
             if (gemini) it else it.copy(type = TranslationType.MAIN_PLOT)
         }
-        val keys = inputs.values.distinct().map { it to target }
+        val context = reference?.takeIf { gemini && (it.workTitles.isNotEmpty() || it.personNames.isNotEmpty()) }
+        val keys = inputs.values.distinct().map { Triple(it, target, context) }
         if (keys.isEmpty()) return emptyMap()
         val acquired = synchronized(flights) {
             val missing = keys.filterNot(flights::containsKey)
             if (missing.isNotEmpty()) {
                 val flight = Flight(scope.async(start = CoroutineStart.LAZY) {
-                    workGate.withPermit { resolve(missing.map { it.first }, target) }
+                    workGate.withPermit { resolve(missing.map { it.first }, target, context) }
                 })
                 missing.forEach { flights[it] = flight }
             }
@@ -311,7 +332,8 @@ internal class ElevateTranslation(
         return values
     }
 
-    private suspend fun requestGemini(chunks: List<Chunk>, target: String): List<String?> = httpGate.withPermit {
+    private suspend fun requestGemini(chunks: List<Chunk>, target: String,
+        reference: TranslationContext?): List<String?> = httpGate.withPermit {
         if (geminiKey.isBlank() || android.os.SystemClock.elapsedRealtime() < geminiBlockedUntil)
             return@withPermit emptyList()
         try {
@@ -324,12 +346,17 @@ internal class ElevateTranslation(
                     .put("id", JSONObject().put("type", "INTEGER"))
                     .put("text", JSONObject().put("type", "STRING")))
                     .put("required", JSONArray(listOf("id", "text"))))
+            val referenceJson = reference?.json()?.takeIf { it.length() > 0 }
+            val input = if (referenceJson == null) items.toString()
+                else JSONObject().put("context", referenceJson).put("items", items).toString()
             val instruction = buildString {
                 append("Translate every item into BCP 47 target ").append(target)
                 append(". Use a natural, objective plain declarative register; avoid polite or honorific endings in narration. ")
                 append("Preserve quoted dialogue register, meaning, facts and formatting. ")
                 append("Use official localized work titles, character and personal names; retain originals when uncertain. ")
                 append("Resolve shortened names from context. Keep target-language text unchanged, including in mixed-language input. ")
+                if (referenceJson != null)
+                    append("Use the provided work titles and person names as context to identify the work or person and resolve proper nouns, shortened names and terminology accurately. Translate only the items; do not translate or return the context itself. ")
                 append("Preserve each ID exactly once. ")
                 if (chunks.any { descriptionToken.containsMatchIn(it.text) })
                     append("Preserve each [P<number>] placeholder exactly once. ")
@@ -343,7 +370,7 @@ internal class ElevateTranslation(
                 .put("systemInstruction", JSONObject().put("parts",
                     JSONArray().put(JSONObject().put("text", instruction))))
                 .put("contents", JSONArray().put(JSONObject().put("parts",
-                    JSONArray().put(JSONObject().put("text", items.toString())))))
+                    JSONArray().put(JSONObject().put("text", input)))))
                 .put("generationConfig", JSONObject()
                     .put("temperature", 0.8)
                     .put("thinkingConfig", JSONObject().put("thinkingLevel", "MINIMAL"))
@@ -396,15 +423,16 @@ internal class ElevateTranslation(
           catch (_: Exception) { emptyList() }
     }
 
-    private suspend fun request(chunks: List<Chunk>, target: String, papago: Boolean): List<String?> =
+    private suspend fun request(chunks: List<Chunk>, target: String, papago: Boolean,
+        reference: TranslationContext?): List<String?> =
         when {
-            gemini -> requestGemini(chunks, target)
+            gemini -> requestGemini(chunks, target, reference)
             papago -> requestPapago(chunks, target)
             else -> requestGoogle(chunks, target)
         }
 
     private suspend fun translateChunks(chunks: List<Chunk>, target: String, papago: Boolean,
-        retrySameEngine: Boolean): Map<TranslationInput, String> {
+        retrySameEngine: Boolean, reference: TranslationContext?): Map<TranslationInput, String> {
         if (chunks.isEmpty()) return emptyMap()
         val translated = mutableMapOf<TranslationInput, MutableList<String>>()
         val failed = mutableSetOf<TranslationInput>()
@@ -414,14 +442,14 @@ internal class ElevateTranslation(
             while (offset < group.size) {
                 val end = batchEnd(group, offset, papago)
                 val batch = group.subList(offset, end)
-                val first = request(batch, target, papago)
+                val first = request(batch, target, papago, reference)
                 val values = MutableList(batch.size) { first.getOrNull(it) }
                 val retry = values.indices.filter { values[it].isNullOrBlank() }
                 if (retrySameEngine && retry.isNotEmpty() &&
                     (!gemini || android.os.SystemClock.elapsedRealtime() >= geminiBlockedUntil)) {
                     // Retry only unresolved chunks once; keep successful chunks in source order.
                     delay(350L)
-                    val recovered = request(retry.map { batch[it] }, target, papago)
+                    val recovered = request(retry.map { batch[it] }, target, papago, reference)
                     retry.forEachIndexed { index, original ->
                         values[original] = recovered.getOrNull(index)
                     }
@@ -438,19 +466,20 @@ internal class ElevateTranslation(
     }
 
     private suspend fun translateEngines(googleChunks: List<Chunk>, papagoChunks: List<Chunk>,
-        target: String, retrySameEngine: Boolean): Map<TranslationInput, String> = when {
-        googleChunks.isEmpty() -> translateChunks(papagoChunks, target, true, retrySameEngine)
-        papagoChunks.isEmpty() -> translateChunks(googleChunks, target, false, retrySameEngine)
+        target: String, retrySameEngine: Boolean, reference: TranslationContext? = null): Map<TranslationInput, String> = when {
+        googleChunks.isEmpty() -> translateChunks(papagoChunks, target, true, retrySameEngine, reference)
+        papagoChunks.isEmpty() -> translateChunks(googleChunks, target, false, retrySameEngine, reference)
         else -> coroutineScope {
-            val google = async { translateChunks(googleChunks, target, false, retrySameEngine) }
-            val papago = async { translateChunks(papagoChunks, target, true, retrySameEngine) }
+            val google = async { translateChunks(googleChunks, target, false, retrySameEngine, reference) }
+            val papago = async { translateChunks(papagoChunks, target, true, retrySameEngine, reference) }
             google.await() + papago.await()
         }
     }
 
     private data class Pending(val plain: String, val papago: Boolean)
 
-    private suspend fun resolve(sources: List<TranslationInput>, target: String): Map<TranslationInput, String> {
+    private suspend fun resolve(sources: List<TranslationInput>, target: String,
+        reference: TranslationContext?): Map<TranslationInput, String> {
         if (gemini && geminiKey.isBlank()) return emptyMap()
         val results = mutableMapOf<TranslationInput, String>()
         val pending = mutableMapOf<TranslationInput, Pending>()
@@ -504,7 +533,7 @@ internal class ElevateTranslation(
             val chunkLanguage = if (gemini) detected else if (papago || auto) batchLanguage(detected) else null
             appendChunks(if (papago) papagoChunks else googleChunks, source, plain, chunkLanguage)
         }
-        val translated = translateEngines(googleChunks, papagoChunks, target, !auto)
+        val translated = translateEngines(googleChunks, papagoChunks, target, !auto, reference)
         for ((source, value) in translated) {
             val item = pending.remove(source) ?: continue
             publish(source, item.plain, value, false, translationKey(source, target, item.papago))
@@ -602,7 +631,8 @@ private fun profileDescriptionValue(piece: String, translated: String?): String 
 
 /** Plain hidden biographies share one request batch while preserving their own line layout. */
 internal suspend fun translatePlainProfileDescriptions(
-    originals: Map<Int, CharSequence>, translator: ElevateTranslation, target: String
+    originals: Map<Int, CharSequence>, translator: ElevateTranslation, target: String,
+    reference: TranslationContext? = null
 ): Map<Int, CharSequence> {
     val pieces = originals.mapValues { (_, original) ->
         if (descriptionToken.containsMatchIn(original)) null else profileDescriptionPieces(original.toString())
@@ -611,7 +641,7 @@ internal suspend fun translatePlainProfileDescriptions(
         profileDescriptionSource(piece)?.let { piece to it }
     }.toMap()
     if (sources.isEmpty()) return originals
-    val results = translator.translateMany(sources.values, target, TranslationType.ACTOR_BIOGRAPHY)
+    val results = translator.translateMany(sources.values, target, TranslationType.ACTOR_BIOGRAPHY, reference)
     return originals.mapValues { (id, original) ->
         pieces[id]?.joinToString("") { piece ->
             profileDescriptionValue(piece, sources[piece]?.let { results[it] })
@@ -620,7 +650,8 @@ internal suspend fun translatePlainProfileDescriptions(
 }
 
 internal suspend fun translateProfileDescription(
-    original: CharSequence, translator: ElevateTranslation, target: String
+    original: CharSequence, translator: ElevateTranslation, target: String,
+    reference: TranslationContext? = null
 ): CharSequence? {
     if (original.isBlank() || descriptionToken.containsMatchIn(original)) return null
     return try {
@@ -655,7 +686,7 @@ internal suspend fun translateProfileDescription(
         val sources = pieces.map(::profileDescriptionSource)
         val keys = sources.filterNotNull().distinct()
         if (keys.isEmpty()) return null
-        val results = translator.translateMany(keys, target, TranslationType.ACTOR_BIOGRAPHY)
+        val results = translator.translateMany(keys, target, TranslationType.ACTOR_BIOGRAPHY, reference)
         val output = SpannableStringBuilder()
         val positions = IntArray(ranges.size) { -1 }
         var changed = false

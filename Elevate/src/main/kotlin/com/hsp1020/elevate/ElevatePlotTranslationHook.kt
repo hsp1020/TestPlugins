@@ -26,6 +26,8 @@ import androidx.recyclerview.widget.LinearLayoutManager
 import com.lagradost.cloudstream3.CommonActivity
 import com.lagradost.cloudstream3.MainActivity
 import com.lagradost.cloudstream3.LoadResponse
+import com.lagradost.cloudstream3.MovieLoadResponse
+import org.json.JSONObject
 import com.lagradost.cloudstream3.R
 import com.lagradost.cloudstream3.mvvm.Resource
 import com.lagradost.cloudstream3.ui.result.EpisodeAdapter
@@ -65,6 +67,25 @@ internal class ElevatePlotTranslationHook(
     private data class PlotKey(val url: String, val locale: String, val text: String)
     private data class CompletedPlot(val key: PlotKey, val api: String, val text: String)
     private var completedPlot: CompletedPlot? = null
+    private data class WorkReference(val url: String, val api: String, val context: TranslationContext)
+    private var lastWorkReference: WorkReference? = null
+
+    private fun workReference(title: String?, sync: Map<String, String>?,
+        data: String?, previous: List<String> = emptyList()): TranslationContext? {
+        if (!translator.usesContext) return null
+        val names = translationContextNames(title, sync?.get("metadata_swap_original_title"),
+            sync?.get("metadata_swap_english_title"))
+        // Only use existing episode/movie payload aliases belonging to this work.
+        val payload = data?.takeIf { it.trimStart().startsWith("{") }
+            ?.let { runCatching { JSONObject(it) }.getOrNull() }
+        val payloadTitle = payload?.optString("title")
+        val aliases = translationContextNames(payloadTitle, payload?.optString("originalTitle"),
+            payload?.optString("englishTitle"))
+        val compatible = aliases.any { alias -> (names + previous).any { it.equals(alias, true) } }
+        val titles = translationContextNames(*(names + previous +
+            if (compatible) aliases else emptyList()).toTypedArray())
+        return titles.takeIf { it.isNotEmpty() }?.let { TranslationContext(workTitles = it) }
+    }
     private data class EpisodeKey(val id: Int, val data: String, val name: String?, val description: String?)
     private data class RangeKey(val url: String, val locale: String,
         val episodes: Set<EpisodeKey>)
@@ -329,9 +350,14 @@ internal class ElevatePlotTranslationHook(
             }
             if (locale == null || needed.isEmpty() || job?.isActive == true) return
             val epoch = generation
+            val previous = lastWorkReference?.takeIf {
+                response != null && it.url == response.url && it.api == response.apiName
+            }?.context?.workTitles.orEmpty()
+            val reference = workReference(response?.name, response?.syncData,
+                (state.meta as? ResultEpisode)?.data ?: (response as? MovieLoadResponse)?.dataUrl, previous)
             job = scope.launch {
                 val translated = try {
-                    translator.translateTyped(needed, locale)
+                    translator.translateTyped(needed, locale, reference)
                 } catch (cancelled: CancellationException) { throw cancelled }
                 catch (_: Exception) { emptyMap() }
                 if (!active || generation != epoch) return@launch
@@ -415,6 +441,16 @@ internal class ElevatePlotTranslationHook(
 
         private fun page() = (model.page.value as? Resource.Success<ResultData>)?.value
         private fun episodes() = (model.episodes.value as? Resource.Success<List<ResultEpisode>>)?.value
+
+        private fun referenceFor(page: ResultData, rows: List<ResultEpisode>?): TranslationContext? {
+            if (!translator.usesContext) return null
+            val api = page.apiName.asString(root.context)
+            val previous = lastWorkReference?.takeIf { it.url == page.url && it.api == api }
+                ?.context?.workTitles.orEmpty()
+            return workReference(page.title, page.syncData, rows?.firstOrNull()?.data, previous)?.also {
+                lastWorkReference = WorkReference(page.url, api, it)
+            }
+        }
         private fun episodeTexts(items: List<ResultEpisode>) = items.flatMap { row ->
             listOfNotNull(row.name?.let { TranslationInput(it, TranslationType.EPISODE_TITLE) },
                 row.description?.let { TranslationInput(it, TranslationType.EPISODE_PLOT) })
@@ -588,8 +624,9 @@ internal class ElevatePlotTranslationHook(
                 workKey = key
             }
             if (!workDone && workJob?.isActive != true) {
+                val reference = referenceFor(page, episodes())
                 workJob = scope.launch {
-                    val translated = translator.translateMany(listOf(key.text), key.locale, TranslationType.MAIN_PLOT)
+                    val translated = translator.translateMany(listOf(key.text), key.locale, TranslationType.MAIN_PLOT, reference)
                     if (workKey == key && active) {
                         workResult = translated
                         workDone = true
@@ -628,8 +665,9 @@ internal class ElevatePlotTranslationHook(
                     .filter { it.text.isNotBlank() && it !in resolvedTexts }.distinct()
                 if (texts.isNotEmpty()) {
                     items.forEach { EpisodeMetaAudit.log("TRANSLATION_RANGE_IN", "page=${page.url.hashCode()} target=$target ${EpisodeMetaAudit.row(it)}") }
+                    val reference = referenceFor(page, items)
                     rangeJob = scope.launch {
-                        val results = translator.translateTyped(texts, target)
+                        val results = translator.translateTyped(texts, target, reference)
                         EpisodeMetaAudit.log("TRANSLATION_RANGE_DONE", "page=${page.url.hashCode()} target=$target input=${texts.size} results=${results.size} active=$active current=${rangeKey == selected}")
                         if (rangeKey == selected && active) {
                             rangeResult = rangeResult + results
