@@ -294,7 +294,6 @@ class ElevatePlugin : Plugin() {
             plotTranslation?.stop()
             plotTranslation = null
         }
-        nativeEpisodeOverlay?.refreshTranslations()
     }
 
     private fun syncActorTranslation(application: Application, restart: Boolean = false) {
@@ -544,7 +543,7 @@ class ElevatePlugin : Plugin() {
         nativePanelEnabled = panelEnabled
         if (enabled(ElevateFeature.EPISODE_OVERLAY) || panelEnabled) {
             if (nativeEpisodeOverlay == null) {
-                nativeEpisodeOverlay = NativeEpisodeOverlayHook(application, panelEnabled, { plotTranslation }) { player, subtitle ->
+                nativeEpisodeOverlay = NativeEpisodeOverlayHook(application, panelEnabled) { player, subtitle ->
                     embeddedSubtitles?.onPanelSubtitleSelected(player, subtitle)
                 }.also { it.start() }
             }
@@ -1006,7 +1005,6 @@ private class NativeDetailSearchHook(private val app: Application) : Application
 internal class NativeEpisodeOverlayHook(
     private val application: Application,
     private val playerPanelEnabled: Boolean = false,
-    private val plotTranslation: () -> ElevatePlotTranslationHook? = { null },
     private val onManualSubtitle: (GeneratorPlayer, SubtitleData?) -> Unit
 ) :
     Application.ActivityLifecycleCallbacks {
@@ -1059,19 +1057,6 @@ internal class NativeEpisodeOverlayHook(
     private inner class Screen(val fragment: GeneratorPlayer, val root: View) {
         private val overlay = root.findViewById<LinearLayout>(R.id.player_episode_overlay)
         private val title = root.findViewById<TextView>(R.id.player_episode_overlay_title)
-        private var translationOwner: ElevatePlotTranslationHook? = null
-        private var translationPresentation: ElevatePlotTranslationHook.PlayerPresentation? = null
-
-        fun refreshTranslation() {
-            val next = plotTranslation()
-            if (translationOwner !== next) {
-                translationPresentation?.close()
-                translationOwner = next
-                translationPresentation = next?.PlayerPresentation(fragment, root)
-            }
-            translationPresentation?.refresh()
-        }
-
         private val titlePosition = title?.let { overlay?.indexOfChild(it) }?.takeIf { it >= 0 } ?: 0
         private val list = root.findViewById<RecyclerView>(R.id.player_episode_list)
         private val oldBackground: Drawable? = overlay?.background
@@ -1135,7 +1120,6 @@ internal class NativeEpisodeOverlayHook(
 
         private val overlayLayout = ViewTreeObserver.OnGlobalLayoutListener {
             syncPanelArrow()
-            refreshTranslation()
             val showing = overlay?.isShown == true
             val currentAdapter = list?.adapter
             val nativeChanged = currentAdapter is EpisodeAdapter &&
@@ -1204,7 +1188,6 @@ internal class NativeEpisodeOverlayHook(
             override fun onChildViewAttachedToWindow(view: View) {
                 fadeCard(view)
                 scheduleOverlayCheck()
-                refreshTranslation()
             }
             override fun onChildViewDetachedFromWindow(view: View) = restoreCard(view)
         }
@@ -1246,7 +1229,6 @@ internal class NativeEpisodeOverlayHook(
                 override fun playerUpdated(player: Any?) {
                     original.playerUpdated(player)
                     resizeControls?.onVideoChanged()
-                    refreshTranslation()
                 }
 
                 override fun playerDimensionsLoaded(width: Int, height: Int) {
@@ -1372,7 +1354,6 @@ internal class NativeEpisodeOverlayHook(
                 for (i in 0 until recycler.childCount) fadeCard(recycler.getChildAt(i))
             }
             guardAutoHide()
-            refreshTranslation()
         }
 
         private fun removeSelector() {
@@ -1390,9 +1371,6 @@ internal class NativeEpisodeOverlayHook(
         fun restoreNativeSpeedLimit() = speedControls?.restoreNativeLimit()
 
         fun detach() {
-            translationPresentation?.close()
-            translationPresentation = null
-            translationOwner = null
             val standalone = playerPanelEnabled && !fragment.isThereEpisodes()
             val restoreNativeList = fragment.isAdded && fragment.view === root &&
                 overlay?.isShown == true && filteredAdapter != null &&
@@ -1666,7 +1644,6 @@ internal class NativeEpisodeOverlayHook(
                 .takeIf { it >= 0 } ?: 0
             filteredAdapter?.submitList(visible) {
                 if (selectedSeason != season || fragment.view !== root) return@submitList
-                refreshTranslation()
                 list?.scrollToPosition(currentPosition)
                 if (focusEpisode && isLayout(TV or EMULATOR)) {
                     list?.post {
@@ -1725,10 +1702,6 @@ internal class NativeEpisodeOverlayHook(
             }
         }
         scan(next.supportFragmentManager)
-    }
-
-    fun refreshTranslations() {
-        screens.values.forEach { it.refreshTranslation() }
     }
 
     fun start() {
