@@ -471,7 +471,7 @@ object VixSrcExtractor {
     }
 
     suspend fun invokeVixSrc(
-        loadData: StremioC.LoadData,
+        sourceId: String?,
         targetType: String,
         globalSeason: Int?,
         globalEpisode: Int?,
@@ -479,8 +479,9 @@ object VixSrcExtractor {
         callback: (ExtractorLink) -> Unit
     ) {
         try {
-            val id = loadData.tmdbId?.toString() ?: loadData.imdbId ?: return
-            val isMovie = targetType == "movie" || (globalSeason == null && globalEpisode == null)
+            val id = sourceId ?: return
+            val isMovie = targetType == "movie" || (targetType != "series" && globalSeason == null && globalEpisode == null)
+            if (!isMovie && (globalSeason == null || globalEpisode == null)) return
             val suffix = if (isMovie) "movie/$id" else "tv/$id/$globalSeason/$globalEpisode"
             val requestUrl = "$BASE_URL/$suffix"
             val apiUrl = "$BASE_URL/api/$suffix"
