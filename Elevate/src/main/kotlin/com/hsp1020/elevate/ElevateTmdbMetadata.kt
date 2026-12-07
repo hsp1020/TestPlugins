@@ -225,6 +225,25 @@ internal object ElevateTmdbMetadata {
         return task.await()
     }
 
+    /** Reuse a season without initiating a new HTTP request. */
+    suspend fun cachedSeason(id: String, season: Int, locale: String): JSONObject? {
+        val number = id.toLongOrNull()?.takeIf { it > 0 } ?: return null
+        if (season !in 0..99) return null
+        val key = "$number:$season:${locale.lowercase(Locale.ROOT)}"
+        val flight = synchronized(seasonCache) {
+            seasonCache[key]?.takeIf {
+                System.currentTimeMillis() - it.first in 0 until SEASON_TTL
+            }?.let { return it.second }
+            seasonFlights[key]
+        }
+        if (flight != null) {
+            flight.start()
+            return flight.await()
+        }
+        val entry = ElevateMetadataDiskCache.read("tmdb_season", key) ?: return null
+        return runCatching { JSONObject(entry.body) }.getOrNull()
+    }
+
     /** Shared season response, cached by title, season and locale. */
     suspend fun season(id: String, season: Int, locale: String): JSONObject? {
         val number = id.toLongOrNull()?.takeIf { it > 0 } ?: return null

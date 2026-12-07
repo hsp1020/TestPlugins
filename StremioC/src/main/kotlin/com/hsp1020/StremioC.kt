@@ -5787,7 +5787,8 @@ open class StremioC(
             originalAnimeId: String? = null,
             animeEpisodeSeasons: Map<Int, AnimeSeasonMapping> = emptyMap(),
             kitsuEpisodes: Map<Int, Map<Int, Int>> = emptyMap(),
-            sourceStatuses: org.json.JSONArray? = null
+            sourceStatuses: org.json.JSONArray? = null,
+            verifiedKitsu: Set<Pair<Int, Int>> = emptySet()
         ): List<Episode> {
             val videos = targetVideos ?: emptyList()
             android.util.Log.i("EpisodeMetaAudit", "ms=${android.os.SystemClock.elapsedRealtime()} stage=STREMIO_INPUT imdb=$finalImdbId tmdb=$tmdbId kitsu=$kitsuId count=${videos.size} mappings=$animeEpisodeSeasons")
@@ -5814,6 +5815,8 @@ open class StremioC(
                 date?.let { it to key }
             }.groupBy({ it.first }, { it.second }) else emptyMap()
             val usedTmdb = mutableSetOf<String>()
+            val titleScoped = originalAnimeId?.substringBefore(':') in setOf("kitsu", "mal", "anilist") &&
+                videos.mapNotNull { it.seasonNumber?.takeIf { n -> n > 0 } }.distinct() == listOf(1)
             val absoluteByEpisode = mutableMapOf<Pair<Int, Int>, Int>()
             var total = 0
             var contiguous = true
@@ -5822,7 +5825,7 @@ open class StremioC(
                 val numbered = videosByDisplaySeason[s].orEmpty()
                     .mapNotNull { (it.episode ?: it.number)?.takeIf { n -> n > 0 } }
                     .distinct().sorted()
-                if (!contiguous || s != nextSeason ||
+                if (titleScoped || !contiguous || s != nextSeason ||
                     numbered.isEmpty() || numbered != (1..numbered.size).toList()) {
                     contiguous = false
                     continue
@@ -5889,13 +5892,20 @@ open class StremioC(
                     val directEpisode = mapping?.tmdbFromEpisode
                         ?.let { it + displayEpisode - 1 } ?: displayEpisode
                     val originalDay = day(video.firstAired ?: video.released)
-                    val absolute = video.absoluteEpisode?.takeIf { it > 0 }
-                        ?: absoluteByEpisode[displaySeason to displayEpisode]
-                    val range = absolute?.let { n -> mapping?.tmdbRanges
+                    val explicitAbsolute = video.absoluteEpisode?.takeIf { it > 0 }
+                    val absolute = explicitAbsolute ?: absoluteByEpisode[displaySeason to displayEpisode]
+                    val claimedRange = absolute?.let { n -> mapping?.tmdbRanges
                         ?.singleOrNull { n >= it.start && (it.end == null || n <= it.end) } }
+                    val range = claimedRange?.takeIf { candidate ->
+                        val targetDay = tmdbEpisodeDays["${candidate.season}_$absolute"]
+                        explicitAbsolute != null && (!titleScoped || absolute != displayEpisode) ||
+                            originalDay != null && targetDay != null &&
+                            kotlin.math.abs(originalDay - targetDay) <= 1L
+                    }
                     val aioCandidate = if (isSpecial) "0_$displayEpisode" else
                         range?.let { "${it.season}_$absolute" }
-                            ?: tmdbSeason?.let { "${it}_$directEpisode" }
+                            ?: tmdbSeason?.takeIf { claimedRange == null || mapping?.tmdbFromEpisode != null }
+                                ?.let { "${it}_$directEpisode" }
                     val aioEpisode = aioCandidate?.let { episodeTmdbMeta[it] }
                     val aioDateDiff = originalDay?.let { a ->
                         day(aioEpisode?.airDate)?.let { kotlin.math.abs(a - it) }
@@ -5904,17 +5914,22 @@ open class StremioC(
                     val directKey = aioCandidate?.takeIf {
                         aioEpisode != null && !rejectedAio && it !in usedTmdb
                     }
-                    val kitsuAbsolute = kitsuEpisodes[if (isSpecial) 0 else displaySeason]
+                    val kitsuAbsolute = explicitAbsolute ?: kitsuEpisodes[if (isSpecial) 0 else displaySeason]
                         ?.get(displayEpisode)
-                        ?: video.absoluteEpisode?.takeIf { it > 0 }
                     val kitsuMatches = if (directKey == null) kitsuAbsolute?.let { n ->
                         tmdbKeysByEpisode[n.toString()].orEmpty().filter { key ->
                             val targetDay = tmdbEpisodeDays[key]
                             key.endsWith("_$n") &&
                                 key.startsWith("0_") == isSpecial &&
                                 key != (if (rejectedAio) aioCandidate else null) &&
-                                (originalDay == null || targetDay == null ||
-                                    kotlin.math.abs(originalDay - targetDay) < 30L)
+                                (originalDay != null && targetDay != null &&
+                                    kotlin.math.abs(originalDay - targetDay) <= 1L ||
+                                    n > displayEpisode &&
+                                    (explicitAbsolute == n ||
+                                        (if (isSpecial) 0 else displaySeason) to displayEpisode in verifiedKitsu ||
+                                        mapping?.tmdbFromEpisode?.let { it + displayEpisode - 1 == n } == true) &&
+                                    (originalDay == null || targetDay == null ||
+                                        kotlin.math.abs(originalDay - targetDay) < 30L))
                         }
                     }.orEmpty() else emptyList()
                     val absoluteKey = kitsuMatches.singleOrNull()?.takeUnless { it in usedTmdb }
@@ -5943,7 +5958,9 @@ open class StremioC(
                     sourceStatuses?.put(org.json.JSONObject()
                         .put("s", displaySeason).put("e", displayEpisode)
                         .put("available", video.available ?: org.json.JSONObject.NULL)
-                        .put("released", video.released ?: org.json.JSONObject.NULL))
+                        .put("released", video.released ?: org.json.JSONObject.NULL)
+                        .put("firstAired", video.firstAired ?: org.json.JSONObject.NULL)
+                        .put("absolute", video.absoluteEpisode ?: org.json.JSONObject.NULL))
                     processedEpisodes.add(ep)
                     android.util.Log.i("EpisodeMetaAudit", "ms=${android.os.SystemClock.elapsedRealtime()} stage=STREMIO_FINAL imdb=$finalImdbId tmdb=$tmdbId S$displaySeason:E$displayEpisode payload=${ep.data.hashCode()} name=${ep.name} plotLen=${ep.description?.length} plotHash=${ep.description?.hashCode()} runtime=${ep.runTime} score=${ep.score} date=${ep.date}")
                 }
@@ -6607,13 +6624,23 @@ open class StremioC(
             } else {
                 val representativeRunTime = stremioRuntimeMinutes(detailedEntry.runtime ?: this@CatalogEntry.runtime)
                 val kitsuImdb = kitsuImdbDeferred?.await().orEmpty()
+                val verifiedKitsu = mutableSetOf<Pair<Int, Int>>()
                 val kitsuEpisodes = (videoSeasons +
                     (if (finalVideos.orEmpty().any { it.seasonNumber == 0 }) listOf(0)
                     else emptyList())).distinct().mapNotNull { season ->
-                    val matched = kitsuImdb.filterKeys { it.first == season }
-                        .mapKeys { it.key.second }
-                    if (matched.isNotEmpty()) season to matched
-                    else if (season > 0 && needsKitsu && videoSeasons.size == 1) {
+                    val titleScoped = originalAnimeId != null && videoSeasons == listOf(1) && season == 1
+                    val mapped = animeEpisodeSeasons[season]
+                    val imdbSeason = if (titleScoped) mapped?.imdbSeason?.takeIf {
+                        mapped.alternateImdbId == finalImdbId || mapped.imdbId == finalImdbId
+                    } else season
+                    val offset = if (titleScoped) (mapped?.alternateImdbFromEpisode ?: 1) - 1 else 0
+                    val matched = if (imdbSeason == null) emptyMap() else kitsuImdb
+                        .filterKeys { it.first == imdbSeason && it.second > offset }
+                        .mapKeys { it.key.second - offset }
+                    if (matched.isNotEmpty()) {
+                        matched.keys.forEach { verifiedKitsu += season to it }
+                        season to matched
+                    } else if (season > 0 && needsKitsu && videoSeasons.size == 1) {
                         val fallbackId = animeEpisodeSeasons[season]?.kitsuId
                             ?: finalKitsuId?.toString() ?: detailedEntry.kitsuIdExt
                             ?: this@CatalogEntry.kitsuIdExt
@@ -6640,7 +6667,7 @@ open class StremioC(
                     finalKitsuId?.toString() ?: this@CatalogEntry.kitsuIdExt,
                     finalYear, 
                     originalAnimeId,
-                    animeEpisodeSeasons, kitsuEpisodes, sourceStatuses
+                    animeEpisodeSeasons, kitsuEpisodes, sourceStatuses, verifiedKitsu
                 ).onEach { episode ->
                     if (episode.runTime == null) episode.runTime = representativeRunTime
                 }

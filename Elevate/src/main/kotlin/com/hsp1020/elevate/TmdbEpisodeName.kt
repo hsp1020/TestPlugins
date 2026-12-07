@@ -54,11 +54,14 @@ internal object TmdbEpisodeName {
             .filterNot { it.isWhitespace() || Character.isSpaceChar(it) ||
                 Character.getType(it) == Character.FORMAT.toInt() }
 
-    fun isDefault(name: String, number: Int): Boolean {
-        if (number <= 0 || name.none { it.isDigit() }) return false
+    fun defaultNumber(name: String): Int? {
+        if (name.none { it.isDigit() }) return null
         val value = normalize(name)
-        val match = digits.find(value) ?: return false
-        if (match.value.toIntOrNull() != number || match.next() != null) return false
-        return value.replaceRange(match.range, NUMBER) in templates
+        val match = digits.find(value) ?: return null
+        if (match.next() != null || value.replaceRange(match.range, NUMBER) !in templates) return null
+        return match.value.toIntOrNull()?.takeIf { it > 0 }
     }
+
+    fun isDefault(name: String, number: Int): Boolean =
+        number > 0 && defaultNumber(name) == number
 }
