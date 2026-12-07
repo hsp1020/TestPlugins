@@ -65,7 +65,6 @@ internal class ElevatePlotTranslationHook(
             applyEpisodeTitles()
             !plotChanged
         }
-        private var castTranslation: ElevateActorTextTranslation.Panel? = null
         private var workKey: PlotKey? = null
         private var rangeKey: RangeKey? = null
         private var workResult: Map<String, String> = emptyMap()
@@ -225,11 +224,6 @@ internal class ElevatePlotTranslationHook(
         private fun update() {
             if (!active || !fragment.isAdded || fragment.view !== root ||
                 !owner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) return
-            if (castTranslation == null) {
-                root.findViewById<RecyclerView>(R.id.result_cast_items)?.let {
-                    castTranslation = ElevateActorTextTranslation.Panel(it, castOnly = true)
-                }
-            }
             val page = page()
             val target = translator.targetLanguage()
             if (page == null || target == null || !ready(fragment, false)) {
@@ -276,8 +270,6 @@ internal class ElevatePlotTranslationHook(
         }
 
         fun pause() {
-            castTranslation?.close()
-            castTranslation = null
             clearWork()
             clearRange()
         }
@@ -333,13 +325,11 @@ internal class ElevatePlotTranslationHook(
     }
 
     fun start() {
-        ElevateActorTextTranslation.use(translator)
         application.registerActivityLifecycleCallbacks(this)
         (CommonActivity.activity as? MainActivity)?.let(::attach)
     }
 
     fun stop() {
-        ElevateActorTextTranslation.release(translator)
         application.unregisterActivityLifecycleCallbacks(this)
         detach()
         scope.cancel()
