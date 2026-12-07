@@ -938,7 +938,8 @@ internal object LibraryPosterPrefs {
                 text = label
                 applyElevateSettingsText(if (smaller) 13f else 14f, 400, if (smaller) 17f else 18f)
                 if (smaller) alpha = 0.80f
-                setPadding(0, dp(8), 0, if (smaller) dp(2) else 0)
+                setPadding(0, dp(ELEVATE_SETTINGS_GROUP_GAP_DP), 0,
+                    dp(if (smaller) 2 else ELEVATE_SETTINGS_LABEL_GAP_DP))
             })
         }
         fun field(value: String, hintText: String, secret: Boolean = false) =
@@ -954,12 +955,12 @@ internal object LibraryPosterPrefs {
         fun addField(parent: LinearLayout, field: EditText, secret: Boolean = false) {
             if (!secret) {
                 parent.addView(field, LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+                    ViewGroup.LayoutParams.MATCH_PARENT, dp(ELEVATE_SETTINGS_FIELD_HEIGHT_DP)))
                 return
             }
             val row = FrameLayout(context)
             row.addView(field, FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(ELEVATE_SETTINGS_FIELD_HEIGHT_DP),
                 Gravity.CENTER_VERTICAL))
             field.setPadding(field.paddingLeft, field.paddingTop,
                 field.paddingRight + dp(48), field.paddingBottom)
@@ -990,10 +991,10 @@ internal object LibraryPosterPrefs {
                     contentDescription = if (revealed) "Hide API key" else "Show API key"
                 }
             }
-            row.addView(toggle, FrameLayout.LayoutParams(dp(48), dp(48),
+            row.addView(toggle, FrameLayout.LayoutParams(dp(48), dp(ELEVATE_SETTINGS_FIELD_HEIGHT_DP),
                 Gravity.END or Gravity.CENTER_VERTICAL))
             parent.addView(row, LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(ELEVATE_SETTINGS_FIELD_HEIGHT_DP)))
         }
 
         title(content, "Library Poster Service")
@@ -1001,7 +1002,8 @@ internal object LibraryPosterPrefs {
             useElevateSettingsDropdown(context, PosterService.entries.map { it.title }, settingsStyle = true)
             setSelection(saved.service.ordinal)
         }
-        content.addView(service)
+        content.addView(service, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, dp(ELEVATE_SETTINGS_FIELD_HEIGHT_DP)))
 
         val keyGroup = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
         title(keyGroup, "Service API Key / Token")

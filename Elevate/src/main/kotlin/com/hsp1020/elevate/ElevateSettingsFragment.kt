@@ -148,13 +148,17 @@ internal fun TextView.applyElevateSettingsText(sizeSp: Float, weight: Int = 400,
 private fun View.elevateSettingsDp(value: Int): Int =
     (value * resources.displayMetrics.density + 0.5f).toInt()
 
+internal const val ELEVATE_SETTINGS_FIELD_HEIGHT_DP = 40
+internal const val ELEVATE_SETTINGS_LABEL_GAP_DP = 4
+internal const val ELEVATE_SETTINGS_GROUP_GAP_DP = 8
+
 internal fun TextView.applyElevateSettingsField() {
     applyElevateSettingsText(14f)
-    minHeight = elevateSettingsDp(36)
-    minimumHeight = elevateSettingsDp(36)
+    minHeight = elevateSettingsDp(ELEVATE_SETTINGS_FIELD_HEIGHT_DP)
+    minimumHeight = elevateSettingsDp(ELEVATE_SETTINGS_FIELD_HEIGHT_DP)
     includeFontPadding = false
     gravity = Gravity.START or Gravity.CENTER_VERTICAL
-    setPaddingRelative(paddingStart, elevateSettingsDp(2), paddingEnd, elevateSettingsDp(4))
+    setPaddingRelative(paddingStart, elevateSettingsDp(3), paddingEnd, elevateSettingsDp(3))
 }
 
 /** The same native-font dropdown and background as the Elevate settings dialog. */
@@ -166,7 +170,7 @@ internal fun Spinner.useElevateSettingsDropdown(
     val textColor = context.colorFromAttribute(R.attr.textColor)
     setPopupBackgroundDrawable(ColorDrawable(surface))
     if (settingsStyle) {
-        minimumHeight = elevateSettingsDp(36)
+        minimumHeight = elevateSettingsDp(ELEVATE_SETTINGS_FIELD_HEIGHT_DP)
         setPaddingRelative(paddingStart, 0, paddingEnd, 0)
         // Draw the host's bounded ripple over the entire closed selector, not behind its text.
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
@@ -303,7 +307,7 @@ class ElevateSettingsFragment : DialogFragment() {
                 val posterControls = if (feature == ElevateFeature.LIBRARY_POSTERS) {
                     LinearLayout(ctx).apply {
                         orientation = LinearLayout.VERTICAL
-                        setPaddingRelative(dp(24), 0, 0, dp(8))
+                        setPaddingRelative(dp(24), 0, 0, dp(ELEVATE_SETTINGS_GROUP_GAP_DP))
                     }
                 } else null
                 val skipControls = if (feature == ElevateFeature.SKIP) {
@@ -383,7 +387,7 @@ class ElevateSettingsFragment : DialogFragment() {
                 val progressControls = if (feature == ElevateFeature.WATCH_PROGRESS_SYNC) {
                     LinearLayout(ctx).apply {
                         orientation = LinearLayout.VERTICAL
-                        setPaddingRelative(dp(24), 0, 0, dp(8))
+                        setPaddingRelative(dp(24), 0, 0, dp(ELEVATE_SETTINGS_GROUP_GAP_DP))
                         addView(EditText(ctx).apply {
                             hint = "AIOMetadata Addon URL"
                             inputType = android.text.InputType.TYPE_CLASS_TEXT or
@@ -399,14 +403,14 @@ class ElevateSettingsFragment : DialogFragment() {
                                 override fun afterTextChanged(s: Editable?) = Unit
                             })
                         }, LinearLayout.LayoutParams(
-                            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+                            ViewGroup.LayoutParams.MATCH_PARENT, dp(ELEVATE_SETTINGS_FIELD_HEIGHT_DP)
                         ))
                     }
                 } else null
                 val metadataControls = if (feature == ElevateFeature.METADATA_SWAP) {
                     LinearLayout(ctx).apply {
                         orientation = LinearLayout.VERTICAL
-                        setPaddingRelative(dp(24), 0, 0, dp(8))
+                        setPaddingRelative(dp(24), 0, 0, dp(ELEVATE_SETTINGS_GROUP_GAP_DP))
                         val addonInput = EditText(ctx).apply {
                             hint = "AIOMetadata manifest.json URL"
                             inputType = android.text.InputType.TYPE_CLASS_TEXT or
@@ -439,16 +443,16 @@ class ElevateSettingsFragment : DialogFragment() {
                                 }
                             }
                         }, LinearLayout.LayoutParams(
-                            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+                            ViewGroup.LayoutParams.MATCH_PARENT, dp(ELEVATE_SETTINGS_FIELD_HEIGHT_DP)))
                         addView(addonInput, LinearLayout.LayoutParams(
-                            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
-                        ).apply { topMargin = dp(8) })
+                            ViewGroup.LayoutParams.MATCH_PARENT, dp(ELEVATE_SETTINGS_FIELD_HEIGHT_DP)
+                        ).apply { topMargin = dp(ELEVATE_SETTINGS_GROUP_GAP_DP) })
                     }
                 } else null
                 val translationControls = if (feature == ElevateFeature.PLOT_TRANSLATION) {
                     LinearLayout(ctx).apply {
                         orientation = LinearLayout.VERTICAL
-                        setPaddingRelative(dp(24), 0, 0, dp(8))
+                        setPaddingRelative(dp(24), 0, 0, dp(ELEVATE_SETTINGS_GROUP_GAP_DP))
                         val selected = PlotTranslationEngine.fromPreference(
                             preferences.getString(ElevateFeaturePrefs.PLOT_TRANSLATION_ENGINE, null))
                         val keyInput = EditText(ctx).apply {
@@ -480,20 +484,20 @@ class ElevateSettingsFragment : DialogFragment() {
                                 }
                             }
                         }, LinearLayout.LayoutParams(
-                            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+                            ViewGroup.LayoutParams.MATCH_PARENT, dp(ELEVATE_SETTINGS_FIELD_HEIGHT_DP)))
                         addView(keyInput, LinearLayout.LayoutParams(
-                            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
-                        ).apply { topMargin = dp(8) })
+                            ViewGroup.LayoutParams.MATCH_PARENT, dp(ELEVATE_SETTINGS_FIELD_HEIGHT_DP)
+                        ).apply { topMargin = dp(ELEVATE_SETTINGS_GROUP_GAP_DP) })
                     }
                 } else null
                 val externalControls = if (feature == ElevateFeature.EXTERNAL_DOWNLOADS) {
                     LinearLayout(ctx).apply {
                         orientation = LinearLayout.VERTICAL
-                        setPaddingRelative(dp(24), 0, 0, dp(8))
+                        setPaddingRelative(dp(24), 0, 0, dp(ELEVATE_SETTINGS_GROUP_GAP_DP))
                         addView(TextView(ctx).apply {
                             text = "Download App"
                             applyElevateSettingsText(14f, 400, 18f)
-                            setPadding(0, dp(8), 0, 0)
+                            setPadding(0, dp(ELEVATE_SETTINGS_GROUP_GAP_DP), 0, dp(ELEVATE_SETTINGS_LABEL_GAP_DP))
                         })
                         val apps = listOf(
                             Triple("1DM", "idm.internet.download.manager", "idm.internet.download.manager.Downloader"),
@@ -550,7 +554,7 @@ class ElevateSettingsFragment : DialogFragment() {
                             }
                             setSelection(apps.indexOfFirst { it.second == saved }.coerceAtLeast(0))
                         }, LinearLayout.LayoutParams(
-                            0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f
+                            0, dp(ELEVATE_SETTINGS_FIELD_HEIGHT_DP), 1f
                         ))
                         selectorRow.addView(com.google.android.material.button.MaterialButton(
                             android.view.ContextThemeWrapper(ctx, R.style.Theme_AlertDialog),
