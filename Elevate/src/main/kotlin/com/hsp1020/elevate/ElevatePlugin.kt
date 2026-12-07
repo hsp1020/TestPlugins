@@ -168,8 +168,10 @@ class ElevatePlugin : Plugin() {
                                         app?.let { syncActorTranslation(it, restart = true) }
                                     } else syncFeatures()
                                     if (key == ElevateFeaturePrefs.METADATA_SWAP_PROVIDER ||
-                                        key == ElevateFeaturePrefs.METADATA_SWAP_ADDON_URL)
+                                        key == ElevateFeaturePrefs.METADATA_SWAP_ADDON_URL) {
                                         metadataSwap?.refresh()
+                                        plotTranslation?.refreshPlayers()
+                                    }
                                 } catch (failure: Exception) {
                                     android.util.Log.e("Elevate", "Feature update failed", failure)
                                 }
@@ -282,14 +284,18 @@ class ElevatePlugin : Plugin() {
             ?: ElevateFeaturePrefs.defaultEnabled(feature)
 
     private fun syncPlotTranslation(application: Application) {
-        if (enabled(ElevateFeature.PLOT_TRANSLATION)) {
-            if (plotTranslation == null) {
-                val engine = TranslationEngine.fromPreference(
-                    featurePrefs?.getString(ElevateFeaturePrefs.PLOT_TRANSLATION_ENGINE, null))
-                plotTranslation = ElevatePlotTranslationHook(application, engine) { fragment, episodes ->
+        val translate = enabled(ElevateFeature.PLOT_TRANSLATION)
+        val engine = if (translate) TranslationEngine.fromPreference(
+            featurePrefs?.getString(ElevateFeaturePrefs.PLOT_TRANSLATION_ENGINE, null))
+        else TranslationEngine.None
+        if (translate || enabled(ElevateFeature.METADATA_SWAP)) {
+            if (plotTranslation?.engine != engine) {
+                plotTranslation?.stop()
+                plotTranslation = ElevatePlotTranslationHook(application, engine,
+                    { response -> metadataSwap?.playerPlot(response) }) { fragment, episodes ->
                     metadataSwap?.plotReady(fragment, episodes) ?: true
                 }.also { it.start() }
-            }
+            } else plotTranslation?.refreshPlayers()
         } else {
             plotTranslation?.stop()
             plotTranslation = null

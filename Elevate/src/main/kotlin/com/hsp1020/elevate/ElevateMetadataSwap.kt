@@ -560,6 +560,20 @@ internal class ElevateMetadataSwap(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val seasonRequests = Semaphore(10)
     private val screens = mutableMapOf<Fragment, Screen>()
+    // Keep only the last resolved work across the detail view's destruction on playback.
+    private data class PlayerPlot(val url: String, val api: String, val locale: String,
+        val provider: String, val manifest: String, val text: String)
+    private var lastPlayerPlot: PlayerPlot? = null
+
+    private fun PlayerPlot.matchesSettings() =
+        locale == tmdbAppLocale(application) &&
+            provider == prefs.getString(ElevateFeaturePrefs.METADATA_SWAP_PROVIDER, "TMDB") &&
+            manifest == prefs.getString(ElevateFeaturePrefs.METADATA_SWAP_ADDON_URL, "").orEmpty()
+
+    fun playerPlot(response: LoadResponse): String? = lastPlayerPlot?.takeIf {
+        it.url == response.url && it.api == response.apiName && it.matchesSettings()
+    }?.text
+
     private var host: FragmentActivity? = null
     private val responseField = runCatching {
         ResultViewModel2::class.java.getDeclaredField("currentResponse").apply { isAccessible = true }
@@ -984,18 +998,27 @@ internal class ElevateMetadataSwap(
         }
 
         private fun publishSwap(page: ResultData) {
+            val source = metadata?.overview?.takeIf(String::isNotBlank)
+            val response = nativeResponse
+            lastPlayerPlot = if (source != null && response != null && response.url == page.url)
+                PlayerPlot(page.url, response.apiName, detailLocale,
+                    prefs.getString(ElevateFeaturePrefs.METADATA_SWAP_PROVIDER, "TMDB") ?: "TMDB",
+                    prefs.getString(ElevateFeaturePrefs.METADATA_SWAP_ADDON_URL, "").orEmpty(), source)
+            else null
             if (page.contentRatingText != null) {
                 fragment.view?.findViewById<android.widget.TextView>(R.id.result_meta_content_rating)
                     ?.takeIf { it.minWidth == 0 && it.maxWidth == 0 }
                     ?.maxWidth = Int.MAX_VALUE
             }
             nativePage(model, page)
+            onPlotReady(fragment)
         }
 
         private var serial = 0
         private val observer = Observer<Resource<ResultData>?> { state ->
             when (state) {
                 is Resource.Loading -> if (state !== pendingPage) {
+                    if (lastPlayerPlot?.url == original?.url) lastPlayerPlot = null
                     job?.cancel()
                     resetMappingPrefetch()
                     episodeJob?.cancel()
@@ -1215,6 +1238,7 @@ internal class ElevateMetadataSwap(
         }
 
         private fun update(page: ResultData) {
+            lastPlayerPlot = null
             restoreHostEpisodePresentation()
             if (original?.url != page.url) {
                 originalEpisodes = null
@@ -2502,7 +2526,10 @@ internal class ElevateMetadataSwap(
     fun plotReady(fragment: Fragment, episodes: Boolean): Boolean =
         screens[fragment]?.plotReady(episodes) ?: false
 
-    fun refresh() = screens.values.toList().forEach { it.refresh() }
+    fun refresh() {
+        if (lastPlayerPlot?.matchesSettings() == false) lastPlayerPlot = null
+        screens.values.toList().forEach { it.refresh() }
+    }
     fun start() {
         application.registerActivityLifecycleCallbacks(this)
         (com.lagradost.cloudstream3.CommonActivity.activity as? MainActivity)?.let(::attach)
@@ -2510,6 +2537,7 @@ internal class ElevateMetadataSwap(
     fun stop() {
         application.unregisterActivityLifecycleCallbacks(this)
         detach(restoreOriginal = true)
+        lastPlayerPlot = null
         scope.cancel()
     }
     override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) = Unit

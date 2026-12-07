@@ -25,6 +25,7 @@ import androidx.recyclerview.widget.RecyclerView
 import androidx.recyclerview.widget.LinearLayoutManager
 import com.lagradost.cloudstream3.CommonActivity
 import com.lagradost.cloudstream3.MainActivity
+import com.lagradost.cloudstream3.LoadResponse
 import com.lagradost.cloudstream3.R
 import com.lagradost.cloudstream3.mvvm.Resource
 import com.lagradost.cloudstream3.ui.result.EpisodeAdapter
@@ -34,8 +35,10 @@ import com.lagradost.cloudstream3.ui.result.ResultFragmentPhone
 import com.lagradost.cloudstream3.ui.result.ResultFragmentTv
 import com.lagradost.cloudstream3.ui.result.ResultViewModel2
 import com.lagradost.cloudstream3.ui.settings.Globals.EMULATOR
+import com.lagradost.cloudstream3.ui.settings.Globals.PHONE
 import com.lagradost.cloudstream3.ui.settings.Globals.isLayout
 import com.lagradost.cloudstream3.utils.AppContextUtils.html
+import com.lagradost.cloudstream3.utils.AppContextUtils.shouldShowPlayerMetadata
 import com.lagradost.cloudstream3.utils.setTextHtml
 import com.lagradost.cloudstream3.utils.txt
 import kotlinx.coroutines.CoroutineScope
@@ -48,16 +51,20 @@ import kotlinx.coroutines.launch
 /** UI-only translations: never publish modified page/episode LiveData or rebuild the playback index. */
 internal class ElevatePlotTranslationHook(
     private val application: Application,
-    engine: TranslationEngine,
+    val engine: TranslationEngine,
+    private val swappedPlot: (LoadResponse) -> String?,
     private val ready: (Fragment, Boolean) -> Boolean
 ) : Application.ActivityLifecycleCallbacks {
     private val translator = ElevateTranslation(application, engine)
+    private val translates = engine != TranslationEngine.None
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val screens = mutableMapOf<Fragment, Screen>()
     private val players = mutableMapOf<GeneratorPlayer, PlayerScreen>()
     private val hosts = mutableSetOf<FragmentActivity>()
 
     private data class PlotKey(val url: String, val locale: String, val text: String)
+    private data class CompletedPlot(val key: PlotKey, val api: String, val text: String)
+    private var completedPlot: CompletedPlot? = null
     private data class EpisodeKey(val id: Int, val data: String, val name: String?, val description: String?)
     private data class RangeKey(val url: String, val locale: String,
         val episodes: Set<EpisodeKey>)
@@ -75,6 +82,9 @@ internal class ElevatePlotTranslationHook(
         private val lifecycle = fragment.viewLifecycleOwner.lifecycle
         private val title = root.findViewById<TextView>(R.id.player_video_title)
         private val overview = root.findViewById<TextView>(R.id.player_movie_overview)
+        private val metadataScrim = root.findViewById<View>(R.id.player_metadata_scrim)
+        private var lastOverviewShown = false
+        private var forcedOverview = false
         private val overlay = root.findViewById<View>(R.id.player_episode_overlay)
         private val list = root.findViewById<RecyclerView>(R.id.player_episode_list)
         private val nativeTitleMethod by lazy {
@@ -99,9 +109,17 @@ internal class ElevatePlotTranslationHook(
         private var lastFirst = RecyclerView.NO_POSITION
         private var lastLast = RecyclerView.NO_POSITION
         private val visibleRect = android.graphics.Rect()
+        private fun overviewShown() = metadataScrim?.isShown == true &&
+            !isLayout(PHONE) && root.context.shouldShowPlayerMetadata()
+
         private val layout = ViewTreeObserver.OnGlobalLayoutListener {
+            val shown = overviewShown()
+            if (shown != lastOverviewShown) {
+                lastOverviewShown = shown
+                if (shown) schedule()
+            }
             val recycler = list
-            if (overlay?.isShown != true || recycler?.isShown != true) {
+            if (!translates || overlay?.isShown != true || recycler?.isShown != true) {
                 lastRows = null
                 lastFirst = RecyclerView.NO_POSITION
                 lastLast = RecyclerView.NO_POSITION
@@ -148,13 +166,15 @@ internal class ElevatePlotTranslationHook(
             if (active) return
             active = true
             root.viewTreeObserver.addOnGlobalLayoutListener(layout)
-            list?.addOnScrollListener(scroll)
-            title?.addTextChangedListener(textWatcher)
+            if (translates) {
+                list?.addOnScrollListener(scroll)
+                title?.addTextChangedListener(textWatcher)
+            }
             overview?.addTextChangedListener(textWatcher)
             schedule()
         }
 
-        private fun schedule() {
+        fun schedule() {
             if (!active || scheduled) return
             scheduled = true
             root.post(render)
@@ -170,8 +190,9 @@ internal class ElevatePlotTranslationHook(
 
         private fun paint(view: TextView, source: CharSequence, value: CharSequence) {
             if (original(view).toString() != source.toString() ||
-                value.toString() == source.toString() || view.text.toString() == value.toString()) return
-            painted[view] = PaintedText(original(view), value)
+                view.text.toString() == value.toString()) return
+            if (value.toString() == source.toString()) painted.remove(view)
+            else painted[view] = PaintedText(original(view), value)
             applying = true
             try { view.text = value } finally { applying = false }
         }
@@ -187,7 +208,15 @@ internal class ElevatePlotTranslationHook(
                     if (view.text.toString() == text.shown.toString()) view.text = text.original
                 }
                 painted.clear()
+                restoreOverviewVisibility()
             } finally { applying = false }
+        }
+
+        private fun restoreOverviewVisibility() {
+            if (!forcedOverview) return
+            if (model.state.generatorState?.response?.plot.isNullOrBlank())
+                overview?.visibility = View.GONE
+            forcedOverview = false
         }
 
         fun pause() {
@@ -200,6 +229,7 @@ internal class ElevatePlotTranslationHook(
             lastRows = null
             lastFirst = RecyclerView.NO_POSITION
             lastLast = RecyclerView.NO_POSITION
+            lastOverviewShown = false
             title?.removeTextChangedListener(textWatcher)
             overview?.removeTextChangedListener(textWatcher)
             reset()
@@ -213,11 +243,10 @@ internal class ElevatePlotTranslationHook(
                 reset()
                 target = locale
             }
-            if (locale == null) return
             val state = model.state.generatorState ?: return
             val needed = linkedSetOf<String>()
             fun translation(source: String): String? {
-                if (source.isBlank()) return null
+                if (!translates || locale == null || source.isBlank()) return null
                 if (!results.containsKey(source)) needed.add(source)
                 return results[source]
             }
@@ -234,7 +263,7 @@ internal class ElevatePlotTranslationHook(
                 else -> null
             }
             val titleView = title
-            if (titleView != null && titleView.visibility == View.VISIBLE && !name.isNullOrBlank()) {
+            if (translates && titleView != null && titleView.visibility == View.VISIBLE && !name.isNullOrBlank()) {
                 val raw = original(titleView).toString()
                 val suffix = " - $name"
                 val full = runCatching { nativeTitleMethod?.invoke(fragment) as? String }.getOrNull()
@@ -249,11 +278,37 @@ internal class ElevatePlotTranslationHook(
                     }
                 }
             }
-            description(overview, state.response?.plot)
+            // The native view may contain a different provider's original synopsis.
+            // Validate that binding separately from the selected translation source.
+            val response = state.response
+            val overviewView = overview
+            if (response != null && overviewView != null && overviewShown()) {
+                val native = response.plot?.takeIf(String::isNotBlank)
+                val source = swappedPlot(response) ?: native
+                if (source == null) {
+                    restoreOverviewVisibility()
+                } else {
+                    val raw = native?.html() ?: original(overviewView)
+                    if (original(overviewView).toString() == raw.toString() &&
+                        (native == null || overviewView.visibility == View.VISIBLE)) {
+                        val done = if (translates) completedPlot?.takeIf {
+                            it.key.url == response.url && it.api == response.apiName &&
+                                it.key.locale == locale && it.key.text == source
+                        }?.text else null
+                        val value = done ?: translation(source) ?: source
+                        paint(overviewView, raw, value.html())
+                        if (native == null && overviewView.visibility != View.VISIBLE) {
+                            forcedOverview = true
+                            overviewView.visibility = View.VISIBLE
+                        }
+                    }
+                    if (native != null) forcedOverview = false
+                }
+            }
 
             // Never enumerate the complete generator or adapter list.
             val recycler = list
-            if (overlay?.isShown == true && recycler?.isShown == true &&
+            if (translates && overlay?.isShown == true && recycler?.isShown == true &&
                 recycler.scrollState == RecyclerView.SCROLL_STATE_IDLE) {
                 val rows = (recycler.adapter as? EpisodeAdapter)?.immutableCurrentList.orEmpty()
                 for (i in 0 until recycler.childCount) {
@@ -271,7 +326,7 @@ internal class ElevatePlotTranslationHook(
                     description(child.findViewById<TextView>(R.id.episode_descript), row.description)
                 }
             }
-            if (needed.isEmpty() || job?.isActive == true) return
+            if (locale == null || needed.isEmpty() || job?.isActive == true) return
             val epoch = generation
             job = scope.launch {
                 val translated = try {
@@ -487,6 +542,9 @@ internal class ElevatePlotTranslationHook(
                     val translated = translator.translateMany(listOf(key.text), key.locale)
                     if (workKey == key && active) {
                         workResult = translated
+                        translated[key.text]?.let {
+                            completedPlot = CompletedPlot(key, page.apiName.asString(root.context), it)
+                        }
                         schedule()
                     }
                 }
@@ -544,7 +602,7 @@ internal class ElevatePlotTranslationHook(
                     players[fragment]?.start()
                 return
             }
-            if (fragment !is ResultFragmentPhone && fragment !is ResultFragmentTv) return
+            if (!translates || (fragment !is ResultFragmentPhone && fragment !is ResultFragmentTv)) return
             if (!screens.containsKey(fragment)) screens[fragment] = Screen(fragment, view).also { it.start() }
         }
         override fun onFragmentStarted(fm: FragmentManager, fragment: Fragment) {
@@ -561,7 +619,12 @@ internal class ElevatePlotTranslationHook(
         }
     }
 
-    fun refresh(fragment: Fragment) { screens[fragment]?.schedule() }
+    fun refresh(fragment: Fragment) {
+        screens[fragment]?.schedule()
+        refreshPlayers()
+    }
+
+    fun refreshPlayers() { players.values.forEach { it.schedule() } }
 
     private fun attach(activity: FragmentActivity) {
         if (activity !is MainActivity && activity !is DownloadedPlayerActivity) return
@@ -583,6 +646,7 @@ internal class ElevatePlotTranslationHook(
         screens.clear()
         players.values.toList().forEach { it.pause() }
         players.clear()
+        completedPlot = null
     }
 
     fun start() {
