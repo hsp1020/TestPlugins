@@ -56,7 +56,7 @@ internal class ElevateTranslation(
         const val GEMINI_MODEL = "gemini-3.1-flash-lite"
         val workGate = Semaphore(6)
         val normalHttpGate = Semaphore(6)
-        val geminiHttpGate = Semaphore(2)
+        val geminiHttpGate = Semaphore(3)
     }
 
     private val gemini = engine == TranslationEngine.Gemini
@@ -461,6 +461,17 @@ internal class ElevateTranslation(
                 publish(source, plain, plain, false, key)
                 continue
             }
+            // A previous successful Auto fallback is also a valid cached translation.
+            // Reuse it before attempting another network request from a different UI.
+            if (auto) {
+                val alternateKey = translationKey(source, target, !papago)
+                val alternate = ElevateMetadataDiskCache.read("plot_translation", alternateKey)?.body
+                    ?.takeIf { it.isNotBlank() }
+                if (alternate != null) {
+                    publish(source, plain, alternate, true, alternateKey)
+                    continue
+                }
+            }
             pending[source] = Pending(plain, papago)
             EpisodeMetaAudit.log("TRANSLATE_INPUT", "engine=$engine papago=$papago target=$target detected=$detected input=${EpisodeMetaAudit.text(source)}")
             val chunkLanguage = if (gemini) detected else if (papago || auto) batchLanguage(detected) else null
@@ -499,7 +510,7 @@ internal class ElevateTranslation(
     }
 }
 
-internal abstract class ElevateBiographyLink(val spoiler: Boolean) : ClickableSpan()
+internal abstract class ElevateBiographyLink(val spoiler: Boolean, val spoilerIndex: Int? = null) : ClickableSpan()
 
 private val descriptionToken = Regex("\\[P\\d+\\]")
 

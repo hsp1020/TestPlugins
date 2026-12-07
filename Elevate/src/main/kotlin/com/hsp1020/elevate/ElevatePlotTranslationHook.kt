@@ -4,6 +4,14 @@ import android.app.Activity
 import android.app.Application
 import android.os.Bundle
 import android.view.View
+import android.view.ViewTreeObserver
+import android.text.Editable
+import android.text.TextWatcher
+import com.lagradost.cloudstream3.ui.player.GeneratorPlayer
+import com.lagradost.cloudstream3.ui.player.DownloadedPlayerActivity
+import com.lagradost.cloudstream3.ui.player.ExtractorUri
+import com.lagradost.cloudstream3.ui.player.PlayerGeneratorViewModel
+import kotlinx.coroutines.CancellationException
 import android.widget.TextView
 import java.util.WeakHashMap
 import androidx.appcompat.app.AlertDialog
@@ -14,6 +22,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.Observer
 import androidx.lifecycle.ViewModelProvider
 import androidx.recyclerview.widget.RecyclerView
+import androidx.recyclerview.widget.LinearLayoutManager
 import com.lagradost.cloudstream3.CommonActivity
 import com.lagradost.cloudstream3.MainActivity
 import com.lagradost.cloudstream3.R
@@ -45,12 +54,239 @@ internal class ElevatePlotTranslationHook(
     private val translator = ElevateTranslation(application, engine)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val screens = mutableMapOf<Fragment, Screen>()
-    private var host: FragmentActivity? = null
+    private val players = mutableMapOf<GeneratorPlayer, PlayerScreen>()
+    private val hosts = mutableSetOf<FragmentActivity>()
 
     private data class PlotKey(val url: String, val locale: String, val text: String)
     private data class EpisodeKey(val id: Int, val data: String, val name: String?, val description: String?)
     private data class RangeKey(val url: String, val locale: String,
         val episodes: Set<EpisodeKey>)
+
+    private fun formattedTitle(source: String, translated: String): String {
+        val value = translated.html().toString().trim()
+        return if (value == source.trim() || value.isBlank()) source else "$value ($source)"
+    }
+
+    private data class PaintedText(val original: CharSequence, val shown: CharSequence)
+
+    /** Only presentation views are changed; the native adapter and generator remain untouched. */
+    private inner class PlayerScreen(val fragment: GeneratorPlayer, val root: View) {
+        private val model = ViewModelProvider(fragment)[PlayerGeneratorViewModel::class.java]
+        private val lifecycle = fragment.viewLifecycleOwner.lifecycle
+        private val title = root.findViewById<TextView>(R.id.player_video_title)
+        private val overview = root.findViewById<TextView>(R.id.player_movie_overview)
+        private val overlay = root.findViewById<View>(R.id.player_episode_overlay)
+        private val list = root.findViewById<RecyclerView>(R.id.player_episode_list)
+        private val nativeTitleMethod by lazy {
+            runCatching { GeneratorPlayer::class.java.getDeclaredMethod("getPlayerVideoTitle")
+                .apply { isAccessible = true } }.getOrNull()
+        }
+        private val limitField by lazy {
+            runCatching { GeneratorPlayer::class.java.getDeclaredField("limitTitle")
+                .apply { isAccessible = true } }.getOrNull()
+        }
+        private val painted = WeakHashMap<TextView, PaintedText>()
+        // Small screen-local memo (including untranslated/failed text); durable cache is shared.
+        private val results = LinkedHashMap<String, String?>(128, 0.75f, true)
+        private var target: String? = null
+        private var job: Job? = null
+        private var active = false
+        private var scheduled = false
+        private var applying = false
+        private var generation = 0L
+        private val render = Runnable { scheduled = false; update() }
+        private var lastRows: List<ResultEpisode>? = null
+        private var lastFirst = RecyclerView.NO_POSITION
+        private var lastLast = RecyclerView.NO_POSITION
+        private val visibleRect = android.graphics.Rect()
+        private val layout = ViewTreeObserver.OnGlobalLayoutListener {
+            val recycler = list
+            if (overlay?.isShown != true || recycler?.isShown != true) {
+                lastRows = null
+                lastFirst = RecyclerView.NO_POSITION
+                lastLast = RecyclerView.NO_POSITION
+            } else if (recycler.scrollState == RecyclerView.SCROLL_STATE_IDLE) {
+                val rows = (recycler.adapter as? EpisodeAdapter)?.immutableCurrentList
+                val manager = recycler.layoutManager as? LinearLayoutManager
+                val first = manager?.findFirstVisibleItemPosition()
+                    ?: recycler.getChildAt(0)?.let(recycler::getChildAdapterPosition)
+                    ?: RecyclerView.NO_POSITION
+                val last = manager?.findLastVisibleItemPosition()
+                    ?: recycler.getChildAt(recycler.childCount - 1)?.let(recycler::getChildAdapterPosition)
+                    ?: RecyclerView.NO_POSITION
+                // Do not rescan rows on unrelated player layouts (e.g. progress text).
+                val rebound = painted.any { (view, text) ->
+                    view !== title && view !== overview && view.isShown &&
+                        view.getLocalVisibleRect(visibleRect) &&
+                        view.text.toString() == text.original.toString()
+                }
+                if (rows !== lastRows || first != lastFirst || last != lastLast || rebound) {
+                    lastRows = rows
+                    lastFirst = first
+                    lastLast = last
+                    schedule()
+                }
+            }
+        }
+        private val scroll = object : RecyclerView.OnScrollListener() {
+            override fun onScrollStateChanged(recyclerView: RecyclerView, newState: Int) {
+                if (newState == RecyclerView.SCROLL_STATE_IDLE) schedule()
+            }
+            override fun onScrolled(recyclerView: RecyclerView, dx: Int, dy: Int) {
+                if (recyclerView.scrollState == RecyclerView.SCROLL_STATE_IDLE) schedule()
+            }
+        }
+        private val textWatcher = object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
+                if (!applying) schedule()
+            }
+            override fun afterTextChanged(s: Editable?) = Unit
+        }
+
+        fun start() {
+            if (active) return
+            active = true
+            root.viewTreeObserver.addOnGlobalLayoutListener(layout)
+            list?.addOnScrollListener(scroll)
+            title?.addTextChangedListener(textWatcher)
+            overview?.addTextChangedListener(textWatcher)
+            schedule()
+        }
+
+        private fun schedule() {
+            if (!active || scheduled) return
+            scheduled = true
+            root.post(render)
+        }
+
+        private fun original(view: TextView): CharSequence {
+            val previous = painted[view]
+            if (previous != null && view.text.toString() == previous.shown.toString())
+                return previous.original
+            if (previous != null) painted.remove(view)
+            return view.text
+        }
+
+        private fun paint(view: TextView, source: CharSequence, value: CharSequence) {
+            if (original(view).toString() != source.toString() ||
+                value.toString() == source.toString() || view.text.toString() == value.toString()) return
+            painted[view] = PaintedText(original(view), value)
+            applying = true
+            try { view.text = value } finally { applying = false }
+        }
+
+        private fun reset() {
+            generation++
+            job?.cancel()
+            job = null
+            results.clear()
+            applying = true
+            try {
+                painted.forEach { (view, text) ->
+                    if (view.text.toString() == text.shown.toString()) view.text = text.original
+                }
+                painted.clear()
+            } finally { applying = false }
+        }
+
+        fun pause() {
+            if (!active) return
+            active = false
+            root.removeCallbacks(render)
+            scheduled = false
+            root.viewTreeObserver.takeIf { it.isAlive }?.removeOnGlobalLayoutListener(layout)
+            list?.removeOnScrollListener(scroll)
+            lastRows = null
+            lastFirst = RecyclerView.NO_POSITION
+            lastLast = RecyclerView.NO_POSITION
+            title?.removeTextChangedListener(textWatcher)
+            overview?.removeTextChangedListener(textWatcher)
+            reset()
+        }
+
+        private fun update() {
+            if (!active || !fragment.isAdded || fragment.view !== root ||
+                !lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) return
+            val locale = translator.targetLanguage()
+            if (target != locale) {
+                reset()
+                target = locale
+            }
+            if (locale == null) return
+            val state = model.state.generatorState ?: return
+            val needed = linkedSetOf<String>()
+            fun translation(source: String): String? {
+                if (source.isBlank()) return null
+                if (!results.containsKey(source)) needed.add(source)
+                return results[source]
+            }
+            fun description(view: TextView?, source: String?) {
+                if (view == null || view.visibility != View.VISIBLE || source.isNullOrBlank()) return
+                val raw = source.html()
+                if (original(view).toString() != raw.toString()) return
+                translation(source)?.let { paint(view, raw, it.html()) }
+            }
+
+            val name = when (val meta = state.meta) {
+                is ResultEpisode -> meta.name
+                is ExtractorUri -> meta.name
+                else -> null
+            }
+            val titleView = title
+            if (titleView != null && titleView.visibility == View.VISIBLE && !name.isNullOrBlank()) {
+                val raw = original(titleView).toString()
+                val suffix = " - $name"
+                val full = runCatching { nativeTitleMethod?.invoke(fragment) as? String }.getOrNull()
+                    ?: raw
+                val limit = runCatching { limitField?.getInt(fragment) }.getOrNull() ?: 0
+                fun limited(value: String): String = if (limit > 0 && value.length - limit > 3)
+                    value.substring(0, limit - 1) + "..." else value
+                if (full.endsWith(suffix) && raw == limited(full)) {
+                    translation(name)?.let { value ->
+                        paint(titleView, raw, limited(full.removeSuffix(suffix) + " - " +
+                            formattedTitle(name, value)))
+                    }
+                }
+            }
+            description(overview, state.response?.plot)
+
+            // Never enumerate the complete generator or adapter list.
+            val recycler = list
+            if (overlay?.isShown == true && recycler?.isShown == true &&
+                recycler.scrollState == RecyclerView.SCROLL_STATE_IDLE) {
+                val rows = (recycler.adapter as? EpisodeAdapter)?.immutableCurrentList.orEmpty()
+                for (i in 0 until recycler.childCount) {
+                    val child = recycler.getChildAt(i)
+                    if (!child.getLocalVisibleRect(visibleRect)) continue
+                    val row = rows.getOrNull(recycler.getChildAdapterPosition(child)) ?: continue
+                    val rowName = row.name
+                    val view = child.findViewById<TextView>(R.id.episode_text)
+                    if (view != null && !rowName.isNullOrBlank()) {
+                        val raw = "${row.episode}. $rowName"
+                        if (original(view).toString() == raw)
+                            translation(rowName)?.let { paint(view, raw,
+                                "${row.episode}. ${formattedTitle(rowName, it)}") }
+                    }
+                    description(child.findViewById<TextView>(R.id.episode_descript), row.description)
+                }
+            }
+            if (needed.isEmpty() || job?.isActive == true) return
+            val epoch = generation
+            job = scope.launch {
+                val translated = try {
+                    translator.translateMany(needed, locale)
+                } catch (cancelled: CancellationException) { throw cancelled }
+                catch (_: Exception) { emptyMap() }
+                if (!active || generation != epoch) return@launch
+                for (source in needed) results[source] = translated[source]
+                while (results.size > 128) results.remove(results.keys.first())
+                job = null
+                // Resolve the current visible views again, never hold recycled row references.
+                schedule()
+            }
+        }
+    }
 
     private inner class Screen(val fragment: Fragment, val root: View) {
         private val model = ViewModelProvider(fragment)[ResultViewModel2::class.java]
@@ -159,11 +395,6 @@ internal class ElevatePlotTranslationHook(
                         .setTitle(previous.plotHeaderText.asString(view.context)).show()
                 }
             }
-        }
-
-        private fun formattedTitle(source: String, translated: String): String {
-            val value = translated.html().toString().trim()
-            return if (value == source.trim() || value.isBlank()) source else "$value ($source)"
         }
 
         private fun applyEpisodeTitles() {
@@ -307,26 +538,34 @@ internal class ElevatePlotTranslationHook(
     private val callbacks = object : FragmentManager.FragmentLifecycleCallbacks() {
         override fun onFragmentViewCreated(fm: FragmentManager, fragment: Fragment,
             view: View, savedInstanceState: Bundle?) {
+            if (fragment is GeneratorPlayer) {
+                if (!players.containsKey(fragment)) players[fragment] = PlayerScreen(fragment, view)
+                if (fragment.viewLifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED))
+                    players[fragment]?.start()
+                return
+            }
             if (fragment !is ResultFragmentPhone && fragment !is ResultFragmentTv) return
             if (!screens.containsKey(fragment)) screens[fragment] = Screen(fragment, view).also { it.start() }
         }
         override fun onFragmentStarted(fm: FragmentManager, fragment: Fragment) {
             screens[fragment]?.schedule()
+            (fragment as? GeneratorPlayer)?.let { players[it]?.start() }
         }
         override fun onFragmentStopped(fm: FragmentManager, fragment: Fragment) {
             screens[fragment]?.pause()
+            (fragment as? GeneratorPlayer)?.let { players[it]?.pause() }
         }
         override fun onFragmentViewDestroyed(fm: FragmentManager, fragment: Fragment) {
             screens.remove(fragment)?.stop()
+            (fragment as? GeneratorPlayer)?.let { players.remove(it)?.pause() }
         }
     }
 
     fun refresh(fragment: Fragment) { screens[fragment]?.schedule() }
 
     private fun attach(activity: FragmentActivity) {
-        if (host === activity) return
-        detach()
-        host = activity
+        if (activity !is MainActivity && activity !is DownloadedPlayerActivity) return
+        if (!hosts.add(activity)) return
         activity.supportFragmentManager.registerFragmentLifecycleCallbacks(callbacks, true)
         fun scan(manager: FragmentManager) {
             manager.fragments.forEach { fragment ->
@@ -338,15 +577,17 @@ internal class ElevatePlotTranslationHook(
     }
 
     private fun detach() {
-        host?.supportFragmentManager?.unregisterFragmentLifecycleCallbacks(callbacks)
-        host = null
+        hosts.forEach { it.supportFragmentManager.unregisterFragmentLifecycleCallbacks(callbacks) }
+        hosts.clear()
         screens.values.toList().forEach { it.stop() }
         screens.clear()
+        players.values.toList().forEach { it.pause() }
+        players.clear()
     }
 
     fun start() {
         application.registerActivityLifecycleCallbacks(this)
-        (CommonActivity.activity as? MainActivity)?.let(::attach)
+        (CommonActivity.activity as? FragmentActivity)?.let(::attach)
     }
 
     fun stop() {
@@ -358,9 +599,14 @@ internal class ElevatePlotTranslationHook(
 
     override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) = Unit
     override fun onActivityStarted(activity: Activity) = Unit
-    override fun onActivityResumed(activity: Activity) { (activity as? MainActivity)?.let(::attach) }
+    override fun onActivityResumed(activity: Activity) { (activity as? FragmentActivity)?.let(::attach) }
     override fun onActivityPaused(activity: Activity) = Unit
     override fun onActivityStopped(activity: Activity) = Unit
     override fun onActivitySaveInstanceState(activity: Activity, outState: Bundle) = Unit
-    override fun onActivityDestroyed(activity: Activity) { if (activity === host) detach() }
+    override fun onActivityDestroyed(activity: Activity) {
+        if (activity !is FragmentActivity || !hosts.remove(activity)) return
+        activity.supportFragmentManager.unregisterFragmentLifecycleCallbacks(callbacks)
+        screens.keys.filter { it.activity === activity || it.activity == null }.forEach { screens.remove(it)?.stop() }
+        players.keys.filter { it.activity === activity || it.activity == null }.forEach { players.remove(it)?.pause() }
+    }
 }

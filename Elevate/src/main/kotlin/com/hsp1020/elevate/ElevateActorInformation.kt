@@ -82,6 +82,8 @@ import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import org.json.JSONArray
@@ -487,11 +489,40 @@ internal object ElevateActorInformation {
     }
 
 
-    /** Use AniList's rendered HTML, keeping spoilers hidden until explicitly opened. */
+    private data class BiographyParts(val body: CharSequence, val spoilers: Map<Int, CharSequence> = emptyMap()) {
+        fun visible(revealed: Set<Int>): CharSequence {
+            if (revealed.isEmpty() || spoilers.isEmpty()) return body
+            val text = SpannableStringBuilder(body)
+            val inserted = mutableSetOf<Int>()
+            while (true) {
+                val links = text.getSpans(0, text.length, ElevateBiographyLink::class.java)
+                    .filter { it.spoilerIndex in revealed && it.spoilerIndex !in inserted }
+                    .sortedByDescending { text.getSpanStart(it) }
+                if (links.isEmpty()) break
+                var changed = false
+                for (link in links) {
+                    val id = link.spoilerIndex ?: continue
+                    val content = spoilers[id] ?: continue
+                    val start = text.getSpanStart(link)
+                    val end = text.getSpanEnd(link)
+                    if (start < 0 || end <= start) continue
+                    inserted.add(id)
+                    changed = true
+                    text.removeSpan(link)
+                    text.replace(start, end, content)
+                }
+                // Every replacement consumes a unique spoiler; malformed links must not loop.
+                if (!changed) break
+            }
+            return text
+        }
+    }
+
+    /** Parse all spoiler contents once, without exposing them in the rendered body. */
     private fun anilistBiography(
-        html: String, revealed: Set<Int>, linkColor: Int, openInternal: (Uri, View) -> Boolean,
+        html: String, linkColor: Int, openInternal: (Uri, View) -> Boolean,
         reveal: (Int) -> Unit
-    ): CharSequence {
+    ): BiographyParts {
         val document = Jsoup.parseBodyFragment(html.replace(
             Regex("~!([\\s\\S]*?)!~"), "<span class=\"markdown_spoiler\">$1</span>"),
             "https://anilist.co")
@@ -499,52 +530,55 @@ internal object ElevateActorInformation {
         document.select("a[href]").forEach { link ->
             link.absUrl("href").takeIf(String::isNotBlank)?.let { link.attr("href", it) }
         }
-        document.select(".markdown_spoiler, [rel=spoiler]").toList().forEachIndexed { index, element ->
-            if (element.parent() == null) return@forEachIndexed
-            if (index !in revealed) {
-                element.clearAttributes()
-                element.tagName("a").attr("href", "elevate-spoiler:$index")
-                    .text("Spoiler (click to view)")
-            } else {
-                element.unwrap()
-            }
-        }
-        val text = SpannableStringBuilder(HtmlCompat.fromHtml(
-            document.body().html(), HtmlCompat.FROM_HTML_MODE_LEGACY))
-        while (text.isNotEmpty() && text.last().isWhitespace()) text.delete(text.length - 1, text.length)
-        for (link in text.getSpans(0, text.length, URLSpan::class.java)) {
-            val start = text.getSpanStart(link)
-            val end = text.getSpanEnd(link)
-            val target = link.url
-            val spoiler = target.takeIf { it.startsWith("elevate-spoiler:") }
-                ?.substringAfter(':')?.toIntOrNull()
-            val uri = Uri.parse(target)
-            text.removeSpan(link)
-            if (start >= end || (spoiler == null &&
-                    (uri.scheme?.lowercase(Locale.ROOT) !in setOf("http", "https") ||
-                        uri.host.isNullOrBlank()))) continue
-            text.setSpan(object : ElevateBiographyLink(spoiler != null) {
-                override fun onClick(widget: View) {
-                    if (spoiler != null) {
-                        reveal(spoiler)
-                        return
+        fun render(fragmentHtml: String): CharSequence {
+            val text = SpannableStringBuilder(HtmlCompat.fromHtml(
+                fragmentHtml, HtmlCompat.FROM_HTML_MODE_LEGACY))
+            while (text.isNotEmpty() && text.last().isWhitespace()) text.delete(text.length - 1, text.length)
+            for (link in text.getSpans(0, text.length, URLSpan::class.java)) {
+                val start = text.getSpanStart(link)
+                val end = text.getSpanEnd(link)
+                val target = link.url
+                val spoiler = target.takeIf { it.startsWith("elevate-spoiler:") }
+                    ?.substringAfter(':')?.toIntOrNull()
+                val uri = Uri.parse(target)
+                text.removeSpan(link)
+                if (start >= end || (spoiler == null &&
+                        (uri.scheme?.lowercase(Locale.ROOT) !in setOf("http", "https") ||
+                            uri.host.isNullOrBlank()))) continue
+                text.setSpan(object : ElevateBiographyLink(spoiler != null, spoiler) {
+                    override fun onClick(widget: View) {
+                        if (spoiler != null) {
+                            reveal(spoiler)
+                            return
+                        }
+                        if (openInternal(uri, widget)) return
+                        try {
+                            widget.context.startActivity(Intent(Intent.ACTION_VIEW, uri)
+                                .addCategory(Intent.CATEGORY_BROWSABLE))
+                        } catch (_: android.content.ActivityNotFoundException) {
+                            com.lagradost.cloudstream3.CommonActivity.showToast("No app to open link",
+                                android.widget.Toast.LENGTH_SHORT)
+                        } catch (_: SecurityException) { }
                     }
-                    if (openInternal(uri, widget)) return
-                    try {
-                        widget.context.startActivity(Intent(Intent.ACTION_VIEW, uri)
-                            .addCategory(Intent.CATEGORY_BROWSABLE))
-                    } catch (_: android.content.ActivityNotFoundException) {
-                        com.lagradost.cloudstream3.CommonActivity.showToast("No app to open link",
-                            android.widget.Toast.LENGTH_SHORT)
-                    } catch (_: SecurityException) { }
-                }
-                override fun updateDrawState(ds: TextPaint) {
-                    ds.color = linkColor
-                    ds.isUnderlineText = false
-                }
-            }, start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                    override fun updateDrawState(ds: TextPaint) {
+                        ds.color = linkColor
+                        ds.isUnderlineText = false
+                    }
+                }, start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            }
+            return text
         }
-        return text
+        val spoilers = linkedMapOf<Int, CharSequence>()
+        // Inner spoilers become placeholders before extracting their outer container.
+        val elements = document.select(".markdown_spoiler, [rel=spoiler]").toList()
+        for ((index, element) in elements.withIndex().toList().asReversed()) {
+            if (element.parent() == null) continue
+            spoilers[index] = render(element.html())
+            element.clearAttributes()
+            element.tagName("a").attr("href", "elevate-spoiler:$index")
+                .text("Spoiler (click to view)")
+        }
+        return BiographyParts(render(document.body().html()), spoilers)
     }
 
     internal class Controller(initialFragment: Fragment) {
@@ -1286,28 +1320,64 @@ internal object ElevateActorInformation {
                             val about = rawAbout ?: "No biography available."
                             val translateAbout = rawAbout != null
                             val revealed = mutableSetOf<Int>()
+                            lateinit var displayBiography: () -> Unit
+                            val original = if (anilist) anilistBiography(about,
+                                activity.colorFromAttribute(R.attr.colorPrimary),
+                                { uri, view -> openAniListLink(uri, view) }) { index ->
+                                if (revealed.add(index)) displayBiography()
+                            } else BiographyParts(about)
+                            var displayed = original
+                            displayBiography = {
+                                if (isCurrent() && generation == ticket) {
+                                    biography.text = displayed.visible(revealed)
+                                    updateBiographyToggle()
+                                }
+                            }
+                            if (anilist) biography.movementMethod = LinkMovementMethod.getInstance()
                             fun renderBiography() {
                                 descriptionJob?.cancel()
                                 descriptionJob = null
                                 if (!isCurrent() || generation != ticket) return
-                                val original = if (anilist) anilistBiography(about, revealed,
-                                    activity.colorFromAttribute(R.attr.colorPrimary),
-                                    { uri, view -> openAniListLink(uri, view) }) { index ->
-                                    revealed.add(index)
-                                    renderBiography()
-                                    updateBiographyToggle()
-                                } else about
-                                biography.text = original
-                                if (anilist) biography.movementMethod = LinkMovementMethod.getInstance()
+                                displayed = original
+                                displayBiography()
                                 if (!translateAbout) return
                                 val translator = descriptionTranslator ?: return
                                 val target = translator.targetLanguage() ?: return
                                 descriptionJob = scope.launch {
-                                    val translated = translateProfileDescription(original, translator, target)
-                                    if (translated != null && isCurrent() && generation == ticket &&
+                                    // Translate the body and every hidden section at initial render.
+                                    // Plain spoiler sections share one batch; styled sections use the
+                                    // existing span-preserving translator. Revealing never calls this.
+                                    val translated = coroutineScope {
+                                        val body = async {
+                                            translateProfileDescription(original.body, translator, target)
+                                                ?: original.body
+                                        }
+                                        val plain = original.spoilers.filterValues { part ->
+                                            part !is Spanned || part.getSpans(0, part.length, Any::class.java).isEmpty()
+                                        }
+                                        val plainJob = async {
+                                            val keys = plain.mapValues { (_, part) ->
+                                                android.text.TextUtils.htmlEncode(part.toString())
+                                            }
+                                            val results = try {
+                                                translator.translateMany(keys.values, target)
+                                            } catch (cancelled: CancellationException) { throw cancelled }
+                                            catch (_: Exception) { emptyMap() }
+                                            keys.mapValues { (id, key) ->
+                                                results[key]?.let {
+                                                    HtmlCompat.fromHtml(it, HtmlCompat.FROM_HTML_MODE_LEGACY)
+                                                } ?: plain.getValue(id)
+                                            }
+                                        }
+                                        val styled = original.spoilers.filterKeys { it !in plain }.map { (id, part) ->
+                                            async { id to (translateProfileDescription(part, translator, target) ?: part) }
+                                        }
+                                        BiographyParts(body.await(), plainJob.await() + styled.awaitAll().toMap())
+                                    }
+                                    if (isCurrent() && generation == ticket &&
                                         descriptionTranslator === translator && translator.targetLanguage() == target) {
-                                        biography.text = translated
-                                        updateBiographyToggle()
+                                        displayed = translated
+                                        displayBiography()
                                         biography.doOnPreDraw {
                                             if (isCurrent() && generation == ticket) updateBiographyToggle()
                                         }
