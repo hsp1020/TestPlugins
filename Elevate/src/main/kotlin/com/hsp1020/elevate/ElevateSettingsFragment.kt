@@ -448,15 +448,17 @@ class ElevateSettingsFragment : DialogFragment() {
                         orientation = LinearLayout.VERTICAL
                         setPaddingRelative(dp(24), 0, 0, dp(8))
                         addView(Spinner(ctx).apply {
-                            useElevateSettingsDropdown(ctx, listOf("Google", "Papago"), settingsStyle = true)
-                            setSelection(if (preferences.getString(ElevateFeaturePrefs.PLOT_TRANSLATION_ENGINE, "Google") == "Papago") 1 else 0)
+                            useElevateSettingsDropdown(ctx, PlotTranslationEngine.entries.map { it.name }, settingsStyle = true)
+                            setSelection(PlotTranslationEngine.fromPreference(
+                                preferences.getString(ElevateFeaturePrefs.PLOT_TRANSLATION_ENGINE, null)).ordinal)
                             onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
                                 override fun onNothingSelected(parent: AdapterView<*>?) = Unit
                                 override fun onItemSelected(parent: AdapterView<*>?, view: View?,
                                     position: Int, id: Long) {
-                                    val engine = if (position == 1) "Papago" else "Google"
-                                    if (preferences.getString(ElevateFeaturePrefs.PLOT_TRANSLATION_ENGINE, "Google") != engine)
-                                        preferences.edit().putString(ElevateFeaturePrefs.PLOT_TRANSLATION_ENGINE, engine).apply()
+                                    val engine = PlotTranslationEngine.entries[position]
+                                    if (PlotTranslationEngine.fromPreference(
+                                            preferences.getString(ElevateFeaturePrefs.PLOT_TRANSLATION_ENGINE, null)) != engine)
+                                        preferences.edit().putString(ElevateFeaturePrefs.PLOT_TRANSLATION_ENGINE, engine.name).apply()
                                 }
                             }
                         }, LinearLayout.LayoutParams(

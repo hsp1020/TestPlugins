@@ -28,10 +28,21 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.RequestBody.Companion.toRequestBody
 import java.util.Locale
 
+internal enum class PlotTranslationEngine {
+    Auto, Google, Papago;
+
+    companion object {
+        fun fromPreference(value: String?): PlotTranslationEngine =
+            entries.firstOrNull { it.name == value } ?: Auto
+    }
+}
+
 /** Only active consumers share work; no background prefetch or separate persistent cache. */
-internal class ElevatePlotTranslation(private val context: Context, private val papago: Boolean) {
+internal class ElevatePlotTranslation(private val context: Context, private val engine: PlotTranslationEngine) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val gate = Semaphore(6)
+    // Bound combined HTTP concurrency in Auto; Papago retains its lower limit.
+    private val httpGate = Semaphore(6)
     private val papagoGate = Semaphore(4)
     private val flights = mutableMapOf<Pair<String, String>, Flight>()
     private class Flight(val task: Deferred<Map<String, String>>, var consumers: Int = 0)
@@ -115,7 +126,7 @@ internal class ElevatePlotTranslation(private val context: Context, private val 
     private data class Chunk(val source: String, val text: String, val language: String?)
     private val separator = "\n\n\n\n\n"
 
-    private fun translationKey(source: String, target: String): String {
+    private fun translationKey(source: String, target: String, papago: Boolean): String {
         val engine = if (papago) "papago" else "translateHtml"
         return "$engine\u0000$target\u0000$source"
     }
@@ -150,7 +161,7 @@ internal class ElevatePlotTranslation(private val context: Context, private val 
         }
     }
 
-    private fun batchEnd(chunks: List<Chunk>, offset: Int): Int {
+    private fun batchEnd(chunks: List<Chunk>, offset: Int, papago: Boolean): Int {
         var end = offset
         var length = 0
         val language = chunks[offset].language
@@ -170,10 +181,10 @@ internal class ElevatePlotTranslation(private val context: Context, private val 
         return try {
             val texts = JSONArray(chunks.map { TextUtils.htmlEncode(it.text).replace("\n", "<br>") })
             val payload = JSONArray().put(JSONArray().put(texts).put("auto").put(target)).put("wt_lib")
-            val response = app.post("https://translate-pa.googleapis.com/v1/translateHtml",
+            val response = httpGate.withPermit { app.post("https://translate-pa.googleapis.com/v1/translateHtml",
                 headers = mapOf("X-Goog-API-Key" to "AIzaSyATBXajvzQLTDHEQbcpq0Ihe0vWDHmO520"),
                 requestBody = payload.toString().toRequestBody("application/json+protobuf".toMediaType()),
-                timeout = 12L)
+                timeout = 12L) }
             if (response.code !in 200..299) return emptyList()
             val json = JSONArray(response.text)
             val translations = json.optJSONArray(0) ?: return emptyList()
@@ -199,12 +210,12 @@ internal class ElevatePlotTranslation(private val context: Context, private val 
                     .add("source", "auto").add("target", target).add("text", text)
                     .add("dict", "false").add("useGlossary", "false").add("honorific", "false")
                     .build()
-                val response = app.post("https://papago.naver.com/api/text/translation",
+                val response = httpGate.withPermit { app.post("https://papago.naver.com/api/text/translation",
                     headers = mapOf("Origin" to "https://papago.naver.com",
                         "Referer" to "https://papago.naver.com/",
                         "Accept" to "application/json, text/plain, */*",
                         "User-Agent" to "Mozilla/5.0"),
-                    requestBody = body, timeout = 12L)
+                    requestBody = body, timeout = 12L) }
                 if (response.code !in 200..299) return@withPermit null
                 val json = JSONObject(response.text)
                 val value = (json.opt("translatedText") as? String)?.takeIf { it.isNotBlank() }
@@ -251,53 +262,26 @@ internal class ElevatePlotTranslation(private val context: Context, private val 
         return values
     }
 
-    private suspend fun request(chunks: List<Chunk>, target: String): List<String?> =
+    private suspend fun request(chunks: List<Chunk>, target: String, papago: Boolean): List<String?> =
         if (papago) requestPapago(chunks, target) else requestGoogle(chunks, target)
 
-    private suspend fun resolve(sources: List<String>, target: String): Map<String, String> {
-        val results = mutableMapOf<String, String>()
-        val plainTexts = mutableMapOf<String, String>()
-        val chunks = ArrayList<Chunk>()
-        fun key(source: String) = translationKey(source, target)
-        suspend fun publish(source: String, plain: String, value: String, cached: Boolean) {
-            if (value.isBlank()) return
-            if (!cached)
-                ElevateMetadataDiskCache.write("plot_translation", key(source), value, 30L * 24 * 60 * 60 * 1000)
-            if (value.trim() != plain.trim())
-                results[source] = TextUtils.htmlEncode(value).replace("\n", "<br>")
-        }
-        for (source in sources) {
-            val plain = plainText(source)
-            if (plain.isBlank()) continue
-            val cached = ElevateMetadataDiskCache.read("plot_translation", key(source))?.body
-                ?.takeIf { it.isNotBlank() }
-            if (cached != null) {
-                publish(source, plain, cached, true)
-                continue
-            }
-            val detected = if (papago || plain.length >= 32) detectedLanguage(plain) else null
-            if (plain.length >= 32 && detected?.let { sameLanguage(it, target) } == true) {
-                publish(source, plain, plain, false)
-                continue
-            }
-            plainTexts[source] = plain
-            appendChunks(chunks, source, plain, if (papago) batchLanguage(detected) else null)
-        }
+    private suspend fun translateChunks(chunks: List<Chunk>, target: String, papago: Boolean): Map<String, String> {
+        if (chunks.isEmpty()) return emptyMap()
         val translated = mutableMapOf<String, MutableList<String>>()
         val failed = mutableSetOf<String>()
         val groups = if (papago) chunks.groupBy { it.language }.values else listOf(chunks)
         for (group in groups) {
             var offset = 0
             while (offset < group.size) {
-                val end = batchEnd(group, offset)
+                val end = batchEnd(group, offset, papago)
                 val batch = group.subList(offset, end)
-                val first = request(batch, target)
+                val first = request(batch, target, papago)
                 val values = MutableList(batch.size) { first.getOrNull(it) }
                 val retry = values.indices.filter { values[it].isNullOrBlank() }
                 if (retry.isNotEmpty()) {
                     // Retry only unresolved chunks once; keep successful chunks in source order.
                     delay(350L)
-                    val recovered = request(retry.map { batch[it] }, target)
+                    val recovered = request(retry.map { batch[it] }, target, papago)
                     retry.forEachIndexed { index, original ->
                         values[original] = recovered.getOrNull(index)
                     }
@@ -310,8 +294,57 @@ internal class ElevatePlotTranslation(private val context: Context, private val 
                 offset = end
             }
         }
-        for ((source, values) in translated) {
-            if (source !in failed) publish(source, plainTexts.getValue(source), values.joinToString(" "), false)
+        return translated.filterKeys { it !in failed }.mapValues { it.value.joinToString(" ") }
+    }
+
+    private suspend fun resolve(sources: List<String>, target: String): Map<String, String> {
+        val results = mutableMapOf<String, String>()
+        val pending = mutableMapOf<String, Pair<String, String>>()
+        val googleChunks = ArrayList<Chunk>()
+        val papagoChunks = ArrayList<Chunk>()
+        val auto = engine == PlotTranslationEngine.Auto && target == "ko"
+        suspend fun publish(source: String, plain: String, value: String, cached: Boolean, key: String) {
+            if (value.isBlank()) return
+            if (!cached)
+                ElevateMetadataDiskCache.write("plot_translation", key, value, 30L * 24 * 60 * 60 * 1000)
+            if (value.trim() != plain.trim())
+                results[source] = TextUtils.htmlEncode(value).replace("\n", "<br>")
+        }
+        for (source in sources) {
+            val plain = plainText(source)
+            if (plain.isBlank()) continue
+            // Auto selects the actual text language, not the work's original language.
+            var detected = if (auto) detectedLanguage(plain) else null
+            val language = detected?.let { Locale.forLanguageTag(it).language }
+            val papago = engine == PlotTranslationEngine.Papago || (auto && (language == "ja" || language == "zh"))
+            val key = translationKey(source, target, papago)
+            val cached = ElevateMetadataDiskCache.read("plot_translation", key)?.body
+                ?.takeIf { it.isNotBlank() }
+            if (cached != null) {
+                publish(source, plain, cached, true, key)
+                continue
+            }
+            if (!auto && (papago || plain.length >= 32)) detected = detectedLanguage(plain)
+            if (plain.length >= 32 && detected?.let { sameLanguage(it, target) } == true) {
+                publish(source, plain, plain, false, key)
+                continue
+            }
+            pending[source] = plain to key
+            appendChunks(if (papago) papagoChunks else googleChunks, source, plain,
+                if (papago) batchLanguage(detected) else null)
+        }
+        val translated = when {
+            googleChunks.isEmpty() -> translateChunks(papagoChunks, target, true)
+            papagoChunks.isEmpty() -> translateChunks(googleChunks, target, false)
+            else -> coroutineScope {
+                val google = async { translateChunks(googleChunks, target, false) }
+                val papago = async { translateChunks(papagoChunks, target, true) }
+                google.await() + papago.await()
+            }
+        }
+        for ((source, value) in translated) {
+            val (plain, key) = pending.getValue(source)
+            publish(source, plain, value, false, key)
         }
         return results
     }

@@ -274,8 +274,9 @@ class ElevatePlugin : Plugin() {
     private fun syncPlotTranslation(application: Application) {
         if (enabled(ElevateFeature.PLOT_TRANSLATION)) {
             if (plotTranslation == null) {
-                val papago = featurePrefs?.getString(ElevateFeaturePrefs.PLOT_TRANSLATION_ENGINE, "Google") == "Papago"
-                plotTranslation = ElevatePlotTranslationHook(application, papago) { fragment, episodes ->
+                val engine = PlotTranslationEngine.fromPreference(
+                    featurePrefs?.getString(ElevateFeaturePrefs.PLOT_TRANSLATION_ENGINE, null))
+                plotTranslation = ElevatePlotTranslationHook(application, engine) { fragment, episodes ->
                     metadataSwap?.plotReady(fragment, episodes) ?: true
                 }.also { it.start() }
             }
