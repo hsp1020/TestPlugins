@@ -1045,8 +1045,9 @@ internal object ElevateActorInformation {
                 toggle.visibility = if (truncated) View.VISIBLE else View.GONE
                 toggle.text = if (bioExpanded) "Less" else "More"
             }
-            biography.addOnLayoutChangeListener { _, left, _, right, _, oldLeft, _, oldRight, _ ->
-                if (right - left != oldRight - oldLeft) updateBiographyToggle()
+            biography.addOnLayoutChangeListener { _, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom ->
+                if (right - left != oldRight - oldLeft || bottom - top != oldBottom - oldTop)
+                    updateBiographyToggle()
             }
             toggle.setOnClickListener {
                 bioExpanded = !bioExpanded
@@ -1086,7 +1087,9 @@ internal object ElevateActorInformation {
                 pageJobs.forEach { it?.cancel() }
                 pageJobs.fill(null)
             }
+            val actorTranslation = ElevateActorTextTranslation.Panel(root)
             releaseContent = {
+                actorTranslation.close()
                 cancelPages()
                 scrollListeners.forEach { (view, listener) ->
                     view.viewTreeObserver.takeIf { it.isAlive }?.removeOnScrollChangedListener(listener)
