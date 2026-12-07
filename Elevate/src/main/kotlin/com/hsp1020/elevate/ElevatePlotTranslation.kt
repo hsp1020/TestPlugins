@@ -487,21 +487,19 @@ internal class ElevatePlotTranslation(private val context: Context, private val 
                 publish(source, plain, cached, true, key)
                 continue
             }
-            if (!auto && (papago || plain.length >= 32)) detected = detectedLanguage(plain)
-            if (plain.length >= 32 && detected?.let { sameLanguage(it, target) } == true) {
+            if (!auto) detected = detectedLanguage(plain)
+            if (detected?.let { sameLanguage(it, target) } == true) {
                 if (gemini) android.util.Log.d(GEMINI_AUDIT, "SKIP_SAME_LANGUAGE source=" +
                     Integer.toHexString(source.hashCode()) + " chars=" + plain.length +
                     " detected=" + detected + " target=" + target)
                 publish(source, plain, plain, false, key)
                 continue
             }
-            // Diagnostic-only detection of short text; do not change the existing skip policy.
             val chunkLanguage = if (gemini) {
-                val auditLanguage = if (plain.length < 32) detectedLanguage(plain) else detected
                 android.util.Log.d(GEMINI_AUDIT, "QUEUE source=" + Integer.toHexString(source.hashCode()) +
-                    " chars=" + plain.length + " detected=" + (auditLanguage ?: "unknown") +
+                    " chars=" + plain.length + " detected=" + (detected ?: "unknown") +
                     " target=" + target + " short=" + (plain.length < 32))
-                auditLanguage
+                detected
             } else if (papago || auto) batchLanguage(detected) else null
             pending[source] = Pending(plain, papago)
             appendChunks(if (papago) papagoChunks else googleChunks, source, plain, chunkLanguage)
