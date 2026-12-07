@@ -18,6 +18,10 @@ import com.lagradost.cloudstream3.CommonActivity
 import com.lagradost.cloudstream3.MainActivity
 import com.lagradost.cloudstream3.R
 import com.lagradost.cloudstream3.mvvm.Resource
+import com.lagradost.cloudstream3.ui.player.GeneratorPlayer
+import com.lagradost.cloudstream3.ui.player.PlayerGeneratorViewModel
+import androidx.preference.PreferenceManager
+import kotlinx.coroutines.CancellationException
 import com.lagradost.cloudstream3.ui.result.EpisodeAdapter
 import com.lagradost.cloudstream3.ui.result.ResultData
 import com.lagradost.cloudstream3.ui.result.ResultEpisode
@@ -51,6 +55,133 @@ internal class ElevatePlotTranslationHook(
     private data class EpisodeKey(val id: Int, val data: String, val name: String?, val description: String?)
     private data class RangeKey(val url: String, val locale: String,
         val episodes: Set<EpisodeKey>)
+
+    private fun formattedTitle(source: String, translated: String): String {
+        val value = translated.html().toString().trim()
+        return if (value == source.trim() || value.isBlank()) source else "$value ($source)"
+    }
+
+    private data class PlayerText(val original: CharSequence, val shown: CharSequence)
+
+    /** Reuse the existing player overlay callbacks, without registering listeners. */
+    internal inner class PlayerPresentation(private val fragment: GeneratorPlayer, private val root: View) {
+        private val model = ViewModelProvider(fragment)[PlayerGeneratorViewModel::class.java]
+        private val title = root.findViewById<TextView>(R.id.player_video_title)
+        private val overview = root.findViewById<TextView>(R.id.player_movie_overview)
+        private val overlay = root.findViewById<View>(R.id.player_episode_overlay)
+        private val list = root.findViewById<RecyclerView>(R.id.player_episode_list)
+        private val painted = WeakHashMap<TextView, PlayerText>()
+        private val results = LinkedHashMap<String, String?>(256, 0.75f, true)
+        private var target: String? = null
+        private var job: Job? = null
+        private var closed = false
+        private var generation = 0L
+
+        private fun original(view: TextView): CharSequence {
+            val previous = painted[view]
+            return if (previous != null && view.text.toString() == previous.shown.toString())
+                previous.original else view.text
+        }
+
+        private fun paint(view: TextView, source: CharSequence, value: CharSequence) {
+            if (original(view).toString() != source.toString() || value.toString() == source.toString()) return
+            if (view.text.toString() != value.toString()) {
+                painted[view] = PlayerText(source, value)
+                view.text = value
+            }
+        }
+
+        private fun reset() {
+            generation++
+            job?.cancel()
+            job = null
+            results.clear()
+            painted.forEach { (view, text) ->
+                if (view.text.toString() == text.shown.toString()) view.text = text.original
+            }
+            painted.clear()
+        }
+
+        fun close() {
+            closed = true
+            reset()
+        }
+
+        fun refresh() {
+            if (closed || !fragment.isAdded || fragment.view !== root) return
+            val locale = translator.targetLanguage()
+            if (target != locale) {
+                reset()
+                target = locale
+            }
+            if (locale == null) return
+            val state = model.state.generatorState ?: return
+            val needed = linkedSetOf<String>()
+            fun translation(source: String): String? {
+                if (source.isBlank()) return null
+                if (!results.containsKey(source)) needed.add(source)
+                return results[source]
+            }
+            fun description(view: TextView?, source: String?) {
+                if (view == null || !view.isShown || source.isNullOrBlank()) return
+                val raw = source.html()
+                if (original(view).toString() != raw.toString()) return
+                translation(source)?.let { paint(view, raw, it.html()) }
+            }
+
+            val current = state.meta as? ResultEpisode
+            val name = current?.name
+            val titleView = title
+            if (titleView != null && titleView.isShown && current != null && !name.isNullOrBlank() &&
+                name != current.headerName) {
+                val raw = original(titleView).toString()
+                val suffix = " - $name"
+                // Preserve native formatting; do not guess an unrelated or truncated suffix.
+                if (raw.endsWith(suffix)) {
+                    translation(name)?.let { value ->
+                        val translated = raw.removeSuffix(suffix) + " - " + formattedTitle(name, value)
+                        val limit = PreferenceManager.getDefaultSharedPreferences(root.context)
+                            .getInt(root.context.getString(R.string.prefer_title_limit_key), 0)
+                        val shown = if (limit > 0 && translated.length - limit > 3)
+                            translated.substring(0, limit - 1) + "..." else translated
+                        paint(titleView, raw, shown)
+                    }
+                }
+            }
+            description(overview, state.response?.plot)
+
+            val recycler = list
+            if (overlay?.isShown == true && recycler?.isShown == true) {
+                val rows = (recycler.adapter as? EpisodeAdapter)?.immutableCurrentList.orEmpty()
+                for (i in 0 until recycler.childCount) {
+                    val child = recycler.getChildAt(i)
+                    val row = rows.getOrNull(recycler.getChildAdapterPosition(child)) ?: continue
+                    val rowName = row.name
+                    val view = child.findViewById<TextView>(R.id.episode_text)
+                    if (view != null && !rowName.isNullOrBlank()) {
+                        val raw = "${row.episode}. $rowName"
+                        if (original(view).toString() == raw)
+                            translation(rowName)?.let { paint(view, raw,
+                                "${row.episode}. ${formattedTitle(rowName, it)}") }
+                    }
+                    description(child.findViewById<TextView>(R.id.episode_descript), row.description)
+                }
+            }
+            if (needed.isEmpty() || job?.isActive == true) return
+            val epoch = generation
+            job = scope.launch {
+                val translated = try {
+                    translator.translateMany(needed, locale)
+                } catch (cancelled: CancellationException) { throw cancelled }
+                catch (_: Exception) { emptyMap() }
+                if (closed || generation != epoch) return@launch
+                for (source in needed) results[source] = translated[source]
+                while (results.size > 256) results.remove(results.keys.first())
+                job = null
+                refresh()
+            }
+        }
+    }
 
     private inner class Screen(val fragment: Fragment, val root: View) {
         private val model = ViewModelProvider(fragment)[ResultViewModel2::class.java]
@@ -159,11 +290,6 @@ internal class ElevatePlotTranslationHook(
                         .setTitle(previous.plotHeaderText.asString(view.context)).show()
                 }
             }
-        }
-
-        private fun formattedTitle(source: String, translated: String): String {
-            val value = translated.html().toString().trim()
-            return if (value == source.trim() || value.isBlank()) source else "$value ($source)"
         }
 
         private fun applyEpisodeTitles() {
