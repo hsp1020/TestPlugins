@@ -235,7 +235,8 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
                 // season catalog. Never synthesize episode numbers from a
                 // different provider's displayed episode count.
                 val fallback = if (!malformed && chosen == null) {
-                    val state = repo.status(id).getOrNull() as? SimklApi.SimklSyncStatus
+                    ElevateAniListAudit.tracker("SIMKL_FALLBACK_STATUS", repo.idPrefix, id)
+                    val state = ElevateAniListAudit.owned("ELEVATE_HISTORY") { repo.status(id) }.getOrNull() as? SimklApi.SimklSyncStatus
                     val episodes = state?.episodeConstructor?.getEpisodes()
                         ?.filter { it.season == requested && it.episode > 0 }
                         ?.map { it.episode }
@@ -1587,10 +1588,14 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
                 val replies = matched.map { repo ->
                     async(Dispatchers.IO) {
                         val id = ids.getValue(repo.idPrefix)
-                        val state = repo.status(id)
+                        ElevateAniListAudit.tracker("STATUS", repo.idPrefix, id, sn)
+                        val state = ElevateAniListAudit.owned("ELEVATE_HISTORY") { repo.status(id) }
 
                         val meta = if (repo.idPrefix == "mal" || repo.idPrefix == "kitsu")
-                            null else repo.load(id)
+                            null else {
+                                ElevateAniListAudit.tracker("LOAD", repo.idPrefix, id, sn)
+                                ElevateAniListAudit.owned("ELEVATE_HISTORY") { repo.load(id) }
+                            }
                         val remote = state.getOrNull()
                         val simklExact = if (generalSimkl && repo.idPrefix == "simkl")
                             simklSeasonRead(repo, id, sn) else null
@@ -2108,7 +2113,8 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
                                     JSONObject().put("simkl",source)
                                 },draft.score,true))
                     } else {
-                    val fresh = tracker.repo.status(id)
+                    ElevateAniListAudit.tracker("SAVE_STATUS", tracker.repo.idPrefix, id, sn)
+                    val fresh = ElevateAniListAudit.owned("ELEVATE_HISTORY") { tracker.repo.status(id) }
                     val remote = fresh.getOrNull()
                     if (remote == null) {
                         false
@@ -2120,7 +2126,8 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
                             && !draft.explicitNone) remote.status = SyncWatchType.WATCHING
                         if (remote.status != SyncWatchType.NONE && remote.watchedEpisodes == null)
                             remote.watchedEpisodes = 0
-                        val issued = tracker.repo.updateStatus(id, remote)
+                        ElevateAniListAudit.tracker("SAVE_WRITE", tracker.repo.idPrefix, id, sn)
+                        val issued = ElevateAniListAudit.owned("ELEVATE_HISTORY") { tracker.repo.updateStatus(id, remote) }
                         val verifyCompletion = completedEpisodes != null &&
                             draft.status == SyncWatchType.COMPLETED
                         val verifyRemoval = (prefix == "kitsu" || prefix == "anilist") &&
@@ -2133,7 +2140,8 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
                                     2->350L;3->900L;4->1800L;5->3000L
                                     6->4000L;else->5000L
                                 })
-                            val read = tracker.repo.status(id)
+                            ElevateAniListAudit.tracker("SAVE_VERIFY", tracker.repo.idPrefix, id, sn)
+                            val read = ElevateAniListAudit.owned("ELEVATE_HISTORY") { tracker.repo.status(id) }
                             val got = read.getOrNull()
                             verified = got != null && (if (verifyRemoval) {
                                 ElevateWatchHistoryRules.removedLibraryEntryMatches(
@@ -2165,7 +2173,8 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
                         if (!verified && prefix == "kitsu" && remote.status != SyncWatchType.NONE) {
                             val fallback = kitsuFallback(id, remote, tracker.repo)
                             if (fallback) {
-                                val after = tracker.repo.status(id).getOrNull()
+                                ElevateAniListAudit.tracker("SAVE_FALLBACK_VERIFY", tracker.repo.idPrefix, id, sn)
+                                val after = ElevateAniListAudit.owned("ELEVATE_HISTORY") { tracker.repo.status(id) }.getOrNull()
                                 verified = after != null &&
                                     (draft.status == before.status || after.status == remote.status) &&
                                     (draft.watched == before.watched ||
@@ -2234,6 +2243,7 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
                     MainActivity.reloadLibraryEvent(true)
                     val model=syncModel
                     if(active && model!=null) {
+                        ElevateAniListAudit.event("HISTORY_NATIVE_REFRESH", "season=$sn")
                         model.updateUserData()
                         model.updateSynced()
                     }

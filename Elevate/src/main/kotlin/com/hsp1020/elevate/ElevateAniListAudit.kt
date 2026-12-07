@@ -3,14 +3,22 @@ package com.hsp1020.elevate
 import android.os.SystemClock
 import android.util.Log
 import com.lagradost.cloudstream3.app
+import okhttp3.Call
+import okhttp3.EventListener
 import okhttp3.FormBody
+import kotlinx.coroutines.asContextElement
+import kotlinx.coroutines.withContext
+import okio.Buffer
+import org.json.JSONObject
+import java.util.Collections
+import java.util.WeakHashMap
 import okhttp3.Interceptor
 import okhttp3.Request
 import java.io.IOException
 import java.net.URLDecoder
 import java.util.concurrent.atomic.AtomicLong
 
-/** Temporary read-only AniList network diagnostics; never log query bodies or credentials. */
+/** Temporary read-only anime API diagnostics; never log request bodies, account IDs or credentials. */
 internal object ElevateAniListAudit {
     private const val TAG = "ElevateAniListAudit"
     private val sequence = AtomicLong()
@@ -19,17 +27,179 @@ internal object ElevateAniListAudit {
     private val page = Regex("""\bpage\s*:\s*(\d+)""")
     private val spaces = Regex("""\s+""")
     @Volatile private var active = false
+    @Volatile private var flags = "unset"
+    private val explicitOwner = ThreadLocal<String?>()
+    private val callers = Collections.synchronizedMap(WeakHashMap<Call, String>())
+    private var priorFactory: EventListener.Factory? = null
+    private val safeKey = Regex("""[A-Za-z0-9_:|=\-]{1,160}""")
+    private val numericId = Regex("""(?:tt)?[0-9]+""")
+    private val mediaId = Regex("""(?:tt[0-9]+|(?:kitsu|mal|anilist|tmdb):[0-9]+)(?::[0-9]+){0,2}""")
+    private val aioHosts = setOf("aiostreams.elfhosted.com", "aiostreams.fortheweak.cloud",
+        "aiostreamsfortheweebsstable.midnightignite.me", "aio.atbphosting.com",
+        "aiostreams.stremio.ru", "aiostreams.viren070.me")
+
+    private fun safe(value: String?): String = value?.takeIf(safeKey::matches) ?: "-"
+    private fun id(value: String?): String = value?.takeIf(numericId::matches) ?: "-"
+    private fun provider(request: Request): String? {
+        val url = request.url
+        return when {
+            url.host == "graphql.anilist.co" -> "ANILIST"
+            url.host == "api.myanimelist.net" || url.host == "myanimelist.net" -> "MAL"
+            url.host in setOf("kitsu.io", "kitsu.app", "api.kitsu.io", "api.kitsu.app") -> "KITSU"
+            url.host == "anime-kitsu.strem.fun" -> "KITSU_ADDON"
+            url.host == "api.simkl.com" -> "SIMKL"
+            url.host in aioHosts && url.encodedPath.startsWith("/api/v1/") -> "AIOSTREAMS"
+            else -> null
+        }
+    }
+
+    fun owner(): String {
+        if (!active) return "UNKNOWN"
+        explicitOwner.get()?.let { return it }
+        val frames = Thread.currentThread().stackTrace
+        for (frame in frames) {
+            val name = frame.className
+            if (!name.startsWith("com.hsp1020.") &&
+                !name.startsWith("com.lagradost.cloudstream3.")) continue
+            when {
+                name.contains("ElevateWatchHistory") -> return "ELEVATE_HISTORY"
+                name.contains("ElevateWatchProgress") -> return "ELEVATE_PROGRESS"
+                name.contains("ElevateActorHook") || name.contains("ElevateActorInformation") ->
+                    return "ELEVATE_ACTOR"
+                name.contains("ElevateMetadataSwap") -> return "ELEVATE_SWAP"
+                name.contains("ElevateMdbRatings") -> return "ELEVATE_MDB"
+                name.contains("ElevateSkip") -> return "ELEVATE_SKIP"
+                name.contains("ElevateAudioTrackSelector") -> return "ELEVATE_AUDIO"
+                name.contains("SyncViewModel") && name.contains("cloudstream3") ->
+                    return "NATIVE_DETAIL_SYNC"
+                name.contains("APIHolder") && name.contains("cloudstream3") ->
+                    return "NATIVE_TRACKER"
+                name.contains("ResultViewModel2") && name.contains("cloudstream3") ->
+                    return "NATIVE_DETAIL_META"
+                name.contains("GeneratorPlayer") || name.contains("SyncRepo") &&
+                    frame.methodName == "modifyMaxEpisode" -> return "NATIVE_PLAYER"
+                name.contains("com.hsp1020.StremioC") -> return "STREMIOC"
+            }
+        }
+        return "UNKNOWN"
+    }
+
+    fun context(caller: String) = explicitOwner.asContextElement(caller)
+    suspend fun <T> owned(caller: String, block: suspend () -> T): T =
+        withContext(context(caller)) { block() }
+
+    private val factory = EventListener.Factory { call ->
+        if (active && provider(call.request()) != null) {
+            callers[call] = runCatching { owner() }.getOrDefault("UNKNOWN")
+        }
+        priorFactory?.create(call) ?: EventListener.NONE
+    }
+
+    fun settings(application: android.app.Application) {
+        if (!active) return
+        flags = listOf(
+            "history" to ElevateFeature.WATCH_HISTORY_SYNC,
+            "progress" to ElevateFeature.WATCH_PROGRESS_SYNC,
+            "swap" to ElevateFeature.METADATA_SWAP,
+            "actor" to ElevateFeature.ACTOR_INFORMATION,
+            "mdb" to ElevateFeature.PMDB_RATINGS,
+            "skip" to ElevateFeature.SKIP,
+            "audio" to ElevateFeature.AUDIO_TRACKS
+        ).joinToString(",") { (key, feature) ->
+            "$key=${if (ElevateFeaturePrefs.enabled(application, feature)) 1 else 0}"
+        }
+        Log.i(TAG, "stage=SETTINGS ms=${SystemClock.elapsedRealtime()} flags=$flags")
+    }
+
+    fun event(kind: String, detail: String) {
+        if (active) Log.i(TAG, "stage=EVENT ms=${SystemClock.elapsedRealtime()} kind=$kind $detail flags=$flags")
+    }
+
+    fun tracker(operation: String, source: String, rawId: String, season: Int? = null) {
+        event("HISTORY_REPO", "owner=ELEVATE_HISTORY op=$operation provider=${safe(source)} id=${id(rawId)} season=$season")
+    }
+
+    fun mapping(kind: String, key: String, state: String, caller: String = owner()) {
+        if (active) Log.i(TAG, "stage=MAPPING ms=${SystemClock.elapsedRealtime()} owner=$caller kind=$kind key=${safe(key)} state=$state flags=$flags")
+    }
+
+    fun transport(url: String, state: String) {
+        if (!active) return
+        // Only resolver-generated URLs are passed; do not log URL or query string.
+        val uri = runCatching { android.net.Uri.parse(url) }.getOrNull() ?: return
+        val key = listOf(uri.getQueryParameter("idType"), uri.getQueryParameter("idValue"),
+            uri.getQueryParameter("season"), uri.getQueryParameter("episode")).joinToString("|")
+        mapping("RAW", key, state)
+    }
+
+    private fun safeJson(request: Request): JSONObject? {
+        val body = request.body ?: return null
+        return runCatching {
+            if (body.contentType()?.subtype?.contains("json", true) != true ||
+                body.isOneShot() || body.isDuplex() || body.contentLength() !in 1L..32768L)
+                return null
+            val buffer = Buffer()
+            body.writeTo(buffer)
+            JSONObject(buffer.readUtf8())
+        }.getOrNull()
+    }
+
+    private fun describeOther(request: Request, provider: String): String {
+        val url = request.url
+        val segments = url.pathSegments
+        val type = url.queryParameter("idType")?.takeIf {
+            it in setOf("imdbId", "tmdbId", "malId", "anilistId", "kitsuId", "tvdbId", "simklId")
+        }
+        val mappingId = id(url.queryParameter("idValue"))
+        val pathId = segments.firstOrNull(numericId::matches) ?: segments.lastOrNull()
+            ?.removeSuffix(".json")?.takeIf(mediaId::matches)
+        val queryId = listOf("imdb", "tmdb", "mal", "anilist", "kitsu", "simkl",
+            "filter[animeId]").firstNotNullOfOrNull { key ->
+            url.queryParameter(key)?.takeIf(numericId::matches)?.let { "$key:$it" }
+        }
+        val kind = when (provider) {
+            "AIOSTREAMS" -> "ID_MAPPING"
+            "KITSU_ADDON" -> "EPISODE_MAPPING"
+            "SIMKL" -> when {
+                segments.firstOrNull() == "sync" -> "SYNC_" + safe(segments.getOrNull(1))
+                segments.firstOrNull() in setOf("redirect", "search") -> "ID_MAPPING"
+                else -> "MEDIA"
+            }
+            "MAL" -> when {
+                segments.contains("my_list_status") -> "USER_MUTATION"
+                url.queryParameter("fields")?.contains("my_list_status") == true -> "USER_STATUS"
+                segments.contains("anime") -> "MEDIA"
+                else -> "OTHER"
+            }
+            else -> when {
+                segments.contains("library-entries") ->
+                    if (request.method == "GET") "USER_STATUS" else "USER_MUTATION"
+                segments.contains("anime") && url.queryParameter("filter[text]") != null -> "ID_SEARCH"
+                segments.contains("anime") -> "MEDIA"
+                else -> "OTHER"
+            }
+        }
+        return "provider=$provider kind=$kind id=${if (mappingId != "-") mappingId else queryId ?: pathId ?: "-"} " +
+            "idType=${type ?: "-"} season=${id(url.queryParameter("season"))} episode=${id(url.queryParameter("episode"))}"
+    }
 
     private fun describe(request: Request): String {
         val form = request.body as? FormBody
         val raw = form?.let { body ->
             (0 until body.size).firstOrNull { body.name(it) == "query" }?.let { body.value(it) }
         }.orEmpty()
-        val query = if (raw.contains("%7B", true) || raw.contains("%28", true))
-            runCatching { URLDecoder.decode(raw, "UTF-8") }.getOrDefault(raw) else raw
+        val json = if (raw.isBlank()) safeJson(request) else null
+        val input = raw.ifBlank { json?.optString("query").orEmpty() }
+        val query = if (input.contains("%7B", true) || input.contains("%28", true))
+            runCatching { URLDecoder.decode(input, "UTF-8") }.getOrDefault(input) else input
         val q = spaces.replace(query, " ")
         val id = literalId.find(q)?.groupValues?.get(1)
-            ?: defaultId.find(q)?.groupValues?.get(1) ?: "unknown"
+            ?: defaultId.find(q)?.groupValues?.get(1)
+            ?: json?.optJSONObject("variables")?.let { variables ->
+                listOf("id", "mediaId", "animeId").firstNotNullOfOrNull {
+                    variables.optString(it).takeIf(numericId::matches)
+                }
+            } ?: "unknown"
         val kind = when {
             q.contains("characters(") && q.contains("staff(") -> "ELEVATE_CAST"
             q.contains("characters(") && q.contains("recommendations") -> "CORE_METADATA"
@@ -41,22 +211,27 @@ internal object ElevateAniListAudit {
             q.contains("mutation", true) -> "USER_MUTATION"
             q.contains("MediaListCollection") -> "USER_LIBRARY"
             q.contains("Viewer") -> "USER_ACCOUNT"
-            q.contains("search:") -> "SEARCH"
+            q.contains("search:") -> "ID_SEARCH"
             q.contains("Media(") && q.contains("coverImage") -> "MEDIA"
             else -> "UNKNOWN"
         }
         val pages = page.findAll(q).map { it.groupValues[1] }.distinct().joinToString(",")
-        return "kind=$kind id=$id pages=${pages.ifEmpty { "-" }}"
+        return "provider=ANILIST kind=$kind id=$id pages=${pages.ifEmpty { "-" }}"
     }
 
     private val interceptor = Interceptor { chain ->
         val request = chain.request()
-        if (!active || request.url.host != "graphql.anilist.co") {
+        val provider = if (active) provider(request) else null
+        if (provider == null) {
             chain.proceed(request)
         } else {
             val number = sequence.incrementAndGet()
             val start = SystemClock.elapsedRealtime()
-            val detail = runCatching { describe(request) }.getOrDefault("kind=UNKNOWN id=unknown")
+            val caller = callers[chain.call()] ?: "UNKNOWN"
+            val detail = runCatching {
+                if (provider == "ANILIST") describe(request) else describeOther(request, provider)
+            }.getOrDefault("provider=$provider kind=UNKNOWN id=unknown") +
+                " owner=$caller flags=$flags"
             Log.i(TAG, "stage=HTTP_START seq=$number ms=$start $detail")
             try {
                 val response = chain.proceed(request)
@@ -85,8 +260,14 @@ internal object ElevateAniListAudit {
     fun start() {
         runCatching {
             val client = app.baseClient
-            if (client.networkInterceptors.none { it === interceptor }) {
-                app.baseClient = client.newBuilder().addNetworkInterceptor(interceptor).build()
+            val installed = client.networkInterceptors.any { it === interceptor }
+            val hasFactory = client.eventListenerFactory === factory
+            if (!hasFactory) priorFactory = client.eventListenerFactory
+            if (!installed || !hasFactory) {
+                app.baseClient = client.newBuilder().apply {
+                    if (!installed) addNetworkInterceptor(interceptor)
+                    if (!hasFactory) eventListenerFactory(factory)
+                }.build()
             }
             active = true
             Log.i(TAG, "stage=START ms=${SystemClock.elapsedRealtime()}")
@@ -95,11 +276,14 @@ internal object ElevateAniListAudit {
 
     fun stop() {
         active = false
+        callers.clear()
+        flags = "unset"
         runCatching {
             val client = app.baseClient
-            if (client.networkInterceptors.any { it === interceptor }) {
+            if (client.networkInterceptors.any { it === interceptor } || client.eventListenerFactory === factory) {
                 app.baseClient = client.newBuilder().apply {
                     networkInterceptors().removeAll { it === interceptor }
+                    if (client.eventListenerFactory === factory) priorFactory?.let { eventListenerFactory(it) }
                 }.build()
             }
         }.onFailure { Log.w(TAG, "stage=REMOVE_FAILED error=${it.javaClass.simpleName}") }

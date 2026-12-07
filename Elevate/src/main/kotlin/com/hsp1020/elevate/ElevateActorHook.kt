@@ -125,7 +125,9 @@ internal class ElevateActorHook(
                     }
                 } else {
                     ElevateAniListAudit.cache("cast", id, "CORE_FALLBACK")
-                    val cast = try { AccountManager.aniListApi.load(null, id)?.actors }
+                    val cast = try {
+                        ElevateAniListAudit.owned("ELEVATE_ACTOR_FALLBACK") { AccountManager.aniListApi.load(null, id)?.actors }
+                    }
                     catch (cancelled: CancellationException) { throw cancelled }
                     catch (_: Exception) { null }
                     if (cast.isNullOrEmpty()) rows.takeIf { it.isNotEmpty() }?.let {

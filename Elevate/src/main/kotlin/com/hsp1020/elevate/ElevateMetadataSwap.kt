@@ -990,6 +990,11 @@ internal class ElevateMetadataSwap(
         }
 
         private fun publishSwap(page: ResultData) {
+            val before = original?.syncData.orEmpty()
+            val changed = page.syncData.keys.filter {
+                it.matches(Regex("[A-Za-z_]{1,64}")) && before[it] != page.syncData[it]
+            }.sorted()
+            ElevateAniListAudit.event("SWAP_PUBLISH", "page=${page.url.hashCode()} changedKeys=${changed.joinToString(",")} anilist=${page.syncData["anilist"]?.toLongOrNull()}")
             val source = metadata?.overview?.takeIf(String::isNotBlank)
             val response = nativeResponse
             lastPlayerPlot = if (source != null && response != null && response.url == page.url)

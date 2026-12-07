@@ -239,6 +239,7 @@ class ElevatePlugin : Plugin() {
         val application = app ?: run {
             return
         }
+        ElevateAniListAudit.settings(application)
         if (enabled(ElevateFeature.BLOCK_DONATION_POPUPS)) {
             if (donationPopupBlocker == null) {
                 donationPopupBlocker = DonationPopupBlocker(application).also { it.start() }

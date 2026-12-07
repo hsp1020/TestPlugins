@@ -766,6 +766,7 @@ internal class ElevateWatchProgressReporter(private val application: Application
             body.put("played", report.played ?: (report.duration > 0L &&
                 report.position.toDouble() / report.duration >= 0.80))
         val type = if (item.movie) "movie" else "series"
+        ElevateAniListAudit.event("PROGRESS_SEND", "event=${report.event} video=$videoId season=$season episode=$episode")
         val response = app.post(
             report.target + "/playback/" + type + "/" + Uri.encode(videoId) + ".json",
             headers = mapOf("Content-Type" to "application/json"),
@@ -773,6 +774,7 @@ internal class ElevateWatchProgressReporter(private val application: Application
             timeout = 15L
         )
         val status = response.code
+        ElevateAniListAudit.event("PROGRESS_RESULT", "event=${report.event} video=$videoId code=$status")
         response.okhttpResponse.close()
         if (status !in 200..299) throw IllegalStateException("PROGRESS_HTTP_$status")
     }
