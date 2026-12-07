@@ -1,6 +1,5 @@
 package com.hsp1020.elevate
 
-import android.app.Dialog
 import android.graphics.Typeface
 import android.graphics.Color
 import android.content.res.ColorStateList
@@ -14,7 +13,6 @@ import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 import java.util.zip.Deflater
 import android.content.Context
-import android.os.Bundle
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
@@ -35,7 +33,11 @@ import com.lagradost.cloudstream3.R
 import com.lagradost.cloudstream3.utils.UIHelper.colorFromAttribute
 import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.RippleDrawable
-import androidx.fragment.app.DialogFragment
+import androidx.fragment.app.FragmentActivity
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.activity.result.ActivityResultLauncher
+import java.util.UUID
 import androidx.core.widget.TextViewCompat
 
 internal enum class ElevateFeature(
@@ -214,15 +216,38 @@ internal fun Spinner.useElevateSettingsDropdown(
     }
 }
 
-class ElevateSettingsFragment : DialogFragment() {
+// Plugin dialogs must not be restored by the host FragmentManager.
+class ElevateSettingsFragment(private val host: FragmentActivity) {
+    private var dialog: AlertDialog? = null
+    private val childDialogs = mutableSetOf<AlertDialog>()
+    private var onClosed: (() -> Unit)? = null
+    private val closeOnDestroy = LifecycleEventObserver { _, event ->
+        if (event == Lifecycle.Event.ON_DESTROY) dismiss()
+    }
+    private var exportAllocation: ActivityResultLauncher<String>? = null
     private var pendingAllocationExport: Pair<File, File>? = null
-    private val exportAllocation = registerForActivityResult(
-        ActivityResultContracts.CreateDocument("application/zip")
-    ) { uri ->
-        val source = pendingAllocationExport
-        pendingAllocationExport = null
-        val app = context?.applicationContext
-        if (uri == null || source == null || app == null) return@registerForActivityResult
+
+    private fun launchAllocationExport(source: Pair<File, File>) {
+        if (pendingAllocationExport != null) return
+        val app = host.applicationContext
+        val launcher = exportAllocation ?: host.activityResultRegistry.register(
+            "elevate-allocation-" + UUID.randomUUID(),
+            ActivityResultContracts.CreateDocument("application/zip")
+        ) { uri ->
+            val selected = pendingAllocationExport
+            pendingAllocationExport = null
+            if (uri != null && selected != null) exportAllocationZip(app, uri, selected)
+        }.also { exportAllocation = it }
+        pendingAllocationExport = source
+        try {
+            launcher.launch(source.first.name.removeSuffix(".perfetto-trace") + ".zip")
+        } catch (failure: Exception) {
+            pendingAllocationExport = null
+            com.lagradost.cloudstream3.CommonActivity.showToast("Export failed: " + failure.javaClass.simpleName, Toast.LENGTH_LONG)
+        }
+    }
+
+    private fun exportAllocationZip(app: Context, uri: android.net.Uri, source: Pair<File, File>) {
         Thread({
             val result = runCatching {
                 val output = app.contentResolver.openOutputStream(uri)
@@ -239,25 +264,61 @@ class ElevateSettingsFragment : DialogFragment() {
                 }
             }
             Handler(Looper.getMainLooper()).post {
-                context?.let { ctx ->
-                    com.lagradost.cloudstream3.CommonActivity.showToast(if (result.isSuccess) "Perfetto + HPROF ZIP exported"
-                        else "Export failed: " + result.exceptionOrNull()?.javaClass?.simpleName, Toast.LENGTH_LONG)
-                }
+                com.lagradost.cloudstream3.CommonActivity.showToast(if (result.isSuccess) "Perfetto + HPROF ZIP exported"
+                    else "Export failed: " + result.exceptionOrNull()?.javaClass?.simpleName, Toast.LENGTH_LONG)
             }
         }, "ElevateJavaAllocExport").start()
     }
 
-    override fun onStart() {
-        super.onStart()
-        val alert = dialog as? AlertDialog ?: return
-        alert.getButton(android.content.DialogInterface.BUTTON_POSITIVE)?.apply {
-            applyElevateSettingsText(15f, 700)
-            minHeight = elevateSettingsDp(48)
+    fun show(onDismiss: () -> Unit) {
+        if (host.isFinishing || host.isDestroyed || host.lifecycle.currentState == Lifecycle.State.DESTROYED) {
+            onDismiss()
+            return
+        }
+        val alert = createDialog()
+        dialog = alert
+        onClosed = onDismiss
+        alert.setOnDismissListener { finish() }
+        host.lifecycle.addObserver(closeOnDestroy)
+        try {
+            alert.show()
+            alert.getButton(android.content.DialogInterface.BUTTON_POSITIVE)?.apply {
+                applyElevateSettingsText(15f, 700)
+                minHeight = elevateSettingsDp(48)
+            }
+        } catch (failure: Exception) {
+            dismiss()
+            throw failure
         }
     }
 
-    override fun onCreateDialog(savedInstanceState: Bundle?): Dialog {
-        val ctx = requireContext()
+    fun dismiss() {
+        dialog?.dismiss()
+        finish()
+    }
+
+    private fun finish() {
+        if (dialog == null) return
+        dialog = null
+        childDialogs.toList().forEach { it.dismiss() }
+        childDialogs.clear()
+        exportAllocation?.unregister()
+        exportAllocation = null
+        pendingAllocationExport = null
+        host.lifecycle.removeObserver(closeOnDestroy)
+        val callback = onClosed
+        onClosed = null
+        callback?.invoke()
+    }
+
+    private fun showChild(child: AlertDialog) {
+        childDialogs.add(child)
+        child.setOnDismissListener { childDialogs.remove(child) }
+        child.show()
+    }
+
+    private fun createDialog(): AlertDialog {
+        val ctx = host
         fun dp(value: Int): Int = (value * ctx.resources.displayMetrics.density + 0.5f).toInt()
         val scroll = ScrollView(ctx).apply {
             isFillViewport = false
@@ -716,9 +777,8 @@ class ElevateSettingsFragment : DialogFragment() {
                 AlertDialog.Builder(ctx)
                     .setTitle("Choose memory diagnostic session")
                     .setItems(sessions.map { it.first.name.removeSuffix(".perfetto-trace") }.toTypedArray()) { _, index ->
-                        pendingAllocationExport = sessions[index]
-                        exportAllocation.launch(sessions[index].first.name.removeSuffix(".perfetto-trace") + ".zip")
-                    }.show()
+                        launchAllocationExport(sessions[index])
+                    }.create().also(::showChild)
             }
         }
         allocationButton("Refresh profiling status") {
@@ -733,7 +793,7 @@ class ElevateSettingsFragment : DialogFragment() {
                     val result = ElevateJavaAllocationProfile.deleteSavedProfiles(ctx.applicationContext)
                     allocationStatus.text = result
                     com.lagradost.cloudstream3.CommonActivity.showToast(result, Toast.LENGTH_LONG)
-                }.show()
+                }.create().also(::showChild)
         }
         return AlertDialog.Builder(ctx)
             .setTitle("Elevate Settings")

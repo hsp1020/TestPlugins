@@ -115,6 +115,7 @@ class ElevatePlugin : Plugin() {
     private var subtitleRefresh: ElevateSubtitleRefreshHook? = null
     private var subtitleSourceObserver: ElevateSubtitleSourceObserver? = null
     private var playbackTrace: ElevatePlaybackTrace? = null
+    private var activeSettingsDialog: ElevateSettingsFragment? = null
     private var featurePrefs: SharedPreferences? = null
     private var featureListener: SharedPreferences.OnSharedPreferenceChangeListener? = null
     private var app: Application? = null
@@ -126,9 +127,18 @@ class ElevatePlugin : Plugin() {
         logProcessExitHistoryOnce(application)
         val token = generation.incrementAndGet()
         openSettings = { ctx ->
-            (ctx as? FragmentActivity)?.takeUnless { it.isFinishing || it.isDestroyed }?.let { host ->
-                if (host.supportFragmentManager.findFragmentByTag("ElevateSettings") == null) {
-                    ElevateSettingsFragment().show(host.supportFragmentManager, "ElevateSettings")
+            val host = ctx as? FragmentActivity
+            main.post {
+                if (generation.get() != token || host == null || host.isFinishing || host.isDestroyed) return@post
+                if (activeSettingsDialog != null) return@post
+                val settings = ElevateSettingsFragment(host)
+                activeSettingsDialog = settings
+                try {
+                    settings.show { if (activeSettingsDialog === settings) activeSettingsDialog = null }
+                } catch (failure: Exception) {
+                    settings.dismiss()
+                    if (activeSettingsDialog === settings) activeSettingsDialog = null
+                    Log.e("Elevate", "Unable to open settings", failure)
                 }
             }
         }
@@ -619,6 +629,8 @@ class ElevatePlugin : Plugin() {
     }
 
     private fun stopAll() {
+        activeSettingsDialog?.dismiss()
+        activeSettingsDialog = null
         donationPopupBlocker?.stop()
         donationPopupBlocker = null
         playbackTrace?.stop()
