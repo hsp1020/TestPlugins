@@ -1,5 +1,7 @@
 package com.hsp1020.elevate
 
+import android.os.SystemClock
+import android.util.Log
 import com.lagradost.cloudstream3.CloudStreamApp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -68,11 +70,31 @@ internal object ElevateMetadataDiskCache {
         at: Long = System.currentTimeMillis()) {
         if (ttlMs <= 0L || body.contains("data:image/", true) ||
             body.toByteArray(Charsets.UTF_8).size > MAX_RAW_BYTES) return
+        val started = SystemClock.elapsedRealtime()
         withContext(Dispatchers.IO) {
+            val ioStarted = SystemClock.elapsedRealtime()
             val dir = directory()?.apply { mkdirs() }?.takeIf { it.isDirectory }
                 ?: return@withContext
             val temp = runCatching { File.createTempFile("elevate_", ".tmp", dir) }
                 .getOrNull() ?: return@withContext
+            val prepared = SystemClock.elapsedRealtime()
+            var compressed = -1L
+            var compressedBytes = -1L
+            var waiting = -1L
+            var acquired = -1L
+            var heldMs = -1L
+            var oldTempsMs = -1L
+            var renameMs = -1L
+            var quotaMs = -1L
+            var scanMs = -1L
+            var sizeMs = -1L
+            var groupEvictionMs = -1L
+            var totalEvictionMs = -1L
+            var quotaReason = "none"
+            var quotaFiles = -1
+            var kindCount = -1
+            var quotaBytes = -1L
+            var status = "error"
             try {
                 GZIPOutputStream(temp.outputStream()).bufferedWriter(Charsets.UTF_8).use {
                     it.write(at.toString())
@@ -81,48 +103,98 @@ internal object ElevateMetadataDiskCache {
                     it.newLine()
                     it.write(body)
                 }
-                if (temp.length() > MAX_FILE_BYTES) return@withContext
+                compressed = SystemClock.elapsedRealtime()
+                compressedBytes = temp.length()
+                if (compressedBytes > MAX_FILE_BYTES) {
+                    status = "oversize"
+                    return@withContext
+                }
+                waiting = SystemClock.elapsedRealtime()
                 synchronized(lock) {
-                    if (!cleanedOldTemps) {
-                        cleanedOldTemps = true
-                        val cutoff = System.currentTimeMillis() - 10L * 60 * 1000
-                        dir.listFiles()?.filter { it.isFile && it.name.endsWith(".tmp") &&
-                            it != temp && it.lastModified() < cutoff }?.forEach { it.delete() }
-                    }
-                    if (temp.renameTo(file(dir, kind, key))) {
-                        writesSinceQuota++
-                        val now = android.os.SystemClock.elapsedRealtime()
-                        if (!quotaChecked || writesSinceQuota >= QUOTA_CHECK_WRITES ||
-                            now - lastQuotaCheckMs >= QUOTA_CHECK_INTERVAL_MS) {
-                            val files = dir.listFiles()?.filter {
-                                it.isFile && it.name.endsWith(".gz")
-                            }.orEmpty()
-                            val count = files.count { it.name.startsWith("${kind}_") }
-                            if (files.sumOf { it.length() } > MAX_TOTAL_BYTES ||
-                                count > (limits[kind] ?: 1200)) {
-                                for ((group, limit) in limits) {
-                                    files.filter { it.name.startsWith("${group}_") }
-                                        .sortedByDescending { it.lastModified() }
-                                        .drop(limit).forEach { it.delete() }
-                                }
-                                val remain = files.filter { it.exists() }
-                                    .sortedBy { it.lastModified() }
-                                var total = remain.sumOf { it.length() }
-                                for (entry in remain) {
-                                    if (total <= MAX_TOTAL_BYTES) break
-                                    val bytes = entry.length()
-                                    if (entry.delete()) total -= bytes
-                                }
-                            }
-                            quotaChecked = true
-                            writesSinceQuota = 0
-                            lastQuotaCheckMs = now
+                    acquired = SystemClock.elapsedRealtime()
+                    try {
+                        if (!cleanedOldTemps) {
+                            val phase = SystemClock.elapsedRealtime()
+                            cleanedOldTemps = true
+                            val cutoff = System.currentTimeMillis() - 10L * 60 * 1000
+                            dir.listFiles()?.filter { it.isFile && it.name.endsWith(".tmp") &&
+                                it != temp && it.lastModified() < cutoff }?.forEach { it.delete() }
+                            oldTempsMs = SystemClock.elapsedRealtime() - phase
                         }
+                        val renameStarted = SystemClock.elapsedRealtime()
+                        val renamed = temp.renameTo(file(dir, kind, key))
+                        renameMs = SystemClock.elapsedRealtime() - renameStarted
+                        if (renamed) {
+                            writesSinceQuota++
+                            val now = SystemClock.elapsedRealtime()
+                            if (!quotaChecked || writesSinceQuota >= QUOTA_CHECK_WRITES ||
+                                now - lastQuotaCheckMs >= QUOTA_CHECK_INTERVAL_MS) {
+                                val quotaStarted = SystemClock.elapsedRealtime()
+                                quotaReason = when {
+                                    !quotaChecked -> "first"
+                                    writesSinceQuota >= QUOTA_CHECK_WRITES -> "writes"
+                                    else -> "interval"
+                                }
+                                val files = dir.listFiles()?.filter {
+                                    it.isFile && it.name.endsWith(".gz")
+                                }.orEmpty()
+                                quotaFiles = files.size
+                                scanMs = SystemClock.elapsedRealtime() - quotaStarted
+                                val sizeStarted = SystemClock.elapsedRealtime()
+                                val count = files.count { it.name.startsWith("${kind}_") }
+                                kindCount = count
+                                quotaBytes = files.sumOf { it.length() }
+                                sizeMs = SystemClock.elapsedRealtime() - sizeStarted
+                                if (quotaBytes > MAX_TOTAL_BYTES ||
+                                    count > (limits[kind] ?: 1200)) {
+                                    val groupStarted = SystemClock.elapsedRealtime()
+                                    for ((group, limit) in limits) {
+                                        files.filter { it.name.startsWith("${group}_") }
+                                            .sortedByDescending { it.lastModified() }
+                                            .drop(limit).forEach { it.delete() }
+                                    }
+                                    groupEvictionMs = SystemClock.elapsedRealtime() - groupStarted
+                                    val totalStarted = SystemClock.elapsedRealtime()
+                                    val remain = files.filter { it.exists() }
+                                        .sortedBy { it.lastModified() }
+                                    var total = remain.sumOf { it.length() }
+                                    for (entry in remain) {
+                                        if (total <= MAX_TOTAL_BYTES) break
+                                        val bytes = entry.length()
+                                        if (entry.delete()) total -= bytes
+                                    }
+                                    totalEvictionMs = SystemClock.elapsedRealtime() - totalStarted
+                                }
+                                quotaChecked = true
+                                writesSinceQuota = 0
+                                lastQuotaCheckMs = now
+                                quotaMs = SystemClock.elapsedRealtime() - quotaStarted
+                            }
+                        }
+                        status = if (renamed) "ok" else "rename_failed"
+                    } finally {
+                        heldMs = SystemClock.elapsedRealtime() - acquired
                     }
                 }
             } catch (_: Exception) {
                 // Cache failures never break metadata display.
-            } finally { temp.delete() }
+            } finally {
+                val cleanupStarted = SystemClock.elapsedRealtime()
+                temp.delete()
+                val finished = SystemClock.elapsedRealtime()
+                // Temporary diagnostics: emit only after releasing the shared monitor.
+                Log.i("ElevateCacheAudit", "stage=WRITE kind=$kind keyHash=${key.hashCode()} " +
+                    "status=$status chars=${body.length} gzipBytes=$compressedBytes " +
+                    "startMs=$started ioStartMs=$ioStarted lockAtMs=$acquired " +
+                    "dispatchMs=${ioStarted - started} prepareMs=${prepared - ioStarted} " +
+                    "gzipMs=${if (compressed >= 0) compressed - prepared else -1} " +
+                    "waitMs=${if (acquired >= 0) acquired - waiting else -1} holdMs=$heldMs " +
+                    "oldTempsMs=$oldTempsMs renameMs=$renameMs quotaReason=$quotaReason " +
+                    "quotaMs=$quotaMs scanMs=$scanMs sizeMs=$sizeMs files=$quotaFiles " +
+                    "kindCount=$kindCount bytes=$quotaBytes groupEvictMs=$groupEvictionMs " +
+                    "totalEvictMs=$totalEvictionMs cleanupMs=${finished - cleanupStarted} " +
+                    "totalMs=${finished - started}")
+            }
         }
     }
 }
