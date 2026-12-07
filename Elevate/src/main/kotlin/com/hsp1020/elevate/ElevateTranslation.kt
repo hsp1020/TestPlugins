@@ -45,13 +45,14 @@ internal enum class TranslationEngine {
     }
 }
 
+private const val MAX_BATCH_CHARS = 10_000
+
 /** Only active consumers share work; no background prefetch or separate persistent cache. */
 internal class ElevateTranslation(
     private val context: Context, private val engine: TranslationEngine,
     geminiKeyPreference: String = ElevateFeaturePrefs.GEMINI_API_KEY
 ) {
     private companion object {
-        const val MAX_BATCH_CHARS = 10_000
         const val GEMINI_MAX_ITEMS = 200
         const val GEMINI_MODEL = "gemini-3.1-flash-lite"
         val workGate = Semaphore(6)
@@ -573,9 +574,9 @@ internal suspend fun translateProfileDescription(
             for (line in masked.toString().split('\n')) {
                 var remaining = line
                 // Do not split contextual link pairs across engine chunks.
-                if (contextual && remaining.length > 1400) return null
-                while (remaining.length > 1400) {
-                    val cut = remaining.lastIndexOf(' ', 1399)
+                if (contextual && remaining.length > MAX_BATCH_CHARS) return null
+                while (remaining.length > MAX_BATCH_CHARS) {
+                    val cut = remaining.lastIndexOf(' ', MAX_BATCH_CHARS - 1)
                     if (cut <= 0) return null
                     pieces.add(remaining.substring(0, cut))
                     pieces.add(" ")
@@ -594,7 +595,7 @@ internal suspend fun translateProfileDescription(
                         breaks.append(piece)
                         continue
                     }
-                    if (block.isNotEmpty() && block.length + breaks.length + piece.length > 1400) {
+                    if (block.isNotEmpty() && block.length + breaks.length + piece.length > MAX_BATCH_CHARS) {
                         blocks.add(block.toString())
                         block.setLength(0)
                     }
