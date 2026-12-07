@@ -124,6 +124,8 @@ internal object ElevateFeaturePrefs {
     const val METADATA_SWAP_PROVIDER = "METADATA_SWAP_PROVIDER"
     const val PLOT_TRANSLATION_ENGINE = "PLOT_TRANSLATION_ENGINE"
     const val GEMINI_API_KEY = "GEMINI_API_KEY"
+    const val ACTOR_TRANSLATION_ENGINE = "ACTOR_TRANSLATION_ENGINE"
+    const val ACTOR_GEMINI_API_KEY = "ACTOR_GEMINI_API_KEY"
     const val METADATA_SWAP_ADDON_URL = "METADATA_SWAP_ADDON_URL"
     fun defaultEnabled(@Suppress("UNUSED_PARAMETER") feature: ElevateFeature): Boolean = false
     fun enabled(context: Context, feature: ElevateFeature): Boolean =
@@ -275,7 +277,7 @@ class ElevateSettingsFragment : DialogFragment() {
             phoneHeroLabels?.alpha = if (available) 1f else 0.65f
         }
         var savePosterSettings: (() -> Unit)? = null
-        var saveGeminiKey: (() -> Unit)? = null
+        val saveGeminiKeys = mutableListOf<() -> Unit>()
         ElevateFeature.entries.groupBy { it.section }.forEach { (section, features) ->
             content.addView(TextView(ctx).apply {
                 text = section
@@ -449,38 +451,51 @@ class ElevateSettingsFragment : DialogFragment() {
                         ).apply { topMargin = dp(ELEVATE_SETTINGS_GROUP_GAP_DP) })
                     }
                 } else null
-                val translationControls = if (feature == ElevateFeature.PLOT_TRANSLATION) {
+                val translationControls = if (feature == ElevateFeature.PLOT_TRANSLATION ||
+                    feature == ElevateFeature.ACTOR_INFORMATION) {
                     LinearLayout(ctx).apply {
                         orientation = LinearLayout.VERTICAL
                         setPaddingRelative(dp(24), 0, 0, dp(ELEVATE_SETTINGS_GROUP_GAP_DP))
-                        val selected = PlotTranslationEngine.fromPreference(
-                            preferences.getString(ElevateFeaturePrefs.PLOT_TRANSLATION_ENGINE, null))
+                        val actor = feature == ElevateFeature.ACTOR_INFORMATION
+                        val enginePreference = if (actor) ElevateFeaturePrefs.ACTOR_TRANSLATION_ENGINE
+                            else ElevateFeaturePrefs.PLOT_TRANSLATION_ENGINE
+                        val keyPreference = if (actor) ElevateFeaturePrefs.ACTOR_GEMINI_API_KEY
+                            else ElevateFeaturePrefs.GEMINI_API_KEY
+                        val engines = TranslationEngine.options(actor)
+                        val selected = TranslationEngine.fromPreference(
+                            preferences.getString(enginePreference, null), actor)
+                        addView(TextView(ctx).apply {
+                            text = "Translator"
+                            applyElevateSettingsText(14f, 400, 18f)
+                            setPadding(0, dp(ELEVATE_SETTINGS_GROUP_GAP_DP), 0, dp(ELEVATE_SETTINGS_LABEL_GAP_DP))
+                        })
                         val keyInput = EditText(ctx).apply {
                             hint = "Gemini API Key"
                             inputType = android.text.InputType.TYPE_CLASS_TEXT or
                                 android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
                             isSingleLine = true
                             applyElevateSettingsField()
-                            setText(preferences.getString(ElevateFeaturePrefs.GEMINI_API_KEY, "").orEmpty())
-                            visibility = if (selected == PlotTranslationEngine.Gemini) View.VISIBLE else View.GONE
+                            setText(preferences.getString(keyPreference, "").orEmpty())
+                            transformationMethod = android.text.method.PasswordTransformationMethod.getInstance()
+                            visibility = if (selected == TranslationEngine.Gemini) View.VISIBLE else View.GONE
                         }
-                        saveGeminiKey = {
+                        saveGeminiKeys.add {
                             val key = keyInput.text.toString().trim()
-                            if (preferences.getString(ElevateFeaturePrefs.GEMINI_API_KEY, "").orEmpty() != key)
-                                preferences.edit().putString(ElevateFeaturePrefs.GEMINI_API_KEY, key).apply()
+                            if (preferences.getString(keyPreference, "").orEmpty() != key)
+                                preferences.edit().putString(keyPreference, key).apply()
                         }
                         addView(Spinner(ctx).apply {
-                            useElevateSettingsDropdown(ctx, PlotTranslationEngine.entries.map { it.name }, settingsStyle = true)
-                            setSelection(selected.ordinal)
+                            useElevateSettingsDropdown(ctx, engines.map { it.name }, settingsStyle = true)
+                            setSelection(engines.indexOf(selected))
                             onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
                                 override fun onNothingSelected(parent: AdapterView<*>?) = Unit
                                 override fun onItemSelected(parent: AdapterView<*>?, view: View?,
                                     position: Int, id: Long) {
-                                    val engine = PlotTranslationEngine.entries[position]
-                                    keyInput.visibility = if (engine == PlotTranslationEngine.Gemini) View.VISIBLE else View.GONE
-                                    if (PlotTranslationEngine.fromPreference(
-                                            preferences.getString(ElevateFeaturePrefs.PLOT_TRANSLATION_ENGINE, null)) != engine)
-                                        preferences.edit().putString(ElevateFeaturePrefs.PLOT_TRANSLATION_ENGINE, engine.name).apply()
+                                    val engine = engines[position]
+                                    keyInput.visibility = if (engine == TranslationEngine.Gemini) View.VISIBLE else View.GONE
+                                    if (TranslationEngine.fromPreference(
+                                            preferences.getString(enginePreference, null), actor) != engine)
+                                        preferences.edit().putString(enginePreference, engine.name).apply()
                                 }
                             }
                         }, LinearLayout.LayoutParams(
@@ -730,7 +745,7 @@ class ElevateSettingsFragment : DialogFragment() {
             .setView(scroll)
             .setPositiveButton("Save") { _, _ ->
                 savePosterSettings?.invoke()
-                saveGeminiKey?.invoke()
+                saveGeminiKeys.forEach { it() }
             }
             .create()
     }

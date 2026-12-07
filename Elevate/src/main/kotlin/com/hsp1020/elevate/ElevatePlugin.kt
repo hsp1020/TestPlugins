@@ -106,6 +106,7 @@ class ElevatePlugin : Plugin() {
     private var actorHook: ElevateActorHook? = null
     private var metadataSwap: ElevateMetadataSwap? = null
     private var plotTranslation: ElevatePlotTranslationHook? = null
+    private var actorTranslation: ElevateTranslation? = null
     private var thumbnailRatios: OriginalThumbnailRatioHook? = null
     private var httpResponseGuard: ElevateHttpResponseGuard? = null
     private var nativeEpisodeOverlay: NativeEpisodeOverlayHook? = null
@@ -145,9 +146,13 @@ class ElevatePlugin : Plugin() {
                         key == ElevateFeaturePrefs.METADATA_SWAP_PROVIDER ||
                         key == ElevateFeaturePrefs.METADATA_SWAP_ADDON_URL ||
                         key == ElevateFeaturePrefs.PLOT_TRANSLATION_ENGINE ||
+                        key == ElevateFeaturePrefs.ACTOR_TRANSLATION_ENGINE ||
                         (key == ElevateFeaturePrefs.GEMINI_API_KEY &&
-                            PlotTranslationEngine.fromPreference(preferences.getString(
-                                ElevateFeaturePrefs.PLOT_TRANSLATION_ENGINE, null)) == PlotTranslationEngine.Gemini)) {
+                            TranslationEngine.fromPreference(preferences.getString(
+                                ElevateFeaturePrefs.PLOT_TRANSLATION_ENGINE, null)) == TranslationEngine.Gemini) ||
+                        (key == ElevateFeaturePrefs.ACTOR_GEMINI_API_KEY &&
+                            TranslationEngine.fromPreference(preferences.getString(
+                                ElevateFeaturePrefs.ACTOR_TRANSLATION_ENGINE, null), actor = true) == TranslationEngine.Gemini)) {
                         main.post {
                             if (generation.get() == token) {
                                 try {
@@ -158,6 +163,9 @@ class ElevatePlugin : Plugin() {
                                         plotTranslation?.stop()
                                         plotTranslation = null
                                         app?.let(::syncPlotTranslation)
+                                    } else if (key == ElevateFeaturePrefs.ACTOR_TRANSLATION_ENGINE ||
+                                        key == ElevateFeaturePrefs.ACTOR_GEMINI_API_KEY) {
+                                        app?.let { syncActorTranslation(it, restart = true) }
                                     } else syncFeatures()
                                     if (key == ElevateFeaturePrefs.METADATA_SWAP_PROVIDER ||
                                         key == ElevateFeaturePrefs.METADATA_SWAP_ADDON_URL)
@@ -276,7 +284,7 @@ class ElevatePlugin : Plugin() {
     private fun syncPlotTranslation(application: Application) {
         if (enabled(ElevateFeature.PLOT_TRANSLATION)) {
             if (plotTranslation == null) {
-                val engine = PlotTranslationEngine.fromPreference(
+                val engine = TranslationEngine.fromPreference(
                     featurePrefs?.getString(ElevateFeaturePrefs.PLOT_TRANSLATION_ENGINE, null))
                 plotTranslation = ElevatePlotTranslationHook(application, engine) { fragment, episodes ->
                     metadataSwap?.plotReady(fragment, episodes) ?: true
@@ -286,6 +294,24 @@ class ElevatePlugin : Plugin() {
             plotTranslation?.stop()
             plotTranslation = null
         }
+    }
+
+    private fun syncActorTranslation(application: Application, restart: Boolean = false) {
+        val engine = TranslationEngine.fromPreference(
+            featurePrefs?.getString(ElevateFeaturePrefs.ACTOR_TRANSLATION_ENGINE, null), actor = true)
+        val active = enabled(ElevateFeature.ACTOR_INFORMATION) && engine != TranslationEngine.None
+        if (active && (actorTranslation == null || restart)) {
+            val previous = actorTranslation
+            actorTranslation = ElevateTranslation(application, engine, ElevateFeaturePrefs.ACTOR_GEMINI_API_KEY)
+            ElevateActorInformation.setDescriptionTranslator(actorTranslation)
+            previous?.stop()
+        } else if (!active) stopActorTranslation()
+    }
+
+    private fun stopActorTranslation() {
+        ElevateActorInformation.setDescriptionTranslator(null)
+        actorTranslation?.stop()
+        actorTranslation = null
     }
 
     private fun syncFeatures() {
@@ -404,6 +430,7 @@ class ElevatePlugin : Plugin() {
             metadataSwap = null
         }
         syncPlotTranslation(application)
+        syncActorTranslation(application)
         if (enabled(ElevateFeature.ACTOR_INFORMATION)) {
             if (actorHook == null) actorHook = ElevateActorHook(application, resources).also { it.start() }
         } else {
@@ -645,6 +672,7 @@ class ElevatePlugin : Plugin() {
         recommendationPosters = null
         actorHook?.stop()
         actorHook = null
+        stopActorTranslation()
         plotTranslation?.stop()
         plotTranslation = null
         metadataSwap?.stop()

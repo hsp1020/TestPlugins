@@ -39,10 +39,10 @@ import kotlinx.coroutines.launch
 /** UI-only translations: never publish modified page/episode LiveData or rebuild the playback index. */
 internal class ElevatePlotTranslationHook(
     private val application: Application,
-    engine: PlotTranslationEngine,
+    engine: TranslationEngine,
     private val ready: (Fragment, Boolean) -> Boolean
 ) : Application.ActivityLifecycleCallbacks {
-    private val translator = ElevatePlotTranslation(application, engine)
+    private val translator = ElevateTranslation(application, engine)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val screens = mutableMapOf<Fragment, Screen>()
     private var host: FragmentActivity? = null
