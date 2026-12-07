@@ -315,7 +315,8 @@ internal class ElevatePlotTranslation(private val context: Context, private val 
         val pending = mutableMapOf<String, Pending>()
         val googleChunks = ArrayList<Chunk>()
         val papagoChunks = ArrayList<Chunk>()
-        val auto = engine == PlotTranslationEngine.Auto && target == "ko"
+        val auto = engine == PlotTranslationEngine.Auto
+        val targetBase = Locale.forLanguageTag(target).language
         suspend fun publish(source: String, plain: String, value: String, cached: Boolean, key: String) {
             if (value.isBlank()) return
             if (!cached)
@@ -329,7 +330,10 @@ internal class ElevatePlotTranslation(private val context: Context, private val 
             // Auto selects the actual text language, not the work's original language.
             var detected = if (auto) detectedLanguage(plain) else null
             val language = detected?.let { Locale.forLanguageTag(it).language }
-            val papago = engine == PlotTranslationEngine.Papago || (auto && (language == "ja" || language == "zh"))
+            val papago = engine == PlotTranslationEngine.Papago || (auto && (
+                (targetBase == "ko" && (language == "ja" || language == "zh")) ||
+                (language == "ko" && (targetBase == "ja" || targetBase == "zh"))
+            ))
             val key = translationKey(source, target, papago)
             val cached = ElevateMetadataDiskCache.read("plot_translation", key)?.body
                 ?.takeIf { it.isNotBlank() }
