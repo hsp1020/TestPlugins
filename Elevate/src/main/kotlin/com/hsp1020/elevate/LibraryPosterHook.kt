@@ -748,6 +748,49 @@ internal class LibraryPosterHook(private val appContext: Application) :
     }
 }
 
+/** Shared API-key field used by poster services and both translation settings. */
+internal fun elevateApiKeyField(field: EditText): FrameLayout {
+    val context = field.context
+    fun dp(value: Int): Int = (value * field.resources.displayMetrics.density + 0.5f).toInt()
+    field.transformationMethod = PasswordTransformationMethod.getInstance()
+    val row = FrameLayout(context)
+    row.addView(field, FrameLayout.LayoutParams(
+        ViewGroup.LayoutParams.MATCH_PARENT, dp(ELEVATE_SETTINGS_FIELD_HEIGHT_DP),
+        Gravity.CENTER_VERTICAL))
+    field.setPadding(field.paddingLeft, field.paddingTop,
+        field.paddingRight + dp(48), field.paddingBottom)
+    var revealed = false
+    val toggle = ImageButton(context).apply {
+        val ripple = TypedValue()
+        if (context.theme.resolveAttribute(
+                android.R.attr.selectableItemBackgroundBorderless, ripple, true
+            ) && ripple.resourceId != 0) {
+            setBackgroundResource(ripple.resourceId)
+        } else {
+            background = null
+        }
+        scaleType = ImageView.ScaleType.CENTER
+        isFocusable = true
+        isFocusableInTouchMode = false
+        contentDescription = "Show API key"
+        setImageDrawable(ApiKeyEyeIcon(field.currentTextColor, false, dp(24)))
+        setOnClickListener {
+            val start = field.selectionStart.coerceAtLeast(0)
+            val end = field.selectionEnd.coerceAtLeast(0)
+            revealed = !revealed
+            field.transformationMethod =
+                if (revealed) null else PasswordTransformationMethod.getInstance()
+            val length = field.text?.length ?: 0
+            field.setSelection(start.coerceAtMost(length), end.coerceAtMost(length))
+            setImageDrawable(ApiKeyEyeIcon(field.currentTextColor, revealed, dp(24)))
+            contentDescription = if (revealed) "Hide API key" else "Show API key"
+        }
+    }
+    row.addView(toggle, FrameLayout.LayoutParams(dp(48), dp(ELEVATE_SETTINGS_FIELD_HEIGHT_DP),
+        Gravity.END or Gravity.CENTER_VERTICAL))
+    return row
+}
+
 private class ApiKeyEyeIcon(private val iconColor: Int, private val visible: Boolean, private val iconSize: Int) : Drawable() {
         private val pen = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
@@ -958,41 +1001,7 @@ internal object LibraryPosterPrefs {
                     ViewGroup.LayoutParams.MATCH_PARENT, dp(ELEVATE_SETTINGS_FIELD_HEIGHT_DP)))
                 return
             }
-            val row = FrameLayout(context)
-            row.addView(field, FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(ELEVATE_SETTINGS_FIELD_HEIGHT_DP),
-                Gravity.CENTER_VERTICAL))
-            field.setPadding(field.paddingLeft, field.paddingTop,
-                field.paddingRight + dp(48), field.paddingBottom)
-            var revealed = false
-            val toggle = ImageButton(context).apply {
-                val ripple = TypedValue()
-                if (context.theme.resolveAttribute(
-                        android.R.attr.selectableItemBackgroundBorderless, ripple, true
-                    ) && ripple.resourceId != 0) {
-                    setBackgroundResource(ripple.resourceId)
-                } else {
-                    background = null
-                }
-                scaleType = ImageView.ScaleType.CENTER
-                isFocusable = true
-                isFocusableInTouchMode = false
-                contentDescription = "Show API key"
-                setImageDrawable(ApiKeyEyeIcon(field.currentTextColor, false, dp(24)))
-                setOnClickListener {
-                    val start = field.selectionStart.coerceAtLeast(0)
-                    val end = field.selectionEnd.coerceAtLeast(0)
-                    revealed = !revealed
-                    field.transformationMethod =
-                        if (revealed) null else PasswordTransformationMethod.getInstance()
-                    val length = field.text?.length ?: 0
-                    field.setSelection(start.coerceAtMost(length), end.coerceAtMost(length))
-                    setImageDrawable(ApiKeyEyeIcon(field.currentTextColor, revealed, dp(24)))
-                    contentDescription = if (revealed) "Hide API key" else "Show API key"
-                }
-            }
-            row.addView(toggle, FrameLayout.LayoutParams(dp(48), dp(ELEVATE_SETTINGS_FIELD_HEIGHT_DP),
-                Gravity.END or Gravity.CENTER_VERTICAL))
+            val row = elevateApiKeyField(field)
             parent.addView(row, LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, dp(ELEVATE_SETTINGS_FIELD_HEIGHT_DP)))
         }

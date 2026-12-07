@@ -476,7 +476,8 @@ class ElevateSettingsFragment : DialogFragment() {
                             isSingleLine = true
                             applyElevateSettingsField()
                             setText(preferences.getString(keyPreference, "").orEmpty())
-                            transformationMethod = android.text.method.PasswordTransformationMethod.getInstance()
+                        }
+                        val keyField = elevateApiKeyField(keyInput).apply {
                             visibility = if (selected == TranslationEngine.Gemini) View.VISIBLE else View.GONE
                         }
                         saveGeminiKeys.add {
@@ -492,7 +493,7 @@ class ElevateSettingsFragment : DialogFragment() {
                                 override fun onItemSelected(parent: AdapterView<*>?, view: View?,
                                     position: Int, id: Long) {
                                     val engine = engines[position]
-                                    keyInput.visibility = if (engine == TranslationEngine.Gemini) View.VISIBLE else View.GONE
+                                    keyField.visibility = if (engine == TranslationEngine.Gemini) View.VISIBLE else View.GONE
                                     if (TranslationEngine.fromPreference(
                                             preferences.getString(enginePreference, null), actor) != engine)
                                         preferences.edit().putString(enginePreference, engine.name).apply()
@@ -500,7 +501,7 @@ class ElevateSettingsFragment : DialogFragment() {
                             }
                         }, LinearLayout.LayoutParams(
                             ViewGroup.LayoutParams.MATCH_PARENT, dp(ELEVATE_SETTINGS_FIELD_HEIGHT_DP)))
-                        addView(keyInput, LinearLayout.LayoutParams(
+                        addView(keyField, LinearLayout.LayoutParams(
                             ViewGroup.LayoutParams.MATCH_PARENT, dp(ELEVATE_SETTINGS_FIELD_HEIGHT_DP)
                         ).apply { topMargin = dp(ELEVATE_SETTINGS_GROUP_GAP_DP) })
                     }
