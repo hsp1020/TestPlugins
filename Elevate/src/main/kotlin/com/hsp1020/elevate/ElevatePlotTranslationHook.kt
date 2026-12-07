@@ -61,8 +61,9 @@ internal class ElevatePlotTranslationHook(
         private val episodeTitleViews = WeakHashMap<TextView, Pair<String, String>>()
         private var rangeTitles: Map<Int, Pair<String, String>> = emptyMap()
         private val titleRender = android.view.ViewTreeObserver.OnPreDrawListener {
+            val plotChanged = applyCachedPlot()
             applyEpisodeTitles()
-            true
+            !plotChanged
         }
         private var workKey: PlotKey? = null
         private var rangeKey: RangeKey? = null
@@ -84,7 +85,7 @@ internal class ElevatePlotTranslationHook(
         }
 
         fun start() {
-            episodeList?.viewTreeObserver?.addOnPreDrawListener(titleRender)
+            root.viewTreeObserver.addOnPreDrawListener(titleRender)
             model.page.observe(owner, pageObserver)
             model.episodes.observe(owner, episodeObserver)
             schedule()
@@ -99,8 +100,20 @@ internal class ElevatePlotTranslationHook(
         private fun page() = (model.page.value as? Resource.Success<ResultData>)?.value
         private fun episodes() = (model.episodes.value as? Resource.Success<List<ResultEpisode>>)?.value
 
-        private fun applyPlot(page: ResultData, text: String) {
-            val view = plot ?: return
+        // Reuse the existing pre-draw pass only while an observed update is pending.
+        private fun applyCachedPlot(): Boolean {
+            if (!active || !scheduled || !owner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) return false
+            val key = workKey ?: return false
+            val text = workResult[key.text] ?: return false
+            val page = page() ?: return false
+            if (page.url != key.url || page.plotText.asString(root.context).orEmpty() != key.text ||
+                translator.targetLanguage() != key.locale || !ready(fragment, false) ||
+                !fragment.isAdded || fragment.view !== root) return false
+            return applyPlot(page, text)
+        }
+
+        private fun applyPlot(page: ResultData, text: String): Boolean {
+            val view = plot ?: return false
             if (translatedPage !== page || view.text.toString() != text.html().toString()) {
                 view.setTextHtml(txt(text))
                 translatedPage = page
@@ -113,7 +126,9 @@ internal class ElevatePlotTranslationHook(
                                 .setTitle(page.plotHeaderText.asString(view.context)).show()
                     }
                 }
+                return true
             }
+            return false
         }
 
         private fun restorePlot() {
@@ -262,7 +277,7 @@ internal class ElevatePlotTranslationHook(
         fun stop() {
             active = false
             root.removeCallbacks(render)
-            episodeList?.viewTreeObserver?.takeIf { it.isAlive }?.removeOnPreDrawListener(titleRender)
+            root.viewTreeObserver.takeIf { it.isAlive }?.removeOnPreDrawListener(titleRender)
             model.page.removeObserver(pageObserver)
             model.episodes.removeObserver(episodeObserver)
             pause()
