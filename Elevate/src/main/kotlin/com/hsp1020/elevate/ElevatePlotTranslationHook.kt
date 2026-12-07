@@ -43,6 +43,14 @@ internal class ElevatePlotTranslationHook(
     private val ready: (Fragment, Boolean) -> Boolean
 ) : Application.ActivityLifecycleCallbacks {
     private val translator = ElevatePlotTranslation(application, engine)
+    private val geminiAudit = engine == PlotTranslationEngine.Gemini
+
+    private fun auditInput(kind: String, source: String?, episodeId: Int? = null) {
+        if (!geminiAudit || source.isNullOrBlank()) return
+        android.util.Log.d("ElevateGeminiAudit", "INPUT kind=" + kind +
+            " source=" + Integer.toHexString(source.hashCode()) + " chars=" + source.length +
+            (episodeId?.let { " episodeId=" + it } ?: ""))
+    }
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val screens = mutableMapOf<Fragment, Screen>()
     private var host: FragmentActivity? = null
@@ -235,6 +243,7 @@ internal class ElevatePlotTranslationHook(
             if (workKey != key) {
                 clearWork()
                 workKey = key
+                auditInput("PLOT", key.text)
                 workJob = scope.launch {
                     val translated = translator.translateMany(listOf(key.text), key.locale)
                     if (workKey == key && active) {
@@ -257,6 +266,10 @@ internal class ElevatePlotTranslationHook(
                 clearRange()
                 rangeKey = selected
                 val texts = items.flatMap { listOfNotNull(it.name, it.description) }
+                if (geminiAudit) items.forEach {
+                    auditInput("EPISODE_TITLE", it.name, it.id)
+                    auditInput("EPISODE_DESCRIPTION", it.description, it.id)
+                }
                 rangeJob = scope.launch {
                     val results = translator.translateMany(texts, target)
                     if (rangeKey == selected && active) {
