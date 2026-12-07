@@ -230,13 +230,22 @@ internal object ElevateActorInformation {
         source: ElevateActorSource = ElevateActorSource.TMDB): JSONObject {
         val cacheKey = cacheKey(personId, endpoint, lang, apiKey, source)
 
+        fun audit(state: String) {
+            if (source != ElevateActorSource.TMDB)
+                ElevateAniListAudit.cache(endpoint.ifEmpty { "profile" }, personId.toString(), state)
+        }
         readCache(cacheKey)?.let {
+            audit("HIT")
             return it
         }
         val task = synchronized(flights) {
-            flights[cacheKey] ?: sharedScope.async(start = CoroutineStart.LAZY) {
+            flights[cacheKey]?.also { audit("JOIN") } ?: sharedScope.async(start = CoroutineStart.LAZY) {
                 // Recheck after acquiring the flight in case another request just populated the cache.
-                readCache(cacheKey)?.let { return@async it }
+                readCache(cacheKey)?.let {
+                    audit("HIT")
+                    return@async it
+                }
+                audit("MISS")
                 val result = when {
                     source == ElevateActorSource.TMDB -> request(personId, endpoint, lang, apiKey)
                     endpoint == "/initial" -> ElevateAniListActors.initial(personId, source)

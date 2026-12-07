@@ -143,6 +143,7 @@ class ElevatePlugin : Plugin() {
             stopAll()
             app = application
             ElevateJavaAllocationProfile.initialize(application)
+            ElevateAniListAudit.start()
             playbackTrace = ElevatePlaybackTrace(application).also { it.start() }
             try {
                 val preferences = application.getSharedPreferences(ElevateFeaturePrefs.FILE, Context.MODE_PRIVATE)
@@ -614,6 +615,7 @@ class ElevatePlugin : Plugin() {
         subtitleSourceObserver?.stop()
         subtitleSourceObserver = null
         nativePanelEnabled = false
+        ElevateAniListAudit.stop()
         ElevateJavaAllocationProfile.shutdown()
         app = null
     }

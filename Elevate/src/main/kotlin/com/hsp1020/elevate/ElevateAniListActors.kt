@@ -45,7 +45,10 @@ internal object ElevateAniListActors {
 
     private suspend fun query(query: String): JSONObject = requestMutex.withLock {
         fun limitError() = RateLimited(remainingLimitSeconds().coerceAtLeast(1L))
-        if (isLimited()) throw limitError()
+        if (isLimited()) {
+            ElevateAniListAudit.blocked(remainingLimitSeconds())
+            throw limitError()
+        }
         val response = app.post("https://graphql.anilist.co", data = mapOf("query" to query),
             cacheTime = 0, timeout = 15L)
         val body = response.text
