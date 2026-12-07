@@ -514,6 +514,84 @@ internal abstract class ElevateBiographyLink(val spoiler: Boolean, val spoilerIn
 
 private val descriptionToken = Regex("\\[P\\d+\\]")
 
+// Preserve original line separators and block-edge whitespace locally for every engine.
+// Styled ranges have already been replaced with indivisible placeholders.
+private fun profileDescriptionPieces(masked: String): List<String>? {
+    val pieces = ArrayList<String>()
+    var start = 0
+    while (start < masked.length) {
+        // Line separators never enter a translation request, including CRLF and blank lines.
+        if (masked[start] == '\n' || masked[start] == '\r') {
+            var end = start + 1
+            while (end < masked.length && (masked[end] == '\n' || masked[end] == '\r')) end++
+            pieces.add(masked.substring(start, end))
+            start = end
+            continue
+        }
+        val lineEnd = masked.indexOfAny(charArrayOf('\n', '\r'), start).let {
+            if (it < 0) masked.length else it
+        }
+        var end = minOf(start + MAX_BATCH_CHARS, lineEnd)
+        if (end < lineEnd) {
+            var cut = end
+            while (cut > start + MAX_BATCH_CHARS / 2 && !masked[cut - 1].isWhitespace()) cut--
+            if (cut > start + MAX_BATCH_CHARS / 2) end = cut
+            val marker = masked.lastIndexOf("[P", end - 1)
+            if (marker >= start) {
+                val token = descriptionToken.find(masked, marker)
+                if (token?.range?.first == marker && token.range.last >= end) end = marker
+            }
+            if (end > start && masked[end - 1].isHighSurrogate()) end--
+            if (end <= start) return null
+        }
+        val piece = masked.substring(start, end)
+        val first = piece.indexOfFirst { !it.isWhitespace() }
+        if (first < 0) pieces.add(piece)
+        else {
+            val last = piece.indexOfLast { !it.isWhitespace() } + 1
+            if (first > 0) pieces.add(piece.substring(0, first))
+            pieces.add(piece.substring(first, last))
+            if (last < piece.length) pieces.add(piece.substring(last))
+        }
+        start = end
+    }
+    return pieces
+}
+
+private fun profileDescriptionSource(piece: String): String? =
+    if (descriptionToken.replace(piece, "").any(Char::isLetter)) TextUtils.htmlEncode(piece) else null
+
+private val profileLineBreak = Regex("[\\r\\n]+")
+
+private fun profileDescriptionValue(piece: String, translated: String?): String {
+    val value = translated?.html()?.toString()?.replace(profileLineBreak, " ")?.trim()
+        ?.takeIf { it.isNotBlank() } ?: return piece
+    // Keep each line's tokens intact; a failed line retains its source without retranslation.
+    val expected = descriptionToken.findAll(piece).map { it.value }.sorted().toList()
+    return value.takeIf {
+        descriptionToken.findAll(it).map { match -> match.value }.sorted().toList() == expected
+    } ?: piece
+}
+
+/** Plain hidden biographies share one request batch while preserving their own line layout. */
+internal suspend fun translatePlainProfileDescriptions(
+    originals: Map<Int, CharSequence>, translator: ElevateTranslation, target: String
+): Map<Int, CharSequence> {
+    val pieces = originals.mapValues { (_, original) ->
+        if (descriptionToken.containsMatchIn(original)) null else profileDescriptionPieces(original.toString())
+    }
+    val sources = pieces.values.filterNotNull().flatten().distinct().mapNotNull { piece ->
+        profileDescriptionSource(piece)?.let { piece to it }
+    }.toMap()
+    if (sources.isEmpty()) return originals
+    val results = translator.translateMany(sources.values, target)
+    return originals.mapValues { (id, original) ->
+        pieces[id]?.joinToString("") { piece ->
+            profileDescriptionValue(piece, sources[piece]?.let { results[it] })
+        } ?: original
+    }
+}
+
 internal suspend fun translateProfileDescription(
     original: CharSequence, translator: ElevateTranslation, target: String
 ): CharSequence? {
@@ -546,40 +624,8 @@ internal suspend fun translateProfileDescription(
             append(original, offset, original.length)
         }
 
-        // Keep paragraphs together up to the common limit. Never cut a token or surrogate
-        // pair; retain whitespace at block edges locally because engines may trim it.
-        val pieces = ArrayList<String>()
-        var start = 0
-        while (start < masked.length) {
-            var end = minOf(start + MAX_BATCH_CHARS, masked.length)
-            if (end < masked.length) {
-                var cut = end
-                while (cut > start + MAX_BATCH_CHARS / 2 && !masked[cut - 1].isWhitespace()) cut--
-                if (cut > start + MAX_BATCH_CHARS / 2) end = cut
-                val marker = masked.lastIndexOf("[P", end - 1)
-                if (marker >= start) {
-                    val token = descriptionToken.find(masked, marker)
-                    if (token?.range?.first == marker && token.range.last >= end) end = marker
-                }
-                if (end > start && masked[end - 1].isHighSurrogate()) end--
-                if (end <= start) return null
-            }
-            val piece = masked.substring(start, end)
-            val first = piece.indexOfFirst { !it.isWhitespace() }
-            if (first < 0) pieces.add(piece)
-            else {
-                val last = piece.indexOfLast { !it.isWhitespace() } + 1
-                if (first > 0) pieces.add(piece.substring(0, first))
-                pieces.add(piece.substring(first, last))
-                if (last < piece.length) pieces.add(piece.substring(last))
-            }
-            start = end
-        }
-
-        val sources = pieces.map { piece ->
-            if (descriptionToken.replace(piece, "").any(Char::isLetter))
-                TextUtils.htmlEncode(piece) else null
-        }
+        val pieces = profileDescriptionPieces(masked) ?: return null
+        val sources = pieces.map(::profileDescriptionSource)
         val keys = sources.filterNotNull().distinct()
         if (keys.isEmpty()) return null
         val results = translator.translateMany(keys, target)
@@ -587,13 +633,7 @@ internal suspend fun translateProfileDescription(
         val positions = IntArray(ranges.size) { -1 }
         var changed = false
         for ((index, piece) in pieces.withIndex()) {
-            val translated = sources[index]?.let { results[it] }?.html()?.toString()
-            val expected = descriptionToken.findAll(piece).map { it.value }.sorted().toList()
-            // Reject missing, duplicated or altered tokens in one check, but allow reordering.
-            // A failed block keeps its original text; never retranslate the whole description.
-            val value = translated?.takeIf {
-                descriptionToken.findAll(it).map { match -> match.value }.sorted().toList() == expected
-            } ?: piece
+            val value = profileDescriptionValue(piece, sources[index]?.let { results[it] })
             changed = changed || value != piece
             var cursor = 0
             for (match in descriptionToken.findAll(value)) {

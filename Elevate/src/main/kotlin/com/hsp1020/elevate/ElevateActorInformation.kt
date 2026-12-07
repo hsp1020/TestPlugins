@@ -1356,18 +1356,10 @@ internal object ElevateActorInformation {
                                             part !is Spanned || part.getSpans(0, part.length, Any::class.java).isEmpty()
                                         }
                                         val plainJob = async {
-                                            val keys = plain.mapValues { (_, part) ->
-                                                android.text.TextUtils.htmlEncode(part.toString())
-                                            }
-                                            val results = try {
-                                                translator.translateMany(keys.values, target)
+                                            try {
+                                                translatePlainProfileDescriptions(plain, translator, target)
                                             } catch (cancelled: CancellationException) { throw cancelled }
-                                            catch (_: Exception) { emptyMap() }
-                                            keys.mapValues { (id, key) ->
-                                                results[key]?.let {
-                                                    HtmlCompat.fromHtml(it, HtmlCompat.FROM_HTML_MODE_LEGACY)
-                                                } ?: plain.getValue(id)
-                                            }
+                                            catch (_: Exception) { plain }
                                         }
                                         val styled = original.spoilers.filterKeys { it !in plain }.map { (id, part) ->
                                             async { id to (translateProfileDescription(part, translator, target) ?: part) }
