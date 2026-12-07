@@ -146,13 +146,17 @@ class ElevatePlugin : Plugin() {
                     if (ElevateFeature.entries.any { it.name == key } ||
                         key == ElevateFeaturePrefs.METADATA_SWAP_PROVIDER ||
                         key == ElevateFeaturePrefs.METADATA_SWAP_ADDON_URL ||
-                        key == ElevateFeaturePrefs.PLOT_TRANSLATION_ENGINE) {
+                        key == ElevateFeaturePrefs.PLOT_TRANSLATION_ENGINE ||
+                        (key == ElevateFeaturePrefs.GEMINI_API_KEY &&
+                            PlotTranslationEngine.fromPreference(preferences.getString(
+                                ElevateFeaturePrefs.PLOT_TRANSLATION_ENGINE, null)) == PlotTranslationEngine.Gemini)) {
                         main.post {
                             if (generation.get() == token) {
                                 try {
                                     val actorChanged = key == ElevateFeature.ACTOR_INFORMATION.name
                                     if (actorChanged) metadataSwap?.refresh()
-                                    if (key == ElevateFeaturePrefs.PLOT_TRANSLATION_ENGINE) {
+                                    if (key == ElevateFeaturePrefs.PLOT_TRANSLATION_ENGINE ||
+                                        key == ElevateFeaturePrefs.GEMINI_API_KEY) {
                                         plotTranslation?.stop()
                                         plotTranslation = null
                                         app?.let(::syncPlotTranslation)

@@ -123,6 +123,7 @@ internal object ElevateFeaturePrefs {
     const val WATCH_PROGRESS_SYNC_URL = "WATCH_PROGRESS_SYNC_URL"
     const val METADATA_SWAP_PROVIDER = "METADATA_SWAP_PROVIDER"
     const val PLOT_TRANSLATION_ENGINE = "PLOT_TRANSLATION_ENGINE"
+    const val GEMINI_API_KEY = "GEMINI_API_KEY"
     const val METADATA_SWAP_ADDON_URL = "METADATA_SWAP_ADDON_URL"
     fun defaultEnabled(@Suppress("UNUSED_PARAMETER") feature: ElevateFeature): Boolean = false
     fun enabled(context: Context, feature: ElevateFeature): Boolean =
@@ -270,6 +271,7 @@ class ElevateSettingsFragment : DialogFragment() {
             phoneHeroLabels?.alpha = if (available) 1f else 0.65f
         }
         var savePosterSettings: (() -> Unit)? = null
+        var saveGeminiKey: (() -> Unit)? = null
         ElevateFeature.entries.groupBy { it.section }.forEach { (section, features) ->
             content.addView(TextView(ctx).apply {
                 text = section
@@ -447,15 +449,31 @@ class ElevateSettingsFragment : DialogFragment() {
                     LinearLayout(ctx).apply {
                         orientation = LinearLayout.VERTICAL
                         setPaddingRelative(dp(24), 0, 0, dp(8))
+                        val selected = PlotTranslationEngine.fromPreference(
+                            preferences.getString(ElevateFeaturePrefs.PLOT_TRANSLATION_ENGINE, null))
+                        val keyInput = EditText(ctx).apply {
+                            hint = "Gemini API Key"
+                            inputType = android.text.InputType.TYPE_CLASS_TEXT or
+                                android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
+                            isSingleLine = true
+                            applyElevateSettingsField()
+                            setText(preferences.getString(ElevateFeaturePrefs.GEMINI_API_KEY, "").orEmpty())
+                            visibility = if (selected == PlotTranslationEngine.Gemini) View.VISIBLE else View.GONE
+                        }
+                        saveGeminiKey = {
+                            val key = keyInput.text.toString().trim()
+                            if (preferences.getString(ElevateFeaturePrefs.GEMINI_API_KEY, "").orEmpty() != key)
+                                preferences.edit().putString(ElevateFeaturePrefs.GEMINI_API_KEY, key).apply()
+                        }
                         addView(Spinner(ctx).apply {
                             useElevateSettingsDropdown(ctx, PlotTranslationEngine.entries.map { it.name }, settingsStyle = true)
-                            setSelection(PlotTranslationEngine.fromPreference(
-                                preferences.getString(ElevateFeaturePrefs.PLOT_TRANSLATION_ENGINE, null)).ordinal)
+                            setSelection(selected.ordinal)
                             onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
                                 override fun onNothingSelected(parent: AdapterView<*>?) = Unit
                                 override fun onItemSelected(parent: AdapterView<*>?, view: View?,
                                     position: Int, id: Long) {
                                     val engine = PlotTranslationEngine.entries[position]
+                                    keyInput.visibility = if (engine == PlotTranslationEngine.Gemini) View.VISIBLE else View.GONE
                                     if (PlotTranslationEngine.fromPreference(
                                             preferences.getString(ElevateFeaturePrefs.PLOT_TRANSLATION_ENGINE, null)) != engine)
                                         preferences.edit().putString(ElevateFeaturePrefs.PLOT_TRANSLATION_ENGINE, engine.name).apply()
@@ -463,6 +481,9 @@ class ElevateSettingsFragment : DialogFragment() {
                             }
                         }, LinearLayout.LayoutParams(
                             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+                        addView(keyInput, LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+                        ).apply { topMargin = dp(8) })
                     }
                 } else null
                 val externalControls = if (feature == ElevateFeature.EXTERNAL_DOWNLOADS) {
@@ -703,7 +724,10 @@ class ElevateSettingsFragment : DialogFragment() {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) isAccessibilityHeading = true
             })
             .setView(scroll)
-            .setPositiveButton("Save") { _, _ -> savePosterSettings?.invoke() }
+            .setPositiveButton("Save") { _, _ ->
+                savePosterSettings?.invoke()
+                saveGeminiKey?.invoke()
+            }
             .create()
     }
 }
