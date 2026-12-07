@@ -101,6 +101,14 @@ internal data class ElevateActorPersonRef(
 )
 
 internal object ElevateActorInformation {
+    private var descriptionTranslator: ElevatePlotTranslation? = null
+    private val descriptionRefresh = linkedSetOf<() -> Unit>()
+
+    internal fun setDescriptionTranslator(value: ElevatePlotTranslation?) {
+        if (descriptionTranslator === value) return
+        descriptionTranslator = value
+        descriptionRefresh.toList().forEach { it() }
+    }
     // Keep only active detail handoffs, isolated by Activity and original back-stack entry.
     private val retained = WeakHashMap<FragmentActivity, MutableMap<String, Controller>>()
     private val responseField = runCatching {
@@ -1081,12 +1089,21 @@ internal object ElevateActorInformation {
                 }
             }
             if (!reuse) windowDialog.requestWindowFeature(Window.FEATURE_NO_TITLE)
+            var descriptionJob: kotlinx.coroutines.Job? = null
+            var refreshDescription: (() -> Unit)? = null
+            fun clearDescription() {
+                descriptionJob?.cancel()
+                descriptionJob = null
+                refreshDescription?.let { descriptionRefresh.remove(it) }
+                refreshDescription = null
+            }
             val pageJobs = arrayOfNulls<kotlinx.coroutines.Job>(2)
             fun cancelPages() {
                 pageJobs.forEach { it?.cancel() }
                 pageJobs.fill(null)
             }
             releaseContent = {
+                clearDescription()
                 cancelPages()
                 scrollListeners.forEach { (view, listener) ->
                     view.viewTreeObserver.takeIf { it.isAlive }?.removeOnScrollChangedListener(listener)
@@ -1170,6 +1187,7 @@ internal object ElevateActorInformation {
             var ticket = 0
             fun begin() {
                 requestJob?.cancel()
+                clearDescription()
                 cancelPages()
                 // Remove obsolete strip observers only on a full retry, not on pagination.
                 val iterator = scrollListeners.iterator()
@@ -1244,6 +1262,7 @@ internal object ElevateActorInformation {
                     val work = async(Dispatchers.IO) { MetaTrace.timed("ACTOR_WORK", personTrace) { loadWork(initial) } }
                     var summaryView: TextView? = null
                     fun renderProfile(personResult: Result<JSONObject>) {
+                        clearDescription()
                         val summary = summaryView
                         details.removeViews(1, details.childCount - 1)
                         personResult.onSuccess { info ->
@@ -1272,19 +1291,44 @@ internal object ElevateActorInformation {
                                 extras.forEach { details.addView(fact(it)) }
                             }
                             profileLoaded = true
-                            val about = info.optString("biography").takeIf { it.isNotBlank() && it != "null" }
-                                ?: "No biography available."
+                            val rawAbout = info.optString("biography").takeIf { it.isNotBlank() && it != "null" }
+                            val about = rawAbout ?: "No biography available."
                             if (anilist) {
                                 val revealed = mutableSetOf<Int>()
                                 fun renderBiography() {
-                                    biography.text = anilistBiography(about, revealed,
+                                    descriptionJob?.cancel()
+                                    descriptionJob = null
+                                    if (!isCurrent() || generation != ticket) return
+                                    val original = anilistBiography(about, revealed,
                                         activity.colorFromAttribute(R.attr.colorPrimary),
                                         { uri, view -> openAniListLink(uri, view) }) { index ->
                                         revealed.add(index)
                                         renderBiography()
                                         updateBiographyToggle()
                                     }
+                                    biography.text = original
                                     biography.movementMethod = LinkMovementMethod.getInstance()
+                                    if (actor.source != ElevateActorSource.ANILIST_CHARACTER || rawAbout == null) return
+                                    val translator = descriptionTranslator ?: return
+                                    val target = translator.targetLanguage() ?: return
+                                    descriptionJob = scope.launch {
+                                        val translated = translateAniListDescription(original, translator, target)
+                                        if (translated != null && isCurrent() && generation == ticket &&
+                                            descriptionTranslator === translator && translator.targetLanguage() == target) {
+                                            biography.text = translated
+                                            updateBiographyToggle()
+                                            biography.doOnPreDraw {
+                                                if (isCurrent() && generation == ticket) updateBiographyToggle()
+                                            }
+                                        }
+                                    }
+                                }
+                                if (actor.source == ElevateActorSource.ANILIST_CHARACTER && rawAbout != null) {
+                                    refreshDescription = {
+                                        renderBiography()
+                                        updateBiographyToggle()
+                                    }
+                                    descriptionRefresh.add(checkNotNull(refreshDescription))
                                 }
                                 renderBiography()
                             } else biography.text = about
