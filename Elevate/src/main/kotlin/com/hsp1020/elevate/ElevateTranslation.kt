@@ -506,10 +506,11 @@ internal class ElevateTranslation(
         val papagoChunks = ArrayList<Chunk>()
         val auto = engine == TranslationEngine.Auto
         val targetBase = Locale.forLanguageTag(target).language
-        suspend fun publish(source: TranslationInput, plain: String, value: String, cached: Boolean, key: String) {
+        suspend fun publish(source: TranslationInput, plain: String, value: String, cached: Boolean,
+            key: String, persist: Boolean = true) {
             if (value.isBlank() || !preservesDescriptionTokens(plain, value)) return
             EpisodeMetaAudit.log("TRANSLATE_RESULT", "engine=$engine target=$target cached=$cached input=${EpisodeMetaAudit.text(source.text)} output=${EpisodeMetaAudit.text(value)}")
-            if (!cached)
+            if (!cached && persist)
                 ElevateMetadataDiskCache.write("plot_translation", key, value, 30L * 24 * 60 * 60 * 1000)
             if (value.trim() != plain.trim())
                 results[source] = TextUtils.htmlEncode(value).replace("\n", "<br>")
@@ -533,7 +534,7 @@ internal class ElevateTranslation(
             if (!auto) detected = detectedLanguage(plain)
             if (detected?.let { sameLanguage(it, target) } == true) {
                 EpisodeMetaAudit.log("TRANSLATE_SKIP", "engine=$engine target=$target detected=$detected reason=SAME_LANGUAGE input=${EpisodeMetaAudit.text(source.text)}")
-                publish(source, plain, plain, false, key)
+                publish(source, plain, plain, false, key, persist = false)
                 continue
             }
             // A previous successful Auto fallback is also a valid cached translation.

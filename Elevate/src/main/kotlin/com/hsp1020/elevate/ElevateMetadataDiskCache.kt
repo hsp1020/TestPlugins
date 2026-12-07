@@ -141,27 +141,32 @@ internal object ElevateMetadataDiskCache {
                                 quotaFiles = files.size
                                 scanMs = SystemClock.elapsedRealtime() - quotaStarted
                                 val sizeStarted = SystemClock.elapsedRealtime()
-                                val count = files.count { it.name.startsWith("${kind}_") }
-                                kindCount = count
+                                // File names end in an underscore followed by the SHA-256 hash.
+                                val groups = files.groupBy { it.name.substringBeforeLast('_') }
+                                kindCount = groups[kind]?.size ?: 0
                                 quotaBytes = files.sumOf { it.length() }
                                 sizeMs = SystemClock.elapsedRealtime() - sizeStarted
-                                if (quotaBytes > MAX_TOTAL_BYTES ||
-                                    count > (limits[kind] ?: 1200)) {
-                                    val groupStarted = SystemClock.elapsedRealtime()
-                                    for ((group, limit) in limits) {
-                                        files.filter { it.name.startsWith("${group}_") }
-                                            .sortedByDescending { it.lastModified() }
-                                            .drop(limit).forEach { it.delete() }
-                                    }
+                                val groupStarted = SystemClock.elapsedRealtime()
+                                for ((group, limit) in limits) {
+                                    val entries = groups[group] ?: continue
+                                    if (entries.size <= limit) continue
+                                    groupEvictionMs = 0L
+                                    entries.sortedByDescending { it.lastModified() }
+                                        .drop(limit).forEach { it.delete() }
+                                }
+                                if (groupEvictionMs >= 0L)
                                     groupEvictionMs = SystemClock.elapsedRealtime() - groupStarted
+                                if (quotaBytes > MAX_TOTAL_BYTES) {
                                     val totalStarted = SystemClock.elapsedRealtime()
+                                    // Recalculate from surviving files, including failed deletions.
                                     val remain = files.filter { it.exists() }
-                                        .sortedBy { it.lastModified() }
                                     var total = remain.sumOf { it.length() }
-                                    for (entry in remain) {
-                                        if (total <= MAX_TOTAL_BYTES) break
-                                        val bytes = entry.length()
-                                        if (entry.delete()) total -= bytes
+                                    if (total > MAX_TOTAL_BYTES) {
+                                        for (entry in remain.sortedBy { it.lastModified() }) {
+                                            if (total <= MAX_TOTAL_BYTES) break
+                                            val bytes = entry.length()
+                                            if (entry.delete()) total -= bytes
+                                        }
                                     }
                                     totalEvictionMs = SystemClock.elapsedRealtime() - totalStarted
                                 }
