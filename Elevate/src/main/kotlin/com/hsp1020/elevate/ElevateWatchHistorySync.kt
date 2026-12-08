@@ -37,32 +37,51 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
     private var host: FragmentActivity? = null
     private val probes = mutableMapOf<Fragment, SeasonSyncProbe>()
     private val nativeScopes = mutableMapOf<Fragment, ElevateNativeSyncScope>()
+    private fun traceHook(step: String, fragment: Fragment? = null, detail: String = "") {
+        ElevateAniListAudit.historyTrace {
+            "step=$step hook=${System.identityHashCode(this)} fragment=${fragment?.let { System.identityHashCode(it) }} host=${host?.let { System.identityHashCode(it) }} probes=${probes.size} scopes=${nativeScopes.size} $detail"
+        }
+    }
+
     private fun prepare(fragment: Fragment) {
-        if (fragment is com.lagradost.cloudstream3.ui.result.ResultFragmentPhone && fragment !in nativeScopes)
+        if (fragment is com.lagradost.cloudstream3.ui.result.ResultFragmentPhone && fragment !in nativeScopes) {
+            traceHook("SCOPE_PREPARE", fragment)
             ElevateNativeSyncScope.install(fragment, player = false)?.let { nativeScopes[fragment] = it }
+            traceHook("SCOPE_RESULT", fragment, "installed=${fragment in nativeScopes}")
+        }
     }
     private val fragments = object : FragmentManager.FragmentLifecycleCallbacks() {
         override fun onFragmentCreated(fm: FragmentManager, fragment: Fragment, state: Bundle?) {
-            if (isDetail(fragment)) ElevateAniListAudit.ensureInstalled()
+            if (isDetail(fragment)) {
+                ElevateAniListAudit.ensureInstalled()
+                traceHook("FRAGMENT_CREATED", fragment)
+            }
             prepare(fragment)
         }
         override fun onFragmentDestroyed(fm: FragmentManager, fragment: Fragment) {
+            if (isDetail(fragment)) traceHook("FRAGMENT_DESTROYED", fragment)
             nativeScopes.remove(fragment)?.restore()
         }
         override fun onFragmentViewCreated(
             fm: FragmentManager, fragment: Fragment, view: View, state: Bundle?
-        ) { attach(fragment, view) }
+        ) {
+            if (isDetail(fragment)) traceHook("VIEW_CREATED", fragment)
+            attach(fragment, view)
+        }
 
         override fun onFragmentResumed(fm: FragmentManager, fragment: Fragment) {
+            if (isDetail(fragment)) traceHook("FRAGMENT_RESUMED", fragment)
             fragment.view?.let { attach(fragment, it) }
         }
 
         override fun onFragmentPaused(fm: FragmentManager, fragment: Fragment) {
+            if (isDetail(fragment)) traceHook("FRAGMENT_PAUSED", fragment)
             nativeScopes[fragment]?.invalidate()
             probes[fragment]?.clearScoreRead()
         }
 
         override fun onFragmentViewDestroyed(fm: FragmentManager, fragment: Fragment) {
+            if (isDetail(fragment)) traceHook("VIEW_DESTROYED", fragment)
             probes.remove(fragment)?.stop()
             nativeScopes[fragment]?.invalidate()
         }
@@ -81,20 +100,34 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
     }
 
     private fun attach(fragment: Fragment, root: View) {
-        if (!isDetail(fragment) || probes.containsKey(fragment)) return
+        if (!isDetail(fragment)) return
+        if (probes.containsKey(fragment)) {
+            traceHook("ATTACH_SKIP", fragment, "reason=existing")
+            return
+        }
         val tv = fragment.javaClass.name.endsWith("ResultFragmentTv")
-        if (tv && root.findViewById<View>(R.id.result_play_parent) == null) return
-        if (!tv && root.findViewById<View>(R.id.result_sync_names) == null) return
+        if (tv && root.findViewById<View>(R.id.result_play_parent) == null) {
+            traceHook("ATTACH_SKIP", fragment, "reason=missing_tv_view")
+            return
+        }
+        if (!tv && root.findViewById<View>(R.id.result_sync_names) == null) {
+            traceHook("ATTACH_SKIP", fragment, "reason=missing_sync_names")
+            return
+        }
+        traceHook("ATTACH_START", fragment, "tv=$tv")
         prepare(fragment)
         probes[fragment] = SeasonSyncProbe(fragment, root, nativeScopes[fragment]).also { it.start() }
+        traceHook("ATTACH_DONE", fragment)
     }
 
     fun start() {
+        traceHook("HOOK_START")
         application.registerActivityLifecycleCallbacks(this)
         (CommonActivity.activity as? MainActivity)?.let(::use)
     }
 
     private fun use(activity: FragmentActivity) {
+        traceHook("HOST_USE", detail = "candidate=${System.identityHashCode(activity)} same=${host === activity}")
         if (host === activity) return
         detach()
         host = activity
@@ -112,6 +145,7 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
     }
 
     private fun detach(restoreUi: Boolean = false) {
+        traceHook("HOOK_DETACH", detail = "restoreUi=$restoreUi")
         host?.supportFragmentManager?.unregisterFragmentLifecycleCallbacks(fragments)
         probes.values.toList().forEach { it.stop() }
         probes.clear()
@@ -123,6 +157,7 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
     }
 
     fun stop() {
+        traceHook("HOOK_STOP")
         application.unregisterActivityLifecycleCallbacks(this)
         detach(restoreUi = true)
     }
@@ -1174,17 +1209,30 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
         // The native observer can lock the start panel when its own lookup fails.
         // Elevate has independent, verified season-local providers.
         private fun setSyncPanelLock(name: String): Boolean {
-            val panel = syncPanel ?: return false
+            trace("PANEL_LOCK_REQUEST") { "state=$name override=$panelOverride native=${syncModel?.userData?.value?.javaClass?.simpleName}" }
+            val panel = syncPanel ?: run {
+                trace("PANEL_LOCK_RESULT") { "state=$name success=false reason=missing_panel" }
+                return false
+            }
             return runCatching {
                 val method = panel.javaClass.methods.firstOrNull {
                     it.name == "setStartPanelLockState" && it.parameterCount == 1 &&
                         it.parameterTypes[0].isEnum
-                } ?: return false
+                } ?: run {
+                    trace("PANEL_LOCK_RESULT") { "state=$name success=false reason=missing_method" }
+                    return false
+                }
                 val state = method.parameterTypes[0].enumConstants
-                    ?.firstOrNull { (it as? Enum<*>)?.name == name } ?: return false
+                    ?.firstOrNull { (it as? Enum<*>)?.name == name } ?: run {
+                    trace("PANEL_LOCK_RESULT") { "state=$name success=false reason=missing_enum" }
+                    return false
+                }
                 method.invoke(panel, state)
                 true
-            }.getOrDefault(false)
+            }.onFailure { error -> trace("PANEL_LOCK_ERROR") { "type=${error.javaClass.simpleName}" } }
+                .getOrDefault(false).also { result ->
+                    trace("PANEL_LOCK_RESULT") { "state=$name success=$result" }
+                }
         }
 
         private fun restoreSyncPanel() {
@@ -1248,13 +1296,37 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
             }
         }
 
+        private fun trace(step: String, detail: () -> String = { "" }) {
+            ElevateAniListAudit.historyTrace {
+                "step=$step probe=${System.identityHashCode(this)} fragment=${System.identityHashCode(fragment)} vm=${System.identityHashCode(resultModel)} page=${pageUrl?.hashCode()} generation=$generation season=$season active=$active ${detail()}"
+            }
+        }
+
+        private fun seasonTrace(): String =
+            "localSeasons=$seasonNumbers localIndex=$selectionIndex vmSeasons=${resultModel.seasonSelections.value?.map { it.second }} vmIndex=${resultModel.selectedSeasonIndex.value} responseSeasons=$responseSeasons vmPage=${resultModel.page.value?.javaClass?.simpleName} episodeBased=$episodeBased anime=$animePage"
+
+        private fun traceExit(reason: String) = trace("RESOLVE_EXIT") { "reason=$reason ${seasonTrace()}" }
+
+        private fun traceFetchExit(reason: String, gen: Long, sn: Int) =
+            trace("FETCH_EXIT") { "reason=$reason jobGeneration=$gen jobSeason=$sn ${seasonTrace()}" }
+
         private fun <T> observe(
-            data: androidx.lifecycle.LiveData<T>, owner: androidx.lifecycle.LifecycleOwner,
+            name: String, data: androidx.lifecycle.LiveData<T>, owner: androidx.lifecycle.LifecycleOwner,
             handler: (T) -> Unit
         ) {
-            val observer = Observer<T> { if (active) handler(it) }
+            trace("OBSERVER_REGISTER") { "name=$name owner=${System.identityHashCode(owner)} lifecycle=${owner.lifecycle.currentState} attached=${root.isAttachedToWindow} value=${data.value?.let { (it as Any).javaClass.simpleName }} observers=${data.hasObservers()} activeObservers=${data.hasActiveObservers()}" }
+            val observer = Observer<T> { value ->
+                trace("OBSERVER_EVENT") { "name=$name lifecycle=${owner.lifecycle.currentState} value=${value?.let { (it as Any).javaClass.simpleName }} ${seasonTrace()}" }
+                if (active) try {
+                    handler(value)
+                } catch (error: Throwable) {
+                    trace("OBSERVER_ERROR") { "name=$name type=${error.javaClass.simpleName}" }
+                    throw error
+                }
+            }
             data.observe(owner, observer)
             observers += { data.removeObserver(observer) }
+            trace("OBSERVER_REGISTERED") { "name=$name lifecycle=${owner.lifecycle.currentState} activeObservers=${data.hasActiveObservers()}" }
         }
 
         fun start() {
@@ -1264,18 +1336,22 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
             syncModel = if (fragment is com.lagradost.cloudstream3.ui.result.ResultFragmentPhone)
                 ViewModelProvider(fragment)[SyncViewModel::class.java] else null
             val owner = fragment.viewLifecycleOwner.isolatedElevateOwner()
-            observe(vm.page, owner) { value ->
+            trace("PROBE_START") { "nativeScope=${nativeScope != null} syncModel=${syncModel != null} ${seasonTrace()}" }
+            observe("page", vm.page, owner) { value ->
                 when(value) {
                     is Resource.Success -> {
                         val data = value.value
+                        trace("PAGE_RECEIVED") { "incomingPage=${data.url.hashCode()} newPage=${pageUrl != data.url}" }
                         if (pageUrl != data.url) {
                             generation++
                             pageUrl = data.url
                             clearScoreRead()
                             updateMetadata(data)
+                            trace("PAGE_RESET_BEFORE") { "incomingPage=${data.url.hashCode()} ${seasonTrace()}" }
                             seasonNumbers = emptyList()
                             selectionIndex = null
                             season = null
+                            trace("PAGE_RESET_AFTER") { "incomingPage=${data.url.hashCode()} ${seasonTrace()}" }
                             resolvedSeasonInputs = null
                             reset()
                         } else {
@@ -1287,26 +1363,28 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
                     else -> {}
                 }
             }
-            observe(vm.seasonSelections, owner) { items ->
+            observe("seasons", vm.seasonSelections, owner) { items ->
+                trace("SEASONS_RECEIVED") { "incoming=${items.map { it.second }}" }
                 seasonNumbers = items.map { it.second }
                 resolve()
             }
-            observe(vm.selectedSeasonIndex, owner) { index ->
+            observe("index", vm.selectedSeasonIndex, owner) { index ->
+                trace("INDEX_RECEIVED") { "incoming=$index" }
                 selectionIndex = index
                 resolve()
             }
             syncModel?.let { model ->
                 // The native fragment observes these values first and writes to the same
                 // views. Restore the selected provider before the frame is drawn.
-                observe(model.userData, owner) {
+                observe("userData", model.userData, owner) {
                     // The native observer has just applied its own lock state.
                     panelOverride = false
                     if (combo != null) render()
                 }
-                observe(model.metadata, owner) {
+                observe("metadata", model.metadata, owner) {
                     if (combo != null) render()
                 }
-                observe(model.synced, owner) {
+                observe("synced", model.synced, owner) {
                     resolve()
                     if (combo != null) render()
                 }
@@ -1317,6 +1395,7 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
         private fun updateMetadata(page: ResultData) {
             val response = runCatching { responseField?.get(resultModel) as? LoadResponse }
                 .getOrNull()?.takeIf { it.url == page.url }
+            trace("METADATA_INPUT") { "responsePresent=${response != null} responseType=${response?.type} incomingPage=${page.url.hashCode()}" }
             speculativeAnimeIds = ElevateMediaIdentity.ignoreNativeAnimeIds(response)
             mediaIds = ElevateMediaIdentity.collect(response,
                 extraSync = page.syncData, urls = listOf(page.url),
@@ -1396,7 +1475,8 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
             } == true
 
         private fun resolve() {
-            val url = pageUrl ?: return
+            trace("RESOLVE_ENTER") { seasonTrace() }
+            val url = pageUrl ?: run { traceExit("no_page"); return }
             // The core posts ResultData before seasonSelections and the selected
             // season index. Starting a provisional season 1 at that point treats
             // a multi-season anime as a single-season one. When the real season
@@ -1407,7 +1487,10 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
                 allowSingleZeroAnime = animePage && responseSeasons.isEmpty()
             ) ?: if (seasonNumbers.isEmpty() && episodeBased)
                 responseSeasons.singleOrNull() else null
-            if (chosen == null || chosen < 0) return
+            if (chosen == null || chosen < 0) {
+                traceExit("no_valid_season")
+                return
+            }
             val accounts = AccountManager.syncApis.mapNotNull { repo ->
                 repo.authUser()?.let { repo.idPrefix to it.id.toString() }
             }.toMap()
@@ -1415,7 +1498,10 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
                 episodeBased, animePage, speculativeAnimeIds, isSpecialSeason(chosen),
                 rawSyncs.filterKeys { it in allowed }, mediaIds,
                 seasonEpisodeIds[chosen].orEmpty(), accounts, sourceMappings[chosen])
+            trace("RESOLVE_CHOSEN") { "chosen=$chosen providers=${accounts.keys} rawKeys=${rawSyncs.keys.intersect(allowed)} sourceSeasons=${sourceMappings.keys} duplicate=${inputs == resolvedSeasonInputs}" }
+            // Existing input deduplication remains unchanged.
             if (inputs == resolvedSeasonInputs) {
+                traceExit("same_inputs")
                 return
             }
             resolvedSeasonInputs = inputs
@@ -1424,7 +1510,9 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
             begin()
         }
 
+        // The following traces are temporary; they do not change lookup ownership.
         private fun reset() {
+            trace("RESET") { "jobActive=${fetchJob?.isActive} providers=${statuses.keys} combo=${combo != null}" }
             fetchJob?.cancel()
             fetchJob = null
             statuses.clear()
@@ -1434,8 +1522,9 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
         }
 
         private fun begin() {
-            val url = pageUrl ?: return
-            val sn = season ?: return
+            val url = pageUrl ?: run { traceExit("begin_no_page"); return }
+            val sn = season ?: run { traceExit("begin_no_season"); return }
+            trace("BEGIN") { seasonTrace() }
             val initialIds = mediaIds
             val initialSync = rawSyncs
             val initialAnime = animePage
@@ -1473,6 +1562,7 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
                         verifiedLocal["simkl"] == null && verifiedLocal["mal"] == null) ||
                         (multi && (mapping?.tvdb == null || mapping.tvdbSeason == null))))
             }
+            trace("BEGIN_INPUTS") { "authenticated=${authenticated.map { it.idPrefix }} required=$requiredAnime provided=${provided != null} localKeys=${originalLocalIds.keys} verifiedKeys=${verifiedLocal.keys} multi=$multi probeEpisode=$probeEpisode speculative=$speculative" }
             val reuseLocal = provided == null && verifiedLocal.isNotEmpty() && !needsMapping(null)
             suspend fun fillProvided(mapping: ElevateAnimeIdResolver.Mapping): ElevateAnimeIdResolver.Mapping {
                 if (!needsMapping(mapping)) return mapping
@@ -1490,7 +1580,7 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
                         ElevateAnimeIdResolver.supplementSeason(filled, additional)
                     }
                 } catch (e: CancellationException) { throw e }
-                  catch (_: Exception) { mapping }
+                  catch (error: Exception) { trace("FETCH_ERROR") { "site=1 type=${error.javaClass.simpleName}" }; mapping }
             }
             reset()
             val gen = generation
@@ -1502,11 +1592,12 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
                 val checkSimkl = provided == null && (speculative || initialIds.simkl != null &&
                     (!initialAnime || initialIds.imdb == null) ||
                     !initialAnime && (initialIds.imdb != null || initialIds.tmdb != null))
+                trace("FETCH_START") { "jobGeneration=$gen jobSeason=$sn checkSimkl=$checkSimkl" }
                 val simkl = if (checkSimkl) try { withContext(Dispatchers.IO) {
                     ElevateMediaIdentity.simklMapping(initialIds, movie)
                 } } catch (e: CancellationException) { throw e }
-                  catch (_: Exception) { null } else null
-                if (!valid(gen, sn)) return@launch
+                  catch (error: Exception) { trace("FETCH_ERROR") { "site=2 type=${error.javaClass.simpleName}" }; null } else null
+                if (!valid(gen, sn)) { traceFetchExit("invalid_1", gen, sn); return@launch }
                 // Unknown Simkl: use the existing AIOStreams IMDb/season mapping or
                 // require independent IMDb/TMDB agreement for source-anime-ID lookups.
                 // TVDB/Simkl-only AIO mappings are not proof of anime.
@@ -1547,8 +1638,8 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
                             verified
                         }
                     } } catch (e: CancellationException) { throw e }
-                      catch (_: Exception) { null } else null
-                if (!valid(gen, sn)) return@launch
+                      catch (error: Exception) { trace("FETCH_ERROR") { "site=3 type=${error.javaClass.simpleName}" }; null } else null
+                if (!valid(gen, sn)) { traceFetchExit("invalid_2", gen, sn); return@launch }
                 val isAnime = ElevateWatchHistoryRules.verifiedAnime(
                     initialAnime || provided != null, speculative, simkl?.segment, seasonMapping != null)
                 if (provided != null && isAnime && seasonMapping === provided)
@@ -1613,8 +1704,10 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
                 val generalSimkl = mode ==
                     ElevateWatchHistoryRules.MediaMode.GENERAL_SERIES &&
                     syncs.containsKey("simkl")
+                trace("FETCH_MODE") { "mode=$mode anime=$isAnime generalSimkl=$generalSimkl syncKeys=${syncs.keys.intersect(allowed)} simklSegment=${simkl?.segment} mapped=${seasonMapping != null}" }
                 if (mode == ElevateWatchHistoryRules.MediaMode.GENERAL_SERIES &&
                     !generalSimkl) {
+                    traceFetchExit("general_no_simkl", gen, sn)
                     teardownUi()
                     return@launch
                 }
@@ -1646,8 +1739,10 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
                             }
                         }
                     } } catch (e: CancellationException) { throw e }
-                      catch (_: Exception) { null }
+                      catch (error: Exception) { trace("FETCH_ERROR") { "site=4 type=${error.javaClass.simpleName}" }; null }
+                    trace("SINGLE_MAPPING") { "verifySeason=$verifySeason mapped=${mapped != null}" }
                     if (verifySeason && mapped == null) {
+                        traceFetchExit("single_mapping_unverified", gen, sn)
                         teardownUi()
                         return@launch
                     }
@@ -1717,7 +1812,7 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
                                 verified
                             }
                         } } catch (e: CancellationException) { throw e }
-                          catch (_: Exception) { null }
+                          catch (error: Exception) { trace("FETCH_ERROR") { "site=5 type=${error.javaClass.simpleName}" }; null }
                         if (provided != null && mapping != null && seasonMapping !== provided)
                             ElevateAniListAudit.mapping("ANIME", "${initialIds.imdb}:$sn", "SOURCE_REUSE")
                         val verified = mapping
@@ -1751,15 +1846,18 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
                         }
                     }
                 }
-                if (!valid(gen, sn)) return@launch
+                if (!valid(gen, sn)) { traceFetchExit("invalid_3", gen, sn); return@launch }
                 val matched = AccountManager.syncApis.filter { ids.containsKey(it.idPrefix) }
                     .filter { it.authUser() != null }
+                trace("FETCH_MATCH") { "idKeys=${ids.keys} matched=${matched.map { it.idPrefix }} mappedSeason=${mappedSeason != null} ${seasonTrace()}" }
                 if (episodeBased && seasonNumbers.isEmpty() &&
                     responseSeasons.singleOrNull() != sn) {
+                    traceFetchExit("season_list_missing", gen, sn)
                     teardownUi()
                     return@launch
                 }
                 if (matched.isEmpty()) {
+                    traceFetchExit("no_authenticated_match", gen, sn)
                     teardownUi()
                     return@launch
                 }
@@ -1842,7 +1940,7 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
                                     }
                                 }
                             } catch (e: CancellationException) { throw e }
-                              catch (_: Exception) { null }
+                              catch (error: Exception) { trace("FETCH_ERROR") { "site=6 type=${error.javaClass.simpleName}" }; null }
                             if (count != null) {
                                 if (cached != null) ElevateAniListAudit.event("EPISODE_COUNT_REUSE",
                                     "provider=${repo.idPrefix} id=$id")
@@ -1877,7 +1975,7 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
                         Triple(repo.idPrefix, fields, Pair(total, origin))
                     }
                 }.awaitAll()
-                if (!valid(gen, sn)) { return@launch }
+                if (!valid(gen, sn)) { traceFetchExit("invalid_after_replies", gen, sn); return@launch }
                 statuses["simkl"]?.let { simkl ->
                     simkl.simklSeason = simklSeasonReplies["simkl"]
                     simkl.simklAnime = simklAnimeReplies["simkl"]
@@ -1908,8 +2006,15 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
                         else -> null
                     }
                 }
+                trace("FETCH_REPLIES") { "providers=${statuses.map { (key, value) -> "$key:${value.error ?: "ok"}:total=${value.total}:blocked=${value.writeBlocked}" }} simklSources=${statuses["simkl"]?.simklAnime?.sourceIds} simklSlots=${statuses["simkl"]?.simklAnime?.mapped?.size}" }
                 updateOptions()
                 render()
+            }.also { job ->
+                job.invokeOnCompletion { cause ->
+                    ElevateAniListAudit.historyTrace {
+                        "step=FETCH_COMPLETE probe=${System.identityHashCode(this)} fragment=${System.identityHashCode(fragment)} jobGeneration=$gen jobSeason=$sn cause=${cause?.javaClass?.simpleName ?: "success"}"
+                    }
+                }
             }
         }
 
@@ -1919,8 +2024,14 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
                 return
             }
             if (combo != null) return
-            val names = root.findViewById<TextView>(R.id.result_sync_names) ?: return
-            val parent = names.parent as? android.widget.LinearLayout ?: return
+            val names = root.findViewById<TextView>(R.id.result_sync_names) ?: run {
+                trace("UI_SKIP") { "reason=missing_names" }
+                return
+            }
+            val parent = names.parent as? android.widget.LinearLayout ?: run {
+                trace("UI_SKIP") { "reason=wrong_parent type=${names.parent?.javaClass?.simpleName}" }
+                return
+            }
             val index = parent.indexOfChild(names)
             oldNames = names
             val activity = fragment.requireActivity()
@@ -1939,6 +2050,7 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
             parent.addView(container, index)
             names.visibility = View.GONE
             combo = spinner
+            trace("UI_CREATED") { "providers=${statuses.keys} selected=$selected" }
             comboContainer = container
             current?.let { input ->
                 input.filters = input.filters + nativeProgressFilter
@@ -2093,6 +2205,7 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
 
         private fun render() {
             if (!active) return
+            trace("RENDER") { "providers=${statuses.keys} selected=$selected combo=${combo != null} override=$panelOverride native=${syncModel?.userData?.value?.javaClass?.simpleName} holder=${holder?.visibility} shimmer=${shimmer?.visibility}" }
             val target = statuses[selected]
             if (isTv) {
                 val data = target?.draft
@@ -2556,7 +2669,10 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
             return false
         }
 
+        // Log teardown separately from the fetch result.
+
         private fun teardownUi() {
+            trace("UI_TEARDOWN") { "combo=${combo != null} providers=${statuses.keys}" }
             if (isTv) {
                 tvUi?.available(false)
                 return
@@ -2587,6 +2703,7 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
         }
 
         fun stop() {
+            trace("PROBE_STOP") { "observers=${observers.size} jobActive=${fetchJob?.isActive}" }
             if (!active) return
             active = false
             clearScoreRead()

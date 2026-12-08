@@ -667,6 +667,9 @@ internal class ElevateMetadataSwap(
     private fun nativePage(model: ResultViewModel2, page: ResultData) {
         @Suppress("UNCHECKED_CAST")
         val live = pageField?.get(model) as? MutableLiveData<Resource<ResultData>?> ?: return
+        ElevateAniListAudit.historyTrace {
+            "step=SWAP_PAGE_SUCCESS vm=${System.identityHashCode(model)} page=${page.url.hashCode()} seasons=${model.seasonSelections.value?.map { it.second }} index=${model.selectedSeasonIndex.value}"
+        }
         live.value = Resource.Success(page)
     }
 
@@ -1160,6 +1163,9 @@ internal class ElevateMetadataSwap(
             val live = pageField?.get(model) as? MutableLiveData<Resource<ResultData>?> ?: return
             val loading = Resource.Loading(page.url)
             pendingPage = loading
+            ElevateAniListAudit.historyTrace {
+                "step=SWAP_PAGE_LOADING vm=${System.identityHashCode(model)} page=${page.url.hashCode()} seasons=${model.seasonSelections.value?.map { it.second }} index=${model.selectedSeasonIndex.value}"
+            }
             live.value = loading
         }
 
@@ -1284,6 +1290,9 @@ internal class ElevateMetadataSwap(
         }
 
         fun start() {
+            ElevateAniListAudit.historyTrace {
+                "step=SWAP_OBSERVER_REGISTER vm=${System.identityHashCode(model)} fragment=${System.identityHashCode(fragment)} lifecycle=${fragment.viewLifecycleOwner.lifecycle.currentState}"
+            }
             model.page.observe(fragment.viewLifecycleOwner, observer)
             model.episodes.observe(fragment.viewLifecycleOwner, episodeObserver)
             model.trailers.observe(fragment.viewLifecycleOwner, trailerObserver)

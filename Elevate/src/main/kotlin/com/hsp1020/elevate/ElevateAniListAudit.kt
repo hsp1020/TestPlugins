@@ -133,6 +133,10 @@ internal object ElevateAniListAudit {
         if (active) Log.i(TAG, "stage=EVENT ms=${SystemClock.elapsedRealtime()} kind=$kind $detail flags=$flags")
     }
 
+    fun historyTrace(detail: () -> String) {
+        if (active) runCatching { event("HISTORY_TRACE", detail()) }
+    }
+
     fun tracker(operation: String, source: String, rawId: String, season: Int? = null) {
         event("HISTORY_REPO", "owner=ELEVATE_HISTORY op=$operation provider=${safe(source)} id=${id(rawId)} season=$season")
     }
