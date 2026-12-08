@@ -677,7 +677,7 @@ internal class ElevateMetadataSwap(
         sourceEpisodeStatuses(syncData).filterValues { it.unavailable }.keys
 
     private fun titleScopedAnimeId(raw: String?): String? = raw?.takeIf {
-        it.substringBefore(':') in setOf("kitsu", "mal", "anilist") &&
+        it.substringBefore(':') in ElevateMediaIdentity.animePrefixes &&
             it.substringAfter(':', "").substringBefore(':').toLongOrNull()?.let { n -> n > 0 } == true
     }
 
@@ -776,7 +776,7 @@ internal class ElevateMetadataSwap(
     private fun directAnimeLookup(ids: ElevateMediaIdentity.Ids): Pair<String, String>? {
         val direct = ids.original?.let { raw ->
             val kind = raw.substringBefore(':')
-            if (kind in setOf("anilist", "mal", "kitsu"))
+            if (kind in ElevateMediaIdentity.animePrefixes)
                 kind to raw.substringAfter(':').substringBefore(':')
             else null
         }
@@ -1381,7 +1381,7 @@ internal class ElevateMetadataSwap(
         /** Match original text only by unique, explicit episode identity, never display numbering. */
         private fun originalEpisodeText(response: TvSeriesLoadResponse, videos: List<AioVideo>):
             Map<Int, Episode> {
-            val episodeId = Regex("(?:tt[0-9]+:[0-9]+:[1-9][0-9]*|(?:mal|anilist|kitsu):[0-9]+:(?:[0-9]+:)?[1-9][0-9]*|tmdb:[0-9]+:[0-9]+:[1-9][0-9]*)")
+            val episodeId = Regex("(?:tt[0-9]+:[0-9]+:[1-9][0-9]*|(?:${ElevateMediaIdentity.animePrefixPattern}):[0-9]+:(?:[0-9]+:)?[1-9][0-9]*|tmdb:[0-9]+:[0-9]+:[1-9][0-9]*)")
             val imdbId = Regex("tt[0-9]+")
             val seriesImdb = response.syncData["imdb"]?.takeIf(imdbId::matches)
             val sourceId = Uri.decode(response.url.substringBefore('?')
@@ -1552,7 +1552,7 @@ internal class ElevateMetadataSwap(
                 .groupBy { dates[it.index]!! }
             val nativeDate = java.text.SimpleDateFormat("yyyy-MM-dd", Locale.ROOT)
             val kitsuAbsolute = if (anime && imdb != null && byAbsolute.isNotEmpty())
-                ElevateAnimeIdResolver.kitsuImdbAbsolutes(imdb) else emptyMap()
+                ElevateAnimeIdResolver.kitsuApiImdbAbsolutes(imdb) else emptyMap()
             val used = mutableSetOf<Int>()
             val mappedEpisodes = LinkedHashMap<Pair<Int, Int>, EpisodeMeta>()
             val lastBySeason = mutableMapOf<Pair<String, Int>, Int>()
@@ -2183,7 +2183,7 @@ internal class ElevateMetadataSwap(
                             var kitsuKey: Pair<Int, Int>? = null
                             if (aioKey == null && anime) {
                                 if (imdb != null && !imdbKitsuLoaded && key !in skipFallback) {
-                                    imdbKitsu = ElevateAnimeIdResolver.kitsuImdbAbsolutes(imdb)
+                                    imdbKitsu = ElevateAnimeIdResolver.kitsuApiImdbAbsolutes(imdb)
                                     imdbKitsuLoaded = true
                                 }
                                 val imdbSeason = if (isSpecial) 0 else if (titleScoped)
@@ -2195,7 +2195,7 @@ internal class ElevateMetadataSwap(
                                     ?: if (seasons.count { it > 0 } == 1 && kitsuId != null && !isSpecial) {
                                         if (!titleKitsu.containsKey(kitsuId) && key !in skipFallback)
                                             titleKitsu[kitsuId] =
-                                                ElevateAnimeIdResolver.kitsuAbsoluteEpisodes(kitsuId)
+                                                ElevateAnimeIdResolver.kitsuApiAbsoluteEpisodes(kitsuId)
                                         titleKitsu[kitsuId]?.get(number)
                                     } else null
                                 val candidates = kitsuAbsolute?.let { n ->

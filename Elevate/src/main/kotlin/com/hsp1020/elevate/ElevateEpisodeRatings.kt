@@ -26,11 +26,18 @@ internal class ElevateEpisodeRatings(private val fragment: Fragment, private val
 
     companion object {
         private fun audit(message: String) = android.util.Log.d("ElevateSimklAudit", message)
-        private val localId = Regex("^(kitsu|mal|anilist):([1-9][0-9]*)(?::([0-9]+))?(?::([1-9][0-9]*))?$")
+        private val localId = Regex("^(${ElevateMediaIdentity.animePrefixPattern}):([1-9][0-9]*)(?::([0-9]+))?(?::([1-9][0-9]*))?$")
         private val imdbId = Regex("^tt[0-9]+$")
         private val imdbEpisode = Regex("^(tt[0-9]+):([0-9]+):([1-9][0-9]*)$")
         private data class Lookup(val input: Input, val key: String?, val number: Int,
             val imdb: String? = null, val season: Int? = null)
+
+        private fun mappingKey(m: ElevateAnimeIdResolver.Mapping, kind: String): String? = when (kind) {
+            "kitsu" -> m.kitsu
+            "mal" -> m.mal
+            "anilist" -> m.anilist
+            else -> null
+        }
 
         private fun lookup(input: Input, ids: ElevateMediaIdentity.Ids, titleId: String?): Lookup? {
             if (input.season <= 0 || input.number <= 0) return null
@@ -89,7 +96,7 @@ internal class ElevateEpisodeRatings(private val fragment: Fragment, private val
                 val imdbs = lookups.mapNotNull { it.imdb }.distinct()
                 if (imdbs.size > 8) return@withTimeoutOrNull emptyMap()
                 val exact = imdbs.map { imdb ->
-                    async { imdb to ElevateAnimeIdResolver.kitsuImdbIdentities(imdb) }
+                    async { imdb to ElevateAnimeIdResolver.kitsuApiImdbIdentities(imdb) }
                 }.awaitAll().toMap()
                 val local = lookups.mapNotNull { item ->
                     if (item.key != null) Triple(item.input.data, item.key, item.number)
@@ -112,13 +119,6 @@ internal class ElevateEpisodeRatings(private val fragment: Fragment, private val
                     ?.let { SimklAnimeCatalog.detail(it) }
                 val titles = (listOfNotNull(seed?.title) + seed?.relations.orEmpty())
                 val gate = Semaphore(3)
-                fun mappingKey(m: ElevateAnimeIdResolver.Mapping, kind: String): String? = when (kind) {
-                    "kitsu" -> m.kitsu
-                    "mal" -> m.mal
-                    "anilist" -> m.anilist
-                    else -> null
-                }
-
                 val direct = groups.map { (key, requested) ->
                     async {
                         gate.withPermit {
@@ -153,10 +153,10 @@ internal class ElevateEpisodeRatings(private val fragment: Fragment, private val
                     audit("RATING fallback direct=${direct.size} mapped=${fallback.size} rated=${fallback.values.count { it != null }} total=${completed.size}")
                 }
                 if (completed.size < lookups.size && ids.imdb != null) {
-                    val pending = lookups.filter { it.key?.startsWith("kitsu:") == true &&
+                    val pending = lookups.filter { it.key?.substringBefore(':') in ElevateMediaIdentity.animePrefixes &&
                         it.input.data !in completed }
                     if (pending.isNotEmpty()) {
-                        val bridge = splitRatings(pending, ids.imdb)
+                        val bridge = splitRatings(pending, ids.imdb, mappings)
                         completed.putAll(bridge)
                         audit("RATING split requested=${pending.size} matched=${bridge.size} rated=${bridge.values.count { it != null }}")
                     }
@@ -165,13 +165,27 @@ internal class ElevateEpisodeRatings(private val fragment: Fragment, private val
             } ?: completed
         }
 
-        // Presentation-only reverse lookup for a local Kitsu title not listed by Simkl.
-        // Keep the Kitsu identity and only read the proven Simkl episode's rating.
-        private suspend fun splitRatings(pending: List<Lookup>, imdb: String): Map<String, Double?> {
-            val reverse = ElevateAnimeIdResolver.kitsuImdbIdentities(imdb).entries
+        // Presentation-only reverse lookup for a local anime title not listed by Simkl.
+        // Preserve the source identity; use the Kitsu API's own ID only for its episode table.
+        private suspend fun splitRatings(pending: List<Lookup>, imdb: String,
+            mappings: List<ElevateAnimeIdResolver.Mapping>): Map<String, Double?> {
+            val reverse = ElevateAnimeIdResolver.kitsuApiImdbIdentities(imdb).entries
                 .groupBy({ it.value }, { it.key })
+            val sourceIds = mutableMapOf<String, String?>()
+            for (key in pending.mapNotNull { it.key }.distinct()) {
+                val kind = key.substringBefore(':')
+                val id = key.substringAfter(':')
+                if (kind !in ElevateMediaIdentity.animePrefixes) continue
+                sourceIds[key] = if (kind == "kitsu") id else {
+                    fun matches(m: ElevateAnimeIdResolver.Mapping) =
+                        mappingKey(m, kind) == id && (m.imdb == null || m.imdb == imdb)
+                    mappings.filter(::matches).mapNotNull { it.kitsu }.distinct().singleOrNull()
+                        ?: ElevateAnimeIdResolver.resolve(kind, id)?.takeIf(::matches)?.kitsu
+                }
+            }
             val groups = pending.mapNotNull { item ->
-                val kitsu = item.key?.removePrefix("kitsu:") ?: return@mapNotNull null
+                val key = item.key ?: return@mapNotNull null
+                val kitsu = sourceIds[key] ?: return@mapNotNull null
                 val coord = reverse[kitsu to item.number]?.distinct()?.singleOrNull() ?: return@mapNotNull null
                 Triple(item, coord.first, coord.second)
             }.groupBy { it.first.key to it.second }
@@ -262,12 +276,7 @@ internal class ElevateEpisodeRatings(private val fragment: Fragment, private val
                 // A title-local mapping with explicit TVDB start may also bridge
                 // a split Kitsu title absent from the Simkl title ID list.
                 return mappings.mapNotNull { mapping ->
-                    val id = when (key.substringBefore(':')) {
-                        "kitsu" -> mapping.kitsu
-                        "mal" -> mapping.mal
-                        "anilist" -> mapping.anilist
-                        else -> null
-                    }
+                    val id = mappingKey(mapping, key.substringBefore(':'))
                     if (id != key.substringAfter(':') || mapping.tvdbAbsoluteOrder != false)
                         return@mapNotNull null
                     val parent = mapping.tvdb ?: return@mapNotNull null

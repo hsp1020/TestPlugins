@@ -863,7 +863,7 @@ internal data class PosterIds(
 
 /** Only source identities, not incidental MAL/AniList/Kitsu metadata IDs. */
 internal fun xrdbOriginalAnimeId(url: String, syncId: String? = null): String? {
-    val pattern = Regex("^(mal|kitsu|anilist):([1-9][0-9]*)$", RegexOption.IGNORE_CASE)
+    val pattern = Regex("^(${ElevateMediaIdentity.animePrefixPattern}):([1-9][0-9]*)$", RegexOption.IGNORE_CASE)
     fun explicit(value: String?): String? = value?.trim()?.let(pattern::matchEntire)
         ?.let { "${it.groupValues[1].lowercase()}:${it.groupValues[2]}" }
 

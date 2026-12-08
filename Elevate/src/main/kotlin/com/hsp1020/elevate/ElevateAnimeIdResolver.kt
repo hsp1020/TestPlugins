@@ -272,7 +272,7 @@ internal object ElevateAnimeIdResolver {
                 }
             verifiedFlights[key] ?: scope.async(start = CoroutineStart.LAZY) {
                 val routeStarted = android.os.SystemClock.elapsedRealtime()
-                val source = original?.let { Regex("^(kitsu|mal|anilist):([0-9]+)$").matchEntire(it) }
+                val source = original?.let { Regex("^(${ElevateMediaIdentity.animePrefixPattern}):([0-9]+)$").matchEntire(it) }
                 // A supplied season mapping only replaces identity discovery. The
                 // original ID / Kitsu episode confirmation is still mandatory.
                 val supplied = provided
@@ -300,7 +300,7 @@ internal object ElevateAnimeIdResolver {
                         season != null && season >= 0) {
                         // The IMDb-form Kitsu metadata carries exact S/E -> Kitsu local E pairs.
                         val exact = try {
-                            val meta = kitsuRoot(imdb)?.optJSONObject("meta")
+                            val meta = kitsuApiRoot(imdb)?.optJSONObject("meta")
                             val videos = meta?.optJSONArray("videos")
                             (0 until (videos?.length() ?: 0)).mapNotNull { index ->
                                 val v = videos?.optJSONObject(index) ?: return@mapNotNull null
@@ -333,7 +333,7 @@ internal object ElevateAnimeIdResolver {
                                 else (candidate.tvdbFromEpisode?.let { episode - it + 1 }
                                     ?: absolute.toInt()).takeIf { it > 0 }
                             }.distinct().singleOrNull() ?: return null
-                            if (!kitsuEpisodeExists(candidate.kitsu, local)) return null
+                            if (!kitsuApiEpisodeExists(candidate.kitsu, local)) return null
                             val result = if (candidate.hasIds(requiredIds)) candidate else
                                 supplementSeason(candidate, resolve("kitsu", candidate.kitsu))
                             return VerifiedEpisode(result, local, "AIO_TVDB_RANGE")
@@ -349,7 +349,7 @@ internal object ElevateAnimeIdResolver {
                                 tvdb.tvdbSeason == season && tvdb.tvdbAbsoluteOrder == false)
                                 (episode - (tvdb.tvdbFromEpisode ?: 1) + 1).takeIf { it > 0 } else null
                             if (local != null && tvdb != null && tvdb.kitsu != null &&
-                                kitsuEpisodeExists(tvdb.kitsu, local)) {
+                                kitsuApiEpisodeExists(tvdb.kitsu, local)) {
                                 val checked = resolve("kitsu", tvdb.kitsu)
                                 if (checked != null && checked.tvdb == tvdbId &&
                                     checked.tvdbSeason == season)
@@ -423,8 +423,8 @@ internal object ElevateAnimeIdResolver {
     }
 
 
-    private suspend fun kitsuMeta(kitsu: String): JSONObject? = try {
-        kitsuRoot(kitsu)?.optJSONObject("meta")?.takeIf {
+    private suspend fun kitsuApiMeta(kitsu: String): JSONObject? = try {
+        kitsuApiRoot(kitsu)?.optJSONObject("meta")?.takeIf {
             it.optString("id") == "kitsu:$kitsu" || it.optString("kitsu_id") == kitsu
         }
     } catch (cancelled: CancellationException) { throw cancelled }
@@ -440,8 +440,8 @@ internal object ElevateAnimeIdResolver {
         } == 1
     }
 
-    private suspend fun kitsuEpisodeExists(kitsu: String, local: Int): Boolean =
-        kitsuMeta(kitsu)?.let { hasLocal(it, kitsu, local) } == true
+    private suspend fun kitsuApiEpisodeExists(kitsu: String, local: Int): Boolean =
+        kitsuApiMeta(kitsu)?.let { hasLocal(it, kitsu, local) } == true
 
     private suspend fun simklEpisode(seed: Mapping?, imdb: String, tvdb: String,
         season: Int, episode: Int, required: Set<String>): VerifiedEpisode? {
@@ -450,7 +450,7 @@ internal object ElevateAnimeIdResolver {
         if (ids["imdb"] != imdb) return null
         val kitsu = ids["kitsu"] ?: return null
         val local = hit.row.local
-        if (!kitsuEpisodeExists(kitsu, local)) return null
+        if (!kitsuApiEpisodeExists(kitsu, local)) return null
         fun matches(m: Mapping): Boolean =
             m.kitsu == kitsu && (m.simkl == null || m.simkl == hit.title.id) &&
                 (m.tvdb == null || m.tvdb == tvdb) &&
@@ -479,8 +479,8 @@ internal object ElevateAnimeIdResolver {
         }
 
     /** Exact source coordinates, for presentation-only episode metadata. */
-    suspend fun kitsuImdbIdentities(imdb: String): Map<Pair<Int, Int>, Pair<String, Int>> {
-        val videos = kitsuRoot(imdb)?.optJSONObject("meta")?.optJSONArray("videos")
+    suspend fun kitsuApiImdbIdentities(imdb: String): Map<Pair<Int, Int>, Pair<String, Int>> {
+        val videos = kitsuApiRoot(imdb)?.optJSONObject("meta")?.optJSONArray("videos")
         return (0 until (videos?.length() ?: 0)).mapNotNull { index ->
             val row = videos?.optJSONObject(index) ?: return@mapNotNull null
             val season = row.optInt("season", -1)
@@ -508,7 +508,7 @@ internal object ElevateAnimeIdResolver {
             val links = mutableListOf<Pair<String, String>>()
             val matches = mutableListOf<VerifiedEpisode>()
             for (id in frontier) {
-                val meta = kitsuMeta(id) ?: continue
+                val meta = kitsuApiMeta(id) ?: continue
                 if (depth > 0) {
                     val candidate = resolve("kitsu", id)
                     val local = if (candidate != null && candidate.kitsu == id &&
@@ -557,7 +557,7 @@ internal object ElevateAnimeIdResolver {
     }
 
     /** Keep only fields read by the episode and franchise mapping paths. */
-    private fun compactKitsu(root: JSONObject, imdb: Boolean): JSONObject {
+    private fun compactKitsuApiResponse(root: JSONObject, imdb: Boolean): JSONObject {
         val result = JSONObject()
         if (root.optString("err") == "not found") result.put("err", "not found")
         val meta = root.optJSONObject("meta") ?: return result
@@ -605,7 +605,7 @@ internal object ElevateAnimeIdResolver {
     }
 
     /** Cache only mapping fields, not the full source metadata. */
-    private suspend fun kitsuRoot(key: String): JSONObject? {
+    private suspend fun kitsuApiRoot(key: String): JSONObject? {
         val imdb = key.matches(Regex("tt[0-9]+"))
         if (!imdb && key.toLongOrNull()?.let { it > 0 } != true) return null
         val flight = synchronized(kitsuCache) {
@@ -614,7 +614,7 @@ internal object ElevateAnimeIdResolver {
             }
             kitsuFlights[key] ?: scope.async(start = CoroutineStart.LAZY) {
                 ElevateMetadataDiskCache.read("kitsu", key)?.let { disk ->
-                    runCatching { compactKitsu(JSONObject(disk.body), imdb) }.getOrNull()?.let { root ->
+                    runCatching { compactKitsuApiResponse(JSONObject(disk.body), imdb) }.getOrNull()?.let { root ->
                         val body = root.toString()
                         if (body != disk.body)
                             ElevateMetadataDiskCache.write("kitsu", key, body, disk.ttlMs, disk.at)
@@ -632,7 +632,7 @@ internal object ElevateAnimeIdResolver {
                                 app.get("https://anime-kitsu.strem.fun/meta/series/$source.json", timeout = 8L)
                             }
                         }
-                        val root = compactKitsu(JSONObject(response.text), imdb)
+                        val root = compactKitsuApiResponse(JSONObject(response.text), imdb)
                         val body = root.toString()
                         val missing = response.code in setOf(200, 404) && root.optString("err") == "not found"
                         if (response.code != 200 && !missing) {
@@ -687,12 +687,12 @@ internal object ElevateAnimeIdResolver {
     }
 
     /** Kitsu Stremio metadata exposes per-episode absoluteEpisode; never infer offsets. */
-    suspend fun kitsuAbsoluteEpisodes(
+    suspend fun kitsuApiAbsoluteEpisodes(
         rawId: String?, trace: String? = null
     ): Map<Int, Int> {
         val id = rawId?.removePrefix("kitsu:")?.substringBefore(':')
             ?.toLongOrNull()?.takeIf { it > 0 }?.toString() ?: return emptyMap()
-        val videos = kitsuRoot(id)?.optJSONObject("meta")?.optJSONArray("videos")
+        val videos = kitsuApiRoot(id)?.optJSONObject("meta")?.optJSONArray("videos")
             ?: return emptyMap()
         return buildMap {
             for (n in 0 until videos.length()) {
@@ -705,9 +705,9 @@ internal object ElevateAnimeIdResolver {
     }
 
     /** IMDb-form Kitsu metadata preserves the addon season/episode alongside absoluteEpisode. */
-    suspend fun kitsuImdbAbsolutes(imdb: String): Map<Pair<Int, Int>, Int> {
+    suspend fun kitsuApiImdbAbsolutes(imdb: String): Map<Pair<Int, Int>, Int> {
         if (!imdb.matches(Regex("tt[0-9]+"))) return emptyMap()
-        val videos = kitsuRoot(imdb)?.optJSONObject("meta")?.optJSONArray("videos")
+        val videos = kitsuApiRoot(imdb)?.optJSONObject("meta")?.optJSONArray("videos")
             ?: return emptyMap()
         return buildMap {
             for (i in 0 until videos.length()) {

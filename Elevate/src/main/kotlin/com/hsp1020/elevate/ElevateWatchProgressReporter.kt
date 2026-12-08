@@ -112,7 +112,7 @@ internal class ElevateWatchProgressReporter(private val application: Application
     private fun originalAnimeId(episodeJson: String?, ids: ElevateMediaIdentity.Ids): String? {
         val json = episodeJson?.let { runCatching { JSONObject(it) }.getOrNull() }
         val explicit = json?.optString("originalAnimeId")
-            ?.takeIf { it.matches(Regex("(?:kitsu|mal|anilist):[0-9]+")) }
+            ?.takeIf { it.matches(Regex("(?:${ElevateMediaIdentity.animePrefixPattern}):[0-9]+")) }
         return explicit ?: ids.original
     }
 
@@ -749,7 +749,7 @@ internal class ElevateWatchProgressReporter(private val application: Application
         }
         val ids = item.ids.toMutableMap()
         val original = item.originalAnimeId?.takeIf {
-            it.matches(Regex("(?:kitsu|mal|anilist):[0-9]+"))
+            it.matches(Regex("(?:${ElevateMediaIdentity.animePrefixPattern}):[0-9]+"))
         }
         val originalSeason = item.imdbNumbers?.first ?: item.season
         val originalEpisode = item.imdbNumbers?.second ?: item.episode

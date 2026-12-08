@@ -36,7 +36,7 @@ internal object ElevateOfflineMedia {
             i.movie, i.season, i.episode)
         // Preserve old cache keys unless the original anime work or Simkl-only ID
         // changes the episode identity; never share stamps between different works.
-        val independent = i.original?.substringBefore(':') in setOf("kitsu", "mal", "anilist")
+        val independent = i.original?.substringBefore(':') in ElevateMediaIdentity.animePrefixes
         val withoutIds = listOf(i.imdb, i.tmdb, i.mal, i.anilist, i.kitsu).all { it == null }
         return (base + listOfNotNull(
             i.original.takeIf { independent },

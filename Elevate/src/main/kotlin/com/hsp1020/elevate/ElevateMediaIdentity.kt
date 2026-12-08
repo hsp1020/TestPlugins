@@ -19,6 +19,7 @@ import org.json.JSONObject
 /** Common, validated identity input; each feature retains its own output-ID priority. */
 internal object ElevateMediaIdentity {
     val animePrefixes = setOf("mal", "anilist", "kitsu")
+    val animePrefixPattern = animePrefixes.joinToString("|")
     fun animeSourceField(source: String): String? = when (source) {
         "mal" -> "malId"
         "anilist" -> "anilistId"
@@ -51,11 +52,11 @@ internal object ElevateMediaIdentity {
     }
 
     private val imdbPattern = Regex("tt[0-9]+")
-    private val originPattern = Regex("(?:tt[0-9]+|(?:kitsu|mal|anilist|tmdb):[0-9]+)")
+    private val originPattern = Regex("(?:tt[0-9]+|(?:${animePrefixPattern}|tmdb):[0-9]+)")
     private val metaPattern = Regex("/meta/(?:movie|series)/([^/?]+)\\.json")
-    private val typedPattern = Regex("(?:tmdb:(?:tv:|movie:|series:)?|mal:|anilist:|kitsu:)[0-9]+")
+    private val typedPattern = Regex("(?:tmdb:(?:tv:|movie:|series:)?|(?:${animePrefixPattern}):)[0-9]+")
     private val embeddedImdbPattern = Regex("tt[0-9]{5,10}")
-    private val embeddedIdPattern = Regex("(?:tmdb:(?:tv:|movie:|series:)?|kitsu:|mal:|anilist:)[0-9]+")
+    private val embeddedIdPattern = Regex("(?:tmdb:(?:tv:|movie:|series:)?|(?:${animePrefixPattern}):)[0-9]+")
     private fun imdb(value: String?): String? = value?.trim()?.takeIf(imdbPattern::matches)
     private fun number(value: String?, prefix: String): String? = value?.trim()
         ?.removePrefix("$prefix:")

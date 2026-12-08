@@ -80,23 +80,13 @@ internal class ElevateActorHook(
     private val anilistCache = LinkedHashMap<String, Cached>()
     private val anilistFlights = mutableMapOf<String, Deferred<CastResult?>>()
 
-    private data class Ids(
-        val anilist: String? = null, val mal: String? = null, val kitsu: String? = null,
-        val tmdb: String? = null, val imdb: String? = null, val simkl: String? = null
-    ) {
-        fun hasNonKitsu() = listOf(anilist, mal, tmdb, imdb, simkl).any { it != null }
-    }
-
     private fun positive(raw: String?): String? =
         raw?.substringBefore(':')?.toLongOrNull()?.takeIf { it > 0 }?.toString()
 
-    private fun ids(page: ResultData, response: LoadResponse?): Ids {
-        val found = ElevateMediaIdentity.collect(
+    private fun ids(page: ResultData, response: LoadResponse?): ElevateMediaIdentity.Ids =
+        ElevateMediaIdentity.collect(
             response, extraSync = page.syncData, urls = listOf(page.url)
         )
-        return Ids(found.anilist, found.mal, found.kitsu,
-            found.tmdb, found.imdb, found.simkl)
-    }
 
     private suspend fun anilist(id: String): CastResult? {
         val now = System.currentTimeMillis()
@@ -213,7 +203,7 @@ internal class ElevateActorHook(
     }
 
     /** Provider actors remain available only after Elevate API resolution has failed. */
-    private suspend fun resolve(page: ResultData, response: LoadResponse?, ids: Ids,
+    private suspend fun resolve(page: ResultData, response: LoadResponse?, ids: ElevateMediaIdentity.Ids,
         selectedSeason: Int?, multiSeason: Boolean, locale: String): CastResult? {
         val type = response?.type
         val kind = runCatching {
@@ -223,7 +213,7 @@ internal class ElevateActorHook(
             (type == null || type == TvType.Others) && kind == "movie"
         val nativeAnime = type in setOf(TvType.Anime, TvType.AnimeMovie, TvType.OVA) ||
             (type in setOf(TvType.Others, TvType.Cartoon) &&
-                (ids.anilist != null || ids.mal != null))
+                ids.animeIds)
         // Independent anime titles can have a different cast for each selected season.
         val selectedEpisodes = if (!movie && selectedSeason != null &&
             !ElevateMediaIdentity.ignoreNativeAnimeIds(response))
@@ -239,7 +229,7 @@ internal class ElevateActorHook(
         val seasonKitsu = episodeIds.mapNotNull { it.kitsu }.distinct().singleOrNull()
         // The same direct season-local ID was already preferred below. Avoid
         // discovering the same mapping again before using that ID.
-        if (nativeAnime || ids.anilist != null || ids.mal != null || ids.kitsu != null) {
+        if (nativeAnime || ids.animeIds) {
             seasonAnilist?.let { anilist(it) }?.let { return it }
         }
         val supplied = ElevateMediaIdentity.seasonMapping(page.syncData,
@@ -263,10 +253,10 @@ internal class ElevateActorHook(
                         mapped.traktSeason, mapped.tmdbSeason), multiSeason) }
         } else null
         val seasonAnime = nativeAnime || supplied != null || simklMapping?.segment == "anime" ||
-            aioMapping != null || ids.anilist != null || ids.mal != null || ids.kitsu != null
+            aioMapping != null || ids.animeIds
         if (seasonAnime && selectedSeason != null && selectedEpisodes.isNotEmpty()) {
             // These IDs were found in the chosen season's own episodes, never the page-wide metadata.
-            if (!(nativeAnime || ids.anilist != null || ids.mal != null || ids.kitsu != null))
+            if (!(nativeAnime || ids.animeIds))
                 seasonAnilist?.let { id -> anilist(id)?.let { return it } }
             seasonMal?.let { id -> animeMapped("mal", id)?.let {
                 return it
@@ -283,7 +273,7 @@ internal class ElevateActorHook(
                 firstIds.imdbSeason ?: selectedSeason,
                 firstIds.imdbEpisode ?: first.episode ?: 0,
                 firstIds.original?.takeIf {
-                    it.matches(Regex("(?:kitsu|mal|anilist):[0-9]+"))
+                    it.matches(Regex("(?:${ElevateMediaIdentity.animePrefixPattern}):[0-9]+"))
                 }, "ACTOR", supplied, requiredIds = setOf("anilist"))
             val resolvedCast = verified?.mapping?.anilist?.let { anilist(it) }
                 ?: verified?.mapping?.mal?.let { animeMapped("mal", it) }
@@ -319,8 +309,10 @@ internal class ElevateActorHook(
             else season?.takeIf { it >= 0 }
         }
         val options = if (anime) {
-            if (multiSeason) emptyList() else listOf("anilist", "mal")
+            if (multiSeason) listOf("imdbSeason")
+            else listOf("anilist", "mal", "imdbSeason", "kitsu")
         } else listOf("tmdb", "imdb", "simkl")
+        val sourceIds = ids.asMap()
         val attemptedTmdb = mutableSetOf<String>()
         suspend fun lookupTmdb(raw: String): CastResult? {
             val id = positive(raw) ?: return null
@@ -335,7 +327,13 @@ internal class ElevateActorHook(
         for (candidate in options) {
             val result = when (candidate) {
                 "anilist" -> ids.anilist?.let { anilist(it) }
-                "mal" -> ids.mal?.let { animeMapped("mal", it) }
+                "imdbSeason" -> if (!movie && selectedSeason != null && ids.imdb != null) {
+                    ElevateAnimeIdResolver.resolveImdbSeason(ids.imdb, selectedSeason)
+                        ?.takeIf { candidate -> ElevateWatchHistoryRules.verifiedSeason(
+                            selectedSeason, listOf(candidate.imdbSeason, candidate.tvdbSeason,
+                                candidate.traktSeason, candidate.tmdbSeason), multiSeason) }
+                        ?.anilist?.let { anilist(it) }
+                } else null
                 "tmdb" -> ids.tmdb?.let { lookupTmdb(it) }
                 "imdb" -> ids.imdb?.let { imdb ->
                     ElevateIdResolver.tmdbForImdb(imdb, movie)?.let { lookupTmdb(it) }
@@ -343,23 +341,12 @@ internal class ElevateActorHook(
                 "simkl" -> ids.simkl?.let { simkl ->
                     (simklMapping ?: ElevateIdResolver.simkl(simkl, movie))?.tmdb?.let { lookupTmdb(it) }
                 }
-                else -> null
+                else -> if (candidate in ElevateMediaIdentity.animePrefixes)
+                    sourceIds[candidate]?.let { animeMapped(candidate, it) } else null
             }
             if (result != null) return result
         }
-        // A single-season anime page already carries its own title-specific IDs.
-        // Consult the IMDb season mapping only for multi-season pages or as a fallback.
-        if (anime && !movie && selectedSeason != null && ids.imdb != null) {
-            val mapping = ElevateAnimeIdResolver.resolveImdbSeason(ids.imdb, selectedSeason)
-                ?.takeIf { candidate -> ElevateWatchHistoryRules.verifiedSeason(
-                    selectedSeason, listOf(candidate.imdbSeason, candidate.tvdbSeason,
-                        candidate.traktSeason, candidate.tmdbSeason), multiSeason) }
-            val seasonal = mapping?.anilist?.let { anilist(it) }
-            if (seasonal != null) return seasonal
-        }
-        val fallback = if (anime && !multiSeason && !ids.hasNonKitsu() && ids.kitsu != null)
-            animeMapped("kitsu", ids.kitsu) else null
-        return fallback
+        return null
     }
     private val fragments = object : FragmentManager.FragmentLifecycleCallbacks() {
         override fun onFragmentViewCreated(
@@ -621,7 +608,7 @@ internal class ElevateActorHook(
             if ((response is TvSeriesLoadResponse || response is AnimeLoadResponse) &&
                 (response.type in setOf(TvType.Anime, TvType.OVA) ||
                     (response.type in setOf(TvType.Others, TvType.Cartoon) &&
-                        (ids.anilist != null || ids.mal != null)) ||
+                        ids.animeIds) ||
                     ((ids.simkl != null || ids.imdb != null || ids.tmdb != null) &&
                         ElevateMediaIdentity.episodes(response).mapNotNull { it.season }.distinct().size > 1)) &&
                 season == null) {

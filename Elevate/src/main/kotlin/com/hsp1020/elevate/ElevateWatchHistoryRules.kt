@@ -65,7 +65,7 @@ internal object ElevateWatchHistoryRules {
     fun originalSeasonId(original: String?, singleSeason: Boolean): Map<String, String> {
         if (!singleSeason) return emptyMap()
         val found = original?.let {
-            Regex("^(mal|anilist|kitsu):([0-9]+)$").matchEntire(it)
+            Regex("^(${ElevateMediaIdentity.animePrefixPattern}):([0-9]+)$").matchEntire(it)
         } ?: return emptyMap()
         val id = found.groupValues[2].toLongOrNull()?.takeIf { it > 0L }
             ?: return emptyMap()

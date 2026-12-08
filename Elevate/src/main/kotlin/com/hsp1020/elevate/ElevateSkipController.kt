@@ -1312,7 +1312,7 @@ internal object ElevateSkipRepository {
         }
 
         val original = i.original?.takeIf {
-            it.matches(Regex("(?:kitsu|mal|anilist):[0-9]+"))
+            it.matches(Regex("(?:${ElevateMediaIdentity.animePrefixPattern}):[0-9]+"))
         }
         val result = if (i.imdb != null) {
             ElevateAnimeIdResolver.verifiedEpisode(i.imdb,
@@ -1343,7 +1343,7 @@ internal object ElevateSkipRepository {
         if (i.imdbSeason != null && i.imdbEpisode != null)
             return i.copy(season = i.imdbSeason, episode = i.imdbEpisode)
         // An independent anime ID is not evidence of the corresponding IMDb S/E.
-        if (i.original?.substringBefore(':') in setOf("kitsu", "mal", "anilist"))
+        if (i.original?.substringBefore(':') in ElevateMediaIdentity.animePrefixes)
             return i.copy(imdb = null)
         if (mapping == null || mapping.imdb == null ||
             mapping.imdb != i.imdb || mapping.imdbSeason == null) return i
@@ -1640,7 +1640,7 @@ internal object ElevateSkipRepository {
                 if (rank < 0 && (number != null || absoluteNumber != null)) {
                     if (!absoluteFetched) {
                         absoluteFetched = true
-                        absolute = ElevateAnimeIdResolver.kitsuAbsoluteEpisodes(
+                        absolute = ElevateAnimeIdResolver.kitsuApiAbsoluteEpisodes(
                             mapped?.kitsu ?: i.kitsu, trace)[episode]
 
                     }

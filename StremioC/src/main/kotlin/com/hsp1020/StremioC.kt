@@ -723,6 +723,7 @@ open class StremioC(
     }
 
     companion object {
+        private val animePrefixes = setOf("kitsu", "mal", "anilist")
         private const val tmdbAPI = "https://api.themoviedb.org/3"
         private const val TRANSPARENT_PIXEL = "https://upload.wikimedia.org/wikipedia/commons/c/ca/1x1.png"
         private var noActorImage = TRANSPARENT_PIXEL
@@ -1869,16 +1870,14 @@ open class StremioC(
         else -> null
     }
 
-    private fun isKitsuOrMalId(id: String?): Boolean =
-        id?.startsWith("kitsu:") == true || id?.startsWith("mal:") == true
-
     private fun isLibraryAnimeId(id: String?): Boolean =
-        isKitsuOrMalId(id) || id?.startsWith("anilist:") == true
+        id != null && ':' in id && id.substringBefore(':') in animePrefixes
 
     private fun isTmdbEligibleId(id: String?): Boolean {
         if (id.isNullOrBlank()) return false
         if (IMDB_ID_REGEX.matches(id)) return true
-        if (id.substringBefore(':') !in setOf("mal", "kitsu", "anilist", "tmdb")) return false
+        val kind = id.substringBefore(':')
+        if (kind != "tmdb" && kind !in animePrefixes) return false
         return id.substringAfter(':', "").substringBefore(':').toIntOrNull()?.let { it > 0 } == true
     }
 
@@ -1914,7 +1913,7 @@ open class StremioC(
         val kind = id.substringBefore(':')
         val value = id.substringAfter(':', "").substringBefore(':').toIntOrNull()
             ?.takeIf { it > 0 } ?: return null
-        if (kind != "kitsu" && kind != "mal" && kind != "anilist") return null
+        if (kind !in animePrefixes) return null
         return fetchAnimeSeasonMapping(LoadData(
             id = "$kind:$value",
             originalAnimeId = "$kind:$value",
@@ -3599,7 +3598,7 @@ open class StremioC(
         val traktFromEpisode: Int? = null
     )
 
-    private suspend fun fetchKitsuAbsoluteEpisodes(rawId: String?): Map<Int, Int> {
+    private suspend fun fetchKitsuApiAbsoluteEpisodes(rawId: String?): Map<Int, Int> {
         val id = rawId?.removePrefix("kitsu:")?.substringBefore(':')
             ?.toLongOrNull()?.takeIf { it > 0 }?.toString() ?: return emptyMap()
         kitsuEpisodeCache[id]?.let {
@@ -3644,7 +3643,7 @@ open class StremioC(
     private data class KitsuImdbEpisode(val absolute: Int?, val kitsuId: String?, val local: Int?)
 
     /** Retain the exact correspondence alongside the existing absolute number. */
-    private suspend fun fetchKitsuImdbEpisodes(imdbId: String?): Map<Pair<Int, Int>, KitsuImdbEpisode> {
+    private suspend fun fetchKitsuApiImdbEpisodes(imdbId: String?): Map<Pair<Int, Int>, KitsuImdbEpisode> {
         val imdb = imdbId?.takeIf { IMDB_ID_REGEX.matches(it) } ?: return emptyMap()
         kitsuImdbEpisodeCache[imdb]?.let {
             stremioCacheMemoryRead(it, if (it.first.isEmpty()) MISSING_MAPPING_TTL else METADATA_CACHE_TTL)
@@ -3721,7 +3720,7 @@ open class StremioC(
             ?: loadData.id?.takeIf { it.startsWith("mal:") }
                 ?.removePrefix("mal:")?.substringBefore(':')?.toIntOrNull()?.takeIf { it > 0 }
         val byMal = loadData.originalAnimeId?.startsWith("mal:") == true && malLookupId != null
-        val byAniList = loadData.originalAnimeId?.startsWith("anilist:") == true && aniListLookupId != null && imdbId == null
+        val byAniList = loadData.originalAnimeId?.startsWith("anilist:") == true && aniListLookupId != null
         val id = relationLookup?.value ?: when {
             byKitsu -> kitsuId
             byMal -> malLookupId.toString()
@@ -3915,7 +3914,7 @@ open class StremioC(
 
 
     /** Resolve ambiguous IMDb seasons only after the regular TVDB fallback fails. */
-    private suspend fun fetchKitsuFranchiseMeta(kitsuId: String): JsonNode? =
+    private suspend fun fetchKitsuApiFranchiseMeta(kitsuId: String): JsonNode? =
         runSuspendCatching {
             parseJson<JsonNode>(fetchSharedAnimeText(
                 "https://anime-kitsu.strem.fun/meta/series/kitsu:$kitsuId.json"
@@ -3925,8 +3924,8 @@ open class StremioC(
                 it.get("id").textOrNull() == "kitsu:$kitsuId"
         }
 
-    private suspend fun kitsuEpisodeExists(kitsuId: String, local: Int): Boolean =
-        fetchKitsuFranchiseMeta(kitsuId)?.get("videos")?.takeIf { it.isArray }?.any { video ->
+    private suspend fun kitsuApiEpisodeExists(kitsuId: String, local: Int): Boolean =
+        fetchKitsuApiFranchiseMeta(kitsuId)?.get("videos")?.takeIf { it.isArray }?.any { video ->
             (video.get("episode").intOrNull() ?: video.get("number").intOrNull()) == local &&
                 video.get("id").textOrNull() == "kitsu:$kitsuId:$local"
         } == true
@@ -3939,7 +3938,7 @@ open class StremioC(
         if (ids["imdb"] != imdb) return null
         val kitsu = ids["kitsu"] ?: return null
         val local = hit.row.local
-        val meta = fetchKitsuFranchiseMeta(kitsu) ?: return null
+        val meta = fetchKitsuApiFranchiseMeta(kitsu) ?: return null
         val video = meta.get("videos")?.filter { item ->
             (item.get("episode").intOrNull() ?: item.get("number").intOrNull()) == local &&
                 (item.get("season").intOrNull() ?: 1) > 0 &&
@@ -3968,7 +3967,7 @@ open class StremioC(
             video.get("absoluteEpisode").intOrNull()?.takeIf { it > 0 }, "SIMKL_TVDB")
     }
 
-    private suspend fun resolveKitsuFranchiseFallback(
+    private suspend fun resolveKitsuApiFranchiseFallback(
         seedKitsuId: String?, tvdbId: Int?, seedTvdbSeason: Int?,
         season: Int, episode: Int
     ): AnimeEpisodeRoute? {
@@ -3989,7 +3988,7 @@ open class StremioC(
             val links = mutableListOf<Pair<String, String>>()
             val matches = mutableListOf<AnimeEpisodeRoute>()
             for (id in frontier) {
-                val meta = fetchKitsuFranchiseMeta(id) ?: continue
+                val meta = fetchKitsuApiFranchiseMeta(id) ?: continue
                 if (depth > 0) {
                     val lookup = "kitsu:$id"
                     val mapping = fetchAnimeSeasonMapping(
@@ -4060,7 +4059,7 @@ open class StremioC(
                 loadData.malId != null || loadData.kitsuId != null || isLibraryAnimeId(loadData.id) ||
                 (loadData.isCartoon && loadData.isAsian)) || loadData.episode == null) return null
         val origin = loadData.originalAnimeId ?: loadData.id.orEmpty()
-        val source = origin.substringBefore(':').takeIf { it in setOf("kitsu", "mal", "anilist") }
+        val source = origin.substringBefore(':').takeIf { it in animePrefixes }
         val sourceId = source?.let { origin.substringAfter(':').substringBefore(':').toIntOrNull() }
             ?.takeIf { it > 0 }
         val originalImdb = isOriginalImdbEpisode(loadData)
@@ -4141,7 +4140,7 @@ open class StremioC(
         val local = converted?.let { (_, absolute) ->
             val first = mapped?.tvdbFromEpisode
             if (first != null) (episode!! - first + 1).takeIf { it > 0 } else absolute
-        }?.takeIf { number -> mapped?.kitsuId?.let { kitsuEpisodeExists(it, number) } == true }
+        }?.takeIf { number -> mapped?.kitsuId?.let { kitsuApiEpisodeExists(it, number) } == true }
         // The IMDb lookup can select the wrong cour, or return no indexed season.
         // Resolve that ambiguity by asking AIO for the same TVDB S/E, never by
         // translating IMDb S17 to an assumed AIO season number.
@@ -4161,7 +4160,7 @@ open class StremioC(
                     (episode - (tvdb.tvdbFromEpisode ?: 1) + 1).takeIf { it > 0 }
                 } else null
                 val kitsuId = tvdb?.kitsuId
-                if (tvdbEpisode != null && kitsuId != null && kitsuEpisodeExists(kitsuId, tvdbEpisode)) {
+                if (tvdbEpisode != null && kitsuId != null && kitsuApiEpisodeExists(kitsuId, tvdbEpisode)) {
                     val lookup = "kitsu:$kitsuId"
                     val fromKitsu = fetchAnimeSeasonMapping(LoadData(
                         id = lookup, originalAnimeId = lookup, kitsuId = kitsuId,
@@ -4200,7 +4199,7 @@ open class StremioC(
             }
             val kitsuStarted = android.os.SystemClock.elapsedRealtime()
             val franchise = withTimeoutOrNull(15000L) {
-                resolveKitsuFranchiseFallback(
+                resolveKitsuApiFranchiseFallback(
                     mapped?.kitsuId ?: fallbackMapping?.kitsuId, tvdbId,
                     mapped?.tvdbSeason ?: fallbackMapping?.tvdbSeason, season, episode
                 )
@@ -5259,11 +5258,18 @@ open class StremioC(
             // The IMDb-form Kitsu catalog can prove a local title is part of a
             // Simkl consolidated title without substituting its tracker ID.
             suspend fun splitDetail(): Pair<SimklAnimeCatalog.Detail, String>? {
-                if (source.kind != "kitsu" || sourceType != "series" ||
+                if (source.kind !in animePrefixes || sourceType != "series" ||
                     imdb == null || !IMDB_ID_REGEX.matches(imdb)) return null
-                val identities = provider.fetchKitsuImdbEpisodes(imdb)
+                val sourceKitsu = if (source.kind == "kitsu") source.value else
+                    seeds.filter(::matches).filter { it.imdbId == null || it.imdbId == imdb ||
+                        it.alternateImdbId == imdb }.mapNotNull { it.kitsuId }.distinct().singleOrNull()
+                        ?: provider.resolveAnimeIdForLoad("${source.kind}:${source.value}")
+                            ?.takeIf { matches(it) && (it.imdbId == null || it.imdbId == imdb ||
+                                it.alternateImdbId == imdb) }?.kitsuId
+                if (sourceKitsu == null) return null
+                val identities = provider.fetchKitsuApiImdbEpisodes(imdb)
                 val sourceRows = identities.filter { (coord, row) ->
-                    coord.first > 0 && row.kitsuId == source.value && (row.local ?: 0) > 0
+                    coord.first > 0 && row.kitsuId == sourceKitsu && (row.local ?: 0) > 0
                 }
                 val first = sourceRows.filterValues { it.local == 1 }.keys.singleOrNull() ?: return null
                 fun coord(mapping: AnimeSeasonMapping, key: Pair<Int, Int>): Pair<Int, Int>? {
@@ -5295,7 +5301,7 @@ open class StremioC(
                 val root = detail.title
                 if (root.ids["tvdb"] != parent || root.ids["imdb"] != imdb ||
                     root.mediaType != sourceType) return null
-                val rootKitsu = root.ids["kitsu"]?.takeIf { it != source.value } ?: return null
+                val rootKitsu = root.ids["kitsu"]?.takeIf { it != sourceKitsu } ?: return null
                 val rootRows = identities.filter { (key, row) ->
                     key.first > 0 && row.kitsuId == rootKitsu && (row.local ?: 0) > 0
                 }
@@ -5894,7 +5900,7 @@ open class StremioC(
                 date?.let { it to key }
             }.groupBy({ it.first }, { it.second }) else emptyMap()
             val usedTmdb = mutableSetOf<String>()
-            val titleScoped = originalAnimeId?.substringBefore(':') in setOf("kitsu", "mal", "anilist") &&
+            val titleScoped = originalAnimeId?.substringBefore(':') in animePrefixes &&
                 videos.mapNotNull { it.seasonNumber?.takeIf { n -> n > 0 } }.distinct() == listOf(1)
             val absoluteByEpisode = mutableMapOf<Pair<Int, Int>, Int>()
             var total = 0
@@ -6370,7 +6376,7 @@ open class StremioC(
                             } != null
                         } != true
                 }) async(Dispatchers.IO) {
-                    provider.fetchKitsuImdbEpisodes(earlyKitsuImdb)
+                    provider.fetchKitsuApiImdbEpisodes(earlyKitsuImdb)
                 } else null
             var tmdbData: FetchedTmdbData? = null
             if (tmdbType != null && tmdbIdStr != null &&
@@ -6504,7 +6510,7 @@ open class StremioC(
                 }
             }
             val kitsuImdbDeferred = earlyKitsu ?: if (needsKitsu) async(Dispatchers.IO) {
-                provider.fetchKitsuImdbEpisodes(finalImdbId)
+                provider.fetchKitsuApiImdbEpisodes(finalImdbId)
             } else null
             val imdbSyncMapping = detailSyncMapping?.await()
             val isAnimeMedia = isAnimeFromMetadata || imdbSyncMapping != null
@@ -6775,7 +6781,7 @@ open class StremioC(
                         val fallbackId = animeEpisodeSeasons[season]?.kitsuId
                             ?: finalKitsuId?.toString() ?: detailedEntry.kitsuIdExt
                             ?: this@CatalogEntry.kitsuIdExt
-                        fallbackId?.let { season to provider.fetchKitsuAbsoluteEpisodes(it) }
+                        fallbackId?.let { season to provider.fetchKitsuApiAbsoluteEpisodes(it) }
                     } else null
                 }.toMap()
                 val sourceStatuses = if (hasSourceVideos) org.json.JSONArray() else null

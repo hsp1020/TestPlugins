@@ -2414,7 +2414,7 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
                         if(!verified && prefix=="mal" && issued.getOrNull()==true)
                             writeAcceptedButUnconfirmed=true
                         if (!verified && prefix == "kitsu" && remote.status != SyncWatchType.NONE) {
-                            val fallback = kitsuFallback(id, remote, tracker.repo)
+                            val fallback = kitsuApiFallback(id, remote, tracker.repo)
                             if (fallback) {
                                 val after = tracker.repo.status(id).getOrNull()
                                 verified = after != null &&
@@ -2540,7 +2540,7 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
             return false
         }
 
-        private suspend fun kitsuFallback(
+        private suspend fun kitsuApiFallback(
             id: String, expected: SyncAPI.AbstractSyncStatus,
             repo: com.lagradost.cloudstream3.syncproviders.SyncRepo
         ): Boolean {
