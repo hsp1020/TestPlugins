@@ -249,7 +249,7 @@ internal object SimklAnimeCatalog {
             val sameParent = current.ids["tvdb"] != null && row.ids["tvdb"] == current.ids["tvdb"]
             val main = sameParent && (regular.isNotEmpty() ||
                 (cached.orEmpty().none { it.season != null } && row.type == "tv"))
-            val group = if (!main) 2 else if (row.relation == "prequel") 0 else 1
+            val group = (if (main) 0 else 2) + (if (row.relation == "prequel") 0 else 1)
             val date = day(row.firstAired) ?: day(detailDate)
                 ?: regular.mapNotNull { day(it.date) }.minOrNull()
             val start = regular.minWithOrNull(compareBy<Row> { it.season }.thenBy { it.episode })
