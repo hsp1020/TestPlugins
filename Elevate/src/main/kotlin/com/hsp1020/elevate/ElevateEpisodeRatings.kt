@@ -73,6 +73,7 @@ internal class ElevateEpisodeRatings(private val fragment: Fragment, private val
         /** Resolve title-local rows once per distinct source title, never once per episode. */
         suspend fun fetch(inputs: List<Input>, ids: ElevateMediaIdentity.Ids, titleId: String?,
             mappings: List<ElevateAnimeIdResolver.Mapping>, anime: Boolean): Map<String, Double?> = coroutineScope {
+            val completed = mutableMapOf<String, Double?>()
             withTimeoutOrNull(12_000L) {
                 audit("RATING begin anime=$anime ids=${ids.asMap()} title=$titleId inputs=${inputs.size} mappings=${mappings.map { "${it.simkl}:${it.kitsu}" }}")
                 if (!anime) return@withTimeoutOrNull fetchTv(inputs, ids)
@@ -118,7 +119,7 @@ internal class ElevateEpisodeRatings(private val fragment: Fragment, private val
                     else -> null
                 }
 
-                groups.map { (key, requested) ->
+                val direct = groups.map { (key, requested) ->
                     async {
                         gate.withPermit {
                             val kind = key.substringBefore(':')
@@ -131,21 +132,142 @@ internal class ElevateEpisodeRatings(private val fragment: Fragment, private val
                                 ?.simkl?.let { SimklAnimeCatalog.detail(it)?.title }
                             if (title == null || key !in title.keys) {
                                 audit("RATING identity missing key=$key mapped=${mapped?.simkl}")
-                                return@withPermit emptyList<Pair<String, Double?>>()
+                                return@withPermit emptyList<Pair<String, SimklAnimeCatalog.Hit>>()
                             }
                             val rows = SimklAnimeCatalog.rows(title.id).orEmpty()
                                 .groupBy { it.local }.mapNotNull { (n, matches) ->
-                                    matches.singleOrNull()?.let { n to it.rating }
+                                    matches.singleOrNull()?.let { n to it }
                                 }.toMap()
                             val result = requested.mapNotNull { (data, _, n) ->
-                                if (n in rows) data to rows[n] else null
+                                rows[n]?.let { data to SimklAnimeCatalog.Hit(title, it) }
                             }
-                            audit("RATING anime key=$key simkl=${title.id} requested=${requested.size} matched=${result.size} rated=${result.count { it.second != null }}")
+                            audit("RATING anime key=$key simkl=${title.id} requested=${requested.size} matched=${result.size} rated=${result.count { it.second.row.rating != null }}")
                             result
                         }
                     }
                 }.awaitAll().flatten().toMap()
-            } ?: emptyMap()
+                direct.forEach { (data, hit) -> completed[data] = hit.row.rating }
+                if (seed != null && completed.size < lookups.size) {
+                    val fallback = franchiseRatings(lookups, direct, seed, mappings)
+                    completed.putAll(fallback)
+                    audit("RATING fallback direct=${direct.size} mapped=${fallback.size} rated=${fallback.values.count { it != null }} total=${completed.size}")
+                }
+                completed
+            } ?: completed
+        }
+
+        private data class Coordinate(val tvdb: String, val imdb: String, val season: Int, val episode: Int)
+        private data class Anchor(val tvdb: String, val season: Int, val offset: Int)
+
+        private suspend fun franchiseRatings(
+            lookups: List<Lookup>, direct: Map<String, SimklAnimeCatalog.Hit>,
+            seed: SimklAnimeCatalog.Detail, mappings: List<ElevateAnimeIdResolver.Mapping>
+        ): Map<String, Double?> {
+            // Independent IMDb -> TVDB anchors from already resolved, title-local rows.
+            // Never interpret an app season or TMDB episode as a TVDB coordinate.
+            fun imdbCoordinate(item: Lookup): Triple<String, Int, Int>? {
+                if (item.imdb != null && item.season != null)
+                    return Triple(item.imdb, item.season, item.number)
+                val json = runCatching { JSONObject(item.input.data) }.getOrNull() ?: return null
+                val explicit = listOf(json.optString("id"), json.optString("streamImdbEpisodeId"))
+                    .firstNotNullOfOrNull { imdbEpisode.matchEntire(it) }
+                if (explicit != null) {
+                    val season = explicit.groupValues[2].toIntOrNull()?.takeIf { it > 0 } ?: return null
+                    val number = explicit.groupValues[3].toIntOrNull()?.takeIf { it > 0 } ?: return null
+                    return Triple(explicit.groupValues[1], season, number)
+                }
+                val imdb = json.optString("imdbId").takeIf(imdbId::matches) ?: return null
+                val season = json.optInt("imdbSeason").takeIf { it > 0 } ?: return null
+                val number = json.optInt("imdbEpisode").takeIf { it > 0 } ?: return null
+                return Triple(imdb, season, number)
+            }
+            val anchors = mutableMapOf<Pair<String, Int>, MutableSet<Anchor>>()
+            for (item in lookups) {
+                val source = imdbCoordinate(item) ?: continue
+                val hit = direct[item.input.data] ?: continue
+                val tvdb = hit.title.ids["tvdb"] ?: continue
+                if (hit.title.ids["imdb"] != source.first) continue
+                val season = hit.row.season?.takeIf { it > 0 } ?: continue
+                val number = hit.row.episode ?: continue
+                anchors.getOrPut(source.first to source.second) { mutableSetOf() }
+                    .add(Anchor(tvdb, season, number - source.third))
+            }
+            fun coordinate(item: Lookup): Coordinate? {
+                val source = imdbCoordinate(item)
+                if (source != null) {
+                    val observed = anchors[source.first to source.second].orEmpty()
+                    if (observed.size > 1) return null
+                    val anchor = observed.singleOrNull() ?: mappings.mapNotNull { mapping ->
+                        if (mapping.imdb != source.first || mapping.imdbSeason != source.second ||
+                            mapping.tvdbAbsoluteOrder != false) return@mapNotNull null
+                        val parent = mapping.tvdb ?: return@mapNotNull null
+                        val season = mapping.tvdbSeason ?: return@mapNotNull null
+                        val imdbStart = mapping.imdbFromEpisode ?: return@mapNotNull null
+                        val tvdbStart = mapping.tvdbFromEpisode ?: return@mapNotNull null
+                        Anchor(parent, season, tvdbStart - imdbStart)
+                    }.distinct().singleOrNull()
+                    if (anchor != null) {
+                        val n = source.third.toLong() + anchor.offset
+                        if (n in 1L..Int.MAX_VALUE.toLong())
+                            return Coordinate(anchor.tvdb, source.first, anchor.season, n.toInt())
+                    }
+                }
+                val key = item.key ?: return null
+                // A title-local mapping with explicit TVDB start may also bridge
+                // a split Kitsu title absent from the Simkl title ID list.
+                return mappings.mapNotNull { mapping ->
+                    val id = when (key.substringBefore(':')) {
+                        "kitsu" -> mapping.kitsu
+                        "mal" -> mapping.mal
+                        "anilist" -> mapping.anilist
+                        else -> null
+                    }
+                    if (id != key.substringAfter(':') || mapping.tvdbAbsoluteOrder != false)
+                        return@mapNotNull null
+                    val parent = mapping.tvdb ?: return@mapNotNull null
+                    val imdb = mapping.imdb ?: return@mapNotNull null
+                    val season = mapping.tvdbSeason ?: return@mapNotNull null
+                    val first = mapping.tvdbFromEpisode ?: return@mapNotNull null
+                    val number = first.toLong() + item.number - 1
+                    if (number !in 1L..Int.MAX_VALUE.toLong()) return@mapNotNull null
+                    val target = item.input.target
+                    if (target != null && target.first == mapping.tmdb &&
+                        target.second == mapping.tmdbSeason && mapping.tmdbFromEpisode != null &&
+                        target.third.toLong() != mapping.tmdbFromEpisode.toLong() + item.number - 1)
+                        return@mapNotNull null
+                    Coordinate(parent, imdb, season, number.toInt())
+                }.distinct().singleOrNull()
+            }
+            val pending = lookups.filter { it.input.data !in direct }.mapNotNull { item ->
+                coordinate(item)?.let { item.input.data to it }
+            }.groupBy { it.second.tvdb to it.second.imdb }
+            val result = mutableMapOf<String, Double?>()
+            val dates = lookups.associate { it.input.data to it.input.date }
+            val format = java.text.SimpleDateFormat("yyyy-MM-dd", Locale.ROOT).apply {
+                isLenient = false
+                timeZone = java.util.TimeZone.getTimeZone("UTC")
+            }
+            val parsedDays = mutableMapOf<String, Long?>()
+            fun day(raw: String?): Long? {
+                val value = raw?.take(10) ?: return null
+                if (value in parsedDays) return parsedDays[value]
+                return runCatching { format.parse(value)?.time?.div(86_400_000L) }
+                    .getOrNull().also { parsedDays[value] = it }
+            }
+            for ((parent, items) in pending) {
+                val wanted = items.map { it.second.season to it.second.episode }.toSet()
+                val index = SimklAnimeCatalog.ratingIndex(seed, parent.first, parent.second, wanted)
+                for ((data, key) in items) {
+                    val hit = index[key.season to key.episode] ?: continue
+                    val expected = day(dates[data])
+                    val actual = day(hit.row.date)
+                    if (expected != null && actual != null &&
+                        kotlin.math.abs(expected - actual) >= 30L) continue
+                    result[data] = hit.row.rating
+                }
+            }
+            audit("RATING fallback pending=${lookups.count { it.input.data !in direct }} coordinates=${pending.values.sumOf { it.size }} anchors=${anchors.mapValues { it.value.size }}")
+            return result
         }
 
         private suspend fun fetchTv(inputs: List<Input>, ids: ElevateMediaIdentity.Ids): Map<String, Double?> {

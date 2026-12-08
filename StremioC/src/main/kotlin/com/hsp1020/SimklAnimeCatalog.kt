@@ -12,7 +12,7 @@ import org.json.JSONObject
 /** Public catalog only. Never use a user's token or cache personal history here. */
 internal object SimklAnimeCatalog {
     data class Title(val ids: Map<String, String>, val name: String, val type: String,
-        val relation: String, val year: Int?, val poster: String?) {
+        val relation: String, val year: Int?, val poster: String?, val firstAired: String? = null) {
         val id: String get() = ids.getValue("simkl")
         val keys: Set<String> get() = ids.map { (kind, value) ->
             if (kind == "imdb") value else "$kind:$value"
@@ -48,7 +48,8 @@ internal object SimklAnimeCatalog {
     }
 
     data class Detail(val title: Title, val relations: List<Title>)
-    data class Row(val id: String, val local: Int, val season: Int?, val episode: Int?)
+    data class Row(val id: String, val local: Int, val season: Int?, val episode: Int?,
+        val date: String? = null)
     data class Hit(val title: Title, val row: Row)
 
     // Temporary diagnostics: catalog IDs only, no auth headers or playback URLs.
@@ -60,6 +61,9 @@ internal object SimklAnimeCatalog {
     private class Cache<T>(private val limit: Int, private val weight: (T) -> Int) {
         val values = LinkedHashMap<String, Pair<Long, T>>(32, .75f, true)
         val flights = mutableMapOf<String, Deferred<T?>>()
+        fun peek(key: String): T? = synchronized(values) {
+            values[key]?.takeIf { System.currentTimeMillis() - it.first in 0 until TTL }?.second
+        }
         suspend fun get(key: String, load: suspend () -> T?): T? {
             val task = synchronized(values) {
                 values[key]?.takeIf { System.currentTimeMillis() - it.first in 0 until TTL }
@@ -103,7 +107,8 @@ internal object SimklAnimeCatalog {
             row.text("relation_type")?.lowercase().orEmpty(),
             row.optInt("year").takeIf { it > 0 },
             row.text("poster")?.takeIf { it.matches(Regex("[A-Za-z0-9_/-]{1,160}")) }
-                ?.let { "https://wsrv.nl/?url=https://simkl.in/posters/" + it + "_m.webp" })
+                ?.let { "https://wsrv.nl/?url=https://simkl.in/posters/" + it + "_m.webp" },
+            row.text("first_aired"))
     }
 
     private fun clientId(): String? = runCatching {
@@ -161,7 +166,7 @@ internal object SimklAnimeCatalog {
                 val rowId = positive(ep.optJSONObject("ids")?.text("simkl_id")) ?: return@mapNotNull null
                 val tvdb = ep.optJSONObject("tvdb")
                 Row(rowId, local, tvdb?.optInt("season", -1)?.takeIf { it >= 0 },
-                    tvdb?.optInt("episode")?.takeIf { it > 0 })
+                    tvdb?.optInt("episode")?.takeIf { it > 0 }, ep.text("date"))
             }
         }
     }
@@ -231,8 +236,40 @@ internal object SimklAnimeCatalog {
             audit("RELATION no overlap")
             return null
         }
-        return candidates.sortedWith(compareBy<Title> { if (it.relation == "prequel") 0 else 1 }
-            .thenBy { it.year ?: Int.MAX_VALUE })
-            .distinctBy { it.mediaType to it.ids.getValue(source.kind) }
+        // Sorting only: never request details or episodes merely to rank cards.
+        data class Order(val title: Title, val group: Int, val year: Int,
+            val date: String?, val start: Pair<Int, Int>?)
+        fun day(value: String?): String? = value?.take(10)?.takeIf {
+            it.matches(Regex("[0-9]{4}-[0-9]{2}-[0-9]{2}"))
+        }
+        val order = candidates.map { row ->
+            val cached = episodes.peek(row.id)
+            val detailDate = details.peek(row.id)?.title?.firstAired
+            val regular = cached.orEmpty().filter { (it.season ?: 0) > 0 && it.episode != null }
+            val sameParent = current.ids["tvdb"] != null && row.ids["tvdb"] == current.ids["tvdb"]
+            val main = sameParent && (regular.isNotEmpty() ||
+                (cached.orEmpty().none { it.season != null } && row.type == "tv"))
+            val group = if (!main) 2 else if (row.relation == "prequel") 0 else 1
+            val date = day(row.firstAired) ?: day(detailDate)
+                ?: regular.mapNotNull { day(it.date) }.minOrNull()
+            val start = regular.minWithOrNull(compareBy<Row> { it.season }.thenBy { it.episode })
+                ?.let { it.season!! to it.episode!! }
+            Order(row, group, date?.take(4)?.toIntOrNull() ?: row.year ?: Int.MAX_VALUE, date, start)
+        }
+        // Compare full dates only when available throughout the same year;
+        // otherwise use known TVDB start coordinates, then stable input order.
+        val sorted = order.groupBy { it.group to it.year }.toSortedMap(
+            compareBy<Pair<Int, Int>> { it.first }.thenBy { it.second }
+        ).values.flatMap { items ->
+            when {
+                items.all { it.date != null } -> items.sortedWith(compareBy<Order> { it.date }
+                    .thenBy { it.start?.first ?: Int.MAX_VALUE }.thenBy { it.start?.second ?: Int.MAX_VALUE })
+                items.first().group < 2 && items.all { it.start != null } ->
+                    items.sortedWith(compareBy<Order> { it.start!!.first }.thenBy { it.start!!.second })
+                else -> items.sortedWith(compareBy<Order> { it.date ?: "9999-99-99" })
+            }
+        }
+        audit("RELATION SORT " + sorted.joinToString { "${it.group}:${it.title.id}:${it.year}:${it.date}:${it.start}" })
+        return sorted.map { it.title }.distinctBy { it.mediaType to it.ids.getValue(source.kind) }
     }
 }

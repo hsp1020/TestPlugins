@@ -1992,7 +1992,7 @@ internal class ElevateMetadataSwap(
                     val textGaps = linkedMapOf<Pair<String, Int>, MutableList<EpisodeTextGap>>()
                     fun record(key: Pair<Int, Int>, target: Triple<String, Int, Int>, data: EpisodeMeta) {
                         result[key] = data.copy(tmdbNumber = target.third)
-                        if (source.source == "TMDB" && !anime) ratingTargets[key] = target
+                        if (source.source == "TMDB") ratingTargets[key] = target
                         val addon = (if (completeAio) source.episodes[key] else verifiedAddon[key])
                             ?.withoutDefaultAt(target.third)
                         val title = addon?.realName == null && data.realName == null

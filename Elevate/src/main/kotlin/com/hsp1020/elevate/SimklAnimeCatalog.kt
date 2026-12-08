@@ -175,6 +175,38 @@ internal object SimklAnimeCatalog {
         }
     }
 
+    /** Rating-only batch index; the shared playback/history resolver stays unchanged. */
+    suspend fun ratingIndex(detail: Detail, tvdb: String, imdb: String,
+        wanted: Set<Pair<Int, Int>>): Map<Pair<Int, Int>, Hit> = coroutineScope {
+        if (wanted.isEmpty()) return@coroutineScope emptyMap()
+        val candidates = (listOf(detail.title) + detail.relations).filter {
+            it.ids["tvdb"] == tvdb && it.ids["imdb"] == imdb && it.type != "movie"
+        }.distinctBy { it.id }
+        if (candidates.size > 24) return@coroutineScope emptyMap()
+        val hits = mutableMapOf<Pair<Int, Int>, Hit>()
+        val ambiguous = mutableSetOf<Pair<Int, Int>>()
+        var missing = 0
+        for (batch in candidates.chunked(3)) {
+            val loaded = batch.map { title -> async { title to rows(title.id) } }.awaitAll()
+            for ((title, values) in loaded) {
+                if (values == null) { missing++; continue }
+                for (row in values) {
+                    val season = row.season ?: continue
+                    val episode = row.episode ?: continue
+                    val key = season to episode
+                    if (key !in wanted || key in ambiguous) continue
+                    if (hits.putIfAbsent(key, Hit(title, row)) != null) {
+                        hits.remove(key)
+                        ambiguous.add(key)
+                    }
+                }
+            }
+        }
+        audit("RATING INDEX tvdb=$tvdb imdb=$imdb candidates=${candidates.size} requested=${wanted.size} matched=${hits.size} ambiguous=${ambiguous.size} missingCatalogs=$missing")
+        // Do not assert uniqueness across an unavailable catalog.
+        if (missing == 0) hits else emptyMap()
+    }
+
     /** Do not infer identity from a shared IMDb/TMDB id, or choose among duplicate coordinates. */
     suspend fun find(seed: String?, tvdb: String?, season: Int, episode: Int): Hit? {
         val started = android.os.SystemClock.elapsedRealtime()

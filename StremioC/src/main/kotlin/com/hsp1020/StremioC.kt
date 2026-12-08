@@ -5275,9 +5275,19 @@ open class StremioC(
                 }
             }
             android.util.Log.d("StremioSimklAudit", "RELATION seed=$seedId source=${source.kind}:${source.value}")
-            val detail = SimklAnimeCatalog.detail(seedId) ?: run {
+            val seedDetail = SimklAnimeCatalog.detail(seedId) ?: run {
                 android.util.Log.d("StremioSimklAudit", "RELATION detail failed seed=$seedId")
                 return current
+            }
+            val detail = if (seedDetail.title.ids[source.kind] == source.value &&
+                seedDetail.title.mediaType == sourceType) seedDetail else {
+                val corrected = seedDetail.relations.filter {
+                    it.ids[source.kind] == source.value && it.mediaType == sourceType
+                }.singleOrNull()
+                android.util.Log.d("StremioSimklAudit",
+                    "RELATION reanchor old=$seedId corrected=${corrected?.id} source=${source.kind}:${source.value}")
+                if (corrected == null) return current
+                SimklAnimeCatalog.detail(corrected.id) ?: return current
             }
             val rows = SimklAnimeCatalog.sequence(detail, source, sourceType, existing) ?: return current
             android.util.Log.d("StremioSimklAudit", "RELATION replaced old=${current.size} new=${rows.size} ids=${rows.map { it.ids[source.kind] }}")
