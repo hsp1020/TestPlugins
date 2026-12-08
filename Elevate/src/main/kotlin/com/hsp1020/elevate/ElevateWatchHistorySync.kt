@@ -1348,8 +1348,8 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
                             clearScoreRead()
                             updateMetadata(data)
                             trace("PAGE_RESET_BEFORE") { "incomingPage=${data.url.hashCode()} ${seasonTrace()}" }
-                            seasonNumbers = emptyList()
-                            selectionIndex = null
+                            seasonNumbers = vm.seasonSelections.value?.map { it.second }.orEmpty()
+                            selectionIndex = vm.selectedSeasonIndex.value
                             season = null
                             trace("PAGE_RESET_AFTER") { "incomingPage=${data.url.hashCode()} ${seasonTrace()}" }
                             resolvedSeasonInputs = null
