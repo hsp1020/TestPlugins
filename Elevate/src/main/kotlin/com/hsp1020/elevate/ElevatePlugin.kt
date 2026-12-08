@@ -277,6 +277,7 @@ class ElevatePlugin : Plugin() {
             watchProgressReporter?.stop()
             watchProgressReporter = null
         }
+        android.util.Log.d("ElevateRatingsAudit", "FEATURE enabled=${enabled(ElevateFeature.PMDB_RATINGS)} initialized=${mdbRatings != null}")
         if (enabled(ElevateFeature.PMDB_RATINGS)) {
             if (mdbRatings == null) {
                 mdbRatings = ElevateMdbRatings(application, resources).also { it.start() }

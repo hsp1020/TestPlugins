@@ -60,6 +60,7 @@ internal class ElevateMdbRatings(
     private val application: Application,
     private val artwork: Resources?
 ) : Application.ActivityLifecycleCallbacks {
+    private fun audit(message: String) = android.util.Log.d("ElevateRatingsAudit", message)
     private val main = Handler(Looper.getMainLooper())
     private val io = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val semaphore = Semaphore(5)
@@ -80,14 +81,21 @@ internal class ElevateMdbRatings(
         private var currentRefs = emptySet<Triple<String, Int?, Int>>()
         private var generation = 0
         private val refresh = Runnable { update() }
-        private val pageObserver = Observer<Resource<ResultData>?> { schedule() }
-        private val episodeObserver = Observer<Resource<List<ResultEpisode>>?> { schedule() }
+        private val pageObserver = Observer<Resource<ResultData>?> {
+            audit("EPISODE page=${it?.javaClass?.simpleName}")
+            schedule()
+        }
+        private val episodeObserver = Observer<Resource<List<ResultEpisode>>?> {
+            audit("EPISODE episodes=${it?.javaClass?.simpleName} count=${(it as? Resource.Success<List<ResultEpisode>>)?.value?.size}")
+            schedule()
+        }
 
         fun schedule() {
             main.removeCallbacks(refresh)
             main.post(refresh)
         }
         fun start() {
+            audit("EPISODE observers register fragment=${fragment.javaClass.simpleName} lifecycle=${owner.lifecycle.currentState}")
             model.page.observe(owner, pageObserver)
             model.episodes.observe(owner, episodeObserver)
             schedule()
@@ -95,6 +103,7 @@ internal class ElevateMdbRatings(
 
         private fun reset() {
             generation++
+            if (job?.isActive == true) audit("EPISODE cancel generation=$generation")
             job?.cancel()
             job = null
             currentResponse = null
@@ -105,19 +114,30 @@ internal class ElevateMdbRatings(
 
         private fun update() {
             if (fragment.view !== root || !fragment.isAdded ||
-                !prefs.getBoolean(ElevateFeature.PMDB_RATINGS.name, false)) { reset(); return }
+                !prefs.getBoolean(ElevateFeature.PMDB_RATINGS.name, false)) {
+                audit("EPISODE skip inactive added=${fragment.isAdded} sameView=${fragment.view === root} enabled=${prefs.getBoolean(ElevateFeature.PMDB_RATINGS.name, false)}")
+                reset(); return
+            }
             val page = (model.page.value as? Resource.Success<ResultData>)?.value
-            if (page == null) { reset(); return }
-            val response = runCatching { responseField?.get(model) as? LoadResponse }.getOrNull()
+            if (page == null) { audit("EPISODE skip page unavailable"); reset(); return }
+            val rawResponse = runCatching { responseField?.get(model) as? LoadResponse }
+                .onFailure { audit("EPISODE response read error=${it.javaClass.simpleName}") }.getOrNull()
+            val response = rawResponse
                 ?.takeIf { it.url == page.url && it.type !in setOf(TvType.Movie, TvType.AnimeMovie) }
-            if (response == null) { reset(); return }
+            if (response == null) {
+                audit("EPISODE skip response field=${responseField != null} present=${rawResponse != null} urlMatch=${rawResponse?.url == page.url} type=${rawResponse?.type}")
+                reset(); return
+            }
             val visible = (model.episodes.value as? Resource.Success<List<ResultEpisode>>)?.value
-                ?: return
-            if (visible.isEmpty()) { reset(); return }
+                ?: run { audit("EPISODE skip list unavailable"); return }
+            if (visible.isEmpty()) { audit("EPISODE skip empty list"); reset(); return }
             val all = ElevateEpisodeMapping.hostEpisodes(model, visible)
             val published = ElevateEpisodeMapping.published(model, response, all)
             val keys = all.mapTo(HashSet()) { Triple(it.data, it.seasonIndex, it.episode) }
-            if (currentResponse === response && currentPublished === published && currentRefs == keys) return
+            if (currentResponse === response && currentPublished === published && currentRefs == keys) {
+                audit("EPISODE skip duplicate active=${job?.isActive} published=${published != null} count=${keys.size}")
+                return
+            }
             reset()
             currentResponse = response
             currentPublished = published
@@ -125,6 +145,7 @@ internal class ElevateMdbRatings(
             val requested = generation
             val locale = tmdbAppLocale(root.context)
             val syncData = page.syncData.toMap()
+            audit("EPISODE schedule generation=$requested type=${response.type} visible=${visible.size} all=${all.size} published=${published != null} swap=${prefs.getBoolean(ElevateFeature.METADATA_SWAP.name, false)} provider=${prefs.getString(ElevateFeaturePrefs.METADATA_SWAP_PROVIDER, "TMDB")}")
             job = io.launch {
                 val resolved = try {
                     val input = published?.input ?: ElevateEpisodeMapping.nativeInput(
@@ -135,15 +156,22 @@ internal class ElevateMdbRatings(
                         ref.season >= 0 && ref.number > 0 &&
                             (ref.season to ref.number) !in previous?.matches.orEmpty()
                     } ?: true
+                    audit("EPISODE mapping generation=$requested tmdb=${input.detailId} previous=${previous?.matches?.size} reuse=${previous != null && !missing} source=${input.source.source}")
                     val resolution = if (previous != null && !missing) previous else try {
                         ElevateEpisodeMapping.resolve(input, includeOmitted = true,
                             includeText = false, previous = previous)
                     } catch (e: CancellationException) { throw e }
-                    catch (e: Exception) { previous ?: throw e }
+                    catch (e: Exception) {
+                        audit("EPISODE mapping error=${e.javaClass.simpleName} at=${e.stackTrace.firstOrNull()} fallback=${previous != null}")
+                        previous ?: throw e
+                    }
                     val references = refs ?: resolution.references(all)
                     resolution to references
-                } catch (e: CancellationException) { throw e }
-                catch (_: Exception) { return@launch }
+                } catch (e: CancellationException) { audit("EPISODE mapping cancelled generation=$requested"); throw e }
+                catch (e: Exception) {
+                    audit("EPISODE mapping aborted generation=$requested error=${e.javaClass.simpleName} at=${e.stackTrace.firstOrNull()}")
+                    return@launch
+                }
                 val (resolution, references) = resolved
                 val inputs = references.mapNotNull { ref ->
                     if (ref.season <= 0 || ref.number <= 0 || ref.season == resolution.specialSeason)
@@ -161,17 +189,25 @@ internal class ElevateMdbRatings(
                     (model.page.value as? Resource.Success<ResultData>)?.value?.url == response.url &&
                     runCatching { responseField?.get(model) === response }.getOrDefault(false) &&
                     prefs.getBoolean(ElevateFeature.PMDB_RATINGS.name, false)
+                audit("EPISODE mapped generation=$requested ids=${resolution.ids.asMap()} anime=${resolution.anime} references=${references.size} matches=${resolution.matches.size} inputs=${inputs.size} targets=${inputs.count { it.target != null }} tmdb=${tmdbScores.size}")
                 withContext(Dispatchers.Main.immediate) {
-                    if (stillCurrent()) presentation.show(emptyMap(), tmdbScores)
+                    val current = stillCurrent()
+                    audit("EPISODE publish TMDB generation=$requested current=$current count=${tmdbScores.size}")
+                    if (current) presentation.show(emptyMap(), tmdbScores)
                 }
-                if (inputs.isEmpty()) return@launch
+                if (inputs.isEmpty()) { audit("EPISODE skip empty rating inputs"); return@launch }
                 val scores = try {
                     ElevateEpisodeRatings.fetch(inputs, resolution.ids, resolution.localTitle,
                         resolution.mappings, resolution.anime)
-                } catch (e: CancellationException) { throw e }
-                catch (_: Exception) { emptyMap() }
+                } catch (e: CancellationException) { audit("EPISODE IMDb cancelled generation=$requested"); throw e }
+                catch (e: Exception) {
+                    audit("EPISODE IMDb error=${e.javaClass.simpleName} at=${e.stackTrace.firstOrNull()}")
+                    emptyMap()
+                }
                 withContext(Dispatchers.Main.immediate) {
-                    if (stillCurrent()) presentation.show(scores, tmdbScores)
+                    val current = stillCurrent()
+                    audit("EPISODE publish generation=$requested current=$current imdb=${scores.values.count { it != null }} matched=${scores.size} tmdb=${tmdbScores.size}")
+                    if (current) presentation.show(scores, tmdbScores)
                 }
             }
         }
@@ -262,12 +298,14 @@ internal class ElevateMdbRatings(
         val id = key.id.toLongOrNull()?.takeIf { it > 0 } ?: return emptyList()
         val votes = mutableMapOf<RatingSource, MutableMap<Double, Vote>>()
         for (page in 1..20) {
-            if (System.currentTimeMillis() < pausedUntil) return emptyList()
+            if (System.currentTimeMillis() < pausedUntil) { audit("PMDB paused id=$id kind=$kind"); return emptyList() }
+            audit("PMDB request id=$id kind=$kind page=$page")
             val response = app.get("https://api.publicmetadb.com/api/collections/ratings/records",
                 params = mapOf("page" to page.toString(), "perPage" to "500", "skipTotal" to "1",
                     "fields" to "label,score,updated",
                     "filter" to "tmdb_id=$id && media_type=\"$kind\" && label!~\"overall\""),
                 timeout = 10L)
+            audit("PMDB response id=$id kind=$kind page=$page http=${response.code}")
             if (response.code == 429) {
                 val retry = (response.headers["Retry-After"] ?: response.headers["retry-after"])
                     ?.toLongOrNull()?.takeIf { it > 0 } ?: 30L
@@ -277,7 +315,10 @@ internal class ElevateMdbRatings(
                 return emptyList()
             }
             if (response.code !in 200..299) return emptyList()
-            val rows = JSONObject(response.text).optJSONArray("items") ?: return emptyList()
+            val rows = JSONObject(response.text).optJSONArray("items") ?: run {
+                audit("PMDB missing items id=$id kind=$kind"); return emptyList()
+            }
+            audit("PMDB rows id=$id kind=$kind count=${rows.length()}")
             for (i in 0 until rows.length()) {
                 val row = rows.optJSONObject(i) ?: continue
                 val source = sources[row.optString("label").trim().uppercase(Locale.ROOT)] ?: continue
@@ -302,18 +343,23 @@ internal class ElevateMdbRatings(
     }
     private suspend fun get(request: Key): List<String> {
         val key = if (request.provider == "tmdb") request else {
-            val tmdb = ElevateIdResolver.tmdbForImdb(request.id, request.movie) ?: return emptyList()
+            val tmdb = ElevateIdResolver.tmdbForImdb(request.id, request.movie) ?: run {
+                audit("PMDB missing TMDB for $request"); return emptyList()
+            }
             Key("tmdb", tmdb, request.movie)
         }
         val now = System.currentTimeMillis()
-        synchronized(cache) { cache[key]?.takeIf { it.until > now }?.let { return it.values } }
+        synchronized(cache) { cache[key]?.takeIf { it.until > now }?.let {
+            audit("PMDB cache key=$key count=${it.values.size}"); return it.values
+        } }
         val flight = synchronized(inflight) {
             inflight[key] ?: io.async(start = CoroutineStart.LAZY) {
                 val result = try {
                     withTimeoutOrNull(32_000L) { semaphore.withPermit { query(key) } }
                         ?: emptyList()
                 } catch (e: CancellationException) { throw e }
-                  catch (_: Exception) { emptyList() }
+                  catch (e: Exception) { audit("PMDB error key=$key error=${e.javaClass.simpleName} at=${e.stackTrace.firstOrNull()}"); emptyList() }
+                audit("PMDB complete key=$key count=${result.size}")
                 synchronized(cache) {
                     cache[key] = Cached(System.currentTimeMillis() +
                         if (result.isEmpty()) 120_000L else 12 * 60 * 60 * 1000L, result)
@@ -440,6 +486,7 @@ internal class ElevateMdbRatings(
         }
 
         fun start() {
+            audit("TITLE observer register fragment=${fragment.javaClass.simpleName}")
             view.addTextChangedListener(this)
             nativeRating?.addTextChangedListener(ratingWatcher)
             model.page.observe(fragment.viewLifecycleOwner, pageObserver)
@@ -454,22 +501,26 @@ internal class ElevateMdbRatings(
                     ?.type in setOf(TvType.Movie, TvType.AnimeMovie))
             val selected = key?.toString() ?: if (candidates.isNotEmpty())
                 listOf(candidates.joinToString("|"), movie).joinToString(":") else ""
+            audit("TITLE update key=$key candidates=$candidates movie=$movie metadataTmdb=${data.syncData["metadata_tmdb_id"]} duplicate=${selected == identity}")
             if (selected == identity) { render(); return }
             identity = selected
             generation++
             current = key
             values = null
             render()
-            if (key == null && candidates.isEmpty()) return
+            if (key == null && candidates.isEmpty()) { audit("TITLE skip no identity"); return }
             val requested = generation
             io.launch {
                 val target = key ?: resolveOther(candidates, movie)
-                    ?: return@launch
+                    ?: run { audit("TITLE skip unresolved candidates=$candidates"); return@launch }
                 val found = try { get(target) }
-                    catch (e: CancellationException) { return@launch }
+                    catch (e: CancellationException) { audit("TITLE cancelled key=$target"); return@launch }
+                audit("TITLE fetched key=$target count=${found.size}")
                 main.post {
                     if (!active || fragment.view !== root || bindings[fragment] !== this@Binding ||
-                        identity != selected || generation != requested) return@post
+                        identity != selected || generation != requested) {
+                        audit("TITLE discard stale key=$target"); return@post
+                    }
                     current = target
                     values = found
                     render()
@@ -511,7 +562,10 @@ internal class ElevateMdbRatings(
                 (old as? Spanned)?.getSpans(0, old.length, RatingSpan::class.java)
                     .isNullOrEmpty() && !values.isNullOrEmpty()) {
                 rendering = true
-                try { view.setText(next, TextView.BufferType.SPANNABLE) }
+                try {
+                    view.setText(next, TextView.BufferType.SPANNABLE)
+                    audit("TITLE UI key=$current count=${values?.size} decorated=${view.text?.startsWith('\u2063') == true}")
+                }
                 finally { rendering = false }
             }
             if (!values.isNullOrEmpty()) bindTvPopup()
@@ -909,14 +963,18 @@ internal class ElevateMdbRatings(
                 "com.lagradost.cloudstream3.ui.result.ResultFragmentTv") &&
             !episodeBindings.containsKey(fragment)) {
             runCatching { EpisodeBinding(fragment, root).also { episodeBindings[fragment] = it; it.start() } }
+                .onFailure { audit("EPISODE attach error=${it.javaClass.simpleName} at=${it.stackTrace.firstOrNull()}") }
         }
         if (bindings.containsKey(fragment) || fragment.javaClass.name !in setOf(
             "com.lagradost.cloudstream3.ui.result.ResultFragmentPhone",
             "com.lagradost.cloudstream3.ui.result.ResultFragmentTv",
             "com.lagradost.cloudstream3.ui.result.ResultTrailerPlayer"
         )) return
-        val view = root.findViewById<TextView>(com.lagradost.cloudstream3.R.id.result_description) ?: return
+        val view = root.findViewById<TextView>(com.lagradost.cloudstream3.R.id.result_description) ?: run {
+            audit("TITLE attach missing description fragment=${fragment.javaClass.simpleName}"); return
+        }
         runCatching { Binding(fragment, root, view).also { bindings[fragment] = it; it.start() } }
+            .onFailure { audit("TITLE attach error=${it.javaClass.simpleName} at=${it.stackTrace.firstOrNull()}") }
     }
     private val fragments = object : FragmentManager.FragmentLifecycleCallbacks() {
         override fun onFragmentViewCreated(fm: FragmentManager, f: Fragment, v: View, saved: Bundle?) {
@@ -999,6 +1057,7 @@ internal class ElevateMdbRatings(
 
     private fun use(activity: FragmentActivity) {
         if (host === activity) return
+        audit("HOST attach activity=${activity.javaClass.simpleName}")
         host?.supportFragmentManager?.unregisterFragmentLifecycleCallbacks(fragments)
         detachPreview()
         clearEpisodeRatings()
@@ -1022,6 +1081,7 @@ internal class ElevateMdbRatings(
         scan(activity.supportFragmentManager)
     }
     fun start() {
+        audit("START host=${CommonActivity.activity?.javaClass?.simpleName} responseField=${responseField != null}")
         application.registerActivityLifecycleCallbacks(this)
         (CommonActivity.activity as? MainActivity)?.let(::use)
     }

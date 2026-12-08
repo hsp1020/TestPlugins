@@ -25,7 +25,7 @@ internal class ElevateEpisodeRatings(private val fragment: Fragment, private val
         val target: Triple<String, Int, Int>? = null, val date: String? = null)
 
     companion object {
-        private fun audit(message: String) = android.util.Log.d("ElevateSimklAudit", message)
+        private fun audit(message: String) = android.util.Log.d("ElevateRatingsAudit", message)
         private val localId = Regex("^(${ElevateMediaIdentity.animePrefixPattern}):([1-9][0-9]*)(?::([0-9]+))?(?::([1-9][0-9]*))?$")
         private val imdbId = Regex("^tt[0-9]+$")
         private val imdbEpisode = Regex("^(tt[0-9]+):([0-9]+):([1-9][0-9]*)$")
@@ -370,6 +370,7 @@ internal class ElevateEpisodeRatings(private val fragment: Fragment, private val
     private var list: RecyclerView? = null
     private var adapter: RecyclerView.Adapter<*>? = null
     private var pendingTree: ViewTreeObserver? = null
+    private var auditDraw = false
     private fun owns(view: TextView): Boolean = (view.text as? Spanned)
         ?.getSpans(0, view.text.length, Annotation::class.java)
         ?.any { it.key == "elevate_episode_ratings" } == true
@@ -487,10 +488,15 @@ internal class ElevateEpisodeRatings(private val fragment: Fragment, private val
                 view.visibility = View.VISIBLE
             }
         } else owned.keys.toList().forEach(::restore)
+        if (auditDraw) {
+            auditDraw = false
+            audit("EPISODE UI list=${target != null} adapter=${adapter != null} visible=${target?.childCount} applied=${owned.size} imdb=${scores.values.count { it != null }} tmdb=${tmdbScores.size}")
+        }
         true
     }
 
     fun show(values: Map<String, Double?>, verifiedTmdb: Map<String, Double>) {
+        audit("EPISODE UI show imdb=${values.values.count { it != null }} matched=${values.size} tmdb=${verifiedTmdb.size}")
         if (values.isEmpty() && verifiedTmdb.isEmpty()) { clear(); return }
         val currentTree = fragment.view?.viewTreeObserver?.takeIf { it.isAlive }
         if (tree !== currentTree) {
@@ -499,11 +505,13 @@ internal class ElevateEpisodeRatings(private val fragment: Fragment, private val
         }
         scores = values
         tmdbScores = verifiedTmdb
+        auditDraw = true
         syncList()
         schedule()
     }
 
     fun clear() {
+        auditDraw = false
         tree?.takeIf { it.isAlive }?.removeOnGlobalLayoutListener(globalLayout)
         tree = null
         cancelDraw()
