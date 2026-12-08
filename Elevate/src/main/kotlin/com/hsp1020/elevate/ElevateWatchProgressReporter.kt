@@ -46,9 +46,25 @@ internal class ElevateWatchProgressReporter(private val application: Application
     private val prefs = application.getSharedPreferences(ElevateFeaturePrefs.FILE, Context.MODE_PRIVATE)
     private var host: FragmentActivity? = null
     private val nativeScopes = mutableMapOf<Fragment, ElevateNativeSyncScope>()
+    private var historyEnabled = false
+    private var progressEnabled = false
+
+    fun configure(history: Boolean, progress: Boolean) {
+        val changed = history != historyEnabled || progress != progressEnabled
+        val wasProgress = progressEnabled
+        historyEnabled = history
+        progressEnabled = progress
+        nativeScopes.values.forEach { it.configurePlayer(history, progress) }
+        if (progress) startSender() else if (wasProgress) detach()
+        if (changed && progress) host?.let(::use)
+    }
+
     private fun prepare(fragment: Fragment) {
-        if (fragment is GeneratorPlayer && fragment !in nativeScopes)
-            ElevateNativeSyncScope.install(fragment, player = true)?.let { nativeScopes[fragment] = it }
+        if (fragment is GeneratorPlayer && fragment !in nativeScopes &&
+            (historyEnabled || progressEnabled))
+            ElevateNativeSyncScope.install(fragment, player = true, history = historyEnabled,
+                progress = progressEnabled, initial = fragment.view == null)
+                ?.let { nativeScopes[fragment] = it }
     }
     private fun restoreNativeScopes() {
         nativeScopes.values.forEach { it.restore() }
@@ -120,7 +136,11 @@ internal class ElevateWatchProgressReporter(private val application: Application
         }
     }
 
-    init {
+    private var senderStarted = false
+
+    private fun startSender() {
+        if (senderStarted) return
+        senderStarted = true
         senderScope.launch {
             for (report in queue) try {
                 send(report)
@@ -458,8 +478,11 @@ internal class ElevateWatchProgressReporter(private val application: Application
     } as Media3Player.Listener
 
     private val fragments = object : FragmentManager.FragmentLifecycleCallbacks() {
-        override fun onFragmentCreated(fm: FragmentManager, f: Fragment, state: Bundle?) {
+        override fun onFragmentPreCreated(fm: FragmentManager, f: Fragment, state: Bundle?) {
             if (f is GeneratorPlayer) ElevateAniListAudit.ensureInstalled()
+            prepare(f)
+        }
+        override fun onFragmentCreated(fm: FragmentManager, f: Fragment, state: Bundle?) {
             prepare(f)
         }
         override fun onFragmentDestroyed(fm: FragmentManager, f: Fragment) {
@@ -471,6 +494,7 @@ internal class ElevateWatchProgressReporter(private val application: Application
         override fun onFragmentResumed(fm: FragmentManager, f: Fragment) = watch(f)
         override fun onFragmentViewDestroyed(fm: FragmentManager, f: Fragment) {
             detach(f)
+            nativeScopes[f]?.resetPlayerView()
         }
     }
 
@@ -539,6 +563,7 @@ internal class ElevateWatchProgressReporter(private val application: Application
     fun watch(fragment: Fragment) {
         if (fragment !is GeneratorPlayer) return
         prepare(fragment)
+        if (!progressEnabled) return
         if (fragment === this.fragment) {
             attachPlayer()
             refreshEpisode()

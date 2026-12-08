@@ -2,7 +2,9 @@ package com.hsp1020.elevate
 
 import android.os.SystemClock
 import androidx.fragment.app.Fragment
+import androidx.lifecycle.Observer
 import androidx.lifecycle.ViewModelProvider
+import com.lagradost.cloudstream3.mvvm.Resource
 import com.lagradost.cloudstream3.syncproviders.AuthData
 import com.lagradost.cloudstream3.syncproviders.AuthToken
 import com.lagradost.cloudstream3.syncproviders.SyncAPI
@@ -16,15 +18,20 @@ import kotlinx.coroutines.sync.withLock
 internal class ElevateNativeSyncScope private constructor(
     private val model: SyncViewModel,
     private val original: Array<SyncRepo>,
-    private val installed: Array<SyncRepo>,
-    private val readers: Map<String, StatusReader>
+    private var installed: Array<SyncRepo>,
+    private val readers: Map<String, StatusReader>,
+    private val player: Boolean,
+    private var history: Boolean,
+    private var progress: Boolean,
+    private var initialPending: Boolean
 ) {
     companion object {
         private val reposField = runCatching {
             SyncViewModel::class.java.getDeclaredField("repos").apply { isAccessible = true }
         }.getOrNull()
 
-        fun install(fragment: Fragment, player: Boolean): ElevateNativeSyncScope? = runCatching {
+        fun install(fragment: Fragment, player: Boolean, history: Boolean = true,
+            progress: Boolean = false, initial: Boolean = true): ElevateNativeSyncScope? = runCatching {
             val field = reposField ?: error("SyncViewModel.repos missing")
             val model = ViewModelProvider(fragment)[SyncViewModel::class.java]
             @Suppress("UNCHECKED_CAST")
@@ -32,19 +39,67 @@ internal class ElevateNativeSyncScope private constructor(
             val readers = if (player) emptyMap() else original
                 .filter { it.idPrefix in ElevateWatchHistoryRules.animePrefixes || it.idPrefix == "simkl" }
                 .associate { it.idPrefix to StatusReader(it.api) }
-            // The player has no status/metadata observers. Progress Sync owns its
-            // external writes, so no native external repository is needed there.
-            val installed: Array<SyncRepo> = if (player) emptyArray() else original.map { repo ->
+            // Player updateUserData() is independent of modifyMaxEpisode(), which
+            // reads status again before writing progress. Only block the owned phase.
+            val installed: Array<SyncRepo> = if (player) {
+                if (if (initial) history else progress) emptyArray() else original
+            } else original.map { repo ->
                 readers[repo.idPrefix]?.let { SyncRepo(it) } ?: repo
             }.toTypedArray()
             field.set(model, installed)
             check(field.get(model) === installed)
             ElevateAniListAudit.event("NATIVE_SYNC_SCOPE", "mode=${if (player) "player" else "detail"} action=install")
-            ElevateNativeSyncScope(model, original, installed, readers)
+            ElevateNativeSyncScope(model, original, installed, readers, player, history, progress, initial)
+                .also { if (player) it.observeInitialStatus() }
         }.getOrElse {
             ElevateAniListAudit.event("NATIVE_SYNC_SCOPE", "mode=${if (player) "player" else "detail"} action=failed")
             null
         }
+    }
+
+    private var initialObserver: Observer<Resource<SyncAPI.AbstractSyncStatus>?>? = null
+
+    private fun observeInitialStatus() {
+        // Ignore a previously delivered value if this ViewModel survived view recreation.
+        var registered = false
+        val observer = Observer<Resource<SyncAPI.AbstractSyncStatus>?> { value ->
+            if (registered && initialPending &&
+                (value is Resource.Success || value is Resource.Failure)) {
+                initialPending = false
+                applyPlayerPolicy()
+                ElevateAniListAudit.event("NATIVE_PLAYER_INITIAL_DONE",
+                    "history=$history progress=$progress")
+            }
+        }
+        initialObserver = observer
+        model.userData.observeForever(observer)
+        registered = true
+    }
+
+    private fun applyPlayerPolicy() {
+        if (!player) return
+        val field = reposField ?: return
+        if (field.get(model) !== installed) return
+        val blocked = if (initialPending) history else progress
+        val next = if (blocked) {
+            if (installed.isEmpty()) installed else emptyArray()
+        } else original
+        if (next !== installed) {
+            field.set(model, next)
+            installed = next
+        }
+    }
+
+    fun configurePlayer(history: Boolean, progress: Boolean) {
+        this.history = history
+        this.progress = progress
+        applyPlayerPolicy()
+    }
+
+    fun resetPlayerView() {
+        if (!player) return
+        initialPending = true
+        applyPlayerPolicy()
     }
 
     // A detail scope is installed only while History Sync owns the screen.
@@ -57,6 +112,8 @@ internal class ElevateNativeSyncScope private constructor(
     }
 
     fun restore(refresh: Boolean = false) {
+        initialObserver?.let { model.userData.removeObserver(it) }
+        initialObserver = null
         readers.values.forEach { it.managed = false }
         invalidate()
         val restored = runCatching {

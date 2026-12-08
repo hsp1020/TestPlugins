@@ -248,7 +248,8 @@ class ElevatePlugin : Plugin() {
             donationPopupBlocker?.stop()
             donationPopupBlocker = null
         }
-        if (enabled(ElevateFeature.WATCH_HISTORY_SYNC)) {
+        val historySyncEnabled = enabled(ElevateFeature.WATCH_HISTORY_SYNC)
+        if (historySyncEnabled) {
             if (watchHistoryHook == null) {
                 watchHistoryHook = ElevateWatchHistoryHook(application).also { it.start() }
             }
@@ -267,10 +268,13 @@ class ElevatePlugin : Plugin() {
             autoWatched?.stop()
             autoWatched = null
         }
-        if (progressSyncEnabled) {
+        if (historySyncEnabled || progressSyncEnabled) {
             if (watchProgressReporter == null) {
-                watchProgressReporter = ElevateWatchProgressReporter(application).also { it.start() }
-            }
+                watchProgressReporter = ElevateWatchProgressReporter(application).also {
+                    it.configure(historySyncEnabled, progressSyncEnabled)
+                    it.start()
+                }
+            } else watchProgressReporter?.configure(historySyncEnabled, progressSyncEnabled)
         } else {
             watchProgressReporter?.stop()
             watchProgressReporter = null

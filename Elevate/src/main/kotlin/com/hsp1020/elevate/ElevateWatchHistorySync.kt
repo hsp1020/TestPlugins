@@ -22,6 +22,7 @@ import com.lagradost.cloudstream3.syncproviders.AccountManager
 import com.lagradost.cloudstream3.syncproviders.SyncAPI
 import com.lagradost.cloudstream3.syncproviders.providers.SimklApi
 import com.lagradost.cloudstream3.ui.SyncWatchType
+import com.lagradost.cloudstream3.ui.library.LibraryViewModel
 import com.lagradost.cloudstream3.ui.result.ResultData
 import com.lagradost.cloudstream3.ui.result.ResultViewModel2
 import com.lagradost.cloudstream3.ui.result.SyncViewModel
@@ -142,7 +143,8 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
         val mal: Int?, val aniList: Int?, val kitsu: Int?,
         val simkl: Int? = null, val tvdb: Int? = null,
         val tvdbSeason: Int? = null, val tmdbSeason: Int? = null,
-        val localSimkl: Boolean = false
+        val localSimkl: Boolean = false,
+        val expectedTvdbEpisodes: Set<Int>? = null
     )
 
     private class SeasonSyncProbe(
@@ -159,6 +161,7 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
             // Public identity/episode metadata only; share the existing bounded caches across detail screens.
             private val animeEpisodeCache = LinkedHashMap<Int, AnimeCatalog>(48, .75f, true)
             private val animeSearchCache = LinkedHashMap<Pair<String, Int>, Pair<Long, List<Int>>>(24, .75f, true)
+            private val episodeCountCache = LinkedHashMap<Pair<String, String>, Pair<Long, Int>>(48, .75f, true)
         }
 
         private data class Draft(
@@ -889,31 +892,21 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
                  }
             }
 
-            mapped.mal?.let { search("mal",it) }
-            mapped.tvdb?.let { search("tvdb",it) }
-            if(candidates.isEmpty()){
-                return null
-            }
-            val tvdbSeason=mapped.tvdbSeason
-            val tvdbId=mapped.tvdb
-            val slots=mutableListOf<AnimeSlot>()
-            val validated=linkedSetOf<Int>()
-            var seasonLocalTitles = true
-            for(id in candidates.take(24)){
-                try{
+            suspend fun readCatalog(id: Int): AnimeCatalog? {
+                try {
                     val cached = synchronized(animeEpisodeCache) {
                         animeEpisodeCache[id]?.takeIf { recent(it.at, 600_000L) }
                     }?.also { ElevateAniListAudit.event("SIMKL_CATALOG_REUSE", "id=$id") }
-                    val catalog = if (cached != null) cached else {
+                    return if (cached != null) cached else {
                         val detail=app.get("https://api.simkl.com/anime/$id",
                             headers=headers,cacheTime=600)
                         if(detail.code !in 200..299){
                             detail.okhttpResponse.close()
-                            continue
+                            return null
                         }
-                        val info=runCatching { JSONObject(detail.text) }.getOrNull() ?: continue
-                        val ids=info.optJSONObject("ids") ?: continue
-                        if(jsonInt(ids,"simkl") != id) continue
+                        val info=runCatching { JSONObject(detail.text) }.getOrNull() ?: return null
+                        val ids=info.optJSONObject("ids") ?: return null
+                        if(jsonInt(ids,"simkl") != id) return null
                         val list=app.get("https://api.simkl.com/anime/episodes/$id",
                             headers=headers,cacheTime=600)
                         if(list.code !in 200..299) {
@@ -941,6 +934,33 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
                                 }
                             }
                     }
+                } catch (e: CancellationException) { throw e }
+                  catch (_: Exception) { return null }
+            }
+            val tvdbSeason=mapped.tvdbSeason
+            val tvdbId=mapped.tvdb
+            val directId=mapped.simkl
+            val expected=mapped.expectedTvdbEpisodes
+            val triedDirect=directId!=null && tvdbId!=null && tvdbSeason!=null && !expected.isNullOrEmpty()
+            val directCatalog=if(triedDirect) readCatalog(directId!!) else null
+            val directComplete=directCatalog!=null && directCatalog.tvdb==tvdbId &&
+                (mapped.mal==null || directCatalog.mal==mapped.mal) &&
+                directCatalog.episodes.all { it.tvdbSeason==tvdbSeason && it.tvdbEpisode>0 } &&
+                directCatalog.episodes.size==expected?.size &&
+                directCatalog.episodes.map { it.tvdbEpisode }.toSet()==expected
+            if(directComplete) {
+                ElevateAniListAudit.event("SIMKL_DIRECT_SEASON", "id=$directId season=$targetSeason")
+            } else {
+                mapped.mal?.let { search("mal",it) }
+                mapped.tvdb?.let { search("tvdb",it) }
+            }
+            if(candidates.isEmpty()) return null
+            val slots=mutableListOf<AnimeSlot>()
+            val validated=linkedSetOf<Int>()
+            var seasonLocalTitles = true
+            for(id in candidates.take(24)){
+                try{
+                    val catalog=(if(triedDirect && id==directId) directCatalog else readCatalog(id)) ?: continue
                     val malMatched=mapped.mal != null && catalog.mal==mapped.mal
                     val direct=mapped.simkl==id
                     val row=catalog.episodes
@@ -1349,6 +1369,26 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
             }
         }
 
+        // Source episode keys use the display season; only use them when the
+        // supplied mapping identifies that same TVDB season and no other source
+        // mapping claims it. Missing/partial lists retain catalog discovery.
+        private fun expectedTvdbEpisodes(sn: Int, mapping: ElevateAnimeIdResolver.Mapping?): Set<Int>? {
+            val provided = sourceMappings[sn] ?: return null
+            if (mapping?.simkl == null || mapping.simkl != provided.simkl ||
+                mapping.tvdb == null || mapping.tvdb != provided.tvdb ||
+                mapping.tvdbSeason != sn || provided.tvdbSeason != sn ||
+                sourceMappings.any { (other, value) -> other != sn &&
+                    value.tvdb == provided.tvdb && value.tvdbSeason == sn }) return null
+            val raw = rawSyncs["metadata_episode_source_status"] ?: return null
+            val rows = runCatching { JSONArray(raw) }.getOrNull() ?: return null
+            val keys = (0 until rows.length()).mapNotNull { rows.optJSONObject(it) }
+                .filter { it.optInt("s", -1) == sn }
+                .map { it.optInt("e", -1) }
+            if (keys.isEmpty() || keys.distinct().size != keys.size ||
+                keys.sorted() != (1..keys.size).toList()) return null
+            return keys.toSet()
+        }
+
         private fun isSpecialSeason(season: Int): Boolean =
             resultModel.seasonSelections.value?.any { choice ->
                 choice.second == season &&
@@ -1688,7 +1728,8 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
                             verified?.simkl?.toIntOrNull() ?: localIds["simkl"]?.toIntOrNull(),
                             verified?.tvdb?.toIntOrNull(), verified?.tvdbSeason,
                             verified?.tmdbSeason,
-                            localSimkl = localIds["simkl"] != null)
+                            localSimkl = localIds["simkl"] != null,
+                            expectedTvdbEpisodes = expectedTvdbEpisodes(sn, verified))
                         linkedMapOf<String, String>().apply {
                             // Explicit episode IDs can identify independent seasons
                             // even if AIOStreams is temporarily unavailable.
@@ -1766,36 +1807,52 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
                             else if (animeExact != null) "simkl-anime-tvdb-episode-map"
                             else if (repo.idPrefix == "simkl" && multi) "unverified"
                             else if (total != null) "provider-status" else "unknown"
-                        if (repo.idPrefix == "kitsu") {
-                            for (host in listOf("https://kitsu.io/api/edge", "https://kitsu.app/api/edge")) {
-                                try {
-                                    val response = app.get(
-                                        "$host/anime/$id?fields[anime]=episodeCount",
-                                        cacheTime = 0)
-                                    val attributes = JSONObject(response.text)
-                                        .optJSONObject("data")?.optJSONObject("attributes")
-                                    val episodes = attributes?.opt("episodeCount")?.toString()
-                                        ?.toIntOrNull()?.takeIf { it > 0 }
-                                    if (episodes != null) {
-                                        total = episodes
-                                        origin = "kitsu-episodeCount"
-                                        break
-                                    }
-                                } catch (e: Exception) {
-                                }
+                        if (repo.idPrefix == "kitsu" || (repo.idPrefix == "mal" && total == null)) {
+                            val key = repo.idPrefix to id
+                            val cached = synchronized(episodeCountCache) {
+                                episodeCountCache[key]?.takeIf { recent(it.first, 600_000L) }?.second
                             }
-                        }
-                        if (total == null && repo.idPrefix == "mal") {
-                            try {
-                                val token = repo.authToken()?.accessToken
-                                if (token != null) {
-                                    val response = app.get(
-                                        "https://api.myanimelist.net/v2/anime/$id?fields=num_episodes",
-                                        headers = mapOf("Authorization" to "Bearer $token"), cacheTime = 0)
-                                    total = JSONObject(response.text).optInt("num_episodes").takeIf { it > 0 }
-                                    if (total != null) origin = "mal-lightweight"
+                            val count = cached ?: try {
+                                if (repo.idPrefix == "kitsu") {
+                                    var episodes: Int? = null
+                                    for (host in listOf("https://kitsu.io/api/edge", "https://kitsu.app/api/edge")) {
+                                        try {
+                                            val response = app.get("$host/anime/$id?fields[anime]=episodeCount",
+                                                cacheTime = 0)
+                                            if (response.code !in 200..299) {
+                                                response.okhttpResponse.close()
+                                                continue
+                                            }
+                                            episodes = JSONObject(response.text).optJSONObject("data")
+                                                ?.optJSONObject("attributes")?.optInt("episodeCount")
+                                                ?.takeIf { it > 0 }
+                                            if (episodes != null) break
+                                        } catch (e: CancellationException) { throw e }
+                                          catch (_: Exception) {}
+                                    }
+                                    episodes
+                                } else {
+                                    repo.authToken()?.accessToken?.let { token ->
+                                        val response = app.get(
+                                            "https://api.myanimelist.net/v2/anime/$id?fields=num_episodes",
+                                            headers = mapOf("Authorization" to "Bearer $token"), cacheTime = 0)
+                                        if (response.code in 200..299)
+                                            JSONObject(response.text).optInt("num_episodes").takeIf { it > 0 }
+                                        else { response.okhttpResponse.close(); null }
+                                    }
                                 }
-                            } catch (e: Exception) {
+                            } catch (e: CancellationException) { throw e }
+                              catch (_: Exception) { null }
+                            if (count != null) {
+                                if (cached != null) ElevateAniListAudit.event("EPISODE_COUNT_REUSE",
+                                    "provider=${repo.idPrefix} id=$id")
+                                else synchronized(episodeCountCache) {
+                                    episodeCountCache[key] = android.os.SystemClock.elapsedRealtime() to count
+                                    if (episodeCountCache.size > 48)
+                                        episodeCountCache.remove(episodeCountCache.keys.first())
+                                }
+                                total = count
+                                origin = if (repo.idPrefix == "kitsu") "kitsu-episodeCount" else "mal-lightweight"
                             }
                         }
                         val fields = if (seasonAwareAnime &&
@@ -2129,7 +2186,8 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
             if(token==null || id==null)return false
             val response=try {
                 app.get("https://api.myanimelist.net/v2/anime/$id?fields=my_list_status",
-                    headers=mapOf("Authorization" to "Bearer $token"),cacheTime=0)
+                    headers=mapOf("Authorization" to "Bearer $token",
+                        "Cache-Control" to "no-cache, no-store"),cacheTime=0)
             }catch(e:CancellationException){throw e}
              catch(e:Exception){
                 return false
@@ -2289,6 +2347,16 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
                                     6->4000L;else->5000L
                                 })
                             ElevateAniListAudit.tracker("SAVE_VERIFY", tracker.repo.idPrefix, id, sn)
+                            if (prefix == "mal") {
+                                verified = ElevateAniListAudit.owned("ELEVATE_HISTORY") {
+                                    malDirectVerify(tracker, remote,
+                                        draft.status != before.status || verifyCompletion,
+                                        draft.watched != before.watched || verifyCompletion,
+                                        draft.score != before.score)
+                                }
+                                if (verified) break
+                                continue
+                            }
                             val read = ElevateAniListAudit.owned("ELEVATE_HISTORY") { tracker.repo.status(id) }
                             val got = read.getOrNull()
                             verified = got != null && (if (verifyRemoval) {
@@ -2305,19 +2373,8 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
                             })
                             if (verified) break
                         }
-                        if(!verified && prefix=="mal" && issued.getOrNull()==true) {
-                            for(attempt in 1..2) {
-                                if(attempt>1)kotlinx.coroutines.delay(2000L)
-                                verified=malDirectVerify(tracker,remote,
-                                    draft.status!=before.status,
-                                    draft.watched!=before.watched,
-                                    draft.score!=before.score)
-                                if(verified)break
-                            }
-                            if(!verified) {
-                                writeAcceptedButUnconfirmed=true
-                            }
-                        }
+                        if(!verified && prefix=="mal" && issued.getOrNull()==true)
+                            writeAcceptedButUnconfirmed=true
                         if (!verified && prefix == "kitsu" && remote.status != SyncWatchType.NONE) {
                             val fallback = kitsuFallback(id, remote, tracker.repo)
                             if (fallback) {
@@ -2390,7 +2447,13 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
                 nativeScope?.invalidate(prefix)
                 if (prefix == "simkl") clearScoreRead()
                 if(result || writeAcceptedButUnconfirmed) {
-                    MainActivity.reloadLibraryEvent(false)
+                    // Refresh only the changed provider. A retained library may
+                    // be displaying another service; its data is unrelated to this write.
+                    fragment.activity?.let { activity ->
+                        val library = ViewModelProvider(activity)[LibraryViewModel::class.java]
+                        if (library.currentSyncApi?.idPrefix == prefix && library.pages.value != null)
+                            library.reloadPages(false)
+                    }
                     val model=syncModel
                     if(active && model!=null) {
                         ElevateAniListAudit.event("HISTORY_NATIVE_REFRESH", "season=$sn")
@@ -2426,7 +2489,8 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
                 if(attempt>0)kotlinx.coroutines.delay(if(attempt==1)350L else 900L)
                 val response=try {
                     app.get("https://api.myanimelist.net/v2/anime/$animeId",
-                        headers=headers,params=mapOf("fields" to "my_list_status"),
+                        headers=headers + ("Cache-Control" to "no-cache, no-store"),
+                        params=mapOf("fields" to "my_list_status"),
                         cacheTime=0)
                 }catch(e: CancellationException){throw e}
                  catch(e: Exception){
