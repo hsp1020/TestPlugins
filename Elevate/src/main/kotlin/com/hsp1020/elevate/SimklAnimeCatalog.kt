@@ -18,8 +18,11 @@ internal object SimklAnimeCatalog {
     }
     data class Detail(val title: Title, val relations: List<Title>)
     data class Row(val id: String, val local: Int, val season: Int?, val episode: Int?,
-        val rating: Double?)
+        val rating: Double?, val date: String? = null)
     data class Hit(val title: Title, val row: Row)
+
+    // Temporary diagnostics: catalog IDs only, no auth headers or playback URLs.
+    private fun audit(message: String) = android.util.Log.d("ElevateSimklAudit", message)
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val gate = Semaphore(3)
@@ -30,9 +33,11 @@ internal object SimklAnimeCatalog {
         suspend fun get(key: String, load: suspend () -> T?): T? {
             val task = synchronized(values) {
                 values[key]?.takeIf { System.currentTimeMillis() - it.first in 0 until TTL }
-                    ?.let { return it.second }
+                    ?.let { audit("CATALOG cache key=$key"); return it.second }
                 flights[key] ?: scope.async(start = CoroutineStart.LAZY) {
+                    val started = android.os.SystemClock.elapsedRealtime()
                     val value = load()
+                    audit("CATALOG key=$key success=${value != null} ms=${android.os.SystemClock.elapsedRealtime() - started}")
                     if (value != null) synchronized(values) {
                         values[key] = System.currentTimeMillis() to value
                         while (values.size > 32 || values.values.sumOf { weight(it.second) } > limit)
@@ -52,6 +57,7 @@ internal object SimklAnimeCatalog {
     }
     private val details = Cache<Detail>(1024) { 1 + it.relations.size }
     private val episodes = Cache<List<Row>>(6000) { 1 + it.size }
+    private val tvIdentities = Cache<String>(48) { 1 }
     private fun positive(value: String?): String? = value?.toLongOrNull()
         ?.takeIf { it > 0 }?.toString()
     private fun JSONObject.text(field: String): String? = optString(field)
@@ -77,13 +83,14 @@ internal object SimklAnimeCatalog {
     }.getOrNull()
 
     private suspend fun body(path: String): String? {
-        val key = clientId() ?: return null
+        val key = if (path.startsWith("tv/")) null else clientId()
         return try {
             withTimeoutOrNull(6_000L) {
                 gate.withPermit {
                     val response = app.get("https://api.simkl.com/$path",
-                        params = mapOf("client_id" to key),
-                        headers = mapOf("simkl-api-key" to key), timeout = 5L)
+                        params = key?.let { mapOf("client_id" to it) } ?: emptyMap(),
+                        headers = key?.let { mapOf("simkl-api-key" to it) } ?: emptyMap(), timeout = 5L)
+                    audit("HTTP path=$path code=${response.code}")
                     if (response.code == 200) response.text.takeIf { it.length <= 2 * 1024 * 1024 }
                     else null
                 }
@@ -92,12 +99,15 @@ internal object SimklAnimeCatalog {
         catch (_: Exception) { null }
     }
 
-    suspend fun detail(id: String?): Detail? {
+    suspend fun detail(id: String?, tv: Boolean = false): Detail? {
         val key = positive(id) ?: return null
-        return details.get(key) {
-            val raw = body("anime/$key") ?: return@get null
+        val route = if (tv) "tv" else "anime"
+        return details.get("$route/$key") {
+            val raw = body("$route/$key") ?: return@get null
             val root = runCatching { JSONObject(raw) }.getOrNull() ?: return@get null
-            val current = title(root)?.takeIf { it.id == key && root.text("type") == "anime" }
+            val current = title(root)?.takeIf {
+                it.id == key && root.text("type") == (if (tv) "show" else "anime")
+            }
                 ?: return@get null
             val array = root.optJSONArray("relations")
             Detail(current, (0 until (array?.length() ?: 0)).mapNotNull { i ->
@@ -106,10 +116,11 @@ internal object SimklAnimeCatalog {
         }
     }
 
-    suspend fun rows(id: String?): List<Row>? {
+    suspend fun rows(id: String?, tv: Boolean = false): List<Row>? {
         val key = positive(id) ?: return null
-        return episodes.get(key) {
-            val raw = body("anime/episodes/$key") ?: return@get null
+        val route = if (tv) "tv" else "anime"
+        return episodes.get("$route/$key") {
+            val raw = body("$route/episodes/$key") ?: return@get null
             val array = runCatching { JSONArray(raw) }.getOrNull() ?: return@get null
             if (array.length() > 5000) return@get null
             (0 until array.length()).mapNotNull { i ->
@@ -120,18 +131,62 @@ internal object SimklAnimeCatalog {
                 val tvdb = ep.optJSONObject("tvdb")
                 val rating = ep.optJSONObject("ratings")?.optJSONObject("imdb")
                     ?.optDouble("rating", Double.NaN)?.takeIf { it.isFinite() && it > 0 && it <= 10 }
-                Row(rowId, local, tvdb?.optInt("season", -1)?.takeIf { it >= 0 },
-                    tvdb?.optInt("episode")?.takeIf { it > 0 }, rating)
+                val season = if (tv) ep.optInt("season", -1).takeIf { it > 0 }
+                    else tvdb?.optInt("season", -1)?.takeIf { it >= 0 }
+                val number = if (tv) local else tvdb?.optInt("episode")?.takeIf { it > 0 }
+                Row(rowId, local, season, number, rating, ep.text("date"))
             }
+        }
+    }
+
+    /** Public TV redirect: no user token or application key is required. */
+    suspend fun tvId(tmdb: String?, imdb: String?, known: String?): String? {
+        val tmdbId = positive(tmdb)
+        val imdbId = imdb?.takeIf { it.matches(Regex("tt[0-9]+")) }
+        if (tmdbId == null && imdbId == null) return null
+        return tvIdentities.get("$tmdbId:$imdbId") {
+            suspend fun verify(id: String?): String? = detail(id, tv = true)?.title?.takeIf {
+                (tmdbId == null || it.ids["tmdb"] == tmdbId) &&
+                    (imdbId == null || it.ids["imdb"] == imdbId)
+            }?.id
+            verify(known)?.let { return@get it }
+            val queries = listOfNotNull(tmdbId?.let { "tmdb" to it }, imdbId?.let { "imdb" to it })
+            for ((kind, value) in queries) {
+                val id = try {
+                    withTimeoutOrNull(5_000L) {
+                        gate.withPermit {
+                            val response = app.get("https://api.simkl.com/redirect",
+                                params = mapOf("to" to "simkl", kind to value, "type" to "show"),
+                                allowRedirects = false, timeout = 4L)
+                            val uri = (response.headers["Location"] ?: response.headers["location"])
+                                ?.let(android.net.Uri::parse)
+                            audit("TV_REDIRECT $kind=$value code=${response.code}")
+                            if (response.code in 300..399 &&
+                                uri != null && uri.host in setOf("simkl.com", "www.simkl.com") &&
+                                uri.pathSegments.firstOrNull() == "tv")
+                                positive(uri.pathSegments.getOrNull(1)) else null
+                        }
+                    }
+                } catch (e: CancellationException) { throw e }
+                catch (_: Exception) { null }
+                verify(id)?.let { return@get it }
+            }
+            null
         }
     }
 
     /** Do not infer identity from a shared IMDb/TMDB id, or choose among duplicate coordinates. */
     suspend fun find(seed: String?, tvdb: String?, season: Int, episode: Int): Hit? {
+        val started = android.os.SystemClock.elapsedRealtime()
+        audit("FRANCHISE begin seed=$seed tvdb=$tvdb S${season}E$episode")
         if (tvdb == null || season <= 0 || episode <= 0) return null
-        val detail = detail(seed)?.takeIf { it.title.ids["tvdb"] == tvdb } ?: return null
+        val detail = detail(seed)?.takeIf { it.title.ids["tvdb"] == tvdb } ?: run {
+            audit("FRANCHISE no verified detail seed=$seed tvdb=$tvdb")
+            return null
+        }
         val candidates = (listOf(detail.title) + detail.relations)
             .filter { it.ids["tvdb"] == tvdb && it.type != "movie" }.distinctBy { it.id }
+        audit("FRANCHISE relations=${detail.relations.size} depth=1 candidates=${candidates.map { it.id }}")
         if (candidates.size > 24) return null
         val matches = ArrayList<Hit>()
         for (batch in candidates.chunked(3)) {
@@ -139,14 +194,23 @@ internal object SimklAnimeCatalog {
                 async { candidate to rows(candidate.id) }
             }.awaitAll() }
             for ((candidate, rows) in results) {
-                if (rows == null) return null
+                if (rows == null) {
+                    audit("FRANCHISE episode list missing id=${candidate.id}")
+                    return null
+                }
+                audit("FRANCHISE candidate=${candidate.id} rows=${rows.size}")
                 for (row in rows) if (row.season == season && row.episode == episode) {
                     matches.add(Hit(candidate, row))
-                    if (matches.size > 1) return null
+                    if (matches.size > 1) {
+                        audit("FRANCHISE ambiguous ids=${matches.map { it.title.id }}")
+                        return null
+                    }
                 }
             }
         }
-        return matches.singleOrNull()
+        return matches.singleOrNull().also {
+            audit("FRANCHISE result=${it?.title?.id} local=${it?.row?.local} kitsu=${it?.title?.ids?.get("kitsu")} ms=${android.os.SystemClock.elapsedRealtime() - started}")
+        }
     }
 
 }

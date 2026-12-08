@@ -533,6 +533,7 @@ internal class RatingPlotImageHook(
                 val page = (model.page.value as? Resource.Success<ResultData>)?.value
                 if (page == null || page.url != update.url ||
                     page.syncData["stremioc_recommendation_entry"] != update.entry) {
+                    android.util.Log.d("StremioSimklAudit", "RELATION UI skipped urlMatch=${page?.url == update.url} entryMatch=${page?.syncData?.get("stremioc_recommendation_entry") == update.entry} cards=${update.cards.size}")
                     return
                 }
                 @Suppress("UNCHECKED_CAST")
@@ -541,6 +542,7 @@ internal class RatingPlotImageHook(
                     return
                 }
                 target.value = update.cards
+                android.util.Log.d("StremioSimklAudit", "RELATION UI applied cards=${update.cards.size}")
             }
             model.page.observe(fragment.viewLifecycleOwner) { value ->
                 val page = (value as? Resource.Success<ResultData>)?.value ?: return@observe

@@ -3985,6 +3985,7 @@ open class StremioC(
         // Traverse both relation directions; use priority only for lookup order.
         // At each depth, never select a candidate before evaluating its siblings.
         for (depth in 0..3) {
+            android.util.Log.d("StremioSimklAudit", "KITSU_FRANCHISE S${season}E$episode depth=$depth frontier=$frontier visited=${visited.size}")
             val links = mutableListOf<Pair<String, String>>()
             val matches = mutableListOf<AnimeEpisodeRoute>()
             for (id in frontier) {
@@ -4082,7 +4083,9 @@ open class StremioC(
             val route = AnimeEpisodeRoute(if (valid) mapped else null,
                 if (source == "kitsu") sourceId.toString() else if (valid) mapped?.kitsuId else null,
                 loadData.episode.takeIf { it > 0 }, loadData.absoluteEpisode, "ORIGINAL_$source")
-            return route
+            return route.also {
+                android.util.Log.d("StremioSimklAudit", "ROUTE final imdb=$imdb source=$source:$sourceId S${season}E$episode via=${it.via} kitsu=${it.kitsuId} local=${it.episode}")
+            }
         }
         var found: Triple<String, Int, Int?>? = null
         if (imdb != null && season != null && episode != null) {
@@ -4119,7 +4122,9 @@ open class StremioC(
             }
             val route = AnimeEpisodeRoute(if (valid) mapped else null, kitsu, local,
                 found.third, "KITSU_IMDB")
-            return route
+            return route.also {
+                android.util.Log.d("StremioSimklAudit", "ROUTE final imdb=$imdb source=$source:$sourceId S${season}E$episode via=${it.via} kitsu=${it.kitsuId} local=${it.episode}")
+            }
         }
         if (originalImdb && season == 0) {
             return AnimeEpisodeRoute(null, null, null, null, "SPECIAL_UNVERIFIED")
@@ -4171,29 +4176,36 @@ open class StremioC(
                             fromKitsu.malId == tvdb.malId)
                     val selected = if (matches) fromKitsu!! else tvdb
                     val route = AnimeEpisodeRoute(selected, kitsuId, tvdbEpisode, null, "AIO_TVDB_LOOKUP")
-                    return route
+                    return route.also {
+                android.util.Log.d("StremioSimklAudit", "ROUTE final imdb=$imdb source=$source:$sourceId S${season}E$episode via=${it.via} kitsu=${it.kitsuId} local=${it.episode}")
+            }
                 }
             }
             if (season > 0) {
+                val simklStarted = android.os.SystemClock.elapsedRealtime()
                 val simkl = try { withTimeoutOrNull(4_000L) {
                     val simklSeed = listOfNotNull(mapped, fallbackMapping).firstOrNull {
                         it.simklId != null && it.tvdbId == tvdbId
                     } ?: fetchAnimeSeasonMapping(
                         loadData.copy(season = null, episode = null, imdbSeason = null, imdbEpisode = null)
                     )?.takeIf { it.simklId != null && (tvdbId == null || it.tvdbId == tvdbId) }
+                    android.util.Log.d("StremioSimklAudit", "ROUTE Simkl seed=${simklSeed?.simklId} tvdb=${simklSeed?.tvdbId} S${season}E$episode")
                     if (simklSeed != null) resolveSimklFranchise(
                         simklSeed, imdb, simklSeed.tvdbId, season, episode
                     ) else null
                 } } catch (e: CancellationException) { throw e }
                 catch (_: Exception) { null }
+                android.util.Log.d("StremioSimklAudit", "ROUTE Simkl result=${simkl?.via} kitsu=${simkl?.kitsuId} local=${simkl?.episode} S${season}E$episode ms=${android.os.SystemClock.elapsedRealtime() - simklStarted}")
                 if (simkl != null) return simkl
             }
+            val kitsuStarted = android.os.SystemClock.elapsedRealtime()
             val franchise = withTimeoutOrNull(15000L) {
                 resolveKitsuFranchiseFallback(
                     mapped?.kitsuId ?: fallbackMapping?.kitsuId, tvdbId,
                     mapped?.tvdbSeason ?: fallbackMapping?.tvdbSeason, season, episode
                 )
             }
+            android.util.Log.d("StremioSimklAudit", "ROUTE Kitsu result=${franchise?.via} kitsu=${franchise?.kitsuId} local=${franchise?.episode} S${season}E$episode ms=${android.os.SystemClock.elapsedRealtime() - kitsuStarted}")
             if (franchise != null) {
                 return franchise
             }
@@ -4202,7 +4214,9 @@ open class StremioC(
         val route = AnimeEpisodeRoute(if (verified) mapped else null,
             if (verified) mapped?.kitsuId else null,
             local, converted?.second, if (verified) "AIO_TVDB" else "UNVERIFIED")
-        return route
+        return route.also {
+                android.util.Log.d("StremioSimklAudit", "ROUTE final imdb=$imdb source=$source:$sourceId S${season}E$episode via=${it.via} kitsu=${it.kitsuId} local=${it.episode}")
+            }
     }
 
     private data class IntegrationData(
@@ -5223,6 +5237,7 @@ open class StremioC(
                 val id = SimklAnimeCatalog.entryId(row.id) ?: return@mapNotNull null
                 if (id.kind == source.kind) row.type to id.value else null
             }.toSet()
+            android.util.Log.d("StremioSimklAudit", "RELATION begin source=${source.kind}:${source.value} type=$sourceType existing=$existing seeds=${seeds.map { it.simklId }}")
             if (existing.isEmpty()) return current
 
             // Mappings are only a way to obtain a Simkl catalog ID. The original
@@ -5254,10 +5269,18 @@ open class StremioC(
                     provider.fetchAnimeSeasonMapping(LoadData(id = source.format(source.value, sourceType),
                         isAnime = true), relationLookup = source)?.takeIf { matches(it) }
                 } else seeds.firstOrNull { it.simklId != null }
-                mapped?.simklId?.toString() ?: return current
+                mapped?.simklId?.toString() ?: run {
+                    android.util.Log.d("StremioSimklAudit", "RELATION missing Simkl seed")
+                    return current
+                }
             }
-            val detail = SimklAnimeCatalog.detail(seedId) ?: return current
+            android.util.Log.d("StremioSimklAudit", "RELATION seed=$seedId source=${source.kind}:${source.value}")
+            val detail = SimklAnimeCatalog.detail(seedId) ?: run {
+                android.util.Log.d("StremioSimklAudit", "RELATION detail failed seed=$seedId")
+                return current
+            }
             val rows = SimklAnimeCatalog.sequence(detail, source, sourceType, existing) ?: return current
+            android.util.Log.d("StremioSimklAudit", "RELATION replaced old=${current.size} new=${rows.size} ids=${rows.map { it.ids[source.kind] }}")
             return rows.map { row ->
                 val value = row.ids.getValue(source.kind)
                 val id = source.format(value, row.mediaType)
@@ -5350,6 +5373,7 @@ open class StremioC(
                 StremioC.simklSuggestionScope.launch {
                     val selected = try { expanded.await() } catch (e: CancellationException) { throw e }
                         catch (_: Exception) { relations }
+                    android.util.Log.d("StremioSimklAudit", "RELATION refresh old=${relations.size} selected=${selected.size}")
                     val ready = simklJob?.isCompleted == true
                     val initial = if (ready) try { simklJob?.await().orEmpty() }
                         catch (e: CancellationException) { throw e } catch (_: Exception) { emptyList() }
@@ -6380,6 +6404,7 @@ open class StremioC(
                 ?: detailedEntry.kitsuIdExt?.let { "kitsu:$it" }
                 ?: fetchedMalId?.let { "mal:$it" } ?: detailedEntry.malIdExt?.let { "mal:$it" }
                 ?: fetchedAniListId?.let { "anilist:$it" }
+            android.util.Log.d("StremioSimklAudit", "RELATION schedule source=${relationSource?.kind}:${relationSource?.value} type=$relationEntryType links=${relations.map { it.id }} anime=$isAnimeMedia confirmedNonAnime=$confirmedNonAnime")
             val expandedRelations = if (relationSource != null && relations.any {
                     SimklAnimeCatalog.entryId(it.id)?.kind == relationSource.kind
                 } && (isAnimeMedia || addonAnime || !confirmedNonAnime || relationSource.kind == "simkl"))

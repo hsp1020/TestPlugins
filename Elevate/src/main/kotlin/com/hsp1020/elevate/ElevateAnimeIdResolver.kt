@@ -239,6 +239,7 @@ internal object ElevateAnimeIdResolver {
         val flight = synchronized(verifiedCache) {
             verifiedCache[baseKey]?.takeIf { now - it.first < 3_600_000L }
                 ?.second?.takeIf { it.mapping.hasIds(requiredIds) }?.let {
+                    android.util.Log.d("ElevateSimklAudit", "ROUTE cache feature=$feature S${season}E$episode via=${it.via} kitsu=${it.mapping.kitsu} local=${it.localEpisode}")
                     return it
                 }
             verifiedCache[key]?.takeIf { now - it.first < if (it.second == null) 120_000L else 3_600_000L }
@@ -246,6 +247,7 @@ internal object ElevateAnimeIdResolver {
                     return it.second
                 }
             verifiedFlights[key] ?: scope.async(start = CoroutineStart.LAZY) {
+                val routeStarted = android.os.SystemClock.elapsedRealtime()
                 val source = original?.let { Regex("^(kitsu|mal|anilist):([0-9]+)$").matchEntire(it) }
                 // A supplied season mapping only replaces identity discovery. The
                 // original ID / Kitsu episode confirmation is still mandatory.
@@ -330,22 +332,26 @@ internal object ElevateAnimeIdResolver {
                                     return@withTimeoutOrNull VerifiedEpisode(checked, local, "AIO_TVDB")
                             }
                         }
+                        val simklStarted = android.os.SystemClock.elapsedRealtime()
                         val simkl = try { withTimeoutOrNull(4_000L) {
                             val seed = listOfNotNull(mapped, supplied).firstOrNull {
                                 it.imdb == imdb && it.simkl != null && it.tvdb != null
                             } ?: resolveByField("imdbId", imdb, null, allowTrackerOnly = true)
                                 ?.takeIf { it.imdb == imdb && it.simkl != null && it.tvdb != null }
                             val parent = seed?.tvdb
+                            android.util.Log.d("ElevateSimklAudit", "ROUTE Simkl seed=${seed?.simkl} tvdb=$parent feature=$feature S${season}E$episode")
                             if (parent != null) simklEpisode(seed, imdb, parent, season, episode, requiredIds)
                             else null
                         } } catch (e: CancellationException) { throw e }
                         catch (_: Exception) { null }
+                        android.util.Log.d("ElevateSimklAudit", "ROUTE Simkl result=${simkl?.via} S${season}E$episode ms=${android.os.SystemClock.elapsedRealtime() - simklStarted}")
                         simkl?.let { return@withTimeoutOrNull it }
                         if (tvdbId != null && mapped != null && mapped.kitsu != null) {
                             franchiseEpisode(mapped.kitsu, tvdbId, mapped.tvdbSeason, season, episode, feature)
                         } else null
                     } else null
                 }
+                android.util.Log.d("ElevateSimklAudit", "ROUTE final feature=$feature imdb=$imdb S${season}E$episode via=${resolved?.via} kitsu=${resolved?.mapping?.kitsu} local=${resolved?.localEpisode} ms=${android.os.SystemClock.elapsedRealtime() - routeStarted}")
                 // Only explicit cached no-mapping responses establish absence.
                 val confirmedMissing = resolved == null && if (source != null) {
                     val field = when (source.groupValues[1]) {
@@ -474,6 +480,7 @@ internal object ElevateAnimeIdResolver {
         val visited = mutableSetOf(seed)
         var frontier = listOf(seed)
         for (depth in 0..5) {
+            android.util.Log.d("ElevateSimklAudit", "KITSU_FRANCHISE feature=$feature S${season}E$episode depth=$depth frontier=$frontier visited=${visited.size}")
             val links = mutableListOf<Pair<String, String>>()
             val matches = mutableListOf<VerifiedEpisode>()
             for (id in frontier) {

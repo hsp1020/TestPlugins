@@ -894,21 +894,28 @@ internal class ElevateMetadataSwap(
             ids: ElevateMediaIdentity.Ids,
             animeId: String?,
             mappings: List<ElevateAnimeIdResolver.Mapping>,
-            tmdbKeys: Set<String>
+            tmdbKeys: Set<String>, anime: Boolean
         ) {
-            if (inputs.isEmpty() || metadata?.source != "TMDB" ||
+            if (metadata?.source != "TMDB" ||
                 prefs.getString(ElevateFeaturePrefs.METADATA_SWAP_PROVIDER, "TMDB") != "TMDB") return
             val generation = serial
             ratingJob?.cancel()
+            // TMDB presentation is independent of the IMDb request and its outcome.
+            episodeRatings.show(emptyMap(), tmdbKeys)
+            android.util.Log.d("ElevateSimklAudit",
+                "RATING schedule anime=$anime title=$animeId inputs=${inputs.size} tmdb=${tmdbKeys.size}")
+            if (inputs.isEmpty()) return
             ratingJob = scope.launch {
                 val ratings = try { withContext(Dispatchers.IO) {
-                    ElevateEpisodeRatings.fetch(inputs, ids, animeId, mappings)
+                    ElevateEpisodeRatings.fetch(inputs, ids, animeId, mappings, anime)
                 } } catch (e: CancellationException) { throw e }
                 catch (_: Exception) { emptyMap() }
                 if (generation == serial && fragment.isAdded &&
                     metadata?.source == "TMDB" &&
                     prefs.getString(ElevateFeaturePrefs.METADATA_SWAP_PROVIDER, "TMDB") == "TMDB" &&
                     prefs.getBoolean(ElevateFeature.METADATA_SWAP.name, false)) {
+                    android.util.Log.d("ElevateSimklAudit",
+                        "RATING publish matched=${ratings.size} rated=${ratings.values.count { it != null }} tmdb=${tmdbKeys.size}")
                     episodeRatings.show(ratings, tmdbKeys)
                 }
             }
@@ -1816,6 +1823,7 @@ internal class ElevateMetadataSwap(
                     verifiedAddonEpisodes(mappingBase, source, seasonMappings, imdb, anime,
                         specialSeason, sourceStatuses, titleScoped)
                 else emptyMap()
+                val ratingTargets = mutableMapOf<Pair<Int, Int>, Triple<String, Int, Int>>()
                 val tmdbEpisodes = withContext(Dispatchers.IO) {
                     val dateParser = java.text.SimpleDateFormat("yyyy-MM-dd", Locale.ROOT).apply {
                         isLenient = false
@@ -1984,6 +1992,7 @@ internal class ElevateMetadataSwap(
                     val textGaps = linkedMapOf<Pair<String, Int>, MutableList<EpisodeTextGap>>()
                     fun record(key: Pair<Int, Int>, target: Triple<String, Int, Int>, data: EpisodeMeta) {
                         result[key] = data.copy(tmdbNumber = target.third)
+                        if (source.source == "TMDB" && !anime) ratingTargets[key] = target
                         val addon = (if (completeAio) source.episodes[key] else verifiedAddon[key])
                             ?.withoutDefaultAt(target.third)
                         val title = addon?.realName == null && data.realName == null
@@ -2367,18 +2376,39 @@ internal class ElevateMetadataSwap(
                 resolvedHostBase = base
                 resolvedHostResult = indexedResult
                 publishHostEpisodes(indexedResult)
-                if (anime && source.source == "TMDB") {
+                if (source.source == "TMDB") {
                     val ratingMappings = (listOfNotNull(directMapping) +
                         seasonMappings.values.filterNotNull()).distinct()
-                    val tmdbKeys = if (preserveSourceRating) emptySet() else base.mapNotNull { ep ->
-                        val key = ep.seasonIndex?.let { it to ep.episode }
-                        val tmdbRating = key?.let { tmdbEpisodes[it]?.rating }
-                        ep.data.takeIf { tmdbRating != null }
+                    // TMDB mode presents the existing episode score with the TMDB icon,
+                    // including StremioC's preserved addon/TMDB score.
+                    val tmdbKeys = base.mapNotNull { ep ->
+                        val score = (indexedResult[ep.id to ep.data] ?: ep).score
+                        ep.data.takeIf { score?.toFloat(10)?.let { n -> n.isFinite() && n > 0 && n <= 10 } == true }
                     }.toSet()
-                    requestEpisodeRatings(base.mapNotNull { ep ->
-                        val s = ep.seasonIndex?.takeIf { it == ep.season } ?: return@mapNotNull null
-                        ElevateEpisodeRatings.Input(ep.data, s, ep.episode)
-                    }, ids, titleId?.takeIf { titleScoped }, ratingMappings, tmdbKeys)
+                    // Native anime providers often expose tracker IDs in syncData
+                    // instead of a Stremio-style original ID or JSON episode payload.
+                    val ratingTitle = titleId?.takeIf { titleScoped } ?: if (
+                        nativeAnime && seasons.none { it > 1 } && ids.original?.startsWith("tt") != true &&
+                        directMapping != null
+                    ) animeLookup?.let { (kind, id) ->
+                        val mappedId = when (kind) {
+                            "kitsu" -> directMapping.kitsu
+                            "mal" -> directMapping.mal
+                            "anilist" -> directMapping.anilist
+                            else -> null
+                        }
+                        if (mappedId == id) "$kind:$id" else null
+                    } else null
+                    val ratingInputs = base.mapNotNull { ep ->
+                        val s = ep.seasonIndex?.takeIf { it == ep.season }
+                            ?: 1.takeIf { nativeAnime && ratingTitle != null && ep.season in listOf(null, 1) }
+                            ?: return@mapNotNull null
+                        if (s <= 0 || ep.episode <= 0 || s == specialSeason) return@mapNotNull null
+                        val key = s to ep.episode
+                        ElevateEpisodeRatings.Input(ep.data, s, ep.episode,
+                            ratingTargets[key], tmdbEpisodes[key]?.date)
+                    }
+                    requestEpisodeRatings(ratingInputs, ids, ratingTitle, ratingMappings, tmdbKeys, anime)
                 }
             }
         }

@@ -21,9 +21,11 @@ import kotlin.math.roundToInt
 
 /** Presentation only. The native episode score, identity and playback payload remain untouched. */
 internal class ElevateEpisodeRatings(private val fragment: Fragment, private val artwork: Resources?) {
-    data class Input(val data: String, val season: Int, val number: Int)
+    data class Input(val data: String, val season: Int, val number: Int,
+        val target: Triple<String, Int, Int>? = null, val date: String? = null)
 
     companion object {
+        private fun audit(message: String) = android.util.Log.d("ElevateSimklAudit", message)
         private val localId = Regex("^(kitsu|mal|anilist):([1-9][0-9]*)(?::([0-9]+))?(?::([1-9][0-9]*))?$")
         private val imdbId = Regex("^tt[0-9]+$")
         private val imdbEpisode = Regex("^(tt[0-9]+):([0-9]+):([1-9][0-9]*)$")
@@ -36,7 +38,7 @@ internal class ElevateEpisodeRatings(private val fragment: Fragment, private val
             fun text(key: String) = json?.optString(key)?.takeIf { it.isNotBlank() && it != "null" }
             fun number(key: String) = json?.optInt(key, -1)?.takeIf { it >= 0 }
             if (number("season") == 0 || number("imdbSeason") == 0) return null
-            val raw = text("id")
+            val raw = text("id") ?: input.data.takeIf { localId.matches(it) || imdbEpisode.matches(it) }
             val local = localId.matchEntire(raw.orEmpty())
                 ?: localId.matchEntire(text("originalAnimeId").orEmpty())
                 ?: localId.matchEntire(titleId.orEmpty())
@@ -70,8 +72,18 @@ internal class ElevateEpisodeRatings(private val fragment: Fragment, private val
 
         /** Resolve title-local rows once per distinct source title, never once per episode. */
         suspend fun fetch(inputs: List<Input>, ids: ElevateMediaIdentity.Ids, titleId: String?,
-            mappings: List<ElevateAnimeIdResolver.Mapping>): Map<String, Double?> = coroutineScope {
+            mappings: List<ElevateAnimeIdResolver.Mapping>, anime: Boolean): Map<String, Double?> = coroutineScope {
             withTimeoutOrNull(12_000L) {
+                audit("RATING begin anime=$anime ids=${ids.asMap()} title=$titleId inputs=${inputs.size} mappings=${mappings.map { "${it.simkl}:${it.kitsu}" }}")
+                if (!anime) return@withTimeoutOrNull fetchTv(inputs, ids)
+                audit("RATING input formats=" + inputs.groupingBy {
+                    when {
+                        it.data.startsWith("{") -> "JSON"
+                        localId.matches(it.data) -> "LOCAL_ID"
+                        imdbEpisode.matches(it.data) -> "IMDB_ID"
+                        else -> "NATIVE"
+                    }
+                }.eachCount() + " seasons=" + inputs.groupingBy { it.season }.eachCount())
                 val lookups = inputs.mapNotNull { lookup(it, ids, titleId) }
                 val imdbs = lookups.mapNotNull { it.imdb }.distinct()
                 if (imdbs.size > 8) return@withTimeoutOrNull emptyMap()
@@ -92,6 +104,7 @@ internal class ElevateEpisodeRatings(private val fragment: Fragment, private val
                     }
                 }.groupBy { it.first }.mapNotNull { (_, rows) -> rows.distinct().singleOrNull() }
                 val groups = local.groupBy { it.second }
+                audit("RATING anime inputs=${inputs.size} lookup=${lookups.size} local=${local.size} groups=${groups.mapValues { it.value.size }}")
                 if (groups.size > 48) return@withTimeoutOrNull emptyMap()
 
                 val seed = (mappings.firstOrNull { it.simkl != null }?.simkl ?: ids.simkl)
@@ -116,19 +129,58 @@ internal class ElevateEpisodeRatings(private val fragment: Fragment, private val
                                     ?: ElevateAnimeIdResolver.resolve(kind, id)
                             val title = relation ?: mapped?.takeIf { mappingKey(it, kind) == id }
                                 ?.simkl?.let { SimklAnimeCatalog.detail(it)?.title }
-                            if (title == null || key !in title.keys)
+                            if (title == null || key !in title.keys) {
+                                audit("RATING identity missing key=$key mapped=${mapped?.simkl}")
                                 return@withPermit emptyList<Pair<String, Double?>>()
+                            }
                             val rows = SimklAnimeCatalog.rows(title.id).orEmpty()
                                 .groupBy { it.local }.mapNotNull { (n, matches) ->
                                     matches.singleOrNull()?.let { n to it.rating }
                                 }.toMap()
-                            requested.mapNotNull { (data, _, n) ->
+                            val result = requested.mapNotNull { (data, _, n) ->
                                 if (n in rows) data to rows[n] else null
                             }
+                            audit("RATING anime key=$key simkl=${title.id} requested=${requested.size} matched=${result.size} rated=${result.count { it.second != null }}")
+                            result
                         }
                     }
                 }.awaitAll().flatten().toMap()
             } ?: emptyMap()
+        }
+
+        private suspend fun fetchTv(inputs: List<Input>, ids: ElevateMediaIdentity.Ids): Map<String, Double?> {
+            val groups = inputs.filter { it.target != null && it.target.second > 0 }
+                .groupBy { it.target!!.first }
+            val result = mutableMapOf<String, Double?>()
+            audit("RATING tv targets=${groups.mapValues { it.value.size }} total=${inputs.size}")
+            val format = java.text.SimpleDateFormat("yyyy-MM-dd", Locale.ROOT).apply {
+                isLenient = false
+                timeZone = java.util.TimeZone.getTimeZone("UTC")
+            }
+            for ((tmdb, items) in groups) {
+                val imdb = ids.imdb.takeIf { ids.tmdb == null || ids.tmdb == tmdb }
+                val known = ids.simkl.takeIf { ids.tmdb == tmdb }
+                val simkl = SimklAnimeCatalog.tvId(tmdb, imdb, known) ?: continue
+                val rows = SimklAnimeCatalog.rows(simkl, tv = true).orEmpty()
+                    .filter { it.season != null && it.episode != null }
+                    .groupBy { it.season to it.episode }
+                for (input in items) {
+                    val target = input.target ?: continue
+                    val row = rows[target.second to target.third]?.singleOrNull() ?: continue
+                    // Dates catch obvious differences in provider season ordering.
+                    val expected = input.date?.take(10)
+                    val actual = row.date?.take(10)
+                    if (expected != null && actual != null) {
+                        val days = runCatching {
+                            kotlin.math.abs(format.parse(expected)!!.time - format.parse(actual)!!.time) / 86_400_000L
+                        }.getOrNull()
+                        if (days != null && days >= 30) continue
+                    }
+                    result[input.data] = row.rating
+                }
+                audit("RATING tv tmdb=$tmdb simkl=$simkl rows=${rows.size} requested=${items.size} rated=${items.count { result[it.data] != null }}")
+            }
+            return result
         }
     }
 
@@ -236,7 +288,9 @@ internal class ElevateEpisodeRatings(private val fragment: Fragment, private val
                 val position = target.getChildViewHolder(row).bindingAdapterPosition
                 val item = if (position == RecyclerView.NO_POSITION) null
                     else adapter.getItemOrNull(position - adapter.headers)
-                if (item == null || item.data !in scores) { restore(view); continue }
+                if (item == null || (item.data !in scores && item.data !in tmdbKeys)) {
+                    restore(view); continue
+                }
                 val imdb = scores[item.data]
                 val other = item.score?.toFloat(10)?.takeIf { it.isFinite() && it > 0.1f && it <= 10f }
                 if (imdb == null && other == null) { restore(view); continue }
@@ -259,13 +313,14 @@ internal class ElevateEpisodeRatings(private val fragment: Fragment, private val
     }
 
     fun show(values: Map<String, Double?>, tmdb: Set<String>) {
-        clear()
-        if (values.isEmpty()) return
+        if (values.isEmpty() && tmdb.isEmpty()) { clear(); return }
+        val currentTree = fragment.view?.viewTreeObserver?.takeIf { it.isAlive }
+        if (tree !== currentTree) {
+            clear()
+            tree = currentTree?.also { it.addOnGlobalLayoutListener(globalLayout) }
+        }
         scores = values
         tmdbKeys = tmdb
-        tree = fragment.view?.viewTreeObserver?.takeIf { it.isAlive }?.also {
-            it.addOnGlobalLayoutListener(globalLayout)
-        }
         syncList()
         schedule()
     }
