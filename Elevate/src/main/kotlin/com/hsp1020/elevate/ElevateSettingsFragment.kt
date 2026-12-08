@@ -74,7 +74,7 @@ internal enum class ElevateFeature(
     PLOT_TRANSLATION("Home & Library", "Plot Translation",
         "Translate content descriptions, episode titles and episode descriptions into the app language, retaining original episode titles in parentheses."),
     PMDB_RATINGS("Home & Library", "Enhanced Ratings",
-        "Show PublicMetaDB ratings on home previews and detail pages, plus IMDb and TMDB episode ratings with Metadata Swap."),
+        "Show PublicMetaDB ratings on home previews and detail pages, plus IMDb and TMDB episode ratings."),
     EXTERNAL_DOWNLOADS("Home & Library", "External Downloads",
         "Download videos using an external app and recognize downloaded files in CloudStream."),
     LIBRARY_POSTERS("Home & Library", "Custom Posters",

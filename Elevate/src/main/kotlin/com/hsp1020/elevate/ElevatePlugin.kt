@@ -280,10 +280,8 @@ class ElevatePlugin : Plugin() {
         if (enabled(ElevateFeature.PMDB_RATINGS)) {
             if (mdbRatings == null) {
                 mdbRatings = ElevateMdbRatings(application, resources).also { it.start() }
-                metadataSwap?.replayEpisodeRatings()
             }
         } else {
-            metadataSwap?.cancelEpisodeRatingMapping()
             mdbRatings?.stop()
             mdbRatings = null
         }
@@ -347,8 +345,7 @@ class ElevatePlugin : Plugin() {
         }
         if (enabled(ElevateFeature.METADATA_SWAP)) {
             if (metadataSwap == null) {
-                metadataSwap = ElevateMetadataSwap(application,
-                    { fragment, request -> mdbRatings?.setEpisodeRatings(fragment, request) }) { fragment ->
+                metadataSwap = ElevateMetadataSwap(application) { fragment ->
                     plotTranslation?.refresh(fragment)
                 }.also { it.start() }
             }

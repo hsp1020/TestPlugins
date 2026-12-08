@@ -33,6 +33,7 @@ import com.lagradost.cloudstream3.TvType
 import com.lagradost.cloudstream3.app
 import com.lagradost.cloudstream3.mvvm.Resource
 import com.lagradost.cloudstream3.ui.result.ResultData
+import com.lagradost.cloudstream3.ui.result.ResultEpisode
 import com.lagradost.cloudstream3.ui.result.ResultViewModel2
 import com.lagradost.cloudstream3.utils.AppContextUtils.html
 import kotlinx.coroutines.CancellationException
@@ -69,54 +70,118 @@ internal class ElevateMdbRatings(
     private val episodeBindings = mutableMapOf<Fragment, EpisodeBinding>()
     private val prefs = application.getSharedPreferences(ElevateFeaturePrefs.FILE, android.content.Context.MODE_PRIVATE)
 
-    private fun episodeRatingsEnabled(provider: String): Boolean =
-        prefs.getBoolean(ElevateFeature.PMDB_RATINGS.name, false) &&
-            prefs.getBoolean(ElevateFeature.METADATA_SWAP.name, false) &&
-            prefs.getString(ElevateFeaturePrefs.METADATA_SWAP_PROVIDER, "TMDB") == provider
-
-    private inner class EpisodeBinding(val fragment: Fragment, val request: ElevateEpisodeRatings.Request) {
-        private val root = fragment.view
+    private inner class EpisodeBinding(val fragment: Fragment, val root: View) {
+        private val model = ViewModelProvider(fragment)[ResultViewModel2::class.java]
         private val presentation = ElevateEpisodeRatings(fragment, artwork)
+        private val owner = fragment.viewLifecycleOwner.isolatedElevateOwner()
         private var job: Job? = null
+        private var currentResponse: LoadResponse? = null
+        private var currentPublished: ElevateEpisodeMapping.Published? = null
+        private var currentRefs = emptySet<Triple<String, Int?, Int>>()
+        private var generation = 0
+        private val refresh = Runnable { update() }
+        private val pageObserver = Observer<Resource<ResultData>?> { schedule() }
+        private val episodeObserver = Observer<Resource<List<ResultEpisode>>?> { schedule() }
 
+        fun schedule() {
+            main.removeCallbacks(refresh)
+            main.post(refresh)
+        }
         fun start() {
-            presentation.show(emptyMap(), request.tmdbKeys, request.tmdbScores)
-            android.util.Log.d("ElevateSimklAudit",
-                "RATING schedule anime=${request.anime} title=${request.titleId} inputs=${request.inputs.size} tmdb=${request.tmdbKeys.size}")
-            if (request.inputs.isEmpty()) return
+            model.page.observe(owner, pageObserver)
+            model.episodes.observe(owner, episodeObserver)
+            schedule()
+        }
+
+        private fun reset() {
+            generation++
+            job?.cancel()
+            job = null
+            currentResponse = null
+            currentPublished = null
+            currentRefs = emptySet()
+            presentation.clear()
+        }
+
+        private fun update() {
+            if (fragment.view !== root || !fragment.isAdded ||
+                !prefs.getBoolean(ElevateFeature.PMDB_RATINGS.name, false)) { reset(); return }
+            val page = (model.page.value as? Resource.Success<ResultData>)?.value
+            if (page == null) { reset(); return }
+            val response = runCatching { responseField?.get(model) as? LoadResponse }.getOrNull()
+                ?.takeIf { it.url == page.url && it.type !in setOf(TvType.Movie, TvType.AnimeMovie) }
+            if (response == null) { reset(); return }
+            val visible = (model.episodes.value as? Resource.Success<List<ResultEpisode>>)?.value
+                ?: return
+            if (visible.isEmpty()) { reset(); return }
+            val all = ElevateEpisodeMapping.hostEpisodes(model, visible)
+            val published = ElevateEpisodeMapping.published(model, response, all)
+            val keys = all.mapTo(HashSet()) { Triple(it.data, it.seasonIndex, it.episode) }
+            if (currentResponse === response && currentPublished === published && currentRefs == keys) return
+            reset()
+            currentResponse = response
+            currentPublished = published
+            currentRefs = keys
+            val requested = generation
+            val locale = tmdbAppLocale(root.context)
+            val syncData = page.syncData.toMap()
             job = io.launch {
+                val resolved = try {
+                    val input = published?.input ?: ElevateEpisodeMapping.nativeInput(
+                        response, syncData, all, locale)
+                    val previous = published?.resolution
+                    val refs = published?.references
+                    val missing = refs?.any { ref ->
+                        ref.season >= 0 && ref.number > 0 &&
+                            (ref.season to ref.number) !in previous?.matches.orEmpty()
+                    } ?: true
+                    val resolution = if (previous != null && !missing) previous else try {
+                        ElevateEpisodeMapping.resolve(input, includeOmitted = true,
+                            includeText = false, previous = previous)
+                    } catch (e: CancellationException) { throw e }
+                    catch (e: Exception) { previous ?: throw e }
+                    val references = refs ?: resolution.references(all)
+                    resolution to references
+                } catch (e: CancellationException) { throw e }
+                catch (_: Exception) { return@launch }
+                val (resolution, references) = resolved
+                val inputs = references.mapNotNull { ref ->
+                    if (ref.season <= 0 || ref.number <= 0 || ref.season == resolution.specialSeason)
+                        return@mapNotNull null
+                    val match = resolution.matches[ref.season to ref.number]
+                    ElevateEpisodeRatings.Input(ref.data, ref.season, ref.number, match?.target, match?.date)
+                }
+                val tmdbScores = references.mapNotNull { ref ->
+                    val score = resolution.matches[ref.season to ref.number]?.score
+                        ?.takeIf { it.isFinite() && it > 0 && it <= 10 }
+                    score?.let { ref.data to it }
+                }.toMap()
+                fun stillCurrent() = requested == generation && episodeBindings[fragment] === this@EpisodeBinding &&
+                    fragment.isAdded && fragment.view === root &&
+                    (model.page.value as? Resource.Success<ResultData>)?.value?.url == response.url &&
+                    runCatching { responseField?.get(model) === response }.getOrDefault(false) &&
+                    prefs.getBoolean(ElevateFeature.PMDB_RATINGS.name, false)
+                withContext(Dispatchers.Main.immediate) {
+                    if (stillCurrent()) presentation.show(emptyMap(), tmdbScores)
+                }
+                if (inputs.isEmpty()) return@launch
                 val scores = try {
-                    ElevateEpisodeRatings.fetch(request.inputs, request.ids, request.titleId,
-                        request.mappings, request.anime)
+                    ElevateEpisodeRatings.fetch(inputs, resolution.ids, resolution.localTitle,
+                        resolution.mappings, resolution.anime)
                 } catch (e: CancellationException) { throw e }
                 catch (_: Exception) { emptyMap() }
                 withContext(Dispatchers.Main.immediate) {
-                    if (episodeBindings[fragment] !== this@EpisodeBinding ||
-                        !episodeRatingsEnabled(request.provider) || !fragment.isAdded || fragment.view !== root) return@withContext
-                    android.util.Log.d("ElevateSimklAudit",
-                        "RATING publish matched=${scores.size} rated=${scores.values.count { it != null }} tmdb=${request.tmdbKeys.size}")
-                    presentation.show(scores, request.tmdbKeys, request.tmdbScores)
+                    if (stillCurrent()) presentation.show(scores, tmdbScores)
                 }
             }
         }
 
         fun stop() {
-            job?.cancel()
-            job = null
-            presentation.clear()
+            main.removeCallbacks(refresh)
+            model.page.removeObserver(pageObserver)
+            model.episodes.removeObserver(episodeObserver)
+            reset()
         }
-    }
-
-    fun setEpisodeRatings(fragment: Fragment, request: ElevateEpisodeRatings.Request?) {
-        if (request == null || !episodeRatingsEnabled(request.provider) || !fragment.isAdded || fragment.view == null) {
-            episodeBindings.remove(fragment)?.stop()
-            return
-        }
-        if (episodeBindings[fragment]?.request === request) return
-        episodeBindings.remove(fragment)?.stop()
-        val binding = EpisodeBinding(fragment, request)
-        episodeBindings[fragment] = binding
-        binding.start()
     }
 
     private fun clearEpisodeRatings() {
@@ -839,6 +904,12 @@ internal class ElevateMdbRatings(
     }
 
     private fun attach(fragment: Fragment, root: View) {
+        if (fragment.javaClass.name in setOf(
+                "com.lagradost.cloudstream3.ui.result.ResultFragmentPhone",
+                "com.lagradost.cloudstream3.ui.result.ResultFragmentTv") &&
+            !episodeBindings.containsKey(fragment)) {
+            runCatching { EpisodeBinding(fragment, root).also { episodeBindings[fragment] = it; it.start() } }
+        }
         if (bindings.containsKey(fragment) || fragment.javaClass.name !in setOf(
             "com.lagradost.cloudstream3.ui.result.ResultFragmentPhone",
             "com.lagradost.cloudstream3.ui.result.ResultFragmentTv",
@@ -856,6 +927,7 @@ internal class ElevateMdbRatings(
         override fun onFragmentResumed(fm: FragmentManager, f: Fragment) {
             if (f.javaClass.name == "com.lagradost.cloudstream3.ui.home.HomeFragment")
                 f.view?.let { attachHome(f, it) }
+            episodeBindings[f]?.schedule()
             bindings[f]?.let { it.render() } ?: f.view?.let { attach(f, it) }
         }
         override fun onFragmentViewDestroyed(fm: FragmentManager, f: Fragment) {

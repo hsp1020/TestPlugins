@@ -24,12 +24,6 @@ internal class ElevateEpisodeRatings(private val fragment: Fragment, private val
     data class Input(val data: String, val season: Int, val number: Int,
         val target: Triple<String, Int, Int>? = null, val date: String? = null)
 
-    data class Request(
-        val inputs: List<Input>, val ids: ElevateMediaIdentity.Ids, val titleId: String?,
-        val mappings: List<ElevateAnimeIdResolver.Mapping>, val tmdbKeys: Set<String>, val anime: Boolean,
-        val tmdbScores: Map<String, Double> = emptyMap(), val provider: String = "TMDB"
-    )
-
     companion object {
         private fun audit(message: String) = android.util.Log.d("ElevateSimklAudit", message)
         private val localId = Regex("^(${ElevateMediaIdentity.animePrefixPattern}):([1-9][0-9]*)(?::([0-9]+))?(?::([1-9][0-9]*))?$")
@@ -371,7 +365,6 @@ internal class ElevateEpisodeRatings(private val fragment: Fragment, private val
         val imdb: Double?, val other: Float?, val tmdb: Boolean, val size: Float)
     private val owned = mutableMapOf<TextView, Owned>()
     private var scores = emptyMap<String, Double?>()
-    private var tmdbKeys = emptySet<String>()
     private var tmdbScores = emptyMap<String, Double>()
     private var tree: ViewTreeObserver? = null
     private var list: RecyclerView? = null
@@ -472,15 +465,14 @@ internal class ElevateEpisodeRatings(private val fragment: Fragment, private val
                 val position = target.getChildViewHolder(row).bindingAdapterPosition
                 val item = if (position == RecyclerView.NO_POSITION) null
                     else adapter.getItemOrNull(position - adapter.headers)
-                if (item == null || (item.data !in scores && item.data !in tmdbKeys &&
-                    item.data !in tmdbScores)) {
+                if (item == null || (item.data !in scores && item.data !in tmdbScores)) {
                     restore(view); continue
                 }
                 val imdb = scores[item.data]
                 val nativeScore = item.score?.toFloat(10)?.takeIf { it.isFinite() && it > 0.1f && it <= 10f }
                 val other = tmdbScores[item.data]?.toFloat() ?: nativeScore
                 if (imdb == null && other == null) { restore(view); continue }
-                val tmdb = item.data in tmdbKeys || item.data in tmdbScores
+                val tmdb = item.data in tmdbScores
                 val previous = owned[view]
                 val wasOwned = owns(view)
                 if (wasOwned && previous != null && previous.data == item.data &&
@@ -498,15 +490,14 @@ internal class ElevateEpisodeRatings(private val fragment: Fragment, private val
         true
     }
 
-    fun show(values: Map<String, Double?>, tmdb: Set<String>, verifiedTmdb: Map<String, Double>) {
-        if (values.isEmpty() && tmdb.isEmpty() && verifiedTmdb.isEmpty()) { clear(); return }
+    fun show(values: Map<String, Double?>, verifiedTmdb: Map<String, Double>) {
+        if (values.isEmpty() && verifiedTmdb.isEmpty()) { clear(); return }
         val currentTree = fragment.view?.viewTreeObserver?.takeIf { it.isAlive }
         if (tree !== currentTree) {
             clear()
             tree = currentTree?.also { it.addOnGlobalLayoutListener(globalLayout) }
         }
         scores = values
-        tmdbKeys = tmdb
         tmdbScores = verifiedTmdb
         syncList()
         schedule()
@@ -522,7 +513,6 @@ internal class ElevateEpisodeRatings(private val fragment: Fragment, private val
         list = null
         owned.keys.toList().forEach(::restore)
         scores = emptyMap()
-        tmdbKeys = emptySet()
         tmdbScores = emptyMap()
     }
 }
