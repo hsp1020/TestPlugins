@@ -221,7 +221,7 @@ internal object ElevateEpisodeMapping {
     }.toSet()
 
     private suspend fun verifiedAddonEpisodes(
-        base: List<ResultEpisode>, source: Metadata,
+        base: List<ResultEpisode>, source: Source,
         mappings: Map<Int, ElevateAnimeIdResolver.Mapping?>,
         imdb: String?, anime: Boolean, specialSeason: Int?,
         sourceStatuses: Map<Pair<Int, Int>, SourceEpisodeStatus>, titleScoped: Boolean
