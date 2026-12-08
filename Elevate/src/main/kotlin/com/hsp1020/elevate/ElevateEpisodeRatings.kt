@@ -409,7 +409,10 @@ internal class ElevateEpisodeRatings(private val fragment: Fragment, private val
                 text.setSpan(ImageSpan(drawable, ImageSpan.ALIGN_BOTTOM), start, text.length,
                     Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
             }
-            text.append(" ").append(String.format(Locale.getDefault(), "%.1f", value.toDouble()))
+            text.append(" ")
+            val valueStart = text.length
+            text.append(String.format(Locale.getDefault(), "%.1f", value.toDouble()))
+            ElevateRatingStyle.apply(text, asset, valueStart, text.length, episode = true)
         }
         if (imdb != null) append("rating_imdb", "IMDb", imdb)
         if (other != null) append(if (tmdb) "rating_tmdb" else null, if (tmdb) "TMDB" else "★", other)

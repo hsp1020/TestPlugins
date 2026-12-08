@@ -4,6 +4,8 @@ import android.app.Activity
 import android.app.Application
 import android.app.Dialog
 import android.content.res.Resources
+import android.graphics.Typeface
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -11,7 +13,11 @@ import android.text.Editable
 import android.text.SpannableStringBuilder
 import android.text.Spanned
 import android.text.TextWatcher
+import android.text.TextPaint
+import android.text.style.ForegroundColorSpan
 import android.text.style.ImageSpan
+import android.text.style.MetricAffectingSpan
+import android.text.style.StyleSpan
 import android.view.View
 import android.view.ViewGroup
 import android.view.Gravity
@@ -56,6 +62,41 @@ import org.json.JSONObject
 import java.util.Locale
 import kotlin.math.round
 import kotlin.math.roundToInt
+
+/** Shared source colors for title and episode scores, preserving the host font family. */
+internal object ElevateRatingStyle {
+    private fun color(asset: String?): Int? = when (asset) {
+        "rating_imdb" -> 0xFFF5C518.toInt()
+        "rating_tmdb" -> 0xFF01B4E4.toInt()
+        "rating_trakt" -> 0xFFED1C24.toInt()
+        "rating_letterboxd" -> 0xFF00E054.toInt()
+        "rating_mal" -> 0xFF2E51A2.toInt()
+        "rating_rotten_tomatoes", "rating_rotten_tomatoes_rotten",
+        "rating_audience_score", "rating_audience_stale" -> 0xFFFA320A.toInt()
+        "rating_metacritic" -> 0xFFFFCC33.toInt()
+        "rating_roger_ebert" -> 0xFFC0A574.toInt()
+        else -> null
+    }
+
+    private class SemiBoldSpan : MetricAffectingSpan() {
+        private fun apply(paint: TextPaint) {
+            val family = paint.typeface ?: Typeface.DEFAULT
+            paint.typeface = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P)
+                Typeface.create(family, 600, family.isItalic)
+            else Typeface.create(family, family.style or Typeface.BOLD)
+        }
+        override fun updateDrawState(tp: TextPaint) = apply(tp)
+        override fun updateMeasureState(textPaint: TextPaint) = apply(textPaint)
+    }
+
+    fun apply(text: SpannableStringBuilder, asset: String?, start: Int, end: Int,
+        episode: Boolean = false) {
+        val color = color(asset) ?: return
+        text.setSpan(ForegroundColorSpan(color), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        val weight = if (episode) SemiBoldSpan() else StyleSpan(Typeface.BOLD)
+        text.setSpan(weight, start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+    }
+}
 
 /** Title and episode ratings on native screens, independent of any metadata provider plugin. */
 internal class ElevateEnhancedRatings(
@@ -243,7 +284,7 @@ internal class ElevateEnhancedRatings(
     private val drawableIds = mutableMapOf<String, Int>()
     private class RatingSpan(drawable: android.graphics.drawable.Drawable) :
         ImageSpan(drawable, ImageSpan.ALIGN_BOTTOM)
-    private val number = Regex("^\\s+\\d+(?:\\.\\d+)?(?:\\s|$)")
+    private val number = Regex("^\\s+(\\d+(?:\\.\\d+)?)(?:\\s|$)")
     private val imdbPattern = Regex("^tt[0-9]+$")
     private val responseField = runCatching {
         ResultViewModel2::class.java.getDeclaredField("currentResponse").apply { isAccessible = true }
@@ -264,7 +305,11 @@ internal class ElevateEnhancedRatings(
             while (true) {
                 val at = line.indexOf(symbol, start)
                 if (at < 0) break
-                if (number.containsMatchIn(line.substring(at + symbol.length))) {
+                val offset = at + symbol.length
+                val score = number.find(line.substring(offset))?.groups?.get(1)
+                if (score != null) {
+                    ElevateRatingStyle.apply(result, asset, offset + score.range.first,
+                        offset + score.range.last + 1)
                     val id = drawableIds.getOrPut(asset) {
                         artwork?.getIdentifier(asset, "drawable", "com.example") ?: 0
                     }
