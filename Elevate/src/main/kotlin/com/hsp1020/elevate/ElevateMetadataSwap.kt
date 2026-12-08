@@ -880,6 +880,7 @@ internal class ElevateMetadataSwap(
         private var detailLocale: String = ""
         private var job: Job? = null
         private var episodeJob: Job? = null
+        private var episodeJobRatingsOnly = false
         // Retain only the verified metadata coordinates so Ratings can be enabled
         // on an already-loaded page without repeating Metadata Swap.
         private var ratingContext: ElevateEpisodeRatings.Request? = null
@@ -890,8 +891,19 @@ internal class ElevateMetadataSwap(
         }
 
         fun replayRatingContext() {
-            ratingContext?.let { onEpisodeRatingContext(fragment, it) }
+            val context = ratingContext
+            if (context != null) onEpisodeRatingContext(fragment, context)
+            else if (metadata?.source == "AIO" && episodeJob?.isActive != true)
+                updateEpisodes(ratingsOnly = true)
         }
+        fun cancelRatingMapping() {
+            if (episodeJobRatingsOnly) {
+                episodeJob?.cancel()
+                episodeJob = null
+                episodeJobRatingsOnly = false
+            }
+        }
+
         private var directPrefetch: Pair<Pair<String, String>, Deferred<ElevateAnimeIdResolver.Mapping?>>? = null
         private var seasonPrefetch: Pair<SeasonMappingPlan, Deferred<Map<Int, ElevateAnimeIdResolver.Mapping?>>>? = null
 
@@ -1616,20 +1628,24 @@ internal class ElevateMetadataSwap(
             return mappedEpisodes
         }
 
-        private fun updateEpisodes() {
+        private fun updateEpisodes(ratingsOnly: Boolean = false) {
             val source = metadata ?: return
+            val aioRatings = source.source == "AIO" &&
+                prefs.getBoolean(ElevateFeature.PMDB_RATINGS.name, false)
+            if (ratingsOnly && !aioRatings) return
             val baseRef = originalEpisodes
             val completeAio = source.source == "AIO" && source.videos.isNotEmpty() &&
                 original?.syncData?.get("metadata_swap_allowed") == "true"
-            if (source.source == "AIO" && source.videos.isEmpty()) {
+            if (source.source == "AIO" && source.videos.isEmpty() && !ratingsOnly) {
                 originalEpisodes?.let { nativeEpisodes(it) }
+                if (aioRatings && !baseRef.isNullOrEmpty()) updateEpisodes(ratingsOnly = true)
                 return
             }
             if (!completeAio && baseRef == null) {
                 return
             }
             val base = if (completeAio) baseRef.orEmpty() else allHostEpisodes(baseRef.orEmpty())
-            if (!completeAio) {
+            if (!completeAio && !ratingsOnly) {
                 val cached = resolvedHostResult
                 if (resolvedHostBase == base && cached != null) {
                     publishHostEpisodes(cached)
@@ -1643,6 +1659,7 @@ internal class ElevateMetadataSwap(
             }
             val generation = serial
             episodeJob?.cancel()
+            episodeJobRatingsOnly = ratingsOnly
             episodeJob = scope.launch {
                 // Pure sorting/deduplication, with the original stable selection order.
                 val mappingBase = if (completeAio) base else withContext(Dispatchers.Default) {
@@ -1677,11 +1694,11 @@ internal class ElevateMetadataSwap(
                         it == episode.season && it in 0..99 && episode.episode > 0
                     }
                 }.distinct()
-                val mappedImdb = if (source.source == "TMDB") directMapping?.takeIf {
+                val mappedImdb = if (source.source == "TMDB" || aioRatings) directMapping?.takeIf {
                     it.tmdb == null || it.tmdb == detailId
                 }?.imdb else null
                 val imdb = if (anime) (ids.imdb ?: mappedImdb
-                    ?: detailId?.takeIf { source.source == "TMDB" }
+                    ?: detailId?.takeIf { source.source == "TMDB" || aioRatings }
                         ?.let { ElevateIdResolver.imdbForTmdb(it, false) })
                     ?.takeIf { it.matches(Regex("tt[0-9]+")) } else null
                 // StremioC already exposes Season S as its sole named season.
@@ -1814,7 +1831,7 @@ internal class ElevateMetadataSwap(
                         runTime != null && rating != null
                     fun EpisodeMeta.isComplete() = realName != null && description != null && hasNonText() &&
                         (!anime || TmdbEpisodeName.defaultNumber(realName) == null)
-                    val completeSourceSeasons = if (source.source == "AIO")
+                    val completeSourceSeasons = if (source.source == "AIO" && !aioRatings)
                         seasons.filter { appSeason ->
                             if (completeAio) aioBySeason[appSeason]?.let { list ->
                                 list.isNotEmpty() && list.all { it.meta.isComplete() }
@@ -1829,7 +1846,7 @@ internal class ElevateMetadataSwap(
                         Locale.forLanguageTag(it.replace('_', '-')).toLanguageTag()
                             .equals(Locale.forLanguageTag(detailLocale).toLanguageTag(), true)
                     } == true
-                    val textOnlySeasons = if (completeAio && !anime && sameAioLocale &&
+                    val textOnlySeasons = if (completeAio && !aioRatings && !anime && sameAioLocale &&
                         detailId != null && source.aioTmdbId == detailId)
                         seasons.filter { appSeason ->
                             aioBySeason[appSeason]?.let { list ->
@@ -1965,12 +1982,12 @@ internal class ElevateMetadataSwap(
                     val textGaps = linkedMapOf<Pair<String, Int>, MutableList<EpisodeTextGap>>()
                     fun record(key: Pair<Int, Int>, target: Triple<String, Int, Int>, data: EpisodeMeta) {
                         result[key] = data.copy(tmdbNumber = target.third)
-                        if (source.source == "TMDB") ratingTargets[key] = target
+                        if (source.source == "TMDB" || aioRatings) ratingTargets[key] = target
                         val addon = (if (completeAio) source.episodes[key] else verifiedAddon[key])
                             ?.withoutDefaultAt(target.third)
                         val title = addon?.realName == null && data.realName == null
                         val plot = addon?.description == null && data.description == null
-                        if (title || plot)
+                        if (!ratingsOnly && (title || plot))
                             textGaps.getOrPut(target.first to target.second) { ArrayList() }
                                 .add(EpisodeTextGap(key, target.third, title, plot, key in skipFallback))
                     }
@@ -2281,7 +2298,71 @@ internal class ElevateMetadataSwap(
                 }
                 if (generation != serial || metadata !== source || !fragment.isAdded ||
                     (completeAio && originalEpisodes !== baseRef) ||
-                    (!completeAio && pendingHostBase != base)) {
+                    (!completeAio && !ratingsOnly && pendingHostBase != base)) {
+                    return@launch
+                }
+                val ratingMappings = (listOfNotNull(directMapping) +
+                    seasonMappings.values.filterNotNull()).distinct()
+                // Native anime providers often expose tracker IDs in syncData
+                // instead of a Stremio-style original ID or JSON episode payload.
+                val ratingTitle = titleId?.takeIf { titleScoped } ?: if (
+                    nativeAnime && seasons.none { it > 1 } && ids.original?.startsWith("tt") != true &&
+                    directMapping != null
+                ) animeLookup?.let { (kind, id) ->
+                    val mappedId = when (kind) {
+                        "kitsu" -> directMapping.kitsu
+                        "mal" -> directMapping.mal
+                        "anilist" -> directMapping.anilist
+                        else -> null
+                    }
+                    if (mappedId == id) "$kind:$id" else null
+                } else null
+                fun publishRatings(episodes: List<Triple<String, Int, Int>>, nativeTmdbKeys: Set<String>) {
+                    if (source.source != "TMDB" && !aioRatings) {
+                        if (source.source == "AIO" &&
+                            prefs.getBoolean(ElevateFeature.PMDB_RATINGS.name, false))
+                            updateEpisodes(ratingsOnly = true)
+                        return
+                    }
+                    val inputs = episodes.mapNotNull { (data, season, number) ->
+                        if (season <= 0 || number <= 0 || season == specialSeason) return@mapNotNull null
+                        val key = season to number
+                        ElevateEpisodeRatings.Input(data, season, number,
+                            ratingTargets[key], tmdbEpisodes[key]?.date)
+                    }
+                    // AIO scores are provider-owned. Only actual verified TMDB responses
+                    // may supply the TMDB-branded rating in AIO mode.
+                    val tmdbScores = if (source.source == "AIO") episodes.mapNotNull { (data, season, number) ->
+                        val key = season to number
+                        val score = tmdbEpisodes[key]?.rating?.takeIf { it.isFinite() && it > 0 && it <= 10 }
+                        if (key in ratingTargets && score != null) data to score else null
+                    }.toMap() else emptyMap()
+                    setRatingContext(ElevateEpisodeRatings.Request(
+                        inputs, ids, ratingTitle, ratingMappings, nativeTmdbKeys, anime, tmdbScores,
+                        source.source))
+                }
+
+                fun nativeRatingEpisodes() = base.mapNotNull { ep ->
+                    val season = ep.seasonIndex?.takeIf { it == ep.season }
+                        ?: 1.takeIf { nativeAnime && ratingTitle != null && ep.season in listOf(null, 1) }
+                        ?: return@mapNotNull null
+                    Triple(ep.data, season, ep.episode)
+                }
+
+                fun rebuiltRatingEpisodes(rebuilt: TvSeriesLoadResponse) =
+                    source.videos.zip(rebuilt.episodes).mapNotNull { (video, episode) ->
+                        val season = video.season ?: return@mapNotNull null
+                        val number = video.number ?: return@mapNotNull null
+                        Triple(episode.data, season, number)
+                    }
+
+                if (ratingsOnly) {
+                    if (!prefs.getBoolean(ElevateFeature.PMDB_RATINGS.name, false)) return@launch
+                    val rebuilt = rebuiltSeries
+                    if (completeAio && rebuilt != null && aioRebuilt)
+                        publishRatings(rebuiltRatingEpisodes(rebuilt), emptySet())
+                    else if (!completeAio)
+                        publishRatings(nativeRatingEpisodes(), emptySet())
                     return@launch
                 }
                 val preserveSourceRating = source.source == "TMDB" &&
@@ -2305,6 +2386,7 @@ internal class ElevateMetadataSwap(
                             rebuildingHost = false
                             if (published) {
                                 onPlotReady(fragment)
+                                publishRatings(rebuiltRatingEpisodes(rebuilt), emptySet())
                                 return@launch
                             }
                     }
@@ -2349,41 +2431,11 @@ internal class ElevateMetadataSwap(
                 resolvedHostBase = base
                 resolvedHostResult = indexedResult
                 publishHostEpisodes(indexedResult)
-                if (source.source == "TMDB") {
-                    val ratingMappings = (listOfNotNull(directMapping) +
-                        seasonMappings.values.filterNotNull()).distinct()
-                    // TMDB mode presents the existing episode score with the TMDB icon,
-                    // including StremioC's preserved addon/TMDB score.
-                    val tmdbKeys = base.mapNotNull { ep ->
-                        val score = (indexedResult[ep.id to ep.data] ?: ep).score
-                        ep.data.takeIf { score?.toFloat(10)?.let { n -> n.isFinite() && n > 0 && n <= 10 } == true }
-                    }.toSet()
-                    // Native anime providers often expose tracker IDs in syncData
-                    // instead of a Stremio-style original ID or JSON episode payload.
-                    val ratingTitle = titleId?.takeIf { titleScoped } ?: if (
-                        nativeAnime && seasons.none { it > 1 } && ids.original?.startsWith("tt") != true &&
-                        directMapping != null
-                    ) animeLookup?.let { (kind, id) ->
-                        val mappedId = when (kind) {
-                            "kitsu" -> directMapping.kitsu
-                            "mal" -> directMapping.mal
-                            "anilist" -> directMapping.anilist
-                            else -> null
-                        }
-                        if (mappedId == id) "$kind:$id" else null
-                    } else null
-                    val ratingInputs = base.mapNotNull { ep ->
-                        val s = ep.seasonIndex?.takeIf { it == ep.season }
-                            ?: 1.takeIf { nativeAnime && ratingTitle != null && ep.season in listOf(null, 1) }
-                            ?: return@mapNotNull null
-                        if (s <= 0 || ep.episode <= 0 || s == specialSeason) return@mapNotNull null
-                        val key = s to ep.episode
-                        ElevateEpisodeRatings.Input(ep.data, s, ep.episode,
-                            ratingTargets[key], tmdbEpisodes[key]?.date)
-                    }
-                    setRatingContext(ElevateEpisodeRatings.Request(
-                        ratingInputs, ids, ratingTitle, ratingMappings, tmdbKeys, anime))
-                }
+                val tmdbKeys = if (source.source == "TMDB") base.mapNotNull { ep ->
+                    val score = (indexedResult[ep.id to ep.data] ?: ep).score
+                    ep.data.takeIf { score?.toFloat(10)?.let { n -> n.isFinite() && n > 0 && n <= 10 } == true }
+                }.toSet() else emptySet()
+                publishRatings(nativeRatingEpisodes(), tmdbKeys)
             }
         }
 
@@ -2473,6 +2525,10 @@ internal class ElevateMetadataSwap(
 
     fun replayEpisodeRatings() {
         screens.values.toList().forEach { it.replayRatingContext() }
+    }
+
+    fun cancelEpisodeRatingMapping() {
+        screens.values.toList().forEach { it.cancelRatingMapping() }
     }
 
     fun refresh() {

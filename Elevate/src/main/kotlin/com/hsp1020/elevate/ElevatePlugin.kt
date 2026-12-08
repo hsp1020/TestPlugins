@@ -283,6 +283,7 @@ class ElevatePlugin : Plugin() {
                 metadataSwap?.replayEpisodeRatings()
             }
         } else {
+            metadataSwap?.cancelEpisodeRatingMapping()
             mdbRatings?.stop()
             mdbRatings = null
         }

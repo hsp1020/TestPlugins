@@ -69,10 +69,10 @@ internal class ElevateMdbRatings(
     private val episodeBindings = mutableMapOf<Fragment, EpisodeBinding>()
     private val prefs = application.getSharedPreferences(ElevateFeaturePrefs.FILE, android.content.Context.MODE_PRIVATE)
 
-    private fun episodeRatingsEnabled(): Boolean =
+    private fun episodeRatingsEnabled(provider: String): Boolean =
         prefs.getBoolean(ElevateFeature.PMDB_RATINGS.name, false) &&
             prefs.getBoolean(ElevateFeature.METADATA_SWAP.name, false) &&
-            prefs.getString(ElevateFeaturePrefs.METADATA_SWAP_PROVIDER, "TMDB") == "TMDB"
+            prefs.getString(ElevateFeaturePrefs.METADATA_SWAP_PROVIDER, "TMDB") == provider
 
     private inner class EpisodeBinding(val fragment: Fragment, val request: ElevateEpisodeRatings.Request) {
         private val root = fragment.view
@@ -80,7 +80,7 @@ internal class ElevateMdbRatings(
         private var job: Job? = null
 
         fun start() {
-            presentation.show(emptyMap(), request.tmdbKeys)
+            presentation.show(emptyMap(), request.tmdbKeys, request.tmdbScores)
             android.util.Log.d("ElevateSimklAudit",
                 "RATING schedule anime=${request.anime} title=${request.titleId} inputs=${request.inputs.size} tmdb=${request.tmdbKeys.size}")
             if (request.inputs.isEmpty()) return
@@ -92,10 +92,10 @@ internal class ElevateMdbRatings(
                 catch (_: Exception) { emptyMap() }
                 withContext(Dispatchers.Main.immediate) {
                     if (episodeBindings[fragment] !== this@EpisodeBinding ||
-                        !episodeRatingsEnabled() || !fragment.isAdded || fragment.view !== root) return@withContext
+                        !episodeRatingsEnabled(request.provider) || !fragment.isAdded || fragment.view !== root) return@withContext
                     android.util.Log.d("ElevateSimklAudit",
                         "RATING publish matched=${scores.size} rated=${scores.values.count { it != null }} tmdb=${request.tmdbKeys.size}")
-                    presentation.show(scores, request.tmdbKeys)
+                    presentation.show(scores, request.tmdbKeys, request.tmdbScores)
                 }
             }
         }
@@ -108,7 +108,7 @@ internal class ElevateMdbRatings(
     }
 
     fun setEpisodeRatings(fragment: Fragment, request: ElevateEpisodeRatings.Request?) {
-        if (request == null || !episodeRatingsEnabled() || !fragment.isAdded || fragment.view == null) {
+        if (request == null || !episodeRatingsEnabled(request.provider) || !fragment.isAdded || fragment.view == null) {
             episodeBindings.remove(fragment)?.stop()
             return
         }
