@@ -14,12 +14,39 @@ internal object SimklAnimeCatalog {
     data class Title(val ids: Map<String, String>, val name: String, val type: String,
         val relation: String, val year: Int?, val poster: String?) {
         val id: String get() = ids.getValue("simkl")
-        val keys: Set<String> get() = listOf("simkl", "mal", "anilist", "kitsu")
-            .mapNotNull { kind -> ids[kind]?.let { "$kind:$it" } }.toSet()
-        val animeKey: String? get() = listOf("kitsu", "mal", "anilist")
-            .firstNotNullOfOrNull { kind -> ids[kind]?.let { "$kind:$it" } }
+        val keys: Set<String> get() = ids.map { (kind, value) ->
+            if (kind == "imdb") value else "$kind:$value"
+        }.toSet()
         val mediaType: String get() = if (type == "movie") "movie" else "series"
     }
+    /** Preserve the namespace and syntax of the actual addon entry ID. */
+    data class EntryId(val kind: String, val value: String, val prefix: String,
+        val qualifier: String? = null) {
+        fun format(value: String, mediaType: String): String {
+            val middle = when (qualifier) {
+                "tv", "series" -> if (mediaType == "movie") "movie:" else "$qualifier:"
+                "movie" -> if (mediaType == "movie") "movie:" else "tv:"
+                else -> ""
+            }
+            return prefix + middle + value
+        }
+    }
+
+    fun entryId(raw: String?): EntryId? {
+        if (raw.isNullOrBlank()) return null
+        if (raw.matches(Regex("tt[0-9]+"))) return EntryId("imdb", raw, "")
+        val parts = raw.split(':')
+        if (parts.size !in 2..3 || !parts[0].matches(Regex("[A-Za-z][A-Za-z0-9_-]*")))
+            return null
+        val kind = parts[0].lowercase()
+        val qualifier = if (parts.size == 3)
+            parts[1].takeIf { it in setOf("tv", "series", "movie") } ?: return null else null
+        val value = parts.last()
+        val normalized = if (kind == "imdb") value.takeIf { it.matches(Regex("tt[0-9]+")) }
+            else positive(value)
+        return normalized?.let { EntryId(kind, it, parts[0] + ":", qualifier) }
+    }
+
     data class Detail(val title: Title, val relations: List<Title>)
     data class Row(val id: String, val local: Int, val season: Int?, val episode: Int?)
     data class Hit(val title: Title, val row: Row)
@@ -61,8 +88,9 @@ internal object SimklAnimeCatalog {
         .takeUnless { it.isBlank() || it == "null" }
     private fun title(row: JSONObject): Title? {
         val ids = row.optJSONObject("ids") ?: return null
-        val values = listOf("simkl", "mal", "anilist", "kitsu", "tmdb", "tvdb")
-            .mapNotNull { k -> positive(ids.text(k))?.let { k to it } }.toMap().toMutableMap()
+        val values = ids.keys().asSequence().mapNotNull { k ->
+            positive(ids.text(k))?.let { k.lowercase() to it }
+        }.toMap().toMutableMap()
         if ("simkl" !in values) return null
         ids.text("imdb")?.takeIf { it.matches(Regex("tt[0-9]+")) }?.let { values["imdb"] = it }
         return Title(values, row.text("en_title") ?: row.text("title").orEmpty(),
@@ -155,29 +183,27 @@ internal object SimklAnimeCatalog {
         return matches.singleOrNull()
     }
 
-    /** Replacement is all-or-nothing if any existing link matches a strong typed id. */
-    fun sequence(detail: Detail, existing: Set<String>): List<Title>? {
-        if (existing.isEmpty()) return null
+    /** Compare only the original namespace; shared series IDs cannot address individual cours. */
+    fun sequence(detail: Detail, source: EntryId, sourceType: String,
+        existing: Set<Pair<String, String>>): List<Title>? {
+        if (existing.isEmpty() || detail.title.ids[source.kind] != source.value ||
+            detail.title.mediaType != sourceType) return null
         val current = detail.title
         val candidates = detail.relations.mapNotNull { row ->
+            val value = row.ids[source.kind] ?: return@mapNotNull null
+            if (row.mediaType == sourceType && value == source.value) return@mapNotNull null
+            if (row.name.isBlank() || row.type !in setOf("tv", "movie", "ova", "ona", "special", "music video"))
+                return@mapNotNull null
             when {
-                row.keys.any { it in current.keys } -> null
                 row.relation in setOf("prequel", "sequel") -> row
                 row.relation == "season 1" && current.ids["tvdb"] != null &&
                     row.ids["tvdb"] == current.ids["tvdb"] -> row.copy(relation = "prequel")
                 else -> null
             }
         }
-        if (candidates.none { it.keys.any(existing::contains) }) return null
-        val seen = HashSet<String>()
-        val result = candidates.sortedWith(compareBy<Title> { if (it.relation == "prequel") 0 else 1 }
-            .thenBy { it.year ?: Int.MAX_VALUE }).filter { item ->
-            if (item.keys.any(seen::contains)) false else { seen.addAll(item.keys); true }
-        }
-        // Keep the old list if a replacement cannot use an existing supported anime route.
-        return result.takeIf { it.isNotEmpty() && it.all { row ->
-            row.name.isNotBlank() && row.animeKey != null &&
-                row.type in setOf("tv", "movie", "ova", "ona", "special", "music video")
-        } }
+        if (candidates.none { (it.mediaType to it.ids.getValue(source.kind)) in existing }) return null
+        return candidates.sortedWith(compareBy<Title> { if (it.relation == "prequel") 0 else 1 }
+            .thenBy { it.year ?: Int.MAX_VALUE })
+            .distinctBy { it.mediaType to it.ids.getValue(source.kind) }
     }
 }

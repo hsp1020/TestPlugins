@@ -531,7 +531,8 @@ internal class RatingPlotImageHook(
             val model = ViewModelProvider(fragment)[ResultViewModel2::class.java]
             fun applyRecommendation(update: StremioC.Companion.RecommendationUpdate) {
                 val page = (model.page.value as? Resource.Success<ResultData>)?.value
-                if (page?.url != update.url) {
+                if (page == null || page.url != update.url ||
+                    page.syncData["stremioc_recommendation_entry"] != update.entry) {
                     return
                 }
                 @Suppress("UNCHECKED_CAST")
@@ -543,7 +544,8 @@ internal class RatingPlotImageHook(
             }
             model.page.observe(fragment.viewLifecycleOwner) { value ->
                 val page = (value as? Resource.Success<ResultData>)?.value ?: return@observe
-                if (isNative) StremioC.latestRecommendationFor(page.url)?.let(::applyRecommendation)
+                if (isNative) StremioC.latestRecommendationFor(page.url,
+                    page.syncData["stremioc_recommendation_entry"])?.let(::applyRecommendation)
                 refreshGenres(page)
             }
             if (isNative) {

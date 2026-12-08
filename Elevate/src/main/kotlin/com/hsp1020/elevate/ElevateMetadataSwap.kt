@@ -896,7 +896,8 @@ internal class ElevateMetadataSwap(
             mappings: List<ElevateAnimeIdResolver.Mapping>,
             tmdbKeys: Set<String>
         ) {
-            if (inputs.isEmpty()) return
+            if (inputs.isEmpty() || metadata?.source != "TMDB" ||
+                prefs.getString(ElevateFeaturePrefs.METADATA_SWAP_PROVIDER, "TMDB") != "TMDB") return
             val generation = serial
             ratingJob?.cancel()
             ratingJob = scope.launch {
@@ -905,6 +906,8 @@ internal class ElevateMetadataSwap(
                 } } catch (e: CancellationException) { throw e }
                 catch (_: Exception) { emptyMap() }
                 if (generation == serial && fragment.isAdded &&
+                    metadata?.source == "TMDB" &&
+                    prefs.getString(ElevateFeaturePrefs.METADATA_SWAP_PROVIDER, "TMDB") == "TMDB" &&
                     prefs.getBoolean(ElevateFeature.METADATA_SWAP.name, false)) {
                     episodeRatings.show(ratings, tmdbKeys)
                 }
@@ -1422,8 +1425,7 @@ internal class ElevateMetadataSwap(
                 val info = video.meta.withoutDefaultAt(target?.tmdbNumber).withFallback(target)
                 info.realName.isNullOrBlank() || info.description.isNullOrBlank()
             }
-            val preserveSourceRating = response.syncData.containsKey("metadata_swap_allowed")
-            val originalText = if (needsOriginalText || preserveSourceRating)
+            val originalText = if (needsOriginalText)
                 originalEpisodeText(response, source.videos) else emptyMap()
             val episodes = source.videos.mapIndexed { index, video ->
                 val season = if (video.season == 0) specialSeason else video.season
@@ -1473,8 +1475,7 @@ internal class ElevateMetadataSwap(
                 episode.name = name
                 episode.posterUrl = info.poster
                 episode.description = description
-                episode.score = if (preserveSourceRating && fallback != null) fallback.score
-                    else info.rating?.let { Score.from10(it) }
+                episode.score = info.rating?.let { Score.from10(it) }
                 episode.date = date(info.date)
                 episode.runTime = info.runTime
                 episode
@@ -2301,8 +2302,8 @@ internal class ElevateMetadataSwap(
                     (!completeAio && pendingHostBase != base)) {
                     return@launch
                 }
-                val ratingMappings = (listOfNotNull(directMapping) + seasonMappings.values.filterNotNull()).distinct()
-                val preserveSourceRating = original?.syncData?.containsKey("metadata_swap_allowed") == true
+                val preserveSourceRating = source.source == "TMDB" &&
+                    original?.syncData?.containsKey("metadata_swap_allowed") == true
                 if (completeAio) {
                     val response = nativeSeries
                         ?: (runCatching { responseField?.get(model) as? TvSeriesLoadResponse }.getOrNull())
@@ -2321,11 +2322,6 @@ internal class ElevateMetadataSwap(
                             }
                             rebuildingHost = false
                             if (published) {
-                                if (anime) requestEpisodeRatings(rebuilt.episodes.mapNotNull { ep ->
-                                    val s = ep.season ?: return@mapNotNull null
-                                    val n = ep.episode ?: return@mapNotNull null
-                                    ElevateEpisodeRatings.Input(ep.data, s, n)
-                                }, ids, titleId?.takeIf { titleScoped }, ratingMappings, emptySet())
                                 onPlotReady(fragment)
                                 return@launch
                             }
@@ -2371,12 +2367,13 @@ internal class ElevateMetadataSwap(
                 resolvedHostBase = base
                 resolvedHostResult = indexedResult
                 publishHostEpisodes(indexedResult)
-                if (anime) {
+                if (anime && source.source == "TMDB") {
+                    val ratingMappings = (listOfNotNull(directMapping) +
+                        seasonMappings.values.filterNotNull()).distinct()
                     val tmdbKeys = if (preserveSourceRating) emptySet() else base.mapNotNull { ep ->
                         val key = ep.seasonIndex?.let { it to ep.episode }
                         val tmdbRating = key?.let { tmdbEpisodes[it]?.rating }
-                        val addonRating = key?.let { verifiedAddon[it]?.rating }
-                        ep.data.takeIf { tmdbRating != null && (source.source != "AIO" || addonRating == null) }
+                        ep.data.takeIf { tmdbRating != null }
                     }.toSet()
                     requestEpisodeRatings(base.mapNotNull { ep ->
                         val s = ep.seasonIndex?.takeIf { it == ep.season } ?: return@mapNotNull null
