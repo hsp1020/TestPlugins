@@ -3640,53 +3640,80 @@ open class StremioC(
         return episodes.orEmpty()
     }
 
-    private data class KitsuImdbEpisode(val absolute: Int?, val kitsuId: String?, val local: Int?)
+    private data class KitsuImdbEpisode(val absolute: Int?, val kitsuId: String?, val local: Int?,
+        val identityAmbiguous: Boolean = false)
 
-    /** Retain the exact correspondence alongside the existing absolute number. */
-    private suspend fun fetchKitsuApiImdbEpisodes(imdbId: String?): Map<Pair<Int, Int>, KitsuImdbEpisode> {
+    /** Keep unambiguous absolute numbers and title-local identities independently. */
+    private suspend fun fetchKitsuApiImdbEpisodes(imdbId: String?,
+        requiredEpisode: Pair<Int, Int>? = null): Map<Pair<Int, Int>, KitsuImdbEpisode> {
         val imdb = imdbId?.takeIf { IMDB_ID_REGEX.matches(it) } ?: return emptyMap()
-        kitsuImdbEpisodeCache[imdb]?.let {
-            stremioCacheMemoryRead(it, if (it.first.isEmpty()) MISSING_MAPPING_TTL else METADATA_CACHE_TTL)
-                ?.first?.let { cached ->
-                    return cached
-                }
+        fun usable(rows: Map<Pair<Int, Int>, KitsuImdbEpisode>): Boolean =
+            requiredEpisode == null || rows[requiredEpisode]?.let { it.kitsuId != null && it.local != null } == true
+
+        fun parseRows(root: JsonNode): Map<Pair<Int, Int>, KitsuImdbEpisode> {
+            val videos = root.get("meta")?.get("videos")?.takeIf { it.isArray } ?: return emptyMap()
+            return videos.mapNotNull { row ->
+                val season = row.get("season").intOrNull()?.takeIf { it >= 0 }
+                val episode = (row.get("episode").intOrNull()
+                    ?: row.get("number").intOrNull())?.takeIf { it > 0 }
+                val absolute = row.get("absoluteEpisode").intOrNull()?.takeIf { it > 0 }
+                val kitsu = row.get("kitsu_id").textOrNull()?.takeIf { it.toLongOrNull()?.let { n -> n > 0 } == true }
+                val local = row.get("kitsuEpisode").intOrNull()?.takeIf { it > 0 }
+                val ambiguous = row.get("identityAmbiguous")?.asBoolean() == true
+                if (season != null && episode != null && (absolute != null || kitsu != null && local != null || ambiguous))
+                    (season to episode) to KitsuImdbEpisode(absolute, kitsu, local, ambiguous) else null
+            }.groupBy({ it.first }, { it.second }).mapNotNull { (coord, rows) ->
+                val absolute = rows.mapNotNull { it.absolute }.distinct().singleOrNull()
+                val identities = rows.mapNotNull { row ->
+                    row.kitsuId?.let { id -> row.local?.let { id to it } }
+                }.distinct()
+                val ids = rows.mapNotNull { it.kitsuId }.distinct()
+                val locals = rows.mapNotNull { it.local }.distinct()
+                val ambiguous = rows.any { it.identityAmbiguous } || identities.size > 1 ||
+                    identities.isEmpty() && (ids.size > 1 || locals.size > 1)
+                val identity = identities.singleOrNull()?.takeUnless { ambiguous }
+                // Preserve partial metadata without inventing a complete identity from separate rows.
+                val kitsu = if (ambiguous) null else identity?.first ?: ids.singleOrNull()
+                val local = if (ambiguous) null else identity?.second ?: locals.singleOrNull()?.takeIf { kitsu == null }
+                if (absolute == null && identity == null && !ambiguous) null
+                else coord to KitsuImdbEpisode(absolute, kitsu, local, ambiguous)
+            }.toMap()
         }
-        val disk = MetadataDiskCache.read("kitsu", imdb)?.takeIf { entry ->
-            runCatching { parseJson<JsonNode>(entry.first).isObject }.getOrDefault(false)
+
+        val memory = kitsuImdbEpisodeCache[imdb]?.let {
+            stremioCacheMemoryRead(it, if (it.first.isEmpty()) MISSING_MAPPING_TTL else METADATA_CACHE_TTL)?.first
         }
+        if (memory != null && usable(memory)) return memory
+        // Old compact IMDb entries lost conflicting rows. Never use them for playback.
+        val diskKey = "$imdb:verified-episodes"
+        val disk = if (memory == null) MetadataDiskCache.read("kitsu", diskKey) else null
+        val diskRoot = disk?.let { runCatching { parseJson<JsonNode>(it.first) }.getOrNull() }
+        val cached = memory ?: diskRoot?.let(::parseRows)
+        if (disk != null && cached != null &&
+            (cached.isNotEmpty() || diskRoot?.get("err")?.asText() == "not found")) {
+            kitsuImdbEpisodeCache[imdb] = cached to disk.second
+            if (usable(cached)) return cached
+        }
+        // Playback may request a newly released episode absent from a still-valid cache.
         var noMapping = false
         val episodes = runSuspendCatching {
-            val text = disk?.first ?: fetchSharedAnimeText("https://anime-kitsu.strem.fun/meta/series/$imdb.json")
-            val root = parseJson<JsonNode>(text)
-            val videos = root.get("meta")?.get("videos")
+            val root = parseJson<JsonNode>(fetchSharedAnimeText("https://anime-kitsu.strem.fun/meta/series/$imdb.json"))
             noMapping = root.get("err")?.asText() == "not found"
-            if (videos == null || !videos.isArray) emptyMap() else
-                videos.mapNotNull { row ->
-                    val season = row.get("season").intOrNull()?.takeIf { it >= 0 }
-                    val episode = (row.get("episode").intOrNull()
-                        ?: row.get("number").intOrNull())?.takeIf { it > 0 }
-                    val absolute = row.get("absoluteEpisode").intOrNull()?.takeIf { it > 0 }
-                    val kitsu = row.get("kitsu_id").textOrNull()?.takeIf { it.toLongOrNull()?.let { n -> n > 0 } == true }
-                    val local = row.get("kitsuEpisode").intOrNull()?.takeIf { it > 0 }
-                    if (season != null && episode != null && (absolute != null || kitsu != null && local != null))
-                        (season to episode) to KitsuImdbEpisode(absolute, kitsu, local) else null
-                }.toMap()
+            parseRows(root)
         }.getOrNull()
         if (episodes != null && (episodes.isNotEmpty() || noMapping)) {
-            kitsuImdbEpisodeCache[imdb] = episodes to (disk?.second ?: System.currentTimeMillis())
+            val stamp = System.currentTimeMillis()
+            kitsuImdbEpisodeCache[imdb] = episodes to stamp
             val body = if (episodes.isEmpty()) mapOf("err" to "not found").toJson()
                 else mapOf("meta" to mapOf("videos" to episodes.map { (se, value) ->
-                        mapOf("season" to se.first, "episode" to se.second, "absoluteEpisode" to value.absolute,
-                            "kitsu_id" to value.kitsuId, "kitsuEpisode" to value.local)
-                    })).toJson()
+                    mapOf("season" to se.first, "episode" to se.second, "absoluteEpisode" to value.absolute,
+                        "kitsu_id" to value.kitsuId, "kitsuEpisode" to value.local,
+                        "identityAmbiguous" to value.identityAmbiguous)
+                })).toJson()
             val ttl = if (episodes.isEmpty()) MISSING_MAPPING_TTL else METADATA_CACHE_TTL
-            if (disk != null) {
-                if (body != disk.first) MetadataDiskCache.write("kitsu", imdb, body, ttl, disk.second)
-            } else {
-                MetadataDiskCache.write("kitsu", imdb, body, ttl)
-            }
+            MetadataDiskCache.write("kitsu", diskKey, body, ttl, stamp)
         }
-        return episodes.orEmpty()
+        return episodes ?: cached.orEmpty()
     }
 
     private suspend fun fetchAnimeSeasonMapping(
@@ -4086,29 +4113,12 @@ open class StremioC(
                 android.util.Log.d("StremioSimklAudit", "ROUTE final imdb=$imdb source=$source:$sourceId S${season}E$episode via=${it.via} kitsu=${it.kitsuId} local=${it.episode}")
             }
         }
-        var found: Triple<String, Int, Int?>? = null
-        if (imdb != null && season != null && episode != null) {
-            val url = "https://anime-kitsu.strem.fun/meta/series/$imdb.json"
-            val fetched = runSuspendCatching {
-                val videos = parseJson<JsonNode>(fetchSharedAnimeText(url)).get("meta")?.get("videos")
-                if (videos == null || !videos.isArray) emptyList<Triple<String, Int, Int?>>()
-                else videos.mapNotNull { row ->
-                    val s = row.get("season").intOrNull()
-                    val e = row.get("episode").intOrNull() ?: row.get("number").intOrNull()
-                    if (s != season || e != episode) null else {
-                        val id = row.get("kitsu_id")?.asText()?.takeIf {
-                            it.isNotBlank() && it.all(Char::isDigit)
-                        }
-                        val n = row.get("kitsuEpisode").intOrNull()?.takeIf { it > 0 }
-                        if (id != null && n != null)
-                            Triple(id, n, row.get("absoluteEpisode").intOrNull()?.takeIf { it > 0 })
-                        else null
-                    }
-                }.distinct()
+        val found = if (imdb != null && season != null && episode != null) {
+            val key = season to episode
+            fetchKitsuApiImdbEpisodes(imdb, key)[key]?.let { row ->
+                row.kitsuId?.let { id -> row.local?.let { Triple(id, it, row.absolute) } }
             }
-            val matches = fetched.getOrNull().orEmpty()
-            found = matches.singleOrNull()
-        }
+        } else null
         if (found != null) {
             val kitsu = found.first
             val local = found.second
@@ -6762,8 +6772,9 @@ open class StremioC(
                     val matched = if (imdbSeason == null) emptyMap() else kitsuImdb.entries.mapNotNull { (se, value) ->
                         if (se.first != imdbSeason || se.second <= offset) return@mapNotNull null
                         val absolute = value.absolute ?: return@mapNotNull null
-                        if (titleScoped && value.kitsuId != null && mapped?.kitsuId != null &&
-                            value.kitsuId != mapped.kitsuId) return@mapNotNull null
+                        if (titleScoped && (value.identityAmbiguous ||
+                            value.kitsuId != null && mapped?.kitsuId != null &&
+                            value.kitsuId != mapped.kitsuId)) return@mapNotNull null
                         val local = if (titleScoped) value.local ?: (se.second - offset).let { number ->
                             var corrected = number
                             for (excluded in mapped?.nonImdbEpisodes.orEmpty().sorted())
