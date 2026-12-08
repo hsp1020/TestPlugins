@@ -5290,18 +5290,84 @@ open class StremioC(
                 SimklAnimeCatalog.detail(corrected.id) ?: return current
             }
             val rows = SimklAnimeCatalog.sequence(detail, source, sourceType, existing) ?: return current
-            android.util.Log.d("StremioSimklAudit", "RELATION replaced old=${current.size} new=${rows.size} ids=${rows.map { it.ids[source.kind] }}")
-            return rows.map { row ->
+            val parent = detail.title.ids["tvdb"]
+            // Only title-local IDs are sufficient to reuse a season mapping for a split cour.
+            fun trackerIds(mapping: AnimeSeasonMapping): Map<String, String> = listOfNotNull(
+                mapping.kitsuId?.let { "kitsu" to it },
+                mapping.malId?.let { "mal" to it.toString() },
+                mapping.aniListId?.let { "anilist" to it.toString() },
+                mapping.simklId?.let { "simkl" to it.toString() }).toMap()
+            val cachedParentMappings by lazy {
+                synchronized(animeMappingCache) {
+                    animeMappingCache.values.mapNotNull { cached ->
+                        stremioCacheMemoryRead(cached, METADATA_CACHE_TTL)?.first
+                            ?.takeIf { it.tvdbId?.toString() == parent }
+                    }
+                }
+            }
+            suspend fun seasonHint(ids: Map<String, String>, readDisk: Boolean): SimklAnimeCatalog.SeasonHint? {
+                if (parent == null || ids.keys.none { it in setOf("kitsu", "mal", "anilist", "simkl") }) return null
+                fun matchesTitle(mapping: AnimeSeasonMapping): Boolean {
+                    val claims = trackerIds(mapping).filterKeys { it in ids }
+                    return claims.isNotEmpty() && claims.all { (kind, value) -> ids[kind] == value }
+                }
+                fun hint(mapping: AnimeSeasonMapping): SimklAnimeCatalog.SeasonHint? {
+                    if (!matchesTitle(mapping) || mapping.tvdbId?.toString() != parent) return null
+                    val season = mapping.tvdbSeason?.takeIf { it > 0 } ?: return null
+                    return SimklAnimeCatalog.SeasonHint(parent, season, mapping.tvdbFromEpisode)
+                }
+                val found = seeds.mapNotNull(::hint).toMutableList()
+                val queries = listOf("kitsu" to "kitsuId", "mal" to "malId", "anilist" to "anilistId")
+                    .mapNotNull { (kind, field) -> ids[kind]?.let { "idType=$field&idValue=$it" } }
+                for (query in queries) {
+                    val cached = stremioCacheMemoryRead(animeMappingCache[query], METADATA_CACHE_TTL)
+                    cached?.first?.let(::hint)?.let(found::add)
+                }
+                if (found.isEmpty() && readDisk) found.addAll(cachedParentMappings.mapNotNull(::hint))
+                if (found.isEmpty() && readDisk) for (query in queries) {
+                    val cached = MetadataDiskCache.read("anime", query) ?: continue
+                    val mapping = runCatching { parseJson<AnimeSeasonMapping>(cached.first) }.getOrNull() ?: continue
+                    if (matchesTitle(mapping)) animeMappingCache[query] = mapping to cached.second
+                    hint(mapping)?.let(found::add)
+                    if (found.isNotEmpty()) break
+                }
+                val season = found.map { it.season }.distinct().singleOrNull() ?: return null
+                return SimklAnimeCatalog.SeasonHint(parent, season,
+                    found.mapNotNull { it.episode }.distinct().singleOrNull())
+            }
+            fun identity(item: RelationSuggestion): String {
+                val id = SimklAnimeCatalog.entryId(item.id)
+                return if (id == null) item.type + ":" + item.id
+                    else "${item.type}:${id.kind}:${id.value}"
+            }
+            val merged = linkedMapOf<String, SimklAnimeCatalog.RelationOrder<RelationSuggestion>>()
+            for (row in rows) {
                 val value = row.ids.getValue(source.kind)
                 val id = source.format(value, row.mediaType)
                 val old = current.firstOrNull { item ->
                     val key = SimklAnimeCatalog.entryId(item.id)
                     key != null && item.type == row.mediaType && key.kind == source.kind && key.value == value
                 }
-                RelationSuggestion(row.mediaType, id, old?.name ?: row.name,
-                    provider.getUnifiedMetaUrl(row.mediaType, id), row.relation,
-                    row.poster, row.keys + id)
-            }.distinctBy { it.url }
+                val card = old?.let { it.copy(kind = row.relation, poster = it.poster ?: row.poster,
+                    keys = it.keys + row.keys + it.id) }
+                    ?: RelationSuggestion(row.mediaType, id, row.name,
+                        provider.getUnifiedMetaUrl(row.mediaType, id), row.relation, row.poster, row.keys + id)
+                val hint = if (row.ids["tvdb"] == parent) seasonHint(row.ids, row.type != "tv") else null
+                merged[identity(card)] = SimklAnimeCatalog.order(card, row.id, row, parent, row.relation, hint)
+            }
+            var retained = 0
+            for (card in current) {
+                val key = identity(card)
+                if (key in merged) continue
+                val parsed = SimklAnimeCatalog.entryId(card.id)
+                val hint = parsed?.let { seasonHint(mapOf(it.kind to it.value), true) }
+                merged[key] = SimklAnimeCatalog.order(card, card.id, null, parent, card.kind, hint)
+                retained++
+            }
+            val result = SimklAnimeCatalog.sortRelations(merged.values.toList()).distinctBy { it.url }
+            android.util.Log.d("StremioSimklAudit",
+                "RELATION merged old=${current.size} simkl=${rows.size} retained=$retained new=${result.size} ids=${result.map { it.id }}")
+            return result
         }
 
         private fun mergeRecommendations(

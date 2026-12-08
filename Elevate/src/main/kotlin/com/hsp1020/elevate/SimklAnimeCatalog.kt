@@ -34,7 +34,8 @@ internal object SimklAnimeCatalog {
             val task = synchronized(values) {
                 values[key]?.takeIf { System.currentTimeMillis() - it.first in 0 until TTL }
                     ?.let { audit("CATALOG cache key=$key"); return it.second }
-                flights[key] ?: scope.async(start = CoroutineStart.LAZY) {
+                flights[key]?.also { if (key.startsWith("franchise/")) audit("FRANCHISE join key=$key") }
+                    ?: scope.async(start = CoroutineStart.LAZY) {
                     val started = android.os.SystemClock.elapsedRealtime()
                     val value = load()
                     audit("CATALOG key=$key success=${value != null} ms=${android.os.SystemClock.elapsedRealtime() - started}")
@@ -57,6 +58,7 @@ internal object SimklAnimeCatalog {
     }
     private val details = Cache<Detail>(1024) { 1 + it.relations.size }
     private val episodes = Cache<List<Row>>(6000) { 1 + it.size }
+    private val franchiseHits = Cache<Hit>(32) { 1 }
     private val tvIdentities = Cache<String>(48) { 1 }
     private fun positive(value: String?): String? = value?.toLongOrNull()
         ?.takeIf { it > 0 }?.toString()
@@ -209,9 +211,16 @@ internal object SimklAnimeCatalog {
 
     /** Do not infer identity from a shared IMDb/TMDB id, or choose among duplicate coordinates. */
     suspend fun find(seed: String?, tvdb: String?, season: Int, episode: Int): Hit? {
+        val id = positive(seed) ?: return null
+        if (tvdb == null || season <= 0 || episode <= 0) return null
+        return franchiseHits.get("franchise/$id/$tvdb/$season/$episode") {
+            findUncached(id, tvdb, season, episode)
+        }
+    }
+
+    private suspend fun findUncached(seed: String, tvdb: String, season: Int, episode: Int): Hit? {
         val started = android.os.SystemClock.elapsedRealtime()
         audit("FRANCHISE begin seed=$seed tvdb=$tvdb S${season}E$episode")
-        if (tvdb == null || season <= 0 || episode <= 0) return null
         val detail = detail(seed)?.takeIf { it.title.ids["tvdb"] == tvdb } ?: run {
             audit("FRANCHISE no verified detail seed=$seed tvdb=$tvdb")
             return null
