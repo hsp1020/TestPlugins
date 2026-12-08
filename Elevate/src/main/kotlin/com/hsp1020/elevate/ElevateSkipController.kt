@@ -1317,7 +1317,7 @@ internal object ElevateSkipRepository {
         val result = if (i.imdb != null) {
             ElevateAnimeIdResolver.verifiedEpisode(i.imdb,
                 i.imdbSeason ?: i.season, i.imdbEpisode ?: i.episode,
-                original, "SKIP", i.providedMapping)?.let { verified ->
+                original, "SKIP", i.providedMapping, requiredIds = setOf("mal", "anilist"))?.let { verified ->
                 val m = verified.mapping
                 ElevateAnimeIdResolver.EpisodeMapping(m.mal, m.anilist,
                     verified.localEpisode, m.kitsu,

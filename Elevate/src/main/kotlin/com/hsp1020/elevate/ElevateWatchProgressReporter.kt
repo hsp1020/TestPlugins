@@ -710,7 +710,9 @@ internal class ElevateWatchProgressReporter(private val application: Application
             originalEpisode > 0)
             ElevateAnimeIdResolver.verifiedEpisode(ids["imdb"], originalSeason,
                 if (original != null) item.episode ?: originalEpisode else originalEpisode,
-                original, "PROGRESS", item.providedMapping) else null
+                original, "PROGRESS", item.providedMapping,
+                requiredIds = if (item.preferKitsu) setOf("kitsu") else if (original == null &&
+                    ids["imdb"] == null && ids["tmdb"] == null) setOf("mal") else emptySet()) else null
         if (verified != null) {
             verified.mapping.kitsu?.let { ids["kitsu"] = it }
             verified.mapping.mal?.let { ids["mal"] = it }

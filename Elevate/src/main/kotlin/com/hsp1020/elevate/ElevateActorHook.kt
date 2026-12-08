@@ -248,11 +248,12 @@ internal class ElevateActorHook(
         if (nativeAnime || ids.anilist != null || ids.mal != null || ids.kitsu != null) {
             seasonAnilist?.let { anilist(it) }?.let { return it }
         }
-        val supplied = ElevateMediaIdentity.seasonMapping(page.syncData, ids, selectedSeason)
+        val supplied = ElevateMediaIdentity.seasonMapping(page.syncData,
+            ElevateMediaIdentity.Ids(imdb = ids.imdb, tmdb = ids.tmdb), selectedSeason)
             ?.takeIf { it.anilist != null || it.mal != null }
-        if (!movie && nativeAnime && supplied?.anilist != null)
+        if (!movie && supplied?.anilist != null)
             anilist(supplied.anilist)?.let { return it }
-        val simklMapping = if (!nativeAnime)
+        val simklMapping = if (!nativeAnime && supplied == null)
             ElevateMediaIdentity.simklMapping(
                 ElevateMediaIdentity.Ids(imdb = ids.imdb, tmdb = ids.tmdb, simkl = ids.simkl), movie)
             else null
@@ -267,7 +268,7 @@ internal class ElevateActorHook(
                     selectedSeason, listOf(mapped.imdbSeason, mapped.tvdbSeason,
                         mapped.traktSeason, mapped.tmdbSeason), multiSeason) }
         } else null
-        val seasonAnime = nativeAnime || simklMapping?.segment == "anime" ||
+        val seasonAnime = nativeAnime || supplied != null || simklMapping?.segment == "anime" ||
             aioMapping != null || ids.anilist != null || ids.mal != null || ids.kitsu != null
         if (seasonAnime && selectedSeason != null && selectedEpisodes.isNotEmpty()) {
             // These IDs were found in the chosen season's own episodes, never the page-wide metadata.
@@ -289,12 +290,12 @@ internal class ElevateActorHook(
                 firstIds.imdbEpisode ?: first.episode ?: 0,
                 firstIds.original?.takeIf {
                     it.matches(Regex("(?:kitsu|mal|anilist):[0-9]+"))
-                }, "ACTOR", supplied)
+                }, "ACTOR", supplied, requiredIds = setOf("anilist"))
             val resolvedCast = verified?.mapping?.anilist?.let { anilist(it) }
                 ?: verified?.mapping?.mal?.let { animeMapped("mal", it) }
             if (resolvedCast != null) return resolvedCast
         }
-        if (simklMapping?.segment == "anime" || aioMapping != null) {
+        if (simklMapping?.segment == "anime" || aioMapping != null || supplied != null) {
             if (movie) return simklMapping?.anilist?.let { anilist(it) }
                 ?: simklMapping?.mal?.let { animeMapped("mal", it) }
             val imdb = ids.imdb ?: simklMapping?.imdb

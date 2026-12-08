@@ -35,6 +35,38 @@ internal object ElevateAnimeIdResolver {
             ElevateWatchHistoryRules.consistentSeason(season,
                 listOf(imdbSeason, tvdbSeason, tmdbSeason, traktSeason))
     }
+    /** Only supplement a season when both results identify the same anime title. */
+    fun supplementSeason(primary: Mapping, other: Mapping?): Mapping {
+        if (other == null) return primary
+        val anime = listOf(primary.kitsu to other.kitsu, primary.mal to other.mal,
+            primary.anilist to other.anilist)
+        val claims = anime + listOf(primary.imdb to other.imdb, primary.tmdb to other.tmdb,
+            primary.tvdb to other.tvdb, primary.simkl to other.simkl)
+        if (anime.none { (a, b) -> a != null && a == b } ||
+            claims.any { (a, b) -> a != null && b != null && a != b }) return primary
+        val seasons = listOf(primary.imdbSeason to other.imdbSeason,
+            primary.tvdbSeason to other.tvdbSeason, primary.tmdbSeason to other.tmdbSeason,
+            primary.traktSeason to other.traktSeason)
+        if (seasons.any { (a, b) -> a != null && b != null && a != b }) return primary
+        return primary.copy(
+            kitsu = primary.kitsu ?: other.kitsu, mal = primary.mal ?: other.mal,
+            anilist = primary.anilist ?: other.anilist, imdb = primary.imdb ?: other.imdb,
+            tmdb = primary.tmdb ?: other.tmdb, simkl = primary.simkl ?: other.simkl,
+            tvdb = primary.tvdb ?: other.tvdb, tvdbSeason = primary.tvdbSeason ?: other.tvdbSeason,
+            tmdbSeason = primary.tmdbSeason ?: other.tmdbSeason,
+            imdbSeason = primary.imdbSeason ?: other.imdbSeason,
+            traktSeason = primary.traktSeason ?: other.traktSeason)
+    }
+
+    private fun Mapping.hasIds(required: Set<String>): Boolean = required.all {
+        when (it) {
+            "mal" -> mal != null
+            "anilist" -> anilist != null
+            "kitsu" -> kitsu != null
+            else -> false
+        }
+    }
+
     internal data class VerifiedEpisode(val mapping: Mapping, val localEpisode: Int,
         val via: String)
     internal data class EpisodeMapping(val mal: String?, val anilist: String?, val episode: Int,
@@ -200,12 +232,18 @@ internal object ElevateAnimeIdResolver {
     /** Verified episode-local identity. Never turn an unverified title-wide ID into a season ID. */
     suspend fun verifiedEpisode(imdb: String?, season: Int?, episode: Int,
         original: String? = null, feature: String = "UNKNOWN",
-        provided: Mapping? = null): VerifiedEpisode? {
-        val key = listOf(imdb, season, episode, original).joinToString("|")
+        provided: Mapping? = null, requiredIds: Set<String> = emptySet()): VerifiedEpisode? {
+        val baseKey = listOf(imdb, season, episode, original).joinToString("|")
+        val key = "$baseKey|${requiredIds.sorted().joinToString(",")}"
         val now = System.currentTimeMillis()
         if (episode <= 0) return null
         val caller = if (feature == "UNKNOWN") ElevateAniListAudit.owner() else "ELEVATE_$feature"
         val flight = synchronized(verifiedCache) {
+            verifiedCache[baseKey]?.takeIf { now - it.first < 3_600_000L }
+                ?.second?.takeIf { it.mapping.hasIds(requiredIds) }?.let {
+                    ElevateAniListAudit.mapping("VERIFIED", baseKey, "HIT", caller)
+                    return it
+                }
             verifiedCache[key]?.takeIf { now - it.first < if (it.second == null) 120_000L else 3_600_000L }
                 ?.let {
                     ElevateAniListAudit.mapping("VERIFIED", key, "HIT", caller)
@@ -218,18 +256,21 @@ internal object ElevateAnimeIdResolver {
                 val source = original?.let { Regex("^(kitsu|mal|anilist):([0-9]+)$").matchEntire(it) }
                 // A supplied season mapping only replaces identity discovery. The
                 // original ID / Kitsu episode confirmation is still mandatory.
-                val supplied = provided?.takeIf { it.kitsu != null && it.mal != null && it.anilist != null }
+                val supplied = provided
                 val resolved = withTimeoutOrNull(20_000L) {
                     if (source != null) {
                         val kind = source.groupValues[1]
                         val id = source.groupValues[2]
-                        val mapped = supplied?.takeIf {
+                        val candidate = supplied?.takeIf {
                             when (kind) {
                                 "kitsu" -> it.kitsu == id
                                 "mal" -> it.mal == id
                                 else -> it.anilist == id
                             }
-                        } ?: resolve(kind, id)
+                        }
+                        val mapped = if (candidate == null) resolve(kind, id)
+                            else if (candidate.hasIds(requiredIds)) candidate
+                            else supplementSeason(candidate, resolve(kind, id))
                         if (mapped != null && when (kind) {
                             "kitsu" -> mapped.kitsu == id
                             "mal" -> mapped.mal == id
@@ -255,28 +296,33 @@ internal object ElevateAnimeIdResolver {
                         } catch (cancelled: CancellationException) { throw cancelled }
                           catch (_: Exception) { null }
                         if (exact != null) {
-                            val m = supplied?.takeIf { it.kitsu == exact.first && it.imdb == imdb }
-                                ?: resolve("kitsu", exact.first)
+                            val candidate = supplied?.takeIf { it.kitsu == exact.first && it.imdb == imdb }
+                            val m = if (candidate == null) resolve("kitsu", exact.first)
+                                else if (candidate.hasIds(requiredIds)) candidate
+                                else supplementSeason(candidate, resolve("kitsu", exact.first))
                             if (m != null && m.kitsu == exact.first)
                                 return@withTimeoutOrNull VerifiedEpisode(m, exact.second, "KITSU_IMDB")
                         }
                         if (season == 0) return@withTimeoutOrNull null
-                        // The remaining range/TVDB fallbacks need the full existing
-                        // verification route, not a possibly incomplete source mapping.
-                        val mapped = resolveByField("imdbId", imdb, season, allowSplitSeasons = true)
-                        val rangeCandidates = mapped?.let { candidate ->
-                            candidate.tvdbRanges.mapNotNull { r ->
+                        suspend fun verifyRange(candidate: Mapping?): VerifiedEpisode? {
+                            if (candidate?.kitsu == null) return null
+                            val local = candidate.tvdbRanges.mapNotNull { r ->
                                 val absolute = episode.toLong() - r.offset
                                 if (r.season != season || absolute < r.start ||
                                     r.end != null && absolute > r.end ||
                                     absolute !in 1L..Int.MAX_VALUE.toLong()) null
                                 else (candidate.tvdbFromEpisode?.let { episode - it + 1 }
                                     ?: absolute.toInt()).takeIf { it > 0 }
-                            }
-                        }?.distinct().orEmpty()
-                        if (rangeCandidates.size == 1 && mapped != null && mapped.kitsu != null &&
-                            kitsuEpisodeExists(mapped.kitsu, rangeCandidates.single()))
-                            return@withTimeoutOrNull VerifiedEpisode(mapped, rangeCandidates.single(), "AIO_TVDB_RANGE")
+                            }.distinct().singleOrNull() ?: return null
+                            if (!kitsuEpisodeExists(candidate.kitsu, local)) return null
+                            val result = if (candidate.hasIds(requiredIds)) candidate else
+                                supplementSeason(candidate, resolve("kitsu", candidate.kitsu))
+                            return VerifiedEpisode(result, local, "AIO_TVDB_RANGE")
+                        }
+                        val candidate = supplied?.takeIf { it.imdb == imdb && it.matchesSeason(season) }
+                        verifyRange(candidate)?.let { return@withTimeoutOrNull it }
+                        val mapped = resolveByField("imdbId", imdb, season, allowSplitSeasons = true)
+                        if (mapped != candidate) verifyRange(mapped)?.let { return@withTimeoutOrNull it }
                         val tvdbId = mapped?.tvdb
                         if (tvdbId != null) {
                             val tvdb = resolveTvdbEpisode(tvdbId, season, episode)
@@ -312,7 +358,18 @@ internal object ElevateAnimeIdResolver {
                     kitsuMissing && (season == 0 || knownMissingMapping("imdbId:$imdb:$season:episode-mapping"))
                 } else false
                 if (resolved != null || confirmedMissing) synchronized(verifiedCache) {
-                    verifiedCache[key] = System.currentTimeMillis() to resolved
+                    val entry = System.currentTimeMillis() to resolved
+                    verifiedCache[key] = entry
+                    // The same verified episode can satisfy another feature's
+                    // smaller ID requirement without another verification.
+                    if (resolved != null) {
+                        val previous = verifiedCache[baseKey]?.second?.mapping
+                        val previousIds = listOfNotNull(
+                            previous?.mal?.let { "mal" },
+                            previous?.anilist?.let { "anilist" },
+                            previous?.kitsu?.let { "kitsu" }).toSet()
+                        if (resolved.mapping.hasIds(previousIds)) verifiedCache[baseKey] = entry
+                    }
                 }
                 resolved
             }.also { task ->
