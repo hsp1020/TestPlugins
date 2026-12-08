@@ -115,11 +115,7 @@ internal object ElevateOfflineMedia {
         writeIdentity(ctx, "identity_episode:$parentId:$episodeId", i)
     }
 
-    fun episodes(response: LoadResponse?): List<Episode> = when (response) {
-        is TvSeriesLoadResponse -> response.episodes
-        is AnimeLoadResponse -> response.episodes.values.flatten()
-        else -> emptyList()
-    }
+    fun episodes(response: LoadResponse?): List<Episode> = ElevateMediaIdentity.episodes(response)
 
     fun matchingEpisode(response: LoadResponse?, file: ExtractorUri): Episode? {
         val number = file.episode ?: return null

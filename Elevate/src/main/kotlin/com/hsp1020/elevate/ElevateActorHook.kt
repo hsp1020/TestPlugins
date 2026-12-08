@@ -21,6 +21,7 @@ import androidx.navigation.fragment.findNavController
 import androidx.recyclerview.widget.RecyclerView
 import com.lagradost.cloudstream3.Actor
 import com.lagradost.cloudstream3.ActorData
+import com.lagradost.cloudstream3.AnimeLoadResponse
 import com.lagradost.cloudstream3.CommonActivity
 import com.lagradost.cloudstream3.LoadResponse
 import com.lagradost.cloudstream3.MainActivity
@@ -229,6 +230,24 @@ internal class ElevateActorHook(
         val nativeAnime = type in setOf(TvType.Anime, TvType.AnimeMovie, TvType.OVA) ||
             (type in setOf(TvType.Others, TvType.Cartoon) &&
                 (ids.anilist != null || ids.mal != null))
+        // Independent anime titles can have a different cast for each selected season.
+        val selectedEpisodes = if (!movie && selectedSeason != null &&
+            !ElevateMediaIdentity.ignoreNativeAnimeIds(response))
+            ElevateMediaIdentity.episodes(response).filter {
+                (it.season ?: if (response is AnimeLoadResponse) 0 else 1) == selectedSeason &&
+                    (it.episode ?: 0) > 0
+            } else emptyList()
+        val episodeIds = selectedEpisodes.map {
+            ElevateMediaIdentity.collect(episodeData = it.data)
+        }
+        val seasonAnilist = episodeIds.mapNotNull { it.anilist }.distinct().singleOrNull()
+        val seasonMal = episodeIds.mapNotNull { it.mal }.distinct().singleOrNull()
+        val seasonKitsu = episodeIds.mapNotNull { it.kitsu }.distinct().singleOrNull()
+        // The same direct season-local ID was already preferred below. Avoid
+        // discovering the same mapping again before using that ID.
+        if (nativeAnime || ids.anilist != null || ids.mal != null || ids.kitsu != null) {
+            seasonAnilist?.let { anilist(it) }?.let { return it }
+        }
         val simklMapping = if (!nativeAnime)
             ElevateMediaIdentity.simklMapping(
                 ElevateMediaIdentity.Ids(imdb = ids.imdb, tmdb = ids.tmdb, simkl = ids.simkl), movie)
@@ -244,24 +263,12 @@ internal class ElevateActorHook(
                     selectedSeason, listOf(mapped.imdbSeason, mapped.tvdbSeason,
                         mapped.traktSeason, mapped.tmdbSeason), multiSeason) }
         } else null
-        // Independent anime titles can have a different cast for each selected season.
-        val selectedEpisodes = if (!movie && selectedSeason != null)
-            (response as? TvSeriesLoadResponse)?.episodes?.filter {
-                it.season == selectedSeason && (it.episode ?: 0) > 0
-            }.orEmpty() else emptyList()
-        val episodeIds = selectedEpisodes.map {
-            ElevateMediaIdentity.collect(episodeData = it.data)
-        }
-        val seasonAnilist = episodeIds.mapNotNull { it.anilist }.distinct().singleOrNull()
-        val seasonMal = episodeIds.mapNotNull { it.mal }.distinct().singleOrNull()
-        val seasonKitsu = episodeIds.mapNotNull { it.kitsu }.distinct().singleOrNull()
         val seasonAnime = nativeAnime || simklMapping?.segment == "anime" ||
             aioMapping != null || ids.anilist != null || ids.mal != null || ids.kitsu != null
         if (seasonAnime && selectedSeason != null && selectedEpisodes.isNotEmpty()) {
             // These IDs were found in the chosen season's own episodes, never the page-wide metadata.
-            seasonAnilist?.let { id -> anilist(id)?.let {
-                return it
-            } }
+            if (!(nativeAnime || ids.anilist != null || ids.mal != null || ids.kitsu != null))
+                seasonAnilist?.let { id -> anilist(id)?.let { return it } }
             seasonMal?.let { id -> animeMapped("mal", id)?.let {
                 return it
             } }
@@ -304,7 +311,7 @@ internal class ElevateActorHook(
         }
         val anime = nativeAnime
         val tmdbSeason = if (movie || anime) null else {
-            val episodes = (response as? TvSeriesLoadResponse)?.episodes.orEmpty()
+            val episodes = ElevateMediaIdentity.episodes(response)
             val season = selectedSeason ?: episodes.mapNotNull { it.season }.distinct().singleOrNull()
             val originalSeasons = episodes.filter { it.season == season && (it.episode ?: 0) > 0 }
                 .map { ElevateMediaIdentity.collect(episodeData = it.data).imdbSeason }
@@ -612,12 +619,12 @@ internal class ElevateActorHook(
             }
             // Episode-based anime need the native season selection before lookup.
             // Waiting prevents an initial season-1 cast from flashing on season 2.
-            if (response is TvSeriesLoadResponse &&
+            if ((response is TvSeriesLoadResponse || response is AnimeLoadResponse) &&
                 (response.type in setOf(TvType.Anime, TvType.OVA) ||
                     (response.type in setOf(TvType.Others, TvType.Cartoon) &&
                         (ids.anilist != null || ids.mal != null)) ||
                     ((ids.simkl != null || ids.imdb != null || ids.tmdb != null) &&
-                        response.episodes.mapNotNull { it.season }.distinct().size > 1)) &&
+                        ElevateMediaIdentity.episodes(response).mapNotNull { it.season }.distinct().size > 1)) &&
                 season == null) {
                 return
             }

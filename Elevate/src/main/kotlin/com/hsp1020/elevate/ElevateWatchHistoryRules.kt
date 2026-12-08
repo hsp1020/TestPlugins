@@ -3,7 +3,7 @@ package com.hsp1020.elevate
 /** Pure, deterministic safety rules shared by the season-history UI and JVM regression tests. */
 internal object ElevateWatchHistoryRules {
     internal enum class MediaMode { MOVIE, GENERAL_SERIES, SINGLE_ANIME, SEASONAL_ANIME }
-    val animePrefixes = setOf("mal", "anilist", "kitsu")
+    val animePrefixes = ElevateMediaIdentity.animePrefixes
 
     fun mode(movie: Boolean, anime: Boolean, seasons: Int): MediaMode = when {
         movie -> MediaMode.MOVIE

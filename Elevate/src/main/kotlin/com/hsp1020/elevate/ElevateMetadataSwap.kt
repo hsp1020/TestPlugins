@@ -149,8 +149,8 @@ internal class ElevateMetadataSwap(
             )
         }
 
-        fun toPage(original: ResultData, movie: Boolean, includeActors: Boolean): ResultData {
-            val sync = HashMap(original.syncData)
+        fun presentationData(): Map<String, String> {
+            val sync = HashMap<String, String>()
             sync["metadata_swap_source"] = source
             sync["logo_expected"] = (!logo.isNullOrBlank()).toString()
             sync["logo_foreign_language"] = logoForeign.toString()
@@ -169,8 +169,12 @@ internal class ElevateMetadataSwap(
                 ?.let { sync["original_language"] = it.lowercase(Locale.ROOT) }
             originalTitle?.let { sync["metadata_swap_original_title"] = it }
             englishTitle?.let { sync["metadata_swap_english_title"] = it }
+            return sync
+        }
+
+        fun toPage(original: ResultData, movie: Boolean, includeActors: Boolean): ResultData {
             return original.copy(
-                syncData = sync,
+                syncData = HashMap(original.syncData),
                 title = title ?: original.title, // Required identity label, not an artwork fallback.
                 titleText = txt(title ?: original.title),
                 plotText = overview?.takeIf(String::isNotBlank)?.let { txt(it) } ?: original.plotText,
@@ -546,6 +550,52 @@ internal class ElevateMetadataSwap(
                 meta.string("_metaProvider").equals("tmdb", true)
             },
             aioLocale = meta.string("locale"), aioId = meta.string("id"))
+    }
+
+    /** Presentation is not a tracker ID. Keep it outside ResultData.syncData. */
+    companion object {
+        private data class Presentation(val url: String, val api: String?, val data: Map<String, String>)
+        private val presentations = java.util.WeakHashMap<ResultViewModel2, Presentation>()
+        private var playerPresentation: Presentation? = null
+
+        fun presentationValue(model: ResultViewModel2, page: ResultData?, key: String): String? {
+            if (page == null) return null
+            return synchronized(presentations) {
+                presentations[model]?.takeIf { it.url == page.url }?.data?.get(key)
+            } ?: page.syncData[key]
+        }
+
+        fun presentationSync(model: ResultViewModel2, page: ResultData?): Map<String, String> {
+            if (page == null) return emptyMap()
+            val extra = synchronized(presentations) {
+                presentations[model]?.takeIf { it.url == page.url }?.data
+            }
+            return if (extra == null) page.syncData else page.syncData + extra
+        }
+
+        fun presentationSync(response: LoadResponse?): Map<String, String>? {
+            if (response == null) return null
+            val extra = synchronized(presentations) {
+                playerPresentation?.takeIf { it.url == response.url && it.api == response.apiName }?.data
+            }
+            return if (extra == null) response.syncData else response.syncData + extra
+        }
+
+        private fun putPresentation(model: ResultViewModel2, page: ResultData,
+            response: LoadResponse?, data: Map<String, String>) = synchronized(presentations) {
+            val entry = Presentation(page.url, response?.takeIf { it.url == page.url }?.apiName, data)
+            presentations[model] = entry
+            if (entry.api != null) playerPresentation = entry
+        }
+
+        private fun clearPresentation(model: ResultViewModel2, clearPlayer: Boolean) =
+            synchronized(presentations) {
+                val removed = presentations.remove(model)
+                if (clearPlayer && removed != null && playerPresentation === removed)
+                    playerPresentation = null
+            }
+
+        private fun clearPlayerPresentation() = synchronized(presentations) { playerPresentation = null }
     }
 
     private val prefs = application.getSharedPreferences(ElevateFeaturePrefs.FILE, Context.MODE_PRIVATE)
@@ -997,6 +1047,7 @@ internal class ElevateMetadataSwap(
             ElevateAniListAudit.event("SWAP_PUBLISH", "page=${page.url.hashCode()} changedKeys=${changed.joinToString(",")} anilist=${page.syncData["anilist"]?.toLongOrNull()}")
             val source = metadata?.overview?.takeIf(String::isNotBlank)
             val response = nativeResponse
+            metadata?.let { putPresentation(model, page, response, it.presentationData()) }
             lastPlayerPlot = if (source != null && response != null && response.url == page.url)
                 PlayerPlot(page.url, response.apiName, detailLocale,
                     prefs.getString(ElevateFeaturePrefs.METADATA_SWAP_PROVIDER, "TMDB") ?: "TMDB",
@@ -1016,6 +1067,7 @@ internal class ElevateMetadataSwap(
             when (state) {
                 is Resource.Loading -> if (state !== pendingPage) {
                     if (lastPlayerPlot?.url == original?.url) lastPlayerPlot = null
+                    clearPresentation(model, clearPlayer = true)
                     job?.cancel()
                     resetMappingPrefetch()
                     episodeJob?.cancel()
@@ -1232,6 +1284,8 @@ internal class ElevateMetadataSwap(
         }
 
         private fun update(page: ResultData) {
+            clearPresentation(model, clearPlayer = true)
+            clearPlayerPresentation()
             lastPlayerPlot = null
             restoreHostEpisodePresentation()
             if (original?.url != page.url) {
@@ -2417,6 +2471,7 @@ internal class ElevateMetadataSwap(
         }
 
         fun stop(restoreOriginal: Boolean = false) {
+            clearPresentation(model, clearPlayer = restoreOriginal)
             clearLinks()
             job?.cancel()
             resetMappingPrefetch()
@@ -2493,6 +2548,7 @@ internal class ElevateMetadataSwap(
     fun stop() {
         application.unregisterActivityLifecycleCallbacks(this)
         detach(restoreOriginal = true)
+        clearPlayerPresentation()
         lastPlayerPlot = null
         scope.cancel()
     }

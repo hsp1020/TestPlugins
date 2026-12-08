@@ -161,7 +161,7 @@ internal class TrailerChooser(
     private val nativeObserver = Observer<List<com.lagradost.cloudstream3.ui.result.ExtractedTrailerData>> { refresh() }
     private fun choices(): List<TrailerChoice> {
         val page = (model.page.value as? Resource.Success<ResultData>)?.value
-        val extras = runCatching { JSONArray(page?.syncData?.get("trailer_choices").orEmpty()) }
+        val extras = runCatching { JSONArray(ElevateMetadataSwap.presentationValue(model, page, "trailer_choices").orEmpty()) }
             .getOrNull()?.let { array ->
                 (0 until array.length()).mapNotNull { index ->
                     val item = array.optJSONObject(index) ?: return@mapNotNull null
@@ -171,7 +171,7 @@ internal class TrailerChooser(
                 }
             }.orEmpty()
         // An explicit swap owns the trailer source, even when it has no trailers.
-        if (page?.syncData?.containsKey("metadata_swap_source") == true)
+        if (ElevateMetadataSwap.presentationValue(model, page, "metadata_swap_source") != null)
             return extras.distinctBy { it.url }.take(30)
         if (extras.isNotEmpty()) return extras.distinctBy { it.url }.take(30)
         val response = runCatching { responseField?.get(model) as? LoadResponse }.getOrNull()

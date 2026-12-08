@@ -66,6 +66,9 @@ internal object ElevateAnimeIdResolver {
     private val flights = mutableMapOf<String, Deferred<Mapping?>>()
     // Only transport is shared; every caller still validates and caches its own mapping.
     private val rawFlights = mutableMapOf<String, CompletableDeferred<Pair<Int, String>?>>()
+    // Small cross-policy window for the same successful HTTP query; each
+    // caller still validates its own Mapping. At most 8 * 16 KiB of characters.
+    private val rawMappings = LinkedHashMap<String, ElevateMetadataDiskCache.Entry>(8, .75f, true)
 
     private suspend fun mappingHttp(url: String): Pair<Int, String> {
         val (flight, owner) = synchronized(rawFlights) {
@@ -100,12 +103,7 @@ internal object ElevateAnimeIdResolver {
     }
 
     suspend fun resolve(source: String, rawId: String): Mapping? {
-        val field = when (source) {
-            "kitsu" -> "kitsuId"
-            "mal" -> "malId"
-            "anilist" -> "anilistId"
-            else -> return null
-        }
+        val field = ElevateMediaIdentity.animeSourceField(source) ?: return null
         val id = rawId.removePrefix(source + ":").substringBefore(':')
             .toLongOrNull()?.takeIf { it > 0L }?.toString() ?: return null
         return resolveByField(field, id, null)
@@ -114,12 +112,7 @@ internal object ElevateAnimeIdResolver {
     /** Season watch-history lookups may use verified TVDB/Simkl-only mappings.
      * The existing resolver methods keep their original anime-ID contract. */
     suspend fun resolveTrackingSource(source: String, rawId: String): Mapping? {
-        val field = when (source) {
-            "kitsu" -> "kitsuId"
-            "mal" -> "malId"
-            "anilist" -> "anilistId"
-            else -> return null
-        }
+        val field = ElevateMediaIdentity.animeSourceField(source) ?: return null
         val id = rawId.removePrefix(source + ":").substringBefore(':')
             .toLongOrNull()?.takeIf { it > 0L }?.toString() ?: return null
         return resolveByField(field, id, null, allowTrackerOnly = true)
@@ -610,22 +603,15 @@ internal object ElevateAnimeIdResolver {
                 ElevateAniListAudit.mapping("ANIME", key, "JOIN", caller)
             } ?: scope.async(ElevateAniListAudit.context(caller), start = CoroutineStart.LAZY) {
                 ElevateAniListAudit.mapping("ANIME", key, "MISS", caller)
-                val ownDisk = ElevateMetadataDiskCache.read("anime_mapping", key)
-                // Same HTTP query, different acceptance policy: reuse only positive
-                // source data and run this caller's existing validation below.
-                val disk = ownDisk ?: sequenceOf(queryKey, "$queryKey:watch-history",
-                    "$queryKey:episode-mapping").filter { it != key }.let { keys ->
-                    var candidate: ElevateMetadataDiskCache.Entry? = null
-                    for (other in keys) {
-                        val entry = ElevateMetadataDiskCache.read("anime_mapping", other)
-                        if (entry != null && entry.body != "null") {
-                            candidate = entry
-                            break
-                        }
-                    }
-                    candidate
+                val raw = synchronized(rawMappings) {
+                    rawMappings[queryKey]?.takeIf { System.currentTimeMillis() - it.at in 0 until POSITIVE_TTL }
                 }
-                if (ownDisk == null && disk != null)
+                val shared = raw ?: ElevateMetadataDiskCache.read("anime_mapping", queryKey)
+                // Existing policy-specific files remain readable; new positive
+                // source responses use a single query key.
+                val disk = shared?.takeUnless { it.body == "null" && key != queryKey }
+                    ?: if (key != queryKey) ElevateMetadataDiskCache.read("anime_mapping", key) else shared
+                if (key != queryKey && disk != null && disk === shared)
                     ElevateAniListAudit.mapping("ANIME", key, "DISK_POLICY_REUSE", caller)
                 if (disk?.body == "null") {
                     ElevateAniListAudit.mapping("ANIME", key, "DISK_NEGATIVE", caller)
@@ -774,7 +760,16 @@ internal object ElevateAnimeIdResolver {
                         cache[key] = (if (found != null) acceptedAt else System.currentTimeMillis()) to found
                     }
                     if (noMapping) ElevateMetadataDiskCache.write("anime_mapping", key, "null", MISSING_TTL)
-                    else acceptedBody?.let { ElevateMetadataDiskCache.write("anime_mapping", key, it, POSITIVE_TTL) }
+                    else {
+                        val body = acceptedBody ?: disk?.body
+                        if (body != null && body != "null" && body.length <= 16 * 1024) {
+                            synchronized(rawMappings) {
+                                rawMappings[queryKey] = ElevateMetadataDiskCache.Entry(body, acceptedAt, POSITIVE_TTL)
+                                if (rawMappings.size > 8) rawMappings.remove(rawMappings.keys.first())
+                            }
+                        }
+                        acceptedBody?.let { ElevateMetadataDiskCache.write("anime_mapping", queryKey, it, POSITIVE_TTL) }
+                    }
                 }
                 found
             }.also { task ->

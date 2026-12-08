@@ -242,7 +242,7 @@ internal class ElevateAudioTrackSelector(private val application: Application) :
             ElevateOfflineMedia.identity(application, offline)
                 ?: ElevateOfflineMedia.titleIdentity(application, offline.parentId) else null
         unresolvedOffline = offline?.takeIf { response == null && offlineIdentity == null }
-        originLanguage = normalizedLanguage(response?.syncData?.get("original_language"))
+        originLanguage = normalizedLanguage(ElevateMetadataSwap.presentationSync(response)?.get("original_language"))
             ?: normalizedLanguage(runCatching {
                 JSONObject(episode?.data.orEmpty()).optString("original_language")
             }.getOrNull())

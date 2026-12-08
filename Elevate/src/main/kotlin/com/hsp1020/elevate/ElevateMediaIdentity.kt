@@ -2,6 +2,8 @@ package com.hsp1020.elevate
 
 import android.net.Uri
 import com.lagradost.cloudstream3.AnimeLoadResponse
+import com.lagradost.cloudstream3.Episode
+import com.lagradost.cloudstream3.TvSeriesLoadResponse
 import com.lagradost.cloudstream3.LoadResponse
 import com.lagradost.cloudstream3.LoadResponse.Companion.getImdbId
 import com.lagradost.cloudstream3.LoadResponse.Companion.getTMDbId
@@ -16,6 +18,14 @@ import org.json.JSONObject
 
 /** Common, validated identity input; each feature retains its own output-ID priority. */
 internal object ElevateMediaIdentity {
+    val animePrefixes = setOf("mal", "anilist", "kitsu")
+    fun animeSourceField(source: String): String? = when (source) {
+        "mal" -> "malId"
+        "anilist" -> "anilistId"
+        "kitsu" -> "kitsuId"
+        else -> null
+    }
+
     data class Ids(
         val imdb: String? = null, val tmdb: String? = null,
         val mal: String? = null, val anilist: String? = null,
@@ -164,6 +174,12 @@ internal object ElevateMediaIdentity {
         }
         return input.merge(fromUrls).copy(original = fromUrls.original ?: input.original)
     }
+    fun episodes(response: LoadResponse?): List<Episode> = when (response) {
+        is TvSeriesLoadResponse -> response.episodes
+        is AnimeLoadResponse -> response.episodes.values.flatten()
+        else -> emptyList()
+    }
+
     fun fromMap(ids: Map<String, String>): Ids = parseSync(ids)
     fun anime(response: LoadResponse?, episode: ResultEpisode?, ids: Ids): Boolean {
         val type = setOf(TvType.Anime, TvType.AnimeMovie, TvType.OVA)

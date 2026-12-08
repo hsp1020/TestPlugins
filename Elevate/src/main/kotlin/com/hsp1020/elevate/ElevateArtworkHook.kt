@@ -80,10 +80,10 @@ internal class ElevateArtworkHook(private val app: Application) : Application.Ac
         private fun page(): ResultData? =
             (model.page.value as? Resource.Success<ResultData>)?.value
         private val backdrop = DetailBackdropLayout(root,
-            requiresTitleForLogo = { page()?.syncData?.get("logo_foreign_language") == "true" },
+            requiresTitleForLogo = { ElevateMetadataSwap.presentationValue(model, page(), "logo_foreign_language") == "true" },
             hasExpectedLogo = {
                 val data = page()
-                data?.syncData?.get("logo_expected") == "true" || !data?.logoUrl.isNullOrBlank()
+                ElevateMetadataSwap.presentationValue(model, data, "logo_expected") == "true" || !data?.logoUrl.isNullOrBlank()
             },
             currentLogoUrl = { page()?.logoUrl }
         )

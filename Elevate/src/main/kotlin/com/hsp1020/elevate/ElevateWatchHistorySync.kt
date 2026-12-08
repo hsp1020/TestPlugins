@@ -35,7 +35,16 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
     Application.ActivityLifecycleCallbacks {
     private var host: FragmentActivity? = null
     private val probes = mutableMapOf<Fragment, SeasonSyncProbe>()
+    private val nativeScopes = mutableMapOf<Fragment, ElevateNativeSyncScope>()
+    private fun prepare(fragment: Fragment) {
+        if (fragment is com.lagradost.cloudstream3.ui.result.ResultFragmentPhone && fragment !in nativeScopes)
+            ElevateNativeSyncScope.install(fragment, player = false)?.let { nativeScopes[fragment] = it }
+    }
     private val fragments = object : FragmentManager.FragmentLifecycleCallbacks() {
+        override fun onFragmentCreated(fm: FragmentManager, fragment: Fragment, state: Bundle?) = prepare(fragment)
+        override fun onFragmentDestroyed(fm: FragmentManager, fragment: Fragment) {
+            nativeScopes.remove(fragment)?.restore()
+        }
         override fun onFragmentViewCreated(
             fm: FragmentManager, fragment: Fragment, view: View, state: Bundle?
         ) { attach(fragment, view) }
@@ -44,8 +53,13 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
             fragment.view?.let { attach(fragment, it) }
         }
 
+        override fun onFragmentPaused(fm: FragmentManager, fragment: Fragment) {
+            nativeScopes[fragment]?.invalidate()
+        }
+
         override fun onFragmentViewDestroyed(fm: FragmentManager, fragment: Fragment) {
             probes.remove(fragment)?.stop()
+            nativeScopes[fragment]?.invalidate()
         }
     }
 
@@ -66,7 +80,8 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
         val tv = fragment.javaClass.name.endsWith("ResultFragmentTv")
         if (tv && root.findViewById<View>(R.id.result_play_parent) == null) return
         if (!tv && root.findViewById<View>(R.id.result_sync_names) == null) return
-        probes[fragment] = SeasonSyncProbe(fragment, root).also { it.start() }
+        prepare(fragment)
+        probes[fragment] = SeasonSyncProbe(fragment, root, nativeScopes[fragment]).also { it.start() }
     }
 
     fun start() {
@@ -82,22 +97,29 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
         fun scan(fm: FragmentManager) {
             fm.fragments.forEach { f ->
                 f.view?.let { attach(f, it) }
-                if (f.isAdded) scan(f.childFragmentManager)
+                if (f.isAdded) {
+                    prepare(f)
+                    scan(f.childFragmentManager)
+                }
             }
         }
         scan(activity.supportFragmentManager)
     }
 
-    private fun detach() {
+    private fun detach(restoreUi: Boolean = false) {
         host?.supportFragmentManager?.unregisterFragmentLifecycleCallbacks(fragments)
         probes.values.toList().forEach { it.stop() }
         probes.clear()
+        nativeScopes.forEach { (fragment, scope) ->
+            scope.restore(refresh = restoreUi && fragment.isAdded && fragment.view != null)
+        }
+        nativeScopes.clear()
         host = null
     }
 
     fun stop() {
         application.unregisterActivityLifecycleCallbacks(this)
-        detach()
+        detach(restoreUi = true)
     }
 
     override fun onActivityResumed(activity: Activity) {
@@ -120,7 +142,8 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
     )
 
     private class SeasonSyncProbe(
-        private val fragment: Fragment, private val root: View
+        private val fragment: Fragment, private val root: View,
+        private val nativeScope: ElevateNativeSyncScope?
     ) {
         private companion object {
             val IMDb = Regex("tt\\d+")
@@ -594,7 +617,9 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
         private data class AnimeWatchGrid(
             val watched: Set<String>, val statuses: Map<Int, SyncWatchType>
         )
-        private val animeEpisodeCache = mutableMapOf<Int, List<AnimeSlot>>()
+        private data class AnimeCatalog(val mal: Int?, val tvdb: Int?, val episodes: List<AnimeSlot>)
+        private val animeEpisodeCache = java.util.concurrent.ConcurrentHashMap<Int, AnimeCatalog>()
+        private val animeSearchCache = LinkedHashMap<Pair<String, Int>, List<Int>>()
 
         private fun jsonInt(obj: JSONObject?, key: String): Int? =
             obj?.opt(key)?.toString()?.toIntOrNull()?.takeIf { it > 0 }
@@ -779,22 +804,27 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
             mapped.simkl?.let { candidates += it }
             suspend fun search(field: String, value: Int) {
                 try {
-                    val resp=app.get("https://api.simkl.com/search/id",
-                        params=mapOf(field to value.toString()),headers=headers,cacheTime=0)
-                    val array=if (resp.code in 200..299)
-                        runCatching { JSONArray(resp.text) }.getOrNull()
-                        else { resp.okhttpResponse.close(); null }
-                    val found=mutableListOf<Int>()
-                    for(i in 0 until (array?.length() ?: 0)){
-                        val item=array?.optJSONObject(i)
-                        val ids=item?.optJSONObject("ids")
-                            ?: item?.optJSONObject("anime")?.optJSONObject("ids")
-                        val id=jsonInt(ids,"simkl")
-                        if (id != null) found+=id
+                    val key = field to value
+                    val found = synchronized(animeSearchCache) { animeSearchCache[key] } ?: run {
+                        val resp = app.get("https://api.simkl.com/search/id",
+                            params=mapOf(field to value.toString()),headers=headers,cacheTime=600)
+                        if (resp.code !in 200..299) { resp.okhttpResponse.close(); return }
+                        val array = JSONArray(resp.text)
+                        val result = (0 until array.length()).mapNotNull { i ->
+                            val item = array.optJSONObject(i)
+                            val ids = item?.optJSONObject("ids")
+                                ?: item?.optJSONObject("anime")?.optJSONObject("ids")
+                            jsonInt(ids,"simkl")
+                        }.distinct().take(24)
+                        if (result.isNotEmpty()) synchronized(animeSearchCache) {
+                            animeSearchCache[key] = result
+                            if (animeSearchCache.size > 24) animeSearchCache.remove(animeSearchCache.keys.first())
+                        }
+                        result
                     }
-                    candidates.addAll(found.take(24))
-                    if (field=="tvdb")tvdbSearchMatches.addAll(found.take(24))
-                    if (field=="mal")malSearchMatches.addAll(found.take(24))
+                    candidates.addAll(found)
+                    if (field=="tvdb")tvdbSearchMatches.addAll(found)
+                    if (field=="mal")malSearchMatches.addAll(found)
                 }catch(e: CancellationException){throw e}
                  catch(e: Exception){
                  }
@@ -811,28 +841,17 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
             val validated=linkedSetOf<Int>()
             for(id in candidates.take(24)){
                 try{
-                    val detail=app.get("https://api.simkl.com/anime/$id",
-                        headers=headers,cacheTime=600)
-                    if(detail.code !in 200..299){
-                        detail.okhttpResponse.close()
-                        continue
-                    }
-                    val info=runCatching { JSONObject(detail.text) }.getOrNull()
-                    if(info == null){
-                        continue
-                    }
-                    val ids=info.optJSONObject("ids")
-                    if(ids == null){
-                        continue
-                    }
-                    if(jsonInt(ids,"simkl") != id){
-                        continue
-                    }
-
-                    val malMatched=mapped.mal != null &&
-                        jsonInt(ids,"mal")==mapped.mal
-                    val direct=mapped.simkl==id
-                    val row=animeEpisodeCache[id] ?: run {
+                    val cached = animeEpisodeCache[id]
+                    val catalog = if (cached != null) cached else {
+                        val detail=app.get("https://api.simkl.com/anime/$id",
+                            headers=headers,cacheTime=600)
+                        if(detail.code !in 200..299){
+                            detail.okhttpResponse.close()
+                            continue
+                        }
+                        val info=runCatching { JSONObject(detail.text) }.getOrNull() ?: continue
+                        val ids=info.optJSONObject("ids") ?: continue
+                        if(jsonInt(ids,"simkl") != id) continue
                         val list=app.get("https://api.simkl.com/anime/episodes/$id",
                             headers=headers,cacheTime=600)
                         if(list.code !in 200..299) {
@@ -851,11 +870,14 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
                         }
                         if(found.map { it.native }.distinct().size != found.size)
                             throw IllegalStateException("duplicate-native-episodes")
-                        animeEpisodeCache[id]=found
-                        found
+                        AnimeCatalog(jsonInt(ids,"mal"), jsonInt(ids,"tvdb"), found)
+                            .also { animeEpisodeCache[id] = it }
                     }
+                    val malMatched=mapped.mal != null && catalog.mal==mapped.mal
+                    val direct=mapped.simkl==id
+                    val row=catalog.episodes
                     if(tvdbId!=null && tvdbSeason!=null){
-                        val correctParent=jsonInt(ids,"tvdb")==tvdbId ||
+                        val correctParent=catalog.tvdb==tvdbId ||
                             id in tvdbSearchMatches || (direct && malMatched)
                         if(!correctParent){
                             continue
@@ -886,7 +908,7 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
             val unifiedStatus=grid.statuses.values.distinct().singleOrNull()
 
             val seasonLocalTitles=validated.all { id ->
-                val episodes=animeEpisodeCache[id].orEmpty()
+                val episodes=animeEpisodeCache[id]?.episodes.orEmpty()
                 episodes.isNotEmpty() && (tvdbSeason==null ||
                     episodes.all { it.tvdbSeason==tvdbSeason })
             }
@@ -1037,6 +1059,7 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
         private var episodeBased = true
         private var rawSyncs: Map<String,String> = emptyMap()
         private var seasonEpisodeIds: Map<Int, Map<String, String>> = emptyMap()
+        private var seasonEpisodeProof = emptyMap<Int, Set<String>>()
         private var responseSeasons: Set<Int> = emptySet()
         private var seasonNumbers: List<Int> = emptyList()
         private var selectionIndex: Int? = null
@@ -1215,19 +1238,28 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
             // Episode data is season-local. A page-level MAL/Kitsu ID is not
             // automatically valid for every season in a multi-season title.
             val found = linkedMapOf<Int, MutableMap<String, MutableSet<String>>>()
-            val episodes = (response as? TvSeriesLoadResponse)?.episodes.orEmpty()
-            responseSeasons = episodes.mapNotNull { it.season ?: 1 }
+            val proof = linkedMapOf<Int, Set<String>>()
+            val episodes = ElevateMediaIdentity.episodes(response)
+            responseSeasons = episodes.mapNotNull {
+                it.season ?: if (response is AnimeLoadResponse) null else 1
+            }
                 .filter { it > 0 }.toSet()
             episodes.forEach { episode ->
-                val seasonNumber = episode.season ?: 1
-                if (seasonNumber <= 0) return@forEach
+                val seasonNumber = episode.season ?: if (response is AnimeLoadResponse) 0 else 1
+                if (seasonNumber < 0 || (seasonNumber == 0 && response !is AnimeLoadResponse)) return@forEach
                 val ids = ElevateMediaIdentity.collect(episodeData = episode.data,
                     urls = listOf(episode.data))
+                val verified = if (mediaIds.imdb != null && ids.imdb == mediaIds.imdb &&
+                    ids.imdbSeason == seasonNumber && ids.imdbEpisode != null &&
+                    ids.imdbEpisode == episode.episode)
+                    ids.asMap().keys.intersect(ElevateMediaIdentity.animePrefixes) else emptySet()
+                proof[seasonNumber] = proof[seasonNumber]?.intersect(verified) ?: verified
                 val matches = found.getOrPut(seasonNumber) { linkedMapOf() }
                 ids.asMap().filterKeys { it in allowed }.forEach { (key, value) ->
                     matches.getOrPut(key) { linkedSetOf() }.add(value)
                 }
             }
+            seasonEpisodeProof = proof
             seasonEpisodeIds = found.mapValues { (_, values) ->
                 values.mapNotNull { (key, ids) ->
                     ids.singleOrNull()?.let { key to it }
@@ -1300,10 +1332,11 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
             val initialAnime = animePage
             val speculative = speculativeAnimeIds
             val multi = maxOf(seasonNumbers.size, responseSeasons.size) > 1
-            val probeEpisode = (runCatching { responseField?.get(resultModel) as? TvSeriesLoadResponse }
-                .getOrNull())?.episodes?.firstOrNull {
-                    it.season == sn && (it.episode ?: 0) > 0
-                }?.episode
+            val probeResponse = runCatching { responseField?.get(resultModel) as? LoadResponse }.getOrNull()
+            val probeEpisode = ElevateMediaIdentity.episodes(probeResponse).firstOrNull {
+                (it.season ?: if (probeResponse is AnimeLoadResponse) 0 else 1) == sn &&
+                    (it.episode ?: 0) > 0
+            }?.episode
             // Explicit episode IDs or an independent single-season URL can
             // identify Kitsu/MAL/AniList even when IMDb is entirely absent.
             val originalLocalIds = ElevateWatchHistoryRules.seasonIdsFor(
@@ -1314,6 +1347,22 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
                 else emptyMap()
             }
             val movie = !episodeBased
+            // The source already supplies season-local tracker IDs. Reuse them
+            // only if every authenticated anime tracker is covered and no
+            // Simkl season projection (which needs TVDB episode slots) is needed.
+            val requiredAnime = AccountManager.syncApis.filter {
+                it.idPrefix in ElevateWatchHistoryRules.animePrefixes && it.authUser() != null
+            }.map { it.idPrefix }
+            val sourceSeasons = (seasonNumbers + responseSeasons).filter { it > 0 }.toSet()
+            val reuseLocal = !speculative && requiredAnime.isNotEmpty() &&
+                requiredAnime.all { prefix ->
+                    val value = originalLocalIds[prefix]
+                    value != null && (!multi || (prefix in seasonEpisodeProof[sn].orEmpty() &&
+                        sourceSeasons.size > 1 && sn in sourceSeasons &&
+                        sourceSeasons.filter { it != sn }.all { other ->
+                            seasonEpisodeIds[other]?.get(prefix)?.let { it != value } == true
+                        }))
+                } && AccountManager.syncApis.none { it.idPrefix == "simkl" && it.authUser() != null }
             reset()
             val gen = generation
             // Do not inflate the custom spinner during the result-page
@@ -1449,7 +1498,8 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
                     val verifySeason = sn > 1 &&
                         ElevateWatchHistoryRules.originalSeasonId(initialIds.original, true).isEmpty()
                     val mapped = try { withContext(Dispatchers.IO) {
-                        if (verifySeason) probeEpisode?.let { episode ->
+                        if (reuseLocal && !verifySeason) null
+                        else if (verifySeason) probeEpisode?.let { episode ->
                             ElevateAnimeIdResolver.verifiedEpisode(
                                 effectiveIds.imdb, sn, episode, feature = "HISTORY"
                             )?.mapping
@@ -1493,7 +1543,7 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
                 } else if (generalSimkl) syncs.filterKeys { it == "simkl" } else {
                     if (isSpecialSeason(sn)) emptyMap() else {
                         val imdb = effectiveIds.imdb ?: IMDb.find(url)?.value
-                        val mapping = try { withContext(Dispatchers.IO) {
+                        val mapping = if (reuseLocal) null else try { withContext(Dispatchers.IO) {
                             val byImdb = seasonMapping ?: imdb?.let {
                                 ElevateAnimeIdResolver.resolveTrackingImdbSeason(it, sn)
                                     ?.takeIf { item -> ElevateWatchHistoryRules.verifiedSeason(
@@ -1594,7 +1644,9 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
                         // Other trackers already expose their status and episode count.
                         val remote = if (seasonAwareAnime && repo.idPrefix == "simkl") null else {
                             ElevateAniListAudit.tracker("STATUS", repo.idPrefix, id, sn)
-                            ElevateAniListAudit.owned("ELEVATE_HISTORY") { repo.status(id) }.getOrNull()
+                            ElevateAniListAudit.owned("ELEVATE_HISTORY") {
+                                (nativeScope?.readRepo(repo) ?: repo).status(id)
+                            }.getOrNull()
                         }
                         val simklExact = if (generalSimkl && repo.idPrefix == "simkl")
                             simklSeasonRead(repo, id, sn, remote as? SimklApi.SimklSyncStatus) else null
@@ -2081,6 +2133,7 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
             if(!pendingWrites.add(operationKey)) {
                 return
             }
+            nativeScope?.invalidate()
             var writeAcceptedButUnconfirmed=false
             tracker.saving = true
             render()
@@ -2235,12 +2288,15 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
                         "server-write-readback-pending" else "save-or-readback-failed"
                     render()
                 }
+                nativeScope?.invalidate()
                 if(result || writeAcceptedButUnconfirmed) {
                     MainActivity.reloadLibraryEvent(true)
                     val model=syncModel
                     if(active && model!=null) {
                         ElevateAniListAudit.event("HISTORY_NATIVE_REFRESH", "season=$sn")
-                        model.updateUserData()
+                        // The season panel already holds the verified save result.
+                        // Refresh native status only if native UI owns the controls.
+                        if (combo == null) model.updateUserData()
                         model.updateSynced()
                     }
                 }
@@ -2365,6 +2421,10 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
                 slider?.clearOnChangeListeners()
                 slider?.addOnChangeListener { view, value, fromUser ->
                     if (fromUser) model.setScore(Score.from(value, view.valueTo.toInt()))
+                }
+                if (active) {
+                    nativeScope?.invalidate()
+                    model.updateUserData()
                 }
             }
         }

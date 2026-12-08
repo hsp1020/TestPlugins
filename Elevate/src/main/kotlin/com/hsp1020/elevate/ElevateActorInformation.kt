@@ -674,7 +674,8 @@ internal object ElevateActorInformation {
                 val movieData = if (rows.isNullOrEmpty()) runCatching {
                     (responseField?.get(model) as? MovieLoadResponse)?.takeIf { it.url == page.url }?.dataUrl
                 }.getOrNull() else null
-                translationWorkTitles(page.title, page.syncData, rows?.firstOrNull()?.data ?: movieData)
+                translationWorkTitles(page.title, ElevateMetadataSwap.presentationSync(model, page),
+                    rows?.firstOrNull()?.data ?: movieData)
             } else emptyList()
             show(null, person, page.url, workTitles = workTitles)
         }
@@ -1930,7 +1931,7 @@ internal object ElevateActorInformation {
                         .getOrNull()?.takeIf { it.url == currentOrigin }
                     val route = if (provider != null && page != null && page.url == currentOrigin)
                         withContext(Dispatchers.IO) {
-                            creditRoute(provider, page.url, response, page.syncData, credit)
+                            creditRoute(provider, page.url, response, ElevateMetadataSwap.presentationSync(model, page), credit)
                         } else null
                     if (closed || !fragment.isAdded || dialog?.isShowing != true ||
                         contentToken !== token) return@launch

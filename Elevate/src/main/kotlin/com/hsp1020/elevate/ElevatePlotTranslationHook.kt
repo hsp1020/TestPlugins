@@ -342,7 +342,7 @@ internal class ElevatePlotTranslationHook(
             val previous = lastWorkReference?.takeIf {
                 response != null && it.url == response.url && it.api == response.apiName
             }?.context?.workTitles.orEmpty()
-            val reference = workReference(response?.name, response?.syncData,
+            val reference = workReference(response?.name, ElevateMetadataSwap.presentationSync(response),
                 (state.meta as? ResultEpisode)?.data ?: (response as? MovieLoadResponse)?.dataUrl, previous)
             job = scope.launch {
                 val translated = try {
@@ -421,7 +421,7 @@ internal class ElevatePlotTranslationHook(
             val api = page.apiName.asString(root.context)
             val previous = lastWorkReference?.takeIf { it.url == page.url && it.api == api }
                 ?.context?.workTitles.orEmpty()
-            return workReference(page.title, page.syncData, rows?.firstOrNull()?.data, previous)?.also {
+            return workReference(page.title, ElevateMetadataSwap.presentationSync(model, page), rows?.firstOrNull()?.data, previous)?.also {
                 lastWorkReference = WorkReference(page.url, api, it)
             }
         }

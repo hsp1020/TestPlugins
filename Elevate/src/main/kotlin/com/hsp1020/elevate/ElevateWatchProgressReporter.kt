@@ -45,6 +45,15 @@ import java.util.UUID
 internal class ElevateWatchProgressReporter(private val application: Application) : Application.ActivityLifecycleCallbacks {
     private val prefs = application.getSharedPreferences(ElevateFeaturePrefs.FILE, Context.MODE_PRIVATE)
     private var host: FragmentActivity? = null
+    private val nativeScopes = mutableMapOf<Fragment, ElevateNativeSyncScope>()
+    private fun prepare(fragment: Fragment) {
+        if (fragment is GeneratorPlayer && fragment !in nativeScopes)
+            ElevateNativeSyncScope.install(fragment, player = true)?.let { nativeScopes[fragment] = it }
+    }
+    private fun restoreNativeScopes() {
+        nativeScopes.values.forEach { it.restore() }
+        nativeScopes.clear()
+    }
     private val downloadedMappings = LinkedHashMap<String, Pair<Long, Item>>()
     private val senderScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val queue = Channel<Report>(64)
@@ -55,7 +64,6 @@ internal class ElevateWatchProgressReporter(private val application: Application
     private var player: Media3Player? = null
     private var active: Item? = null
     private var lastEvent: String? = null
-    private var lastReport: Report? = null
     private var lastPosition = 0L
     private var lastDuration = 0L
 
@@ -193,7 +201,7 @@ internal class ElevateWatchProgressReporter(private val application: Application
         if (lastEvent == "stop" ||
             (event == "start" && current?.isPlaying != true) ||
             (event != "start" && lastEvent == null) ||
-            (event != "start" && !allowRepeat && lastEvent == event)) {
+            (!allowRepeat && lastEvent == event)) {
             return
         }
 
@@ -206,7 +214,6 @@ internal class ElevateWatchProgressReporter(private val application: Application
         val openingSession = event == "start" && lastEvent == null
         val (pos, duration) = playbackPosition(current)
         val report = Report(item, event, pos, duration, target, played)
-        if (event == "start" && !allowRepeat && report == lastReport) return
         lastPosition = pos
         lastDuration = duration
         lastEvent = event
@@ -215,7 +222,6 @@ internal class ElevateWatchProgressReporter(private val application: Application
             seekCompletionPending = true
             seekPlaybackStartedAtMs = SystemClock.elapsedRealtime()
         }
-        lastReport = report
         if (queue.trySend(report).isFailure) {
 
             senderScope.launch { runCatching { queue.send(report) } }
@@ -246,7 +252,6 @@ internal class ElevateWatchProgressReporter(private val application: Application
         lastSeekReportAtMs = 0L
         active = next
         lastEvent = null
-        lastReport = null
         lastPosition = 0L
         lastDuration = 0L
         seekCompletionPending = false
@@ -450,6 +455,10 @@ internal class ElevateWatchProgressReporter(private val application: Application
     } as Media3Player.Listener
 
     private val fragments = object : FragmentManager.FragmentLifecycleCallbacks() {
+        override fun onFragmentCreated(fm: FragmentManager, f: Fragment, state: Bundle?) = prepare(f)
+        override fun onFragmentDestroyed(fm: FragmentManager, f: Fragment) {
+            nativeScopes.remove(f)?.restore()
+        }
         override fun onFragmentViewCreated(
             fm: FragmentManager, f: Fragment, v: android.view.View, savedInstanceState: Bundle?
         ) = watch(f)
@@ -483,13 +492,17 @@ internal class ElevateWatchProgressReporter(private val application: Application
         if (host !== activity) {
             host?.supportFragmentManager?.unregisterFragmentLifecycleCallbacks(fragments)
             detach()
+            restoreNativeScopes()
             host = activity
             activity.supportFragmentManager.registerFragmentLifecycleCallbacks(fragments, true)
         }
         fun scan(manager: FragmentManager) {
             manager.fragments.forEach { child ->
                 if (child.view != null) watch(child)
-                if (child.isAdded) scan(child.childFragmentManager)
+                if (child.isAdded) {
+                    prepare(child)
+                    scan(child.childFragmentManager)
+                }
             }
         }
         scan(activity.supportFragmentManager)
@@ -507,6 +520,7 @@ internal class ElevateWatchProgressReporter(private val application: Application
         if (activity === host) {
             host?.supportFragmentManager?.unregisterFragmentLifecycleCallbacks(fragments)
             detach()
+            restoreNativeScopes()
             host = null
         }
     }
@@ -518,6 +532,7 @@ internal class ElevateWatchProgressReporter(private val application: Application
 
     fun watch(fragment: Fragment) {
         if (fragment !is GeneratorPlayer) return
+        prepare(fragment)
         if (fragment === this.fragment) {
             attachPlayer()
             refreshEpisode()
@@ -554,7 +569,6 @@ internal class ElevateWatchProgressReporter(private val application: Application
         model = null
         active = null
         lastEvent = null
-        lastReport = null
         lastPosition = 0L
         lastDuration = 0L
         approvedDurationMs = 0L
@@ -567,6 +581,7 @@ internal class ElevateWatchProgressReporter(private val application: Application
         host = null
         application.unregisterActivityLifecycleCallbacks(this)
         detach()
+        restoreNativeScopes()
         queue.close()
     }
 
@@ -641,7 +656,7 @@ internal class ElevateWatchProgressReporter(private val application: Application
         val anime = file.tvType in setOf(TvType.Anime, TvType.AnimeMovie, TvType.OVA) ||
             header.type in setOf(TvType.Anime, TvType.AnimeMovie, TvType.OVA) ||
             detail?.type in setOf(TvType.Anime, TvType.AnimeMovie, TvType.OVA) ||
-            ids.keys.any { it in setOf("kitsu", "mal", "anilist") } ||
+            ids.keys.any { it in ElevateWatchHistoryRules.animePrefixes } ||
             extra?.optBoolean("isAnime") == true
         val urlId = Regex("/meta/(?:movie|series)/([^/?]+)[.]json").find(header.url)
             ?.groupValues?.getOrNull(1)?.let(Uri::decode)
