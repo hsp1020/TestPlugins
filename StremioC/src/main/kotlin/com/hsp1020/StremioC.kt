@@ -768,7 +768,7 @@ open class StremioC(
             recentRecommendations[url to entry] = cards
             recommendationUpdates.postValue(RecommendationUpdate(url, entry, cards))
         }
-        private data class RelationArtwork(val poster: String?, val mal: String?, val kitsu: String?)
+        private data class RelationArtwork(val poster: String?, val mal: String?, val kitsu: String?, val name: String?)
         private val relationArtCache = lruCacheMap<String, RelationArtwork>(200)
         private val relationArtSemaphore = Semaphore(3)
         private fun cachedRelationArt(url: String): RelationArtwork? = relationArtCache[url]
@@ -781,7 +781,9 @@ open class StremioC(
                     fun id(key: String) = meta.get(key)?.asText()?.trim()?.takeIf { it.isNotBlank() }
                     RelationArtwork(
                         id("poster")?.takeIf { it.startsWith("https://") || it.startsWith("http://") },
-                        id("_malId") ?: id("mal_id"), id("_kitsuId")
+                        id("_malId") ?: id("mal_id"), id("_kitsuId"),
+                        (meta.get("name").textOrNull() ?: meta.get("title").textOrNull())
+                            ?.trim()?.takeIf { it.isNotEmpty() && SimklAnimeCatalog.entryId(it) == null }
                     )
                 }.getOrNull()
             }
@@ -5062,7 +5064,7 @@ open class StremioC(
         @JsonProperty("category") val category: String? = null,
         @JsonProperty("url") val url: String? = null
     )
-    private data class RelationSuggestion(val type: String, val id: String, val name: String, val url: String, val kind: String, val poster: String? = null, val keys: Set<String> = setOf(id))
+    private data class RelationSuggestion(val type: String, val id: String, val name: String, val url: String, val kind: String, val poster: String? = null, val keys: Set<String> = setOf(id), val resolveName: Boolean = false)
 
     // Preserve scoring inputs across the 150ms initial wait and asynchronous refresh.
     private data class RecommendationCandidate(
@@ -5427,7 +5429,8 @@ open class StremioC(
                 val card = old?.let { it.copy(kind = row.relation, poster = it.poster ?: row.poster,
                     keys = it.keys + row.keys + it.id) }
                     ?: RelationSuggestion(row.mediaType, id, row.name,
-                        provider.getUnifiedMetaUrl(row.mediaType, id), row.relation, row.poster, row.keys + id)
+                        provider.getUnifiedMetaUrl(row.mediaType, id), row.relation, row.poster, row.keys + id,
+                        resolveName = true)
                 val hint = if (row.ids["tvdb"] == parent) seasonHint(row.ids, row.type != "tv") else null
                 merged[identity(card)] = SimklAnimeCatalog.order(card, row.id, row, parent, row.relation, hint)
             }
@@ -5487,7 +5490,8 @@ open class StremioC(
                 if (!seen.add(relation.type + ":" + relation.id)) {
                     continue
                 }
-                cards += provider.newMovieSearchResponse(relation.name, relation.url,
+                val name = if (relation.resolveName) art?.name ?: relation.name else relation.name
+                cards += provider.newMovieSearchResponse(name, relation.url,
                     if (relation.type == "movie") TvType.AnimeMovie else TvType.Anime
                 ) { posterUrl = art?.poster ?: relation.poster ?: TRANSPARENT_PIXEL }
             }
@@ -5545,9 +5549,13 @@ open class StremioC(
                 val cards = mergeRecommendations(provider, relations, original, rows, currentTmdbId)
                 StremioC.publishRecommendations(url, entry, cards)
             }
-            if (relations.any { it.poster == null && StremioC.cachedRelationArt(it.url) == null }) {
+            // Simkl-only cards use their entry namespace’s metadata, even when a poster is already present.
+            val missingMeta = relations.filter {
+                (it.poster == null || it.resolveName) && StremioC.cachedRelationArt(it.url) == null
+            }
+            if (missingMeta.isNotEmpty()) {
                 StremioC.simklSuggestionScope.launch {
-                    relations.filter { it.poster == null }.map { relation -> async { StremioC.loadRelationArt(relation.url) } }.awaitAll()
+                    missingMeta.map { relation -> async { StremioC.loadRelationArt(relation.url) } }.awaitAll()
                     val ready = simklJob?.isCompleted == true
                     val rows = if (ready) {
                         try { simklJob?.await().orEmpty() } catch (e: CancellationException) {
