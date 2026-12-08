@@ -10,12 +10,15 @@ import androidx.fragment.app.FragmentActivity
 import androidx.fragment.app.FragmentManager
 import androidx.lifecycle.ViewModelProvider
 import com.lagradost.cloudstream3.app
+import com.lagradost.cloudstream3.CommonActivity
 import com.lagradost.cloudstream3.mvvm.Resource
 import com.lagradost.cloudstream3.ui.result.ResultFragmentPhone
 import com.lagradost.cloudstream3.ui.result.ResultFragmentTv
 import com.lagradost.cloudstream3.ui.result.ResultViewModel2
 import com.lagradost.cloudstream3.ui.result.SyncViewModel
 import okhttp3.*
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import java.io.IOException
 import java.net.InetAddress
 import java.net.InetSocketAddress
@@ -29,6 +32,33 @@ internal object MetaTrace {
     fun log(stage: String, fields: String = "") {
         android.util.Log.i("MetaTrace", "component=Elevate t=${now()} stage=$stage $fields")
     }
+    fun caller(skip: String = ""): String = Thread.currentThread().stackTrace.firstOrNull {
+        val n = it.className
+        n.startsWith("com.hsp1020.") && !n.contains("MetadataDiagnostics") &&
+            !n.contains("MetaTrace") && !n.contains("ElevateHttpCallHooks") &&
+            (skip.isEmpty() || !n.contains(skip))
+    }?.let { "${it.className.substringAfterLast('.')}:${it.methodName}" } ?: "external"
+
+    inline suspend fun <T> permit(gate: Semaphore, name: String, key: String, block: () -> T): T {
+        val id = next()
+        val queued = now()
+        val available = gate.availablePermits
+        log("QUEUE", "id=$id gate=$name key=$key event=WAIT available=$available")
+        var entered = false
+        try {
+        return gate.withPermit {
+            entered = true
+            val acquired = now()
+            log("QUEUE", "id=$id gate=$name key=$key event=ACQUIRED waitMs=${acquired - queued} available=${gate.availablePermits}")
+            try { block() } finally {
+                log("QUEUE", "id=$id gate=$name key=$key event=RELEASE holdMs=${now() - acquired}")
+            }
+        }
+        } finally {
+            if (!entered) log("QUEUE", "id=$id gate=$name key=$key event=WAIT_ABORTED waitMs=${now() - queued}")
+        }
+    }
+
     inline fun <T> timed(stage: String, key: String, block: () -> T): T {
         val id = next()
         val start = now()
@@ -65,7 +95,8 @@ internal class MetadataDiagnostics(private val application: Application) :
         else {
             val caller = Thread.currentThread().stackTrace.firstOrNull {
                 val n = it.className
-                (n.startsWith("com.hsp1020.") && !n.contains("MetadataDiagnostics")) ||
+                (n.startsWith("com.hsp1020.") && !n.contains("MetadataDiagnostics") &&
+                    !n.contains("ElevateHttpCallHooks") && !n.contains("MetaTrace")) ||
                     n.contains("ResultViewModel") || n.contains("APIRepository") ||
                     n.contains("SyncViewModel") || n.contains(".syncproviders.") ||
                     n.startsWith("com.phisher98.") || n.startsWith("com.megix.") ||
@@ -77,6 +108,7 @@ internal class MetadataDiagnostics(private val application: Application) :
                     path.contains("/meta/") -> "meta"
                     path.endsWith("/manifest.json") -> "manifest"
                     path.contains("/catalog/") -> "catalog"
+                    path.endsWith("/external_ids") -> "external_ids"
                     path.contains("/season/") -> "season"
                     path.contains("/recommendations") -> "recommendations"
                     path.contains("/collection/") -> "collection"
@@ -120,47 +152,76 @@ internal class MetadataDiagnostics(private val application: Application) :
         override fun callFailed(call: Call, ioe: IOException) = event("FAIL", "error=${ioe.javaClass.simpleName} cancelled=${call.isCanceled()}")
     }
     private val seen = java.util.WeakHashMap<Fragment, View>()
+    private val detachObservers = mutableMapOf<Fragment, () -> Unit>()
     private val callbacks = object : FragmentManager.FragmentLifecycleCallbacks() {
         override fun onFragmentCreated(fm: FragmentManager, f: Fragment, savedInstanceState: Bundle?) {
             if (detail(f)) MetaTrace.log("CORE_DETAIL", "screen=${System.identityHashCode(f)} event=CREATED")
         }
         override fun onFragmentViewCreated(fm: FragmentManager, f: Fragment, v: View, state: Bundle?) {
-            runCatching { observe(f, v) }.onFailure { MetaTrace.log("CORE_OBSERVER", "error=${it.javaClass.simpleName}") }
+            observeSafely(f, v)
+        }
+        override fun onFragmentResumed(fm: FragmentManager, f: Fragment) {
+            f.view?.let { v -> observeSafely(f, v) }
         }
         override fun onFragmentViewDestroyed(fm: FragmentManager, f: Fragment) {
+            detachObservers.remove(f)?.invoke()
             if (seen.remove(f) != null) MetaTrace.log("CORE_DETAIL", "screen=${System.identityHashCode(f)} event=DESTROY")
             detailActive = seen.isNotEmpty()
         }
     }
     private fun detail(f: Fragment): Boolean = f is ResultFragmentPhone || f is ResultFragmentTv
+    private fun observeSafely(f: Fragment, v: View) {
+        runCatching { observe(f, v) }.onFailure {
+            MetaTrace.log("CORE_OBSERVER", "screen=${System.identityHashCode(f)} fragment=${f.javaClass.simpleName} error=${it.javaClass.simpleName} at=${it.stackTrace.firstOrNull()}")
+            runCatching { detachObservers.remove(f)?.invoke() }
+            seen.remove(f)
+            detailActive = seen.isNotEmpty()
+        }
+    }
     private fun observe(f: Fragment, v: View) {
         if (!detail(f) || seen[f] === v) return
         val owner = f.viewLifecycleOwner.isolatedElevateOwner()
-        seen[f] = v
-        detailActive = true
         val screen = System.identityHashCode(f)
         val started = MetaTrace.now()
         val model = ViewModelProvider(f)[ResultViewModel2::class.java]
+        seen[f] = v
+        detailActive = true
+        var syncModel: SyncViewModel? = null
+        detachObservers[f] = {
+            model.page.removeObservers(owner)
+            model.episodes.removeObservers(owner)
+            model.recommendations.removeObservers(owner)
+            model.trailers.removeObservers(owner)
+            model.seasonSelections.removeObservers(owner)
+            model.selectedSeasonIndex.removeObservers(owner)
+            syncModel?.metadata?.removeObservers(owner)
+            syncModel?.userData?.removeObservers(owner)
+            syncModel?.synced?.removeObservers(owner)
+        }
         var key = 0
-        fun mark(stage: String, value: String) {
-            if (running) MetaTrace.log("CORE_$stage", "screen=$screen key=$key ms=${MetaTrace.now() - started} $value")
+        fun mark(stage: String, value: String, eventKey: Int = key) {
+            if (running && seen[f] === v) MetaTrace.log("CORE_$stage", "screen=$screen key=$eventKey ms=${MetaTrace.now() - started} $value")
         }
         mark("DETAIL", "event=VIEW_CREATED")
         model.page.observe(owner) { value ->
             if (value is Resource.Success) key = value.value.url.hashCode()
             val actors = if (value is Resource.Success) value.value.actors?.size ?: 0 else 0
-            mark("PAGE", "state=${value?.javaClass?.simpleName} provider=${model.currentRepo?.api?.name} actors=$actors")
+            val event = MetaTrace.next()
+            val eventKey = key
+            mark("PAGE", "event=VALUE update=$event state=${value?.javaClass?.simpleName} provider=${model.currentRepo?.api?.name} actors=$actors")
             if (value is Resource.Success) {
-                v.post { if (f.view === v) mark("PAGE", "event=UI_POST") }
-                v.doOnPreDraw { if (f.view === v) mark("PAGE", "event=PRE_DRAW") }
+                v.post { if (f.view === v) mark("PAGE", "event=UI_POST update=$event", eventKey) }
+                v.doOnPreDraw { if (f.view === v) mark("PAGE", "event=PRE_DRAW update=$event", eventKey) }
             }
         }
         model.episodes.observe(owner) { value ->
             val count = if (value is Resource.Success) value.value.size else 0
-            mark("EPISODES", "state=${value?.javaClass?.simpleName} count=$count")
+            val event = MetaTrace.next()
+            val eventKey = key
+            mark("EPISODES", "event=VALUE update=$event state=${value?.javaClass?.simpleName} count=$count")
             if (value is Resource.Success) {
-                v.post { if (f.view === v) mark("EPISODES", "event=UI_POST count=$count") }
-                v.doOnPreDraw { if (f.view === v) mark("EPISODES", "event=PRE_DRAW count=$count") }
+                v.post { if (f.view === v) mark("EPISODES", "event=UI_POST update=$event count=$count", eventKey) }
+                v.doOnPreDraw { if (f.view === v) mark("EPISODES", "event=PRE_DRAW update=$event count=$count", eventKey) }
             }
         }
         model.recommendations.observe(owner) { value -> mark("RECOMMENDATIONS", "count=${value?.size ?: 0}") }
@@ -169,6 +230,7 @@ internal class MetadataDiagnostics(private val application: Application) :
         model.selectedSeasonIndex.observe(owner) { value -> mark("SEASON_SELECTED", "index=$value") }
         if (f is ResultFragmentPhone) {
             val sync = ViewModelProvider(f)[SyncViewModel::class.java]
+            syncModel = sync
             sync.metadata.observe(owner) { mark("SYNC_METADATA", "state=${it?.javaClass?.simpleName}") }
             sync.userData.observe(owner) { mark("SYNC_USER", "state=${it?.javaClass?.simpleName}") }
             sync.synced.observe(owner) { mark("SYNC_PROVIDERS", "count=${it?.size ?: 0}") }
@@ -177,11 +239,16 @@ internal class MetadataDiagnostics(private val application: Application) :
     private fun attach(activity: FragmentActivity) {
         if (host === activity) return
         host?.supportFragmentManager?.unregisterFragmentLifecycleCallbacks(callbacks)
+        detachObservers.values.forEach { it() }
+        detachObservers.clear()
+        seen.clear()
+        detailActive = false
         host = activity
+        MetaTrace.log("CORE_HOST", "event=ATTACH activity=${activity.javaClass.simpleName}")
         activity.supportFragmentManager.registerFragmentLifecycleCallbacks(callbacks, true)
         fun scan(fm: FragmentManager) {
             fm.fragments.forEach { f ->
-                f.view?.let { v -> runCatching { observe(f, v) }.onFailure { MetaTrace.log("CORE_OBSERVER", "error=${it.javaClass.simpleName}") } }
+                f.view?.let { v -> observeSafely(f, v) }
                 if (f.isAdded) scan(f.childFragmentManager)
             }
         }
@@ -193,6 +260,7 @@ internal class MetadataDiagnostics(private val application: Application) :
         prior = client.eventListenerFactory
         app.baseClient = client.newBuilder().eventListenerFactory(factory).build()
         application.registerActivityLifecycleCallbacks(this)
+        (CommonActivity.activity as? FragmentActivity)?.let(::attach)
         MetaTrace.log("DIAGNOSTICS", "event=START")
     }
     fun stop() {
@@ -201,6 +269,8 @@ internal class MetadataDiagnostics(private val application: Application) :
         application.unregisterActivityLifecycleCallbacks(this)
         host?.supportFragmentManager?.unregisterFragmentLifecycleCallbacks(callbacks)
         host = null
+        detachObservers.values.forEach { it() }
+        detachObservers.clear()
         seen.clear()
         val client = app.baseClient
         if (client.eventListenerFactory === factory) prior?.let {
@@ -213,6 +283,9 @@ internal class MetadataDiagnostics(private val application: Application) :
         if (host === activity) {
             host?.supportFragmentManager?.unregisterFragmentLifecycleCallbacks(callbacks)
             host = null
+            detachObservers.values.forEach { it() }
+            detachObservers.clear()
+            seen.clear()
             detailActive = false
         }
     }

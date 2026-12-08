@@ -736,7 +736,7 @@ internal class ElevateMetadataSwap(
             val plan = SeasonMappingPlan(imdb, regular, numbers, absolutes.toMap(), skipped,
                 ElevateMediaIdentity.seasonMappings(page.syncData, ids))
             seasonPrefetch = plan to scope.async(Dispatchers.IO) {
-                initialMappings(plan)
+                initialMappings(plan, "SWAP_PREFETCH")
             }
         }
         private fun publishSwap(page: ResultData) {
@@ -937,6 +937,7 @@ internal class ElevateMetadataSwap(
                 MutableLiveData<Resource<List<ResultEpisode>>?> ?: return
             finalPlotEpisodes = items.takeIf { finalForTranslation }
             live.value = Resource.Success(items)
+            MetaTrace.log("SWAP_UI", "key=${original?.url?.hashCode()} event=EPISODES_PUBLISHED count=${items.size} final=$finalForTranslation")
         }
 
         fun plotReady(episodes: Boolean): Boolean {
@@ -1143,6 +1144,7 @@ internal class ElevateMetadataSwap(
                 swapped = current.toPage(page, movie, includeActors)
                 pendingPage = null
                 swapped?.let(::publishSwap)
+                MetaTrace.log("SWAP_UI", "key=${page.url.hashCode()} id=$detailId provider=$provider event=PAGE_PUBLISHED")
                 suppressNativeTrailers()
                 updateEpisodes()
             }

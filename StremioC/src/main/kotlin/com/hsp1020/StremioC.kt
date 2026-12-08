@@ -266,7 +266,19 @@ private object MetadataDiskCache {
         if (json.contains("data:image/", ignoreCase = true) || rawBytes > MAX_RAW_BYTES) {
             return
         }
+        val ioQueued = MetaTrace.now()
         withContext(Dispatchers.IO) {
+            val ioStarted = MetaTrace.now()
+            val operation = MetaTrace.next()
+            var compressMs = -1L
+            var acquiredAt = -1L
+            var lockQueued = -1L
+            var lockHoldMs = -1L
+            var renameMs = -1L
+            var quotaMs = -1L
+            var quotaFiles = -1
+            var cleanupMs = -1L
+            var result = "SKIPPED"
             val dir = directory() ?: run {
                 return@withContext
             }
@@ -275,6 +287,7 @@ private object MetadataDiskCache {
                 return@withContext
             }
             try {
+                val compressStarted = MetaTrace.now()
                 GZIPOutputStream(temp.outputStream()).bufferedWriter(Charsets.UTF_8).use {
                     it.write(at.toString())
                     it.newLine()
@@ -284,11 +297,15 @@ private object MetadataDiskCache {
                     }
                     it.write(json)
                 }
+                compressMs = MetaTrace.now() - compressStarted
                 if (temp.length() > MAX_ENTRY_BYTES) {
                     return@withContext
                 }
                 val file = target(dir, kind, key)
+                lockQueued = MetaTrace.now()
                 synchronized(lock) {
+                    acquiredAt = MetaTrace.now()
+                    val cleanupStarted = acquiredAt
                     val acquired = android.os.SystemClock.elapsedRealtime()
                     if (!cleanedOldTemps) {
                         cleanedOldTemps = true
@@ -296,15 +313,22 @@ private object MetadataDiskCache {
                         dir.listFiles()?.filter { it.isFile && it.name.endsWith(".tmp") &&
                             it != temp && it.lastModified() < cutoff }?.forEach { it.delete() }
                     }
-                    if (temp.renameTo(file)) {
+                    cleanupMs = MetaTrace.now() - cleanupStarted
+                    val renameStarted = MetaTrace.now()
+                    val renamed = temp.renameTo(file)
+                    renameMs = MetaTrace.now() - renameStarted
+                    result = if (renamed) "STORED" else "RENAME_FAILED"
+                    if (renamed) {
                         writesSinceQuotaCheck++
                         val due = !quotaChecked ||
                             writesSinceQuotaCheck >= QUOTA_CHECK_WRITES ||
                             acquired - lastQuotaCheckAtMs >= QUOTA_CHECK_MS
                         if (due) {
+                            val quotaStarted = MetaTrace.now()
                             val files = dir.listFiles()?.filter {
                                 it.name.endsWith(".gz") && it.isFile
                             }.orEmpty()
+                            quotaFiles = files.size
                             var totalBytes = 0L
                             var kindCount = 0
                             val lengths = LongArray(files.size)
@@ -321,14 +345,18 @@ private object MetadataDiskCache {
                             quotaChecked = true
                             writesSinceQuotaCheck = 0
                             lastQuotaCheckAtMs = android.os.SystemClock.elapsedRealtime()
+                            quotaMs = MetaTrace.now() - quotaStarted
 
                         }
                     }
 
+                    lockHoldMs = MetaTrace.now() - acquiredAt
                 }
             } catch (error: Exception) {
+                result = error.javaClass.simpleName
             } finally {
                 temp.delete()
+                MetaTrace.log("DISK_WRITE_DETAIL", "id=$operation kind=$kind key=${key.hashCode()} result=$result ioWaitMs=${ioStarted - ioQueued} compressMs=$compressMs lockWaitMs=${if (acquiredAt < 0) -1 else acquiredAt - lockQueued} lockHoldMs=$lockHoldMs renameMs=$renameMs cleanupMs=$cleanupMs quotaMs=$quotaMs quotaFiles=$quotaFiles totalMs=${MetaTrace.now() - ioQueued}")
             }
         }
     }
@@ -1314,7 +1342,9 @@ open class StremioC(
         private val animeHttpFlights = mutableMapOf<String, Deferred<String>>()
 
         private suspend fun fetchSharedMetadataText(url: String): String {
+            val caller = MetaTrace.caller()
             val task = synchronized(metadataTextFlights) {
+                MetaTrace.log("HTTP_FLIGHT", "key=${url.hashCode()} kind=metadata origin=$caller state=${if (metadataTextFlights[url] != null) "JOIN" else "MISS"}")
                 metadataTextFlights[url]
                     ?: addonMetaScope.async(start = CoroutineStart.LAZY) {
                     try {
@@ -1337,7 +1367,9 @@ open class StremioC(
         }
 
         private suspend fun fetchSharedAnimeText(url: String): String {
+            val caller = MetaTrace.caller()
             val task = synchronized(animeHttpFlights) {
+                MetaTrace.log("HTTP_FLIGHT", "key=${url.hashCode()} kind=anime origin=$caller state=${if (animeHttpFlights[url] != null) "JOIN" else "MISS"}")
                 animeHttpFlights[url] ?: addonMetaScope.async(start = CoroutineStart.LAZY) {
                     try {
                         val response = aioAnimeSession.get(url, headers = mapOf(
@@ -3722,7 +3754,8 @@ open class StremioC(
 
     private suspend fun fetchAnimeSeasonMapping(
         loadData: LoadData, tvdbLookupId: Int? = null,
-        relationLookup: SimklAnimeCatalog.EntryId? = null
+        relationLookup: SimklAnimeCatalog.EntryId? = null,
+        traceOrigin: String? = null
     ): AnimeSeasonMapping? {
         // Only the relation-list fallback uses a title-level external-ID query.
         val relationField = when (relationLookup?.kind) {
@@ -3774,6 +3807,9 @@ open class StremioC(
                 (if (season != null) "&season=$season" else "") +
                 (if (episode != null) "&episode=$episode" else "")
         }
+        val mappingStarted = MetaTrace.now()
+        val origin = traceOrigin ?: MetaTrace.caller()
+        MetaTrace.log("ANIME_MAPPING", "query=$query origin=$origin event=START")
         val memoryAnime = stremioCacheMemoryRead(animeMappingCache[query], METADATA_CACHE_TTL)
         val cachedAnime = memoryAnime ?: MetadataDiskCache.read("anime", query)?.let { (json, stamp) ->
             runCatching { parseJson<AnimeSeasonMapping>(json) }.getOrNull()?.let { value ->
@@ -3783,18 +3819,21 @@ open class StremioC(
             }
         }
         if (cachedAnime != null) {
+            MetaTrace.log("ANIME_MAPPING", "query=$query origin=$origin event=END cache=${if (memoryAnime != null) "RAM" else "DISK"} result=MATCH tmdbSeason=${cachedAnime.first.tmdbSeason} ranges=${cachedAnime.first.tmdbRanges.size} ms=${MetaTrace.now() - mappingStarted}")
             return cachedAnime.first
         }
         val noMappingStamp = animeNoMappingCache[query]
         if (noMappingStamp != null) {
             val age = System.currentTimeMillis() - noMappingStamp
             if (age >= 0L && age < 15L * 60 * 1000) {
+                MetaTrace.log("ANIME_MAPPING", "query=$query origin=$origin event=END cache=RAM result=NO_MAPPING ms=${MetaTrace.now() - mappingStarted}")
                 return null
             }
             animeNoMappingCache.remove(query)
         }
         MetadataDiskCache.read("missing_anime", query)?.takeIf { it.first == "null" }?.let {
             animeNoMappingCache[query] = it.second
+            MetaTrace.log("ANIME_MAPPING", "query=$query origin=$origin event=END cache=DISK result=NO_MAPPING ms=${MetaTrace.now() - mappingStarted}")
             return null
         }
         val hosts = listOf(
@@ -3808,6 +3847,8 @@ open class StremioC(
         for (host in hosts) {
             var acceptedResponse = false
             var noMapping = false
+            val hostStarted = MetaTrace.now()
+            MetaTrace.log("ANIME_HOST", "query=$query origin=$origin host=$host key=${"https://$host/api/v1/anime?$query".hashCode()} event=START")
             val outcome = runSuspendCatching {
             val response = run {
                 fetchSharedAnimeText("https://$host/api/v1/anime?$query")
@@ -3927,19 +3968,26 @@ open class StremioC(
                 traktFromEpisode = data.get("trakt")?.get("fromEpisode").intOrNull()?.takeIf { it > 0 }
             )
             }
+            MetaTrace.log("ANIME_HOST", "query=$query origin=$origin host=$host event=END ms=${MetaTrace.now() - hostStarted} result=${if (noMapping) "NO_MAPPING" else if (outcome.getOrNull() != null) "MATCH" else if (acceptedResponse) "REJECTED_ID" else "RETRY"} error=${outcome.exceptionOrNull()?.javaClass?.simpleName}")
             if (noMapping) {
                 animeNoMappingCache[query] = System.currentTimeMillis()
                 MetadataDiskCache.write("missing_anime", query, "null")
+                MetaTrace.log("ANIME_MAPPING", "query=$query origin=$origin event=END cache=MISS result=NO_MAPPING ms=${MetaTrace.now() - mappingStarted}")
                 return null
             }
             val mapping = outcome.getOrNull()
-            if (acceptedResponse && mapping == null) return null
+            if (acceptedResponse && mapping == null) {
+                MetaTrace.log("ANIME_MAPPING", "query=$query origin=$origin event=END cache=MISS result=REJECTED_ID ms=${MetaTrace.now() - mappingStarted}")
+                return null
+            }
             if (mapping != null) {
                 animeMappingCache[query] = mapping to System.currentTimeMillis()
                 MetadataDiskCache.write("anime", query, mapping.toJson())
+                MetaTrace.log("ANIME_MAPPING", "query=$query origin=$origin event=END cache=MISS result=MATCH tmdbSeason=${mapping.tmdbSeason} ranges=${mapping.tmdbRanges.size} ms=${MetaTrace.now() - mappingStarted}")
                 return mapping
             }
         }
+        MetaTrace.log("ANIME_MAPPING", "query=$query origin=$origin event=END cache=MISS result=HOSTS_EXHAUSTED ms=${MetaTrace.now() - mappingStarted}")
         return null
     }
 
@@ -5653,7 +5701,7 @@ open class StremioC(
                         requiredSeasons = (requiredSeasons + 0).distinct()
                     requiredSeasons.map { seasonNum ->
                         async(Dispatchers.IO) {
-                            StremioC.networkSemaphore.withPermit {
+                            MetaTrace.permit(StremioC.networkSemaphore, "TMDB_SEASON", "$tmdbIdStr:$seasonNum") withPermit@ {
                                 withTimeoutOrNull(10000L) {
                                     runSuspendCatching {
                                         val seasonUrl = provider.buildTmdbUrl("/tv/$tmdbIdStr/season/$seasonNum")
@@ -5667,6 +5715,7 @@ open class StremioC(
                                             }
                                         }
 
+                                        MetaTrace.log("TMDB_SEASON_CACHE", "id=$tmdbIdStr season=$seasonNum locale=$langCode key=${seasonUrl.hashCode()} origin=STREMIOC_LOAD state=${if (ram != null) "RAM" else if (cachedSeason != null) "DISK" else "MISS"}")
                                         val seasonRes = if (cachedSeason != null) {
                                             cachedSeason.first
                                         } else {
@@ -6328,9 +6377,14 @@ open class StremioC(
                     (nonstandardType && useImdbSyncMapping &&
                         (addonAnime || earlyGenreIds.isEmpty() || 16 in earlyGenreIds)))) {
                 var sharedRanges: AnimeSeasonMapping? = null
+                val seasonBatch = MetaTrace.now()
+                val batchKey = "$tmdbIdStr:$finalImdbId"
+                MetaTrace.log("SEASON_PLAN", "key=$batchKey event=START mode=SERIAL seasons=$videoSeasons")
                 videoSeasons.mapNotNull { season ->
+                    val seasonStarted = MetaTrace.now()
                     val sourceEpisodes = finalVideos.orEmpty().filter { it.seasonNumber == season }
                     if (sourceEpisodes.isNotEmpty() && sourceEpisodes.all { it.skipMetadataFallback() }) {
+                        MetaTrace.log("SEASON_PLAN", "key=$batchKey season=$season event=SKIP reason=ALL_UNAVAILABLE count=${sourceEpisodes.size}")
                         return@mapNotNull null
                     }
                     val directId = originalAnimeId?.takeIf { videoSeasons.size == 1 }
@@ -6346,6 +6400,15 @@ open class StremioC(
                             }
                         }
                     }
+                    val regular = sourceEpisodes.filter { (it.episode ?: it.number ?: 0) > 0 }
+                    val reason = when {
+                        reusable != null -> "RANGE_REUSE"
+                        sharedRanges == null -> "NO_SHARED_RANGE"
+                        regular.isEmpty() -> "NO_REGULAR_EPISODE"
+                        regular.any { it.absoluteEpisode == null } -> "MISSING_ABSOLUTE"
+                        else -> "OUTSIDE_SHARED_RANGE"
+                    }
+                    MetaTrace.log("SEASON_PLAN", "key=$batchKey season=$season event=START reason=$reason episodes=${regular.size} absolute=${regular.count { it.absoluteEpisode != null }} elapsedMs=${seasonStarted - seasonBatch}")
                     val mapping = (reusable ?: provider.fetchAnimeSeasonMapping(LoadData(
                         id = directId ?: finalImdbId,
                         imdbId = finalImdbId?.takeIf { directId == null },
@@ -6354,12 +6417,13 @@ open class StremioC(
                             ?: this@CatalogEntry.kitsuIdExt,
                         malId = fetchedMalId, anilistId = fetchedAniListId,
                         isAnime = true, season = season
-                    )))?.takeIf { it.tmdbId == null ||
+                    ), traceOrigin = "STREMIOC_LOAD:$batchKey:$season"))?.takeIf { it.tmdbId == null ||
                         it.tmdbId.toString() == tmdbIdStr }
                     if (sharedRanges == null && mapping?.tmdbRanges?.isNotEmpty() == true)
                         sharedRanges = mapping
+                    MetaTrace.log("SEASON_PLAN", "key=$batchKey season=$season event=END result=${if (mapping == null) "MISSING_OR_ID_MISMATCH" else "MATCH"} tmdbSeason=${mapping?.tmdbSeason} ranges=${mapping?.tmdbRanges?.size ?: 0} ms=${MetaTrace.now() - seasonStarted}")
                     if (mapping != null) season to mapping else null
-                }.toMap()
+                }.toMap().also { MetaTrace.log("SEASON_PLAN", "key=$batchKey event=END matched=${it.size} ms=${MetaTrace.now() - seasonBatch}") }
             } else emptyMap()
             // Missing range/season mapping already requires Kitsu, irrespective of TMDB season responses.
             val earlyKitsuImdb = finalImdbId?.takeIf { IMDB_ID_REGEX.matches(it) }
@@ -6838,6 +6902,7 @@ open class StremioC(
                         )
                     }
                     if (mappings.isNotEmpty()) syncData["metadata_season_mappings"] = mappings.toJson()
+                    MetaTrace.log("SOURCE_MAPPING", "imdb=$cleanImdbId tmdb=$cleanTmdbId result=PUBLISHED seasons=${mappings.keys} excluded=${animeEpisodeSeasons.keys - mappings.keys} payload=${syncData["metadata_season_mappings"]?.hashCode()}")
                     sourceStatuses?.takeIf { it.length() > 0 }?.let {
                         syncData["metadata_episode_source_status"] = it.toString()
                     }

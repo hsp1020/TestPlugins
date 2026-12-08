@@ -190,6 +190,7 @@ internal class ElevateEnhancedRatings(
                         ref.season >= 0 && ref.number > 0 &&
                             (ref.season to ref.number) !in previous?.matches.orEmpty()
                     } ?: true
+                    MetaTrace.log("RATINGS_MAPPING", "key=${input.url.hashCode()} published=${published != null} previous=${previous != null} missing=$missing route=${if (previous != null && !missing) "REUSE" else "RESOLVE"}")
                     val resolution = if (previous != null && !missing) previous else try {
                         ElevateEpisodeMapping.resolve(input, includeOmitted = true,
                             includeText = false, previous = previous)
@@ -225,15 +226,18 @@ internal class ElevateEnhancedRatings(
                 }
                 if (inputs.isEmpty()) { return@launch }
                 val scores = try {
-                    ElevateEpisodeRatings.fetch(inputs,
+                    MetaTrace.timed("RATINGS_EPISODES", response.url.hashCode().toString()) { ElevateEpisodeRatings.fetch(inputs,
                         resolution.ids.copy(imdb = resolution.ids.imdb ?: resolution.resolvedImdb), resolution.localTitle,
-                        resolution.mappings, resolution.anime)
+                        resolution.mappings, resolution.anime) }
                 } catch (e: CancellationException) { throw e }
                 catch (e: Exception) {
                     emptyMap()
                 }
                 withContext(Dispatchers.Main.immediate) {
-                    if (stillCurrent()) presentation.show(scores, tmdbScores)
+                    if (stillCurrent()) {
+                        presentation.show(scores, tmdbScores)
+                        MetaTrace.log("RATINGS_UI", "key=${response.url.hashCode()} imdb=${scores.size} tmdb=${tmdbScores.size}")
+                    }
                 }
             }
         }

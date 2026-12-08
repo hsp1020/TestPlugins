@@ -366,7 +366,7 @@ internal object ElevateActorInformation {
             "anilist" -> selected.takeIf { credit.anilist }
             "tmdb" -> if (credit.anilist) mapping?.tmdb else selected
             "imdb" -> if (credit.anilist) mapping?.imdb
-                else ElevateIdResolver.imdbForTmdb(selected, movie)
+                else ElevateIdResolver.imdbForTmdb(selected, movie, "ACTOR_CREDIT_NAVIGATION")
             "kitsu" -> mapping?.kitsu
             "mal" -> mapping?.mal
             "simkl" -> simkl?.first
@@ -863,11 +863,11 @@ internal object ElevateActorInformation {
             }
             suspend fun posterIds(credit: Credit): PosterIds {
                 val movie = credit.media == "movie"
-                if (!credit.anilist) return PosterIds(tmdb = credit.id.toString()).preferImdb(movie)
+                if (!credit.anilist) return PosterIds(tmdb = credit.id.toString()).preferImdb(movie, "ACTOR_CREDIT_POSTER")
                 val id = credit.id.toString()
                 val mapped = ElevateAnimeIdResolver.resolve("anilist", id)
                 return PosterIds(imdb = mapped?.imdb, tmdb = mapped?.tmdb,
-                    mal = mapped?.mal, anilist = id, kitsu = mapped?.kitsu).preferImdb(movie)
+                    mal = mapped?.mal, anilist = id, kitsu = mapped?.kitsu).preferImdb(movie, "ACTOR_CREDIT_POSTER")
             }
 
             fun ImageView.loadSharedNativePoster(url: String?, credit: Credit) {
@@ -1518,7 +1518,7 @@ internal object ElevateActorInformation {
                                 nativePosterScope.launch {
                                     val movie = credit.media == "movie"
                                     val ids = withContext(Dispatchers.IO) {
-                                        PosterIds(tmdb = credit.id.toString()).preferImdb(movie)
+                                        PosterIds(tmdb = credit.id.toString()).preferImdb(movie, "ACTOR_CREDIT_POSTER")
                                     }
                                     val version = if (config.service == PosterService.XRDB)
                                         withContext(Dispatchers.IO) { ElevateXrdbVersion.resolve(config) }

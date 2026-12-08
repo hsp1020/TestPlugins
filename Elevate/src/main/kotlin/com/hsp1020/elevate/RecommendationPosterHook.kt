@@ -271,7 +271,7 @@ internal class RecommendationPosterHook(private val application: Application) :
                 if (covers[image] !== cover || revision != cover.generation ||
                     !image.isAttachedToWindow) return
                 val config = setting
-                val selected = mapped?.preferImdb(cover.fallbackMovie)
+                val selected = mapped?.preferImdb(cover.fallbackMovie, "RECOMMENDATION_POSTER")
                 val version = if (config.service == PosterService.XRDB)
                     ElevateXrdbVersion.resolve(config) else null
                 val options = listOfNotNull(
@@ -364,7 +364,7 @@ internal class RecommendationPosterHook(private val application: Application) :
                     // Never discard a verified IMDb/TMDB ID when mapping fails.
                     val posterIds = season ?: candidate
                     val selected = if (sourceAnimeId != null) posterIds
-                        else posterIds.preferImdb(mapped.movie)
+                        else posterIds.preferImdb(mapped.movie, "RECOMMENDATION_POSTER")
                     val version = if (config.service == PosterService.XRDB)
                         ElevateXrdbVersion.resolve(config) else null
                     val primary = config.image(selected, mapped.movie, version, sourceAnimeId)

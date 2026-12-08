@@ -69,12 +69,25 @@ internal object ElevateMetadataDiskCache {
         at: Long = System.currentTimeMillis()) {
         if (ttlMs <= 0L || body.contains("data:image/", true) ||
             body.toByteArray(Charsets.UTF_8).size > MAX_RAW_BYTES) return
+        val ioQueued = MetaTrace.now()
         MetaTrace.timed("ELEVATE_DISK_WRITE_$kind", key.hashCode().toString()) { withContext(Dispatchers.IO) {
+            val ioStarted = MetaTrace.now()
+            val operation = MetaTrace.next()
+            var compressMs = -1L
+            var acquiredAt = -1L
+            var lockQueued = -1L
+            var lockHoldMs = -1L
+            var renameMs = -1L
+            var quotaMs = -1L
+            var quotaFiles = -1
+            var cleanupMs = -1L
+            var result = "SKIPPED"
             val dir = directory()?.apply { mkdirs() }?.takeIf { it.isDirectory }
                 ?: return@withContext
             val temp = runCatching { File.createTempFile("elevate_", ".tmp", dir) }
                 .getOrNull() ?: return@withContext
             try {
+                val compressStarted = MetaTrace.now()
                 GZIPOutputStream(temp.outputStream()).bufferedWriter(Charsets.UTF_8).use {
                     it.write(at.toString())
                     it.newLine()
@@ -82,22 +95,33 @@ internal object ElevateMetadataDiskCache {
                     it.newLine()
                     it.write(body)
                 }
+                compressMs = MetaTrace.now() - compressStarted
                 if (temp.length() > MAX_FILE_BYTES) return@withContext
+                lockQueued = MetaTrace.now()
                 synchronized(lock) {
+                    acquiredAt = MetaTrace.now()
+                    val cleanupStarted = acquiredAt
                     if (!cleanedOldTemps) {
                         cleanedOldTemps = true
                         val cutoff = System.currentTimeMillis() - 10L * 60 * 1000
                         dir.listFiles()?.filter { it.isFile && it.name.endsWith(".tmp") &&
                             it != temp && it.lastModified() < cutoff }?.forEach { it.delete() }
                     }
-                    if (temp.renameTo(file(dir, kind, key))) {
+                    cleanupMs = MetaTrace.now() - cleanupStarted
+                    val renameStarted = MetaTrace.now()
+                    val renamed = temp.renameTo(file(dir, kind, key))
+                    renameMs = MetaTrace.now() - renameStarted
+                    result = if (renamed) "STORED" else "RENAME_FAILED"
+                    if (renamed) {
                         writesSinceQuota++
                         val now = SystemClock.elapsedRealtime()
                         if (!quotaChecked || writesSinceQuota >= QUOTA_CHECK_WRITES ||
                             now - lastQuotaCheckMs >= QUOTA_CHECK_INTERVAL_MS) {
+                            val quotaStarted = MetaTrace.now()
                             val files = dir.listFiles()?.filter {
                                 it.isFile && it.name.endsWith(".gz")
                             }.orEmpty()
+                            quotaFiles = files.size
                             // File names end in an underscore followed by the SHA-256 hash.
                             val groups = files.groupBy { it.name.substringBeforeLast('_') }
                             val quotaBytes = files.sumOf { it.length() }
@@ -122,12 +146,17 @@ internal object ElevateMetadataDiskCache {
                             quotaChecked = true
                             writesSinceQuota = 0
                             lastQuotaCheckMs = now
+                            quotaMs = MetaTrace.now() - quotaStarted
                         }
                     }
+                    lockHoldMs = MetaTrace.now() - acquiredAt
                 }
-            } catch (_: Exception) {
-                // Cache failures never break metadata display.
-            } finally { temp.delete() }
+            } catch (error: Exception) {
+                result = error.javaClass.simpleName
+            } finally {
+                temp.delete()
+                MetaTrace.log("DISK_WRITE_DETAIL", "id=$operation kind=$kind key=${key.hashCode()} result=$result ioWaitMs=${ioStarted - ioQueued} compressMs=$compressMs lockWaitMs=${if (acquiredAt < 0) -1 else acquiredAt - lockQueued} lockHoldMs=$lockHoldMs renameMs=$renameMs cleanupMs=$cleanupMs quotaMs=$quotaMs quotaFiles=$quotaFiles totalMs=${MetaTrace.now() - ioQueued}")
+            }
         } }
     }
 }

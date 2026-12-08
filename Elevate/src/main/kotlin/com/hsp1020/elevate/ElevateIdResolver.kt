@@ -277,15 +277,17 @@ internal object ElevateIdResolver {
         return flight.await()
     }
 
-    suspend fun imdbForTmdb(rawId: String, movie: Boolean): String? {
+    suspend fun imdbForTmdb(rawId: String, movie: Boolean, origin: String): String? {
         val id = rawId.toLongOrNull()?.takeIf { it > 0 }?.toString() ?: return null
         val key = "${if (movie) "movie" else "tv"}:$id"
         val now = System.currentTimeMillis()
+        val request = MetaTrace.next()
+        MetaTrace.log("ID_REQUEST", "id=$request key=$key origin=$origin direction=TMDB_IMDB")
         val flight = synchronized(tmdbCache) {
             tmdbCache[key]?.takeIf {
                  now - it.at in 0 until (if (it.value == null) MISSING_TTL else POSITIVE_TTL)
-            }?.let { MetaTrace.log("ID_CACHE", "kind=tmdb_imdb key=$key state=RAM"); return it.value }
-            tmdbFlights[key] ?: scope.async(start = CoroutineStart.LAZY) {
+            }?.let { MetaTrace.log("ID_CACHE", "kind=tmdb_imdb key=$key state=RAM request=$request origin=$origin"); return it.value }
+            tmdbFlights[key]?.also { MetaTrace.log("ID_CACHE", "kind=tmdb_imdb key=$key state=JOIN request=$request origin=$origin flight=${System.identityHashCode(it)}") } ?: scope.async(start = CoroutineStart.LAZY) {
                 ElevateMetadataDiskCache.read("tmdb_imdb", key)?.let { disk ->
                     if (disk.body == "null" || imdbPattern.matches(disk.body)) {
                         val value = disk.body.takeUnless { it == "null" }
@@ -293,19 +295,22 @@ internal object ElevateIdResolver {
                             tmdbCache[key] = Cached(disk.at, value)
                             if (tmdbCache.size > 256) tmdbCache.remove(tmdbCache.keys.first())
                         }
-                        MetaTrace.log("ID_CACHE", "kind=tmdb_imdb key=$key state=DISK")
+                        MetaTrace.log("ID_CACHE", "kind=tmdb_imdb key=$key state=DISK request=$request origin=$origin")
                         return@async value
                     }
                 }
+                MetaTrace.log("ID_CACHE", "kind=tmdb_imdb key=$key state=MISS request=$request origin=$origin")
                 var noMapping = false
                 val found = try {
                     val apiKey = tmdbApiKey()
-                    if (apiKey == null) null else tmdbLimiter.withPermit {
+                    if (apiKey == null) null else MetaTrace.permit(tmdbLimiter, "TMDB_ID", key) {
                         withTimeoutOrNull(8_000L) {
                         val type = if (movie) "movie" else "tv"
-                        val response = app.get("https://api.themoviedb.org/3/$type/$id/external_ids",
-                            params = mapOf("api_key" to apiKey),
-                             timeout = 7L)
+                        val response = MetaTrace.timed("TMDB_ID_HTTP", "$request:$key:$origin") {
+                            app.get("https://api.themoviedb.org/3/$type/$id/external_ids",
+                                params = mapOf("api_key" to apiKey), timeout = 7L)
+                        }
+                        MetaTrace.log("ID_HTTP", "request=$request key=$key origin=$origin status=${response.code}")
                         val root = JSONObject(response.text)
                         noMapping = response.code == 404 && root.optInt("status_code") == 34 ||
                             response.code == 200 && root.optLong("id") == id.toLong() &&
@@ -337,7 +342,7 @@ internal object ElevateIdResolver {
             }
         }
         flight.start()
-        return flight.await()
+        return MetaTrace.timed("ID_AWAIT", "$request:$key:$origin") { flight.await() }
     }
 
     fun cachedTmdbForImdb(imdb: String, movie: Boolean): String? = synchronized(imdbCache) {

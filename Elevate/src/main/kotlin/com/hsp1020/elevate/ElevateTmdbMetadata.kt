@@ -231,35 +231,40 @@ internal object ElevateTmdbMetadata {
         val number = id.toLongOrNull()?.takeIf { it > 0 } ?: return null
         if (season !in 0..99) return null
         val key = "$number:$season:${locale.lowercase(Locale.ROOT)}"
+        MetaTrace.log("TMDB_SEASON_CACHE_ONLY", "key=$key origin=${MetaTrace.caller()} event=START")
         val flight = synchronized(seasonCache) {
             seasonCache[key]?.takeIf {
                 System.currentTimeMillis() - it.first in 0 until SEASON_TTL
-            }?.let { return it.second }
+            }?.let { MetaTrace.log("TMDB_SEASON_CACHE_ONLY", "key=$key state=RAM"); return it.second }
             seasonFlights[key]
         }
         if (flight != null) {
+            MetaTrace.log("TMDB_SEASON_CACHE_ONLY", "key=$key state=JOIN")
             flight.start()
             return flight.await()
         }
-        val entry = ElevateMetadataDiskCache.read("tmdb_season", key) ?: return null
+        val entry = ElevateMetadataDiskCache.read("tmdb_season", key)
+        MetaTrace.log("TMDB_SEASON_CACHE_ONLY", "key=$key state=${if (entry == null) "MISS" else "DISK"}")
+        if (entry == null) return null
         return runCatching { JSONObject(entry.body) }.getOrNull()
     }
 
     /** Shared season response, cached by title, season and locale. */
-    suspend fun season(id: String, season: Int, locale: String): JSONObject? {
+    suspend fun season(id: String, season: Int, locale: String, origin: String = MetaTrace.caller()): JSONObject? {
         val number = id.toLongOrNull()?.takeIf { it > 0 } ?: return null
         if (season !in 0..99) return null
         val key = "$number:$season:${locale.lowercase(Locale.ROOT)}"
         val callStarted = SystemClock.elapsedRealtime()
+        MetaTrace.log("TMDB_SEASON_REQUEST", "key=$key origin=$origin event=START")
         val now = System.currentTimeMillis()
         val task = synchronized(seasonCache) {
             seasonCache[key]?.takeIf {
                  now - it.first in 0 until SEASON_TTL
             }?.let {
-                Log.i("ElevateMetaTiming", "phase=TMDB_SEASON id=$number season=$season cache=RAM elapsedMs=${SystemClock.elapsedRealtime() - callStarted} success=true")
+                Log.i("ElevateMetaTiming", "phase=TMDB_SEASON id=$number season=$season cache=RAM origin=$origin elapsedMs=${SystemClock.elapsedRealtime() - callStarted} success=true")
                 return it.second
             }
-            seasonFlights[key] ?: scope.async(start = CoroutineStart.LAZY) {
+            seasonFlights[key]?.also { MetaTrace.log("TMDB_SEASON_CACHE", "key=$key origin=$origin state=JOIN flight=${System.identityHashCode(it)}") } ?: scope.async(start = CoroutineStart.LAZY) {
                 val requestStarted = SystemClock.elapsedRealtime()
                 var cacheSource = "MISS"
                 var httpMs = -1L
@@ -273,11 +278,13 @@ internal object ElevateTmdbMetadata {
                                     seasonCache.remove(seasonCache.keys.first())
                             }
                             cacheSource = "DISK"
+                            MetaTrace.log("TMDB_SEASON_CACHE", "key=$key origin=$origin state=DISK")
                             status = "OK"
                             return@async json
                         }
                     }
                     val apiKey = ElevateIdResolver.tmdbApiKey() ?: return@async null
+                    MetaTrace.log("TMDB_SEASON_CACHE", "key=$key origin=$origin state=MISS")
                     val httpStarted = SystemClock.elapsedRealtime()
                     val response = try {
                         app.get("https://api.themoviedb.org/3/tv/$number/season/$season",
@@ -320,7 +327,7 @@ internal object ElevateTmdbMetadata {
         task.start()
         val result = task.await()
         Log.i("ElevateMetaTiming",
-            "phase=TMDB_SEASON_AWAIT id=$number season=$season elapsedMs=${SystemClock.elapsedRealtime() - callStarted} success=${result != null}")
+            "phase=TMDB_SEASON_AWAIT id=$number season=$season origin=$origin elapsedMs=${SystemClock.elapsedRealtime() - callStarted} success=${result != null}")
         return result
     }
 

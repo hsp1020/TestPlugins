@@ -429,7 +429,7 @@ internal class LibraryPosterHook(private val appContext: Application) :
                     simklAnime?.kitsu?.let { "kitsu:$it" }
                 ).distinct()
                 val ids = if (animeSources.isEmpty()) withContext(Dispatchers.IO) {
-                    resolve(item, setting.service == PosterService.XRDB)?.preferImdb(movie)
+                    resolve(item, setting.service == PosterService.XRDB)?.preferImdb(movie, "LIBRARY_POSTER")
                 } else null
                 if (revision != token || bound[image] !== marker ||
                     !image.isAttachedToWindow) return@launch
@@ -477,7 +477,7 @@ internal class LibraryPosterHook(private val appContext: Application) :
                     resolved?.imdb ?: expandedAnime.imdb,
                     resolved?.tmdb ?: expandedAnime.tmdb
                 ) else resolved
-                val fallbackIds = combined?.preferImdb(movie)
+                val fallbackIds = combined?.preferImdb(movie, "LIBRARY_POSTER")
                 if (revision != token || bound[image]?.identity != id ||
                     !image.isAttachedToWindow) return@launch
                 val alternatives = (
@@ -855,9 +855,9 @@ internal data class PosterIds(
     val available get() = imdb != null || tmdb != null ||
         mal != null || anilist != null || kitsu != null
 
-    suspend fun preferImdb(movie: Boolean): PosterIds {
+    suspend fun preferImdb(movie: Boolean, origin: String): PosterIds {
         if (imdb != null || tmdb == null) return this
-        return copy(imdb = ElevateIdResolver.imdbForTmdb(tmdb, movie))
+        return copy(imdb = ElevateIdResolver.imdbForTmdb(tmdb, movie, origin))
     }
 }
 

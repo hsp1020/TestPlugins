@@ -1,6 +1,8 @@
 package com.hsp1020
 
 import okhttp3.*
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import java.io.IOException
 import java.net.InetAddress
 import java.net.InetSocketAddress
@@ -14,6 +16,32 @@ internal object MetaTrace {
     fun log(stage: String, fields: String = "") {
         android.util.Log.i("MetaTrace", "component=StremioC t=${now()} stage=$stage $fields")
     }
+    fun caller(): String = Thread.currentThread().stackTrace.firstOrNull {
+        val n = it.className
+        n.startsWith("com.hsp1020.") && !n.contains("MetadataDiagnostics") &&
+            !n.contains("MetaTrace") && !n.contains("ElevateHttpCallHooks")
+    }?.let { "${it.className.substringAfterLast('.')}:${it.methodName}" } ?: "external"
+
+    inline suspend fun <T> permit(gate: Semaphore, name: String, key: String, block: () -> T): T {
+        val id = next()
+        val queued = now()
+        val available = gate.availablePermits
+        log("QUEUE", "id=$id gate=$name key=$key event=WAIT available=$available")
+        var entered = false
+        try {
+        return gate.withPermit {
+            entered = true
+            val acquired = now()
+            log("QUEUE", "id=$id gate=$name key=$key event=ACQUIRED waitMs=${acquired - queued} available=${gate.availablePermits}")
+            try { block() } finally {
+                log("QUEUE", "id=$id gate=$name key=$key event=RELEASE holdMs=${now() - acquired}")
+            }
+        }
+        } finally {
+            if (!entered) log("QUEUE", "id=$id gate=$name key=$key event=WAIT_ABORTED waitMs=${now() - queued}")
+        }
+    }
+
     inline fun <T> timed(stage: String, key: String, block: () -> T): T {
         val id = next()
         val start = now()
@@ -72,6 +100,6 @@ internal fun OkHttpClient.Builder.stremioMetaTiming(prior: EventListener.Factory
             else -> null
         }
         if (previous !== EventListener.NONE || route == null) previous
-        else MetaNetworkTiming("host=${url.host} route=$route key=${url.toString().hashCode()} source=$source")
+        else MetaNetworkTiming("host=${url.host} route=$route key=${url.toString().hashCode()} source=$source caller=${MetaTrace.caller()}")
     }
 }

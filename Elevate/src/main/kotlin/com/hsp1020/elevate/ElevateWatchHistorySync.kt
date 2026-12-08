@@ -1546,13 +1546,17 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
             // Do not inflate the custom spinner during the result-page
             // transition. Create it only if a matched sync provider exists.
             fetchJob = scope.launch {
+                val historyStarted = MetaTrace.now()
+                val traceKey = "${url.hashCode()}:$sn:$gen"
+                MetaTrace.log("HISTORY_LOAD", "key=$traceKey event=START provided=${provided != null} reuseLocal=$reuseLocal speculative=$speculative multi=$multi")
+                try {
                 // A speculative native anime ID must not preempt the shared Simkl
                 // classification even when the native page also has an IMDb ID.
                 val checkSimkl = provided == null && (speculative || initialIds.simkl != null &&
                     (!initialAnime || initialIds.imdb == null) ||
                     !initialAnime && (initialIds.imdb != null || initialIds.tmdb != null))
                 val simkl = if (checkSimkl) try { withContext(Dispatchers.IO) {
-                    ElevateMediaIdentity.simklMapping(initialIds, movie)
+                    MetaTrace.timed("HISTORY_SIMKL_ID", traceKey) { ElevateMediaIdentity.simklMapping(initialIds, movie) }
                 } } catch (e: CancellationException) { throw e }
                   catch (_: Exception) { null } else null
                 if (!valid(gen, sn)) return@launch
@@ -1562,7 +1566,7 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
                 val seasonMapping = if (speculative && simkl?.segment !in setOf("tv", "movies"))
                     provided ?: try { withContext(Dispatchers.IO) {
                         val imdb = initialIds.imdb ?: simkl?.imdb ?:
-                            initialIds.tmdb?.let { ElevateIdResolver.imdbForTmdb(it, movie) }
+                            initialIds.tmdb?.let { ElevateIdResolver.imdbForTmdb(it, movie, "HISTORY_SYNC") }
                         val tmdb = initialIds.tmdb ?: simkl?.tmdb
                         fun ElevateAnimeIdResolver.Mapping.hasAnime() =
                             mal != null || anilist != null || kitsu != null
@@ -1597,6 +1601,7 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
                         }
                     } } catch (e: CancellationException) { throw e }
                       catch (_: Exception) { null } else null
+                MetaTrace.log("HISTORY_IDS", "key=$traceKey step=CLASSIFICATION simkl=${simkl?.segment} seasonMapping=${seasonMapping != null} ms=${MetaTrace.now() - historyStarted}")
                 if (!valid(gen, sn)) return@launch
                 val isAnime = ElevateWatchHistoryRules.verifiedAnime(
                     initialAnime || provided != null, speculative, simkl?.segment, seasonMapping != null)
@@ -1795,6 +1800,7 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
                     }
                 }
                 if (!valid(gen, sn)) return@launch
+                MetaTrace.log("HISTORY_IDS", "key=$traceKey step=READY mode=$mode providers=${ids.keys} mapped=${mappedSeason != null} ms=${MetaTrace.now() - historyStarted}")
                 val matched = AccountManager.syncApis.filter { ids.containsKey(it.idPrefix) }
                     .filter { it.authUser() != null }
                 if (episodeBased && seasonNumbers.isEmpty() &&
@@ -1819,9 +1825,12 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
                 val simklAnimeReplies =
                     java.util.concurrent.ConcurrentHashMap<String, AnimeSnapshot>()
                 val ratingLoaded = java.util.concurrent.ConcurrentHashMap<String, Boolean>()
+                val repliesStarted = MetaTrace.now()
                 val replies = matched.map { repo ->
                     async(Dispatchers.IO) {
+                        val providerStarted = MetaTrace.now()
                         val id = ids.getValue(repo.idPrefix)
+                        MetaTrace.log("HISTORY_PROVIDER", "key=$traceKey provider=${repo.idPrefix} event=START")
                         // The season-local Simkl snapshot supplies all displayed fields.
                         // Other trackers already expose their status and episode count.
                         val remote = if (seasonAwareAnime && repo.idPrefix == "simkl") null else {
@@ -1900,7 +1909,7 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
                             val targets=it.sourceIds.map { source ->
                                 JSONObject().put("simkl",source)
                             }
-                            val scores=animeScores(repo,targets)
+                            val scores=MetaTrace.timed("HISTORY_SIMKL_RATING", traceKey) { animeScores(repo,targets) }
                             ratingLoaded["simkl"]=scores!=null
                             val score=scores?.distinctBy { value -> value?.toInt(10) }
                                 ?.singleOrNull()
@@ -1912,9 +1921,11 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
                                     simklExact?.watched?.size ?: 0
                                 else it.watchedEpisodes ?: 0, it.score)
                         }
+                        MetaTrace.log("HISTORY_PROVIDER", "key=$traceKey provider=${repo.idPrefix} event=END totalSource=$origin count=$total success=${fields != null} ms=${MetaTrace.now() - providerStarted}")
                         Triple(repo.idPrefix, fields, Pair(total, origin))
                     }
                 }.awaitAll()
+                MetaTrace.log("HISTORY_PROVIDERS", "key=$traceKey count=${replies.size} ms=${MetaTrace.now() - repliesStarted}")
                 if (!valid(gen, sn)) { return@launch }
                 statuses["simkl"]?.let { simkl ->
                     simkl.simklSeason = simklSeasonReplies["simkl"]
@@ -1946,8 +1957,11 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
                         else -> null
                     }
                 }
-                updateOptions()
-                render()
+                MetaTrace.timed("HISTORY_RENDER", traceKey) { updateOptions(); render() }
+                root.post { if (valid(gen, sn)) MetaTrace.log("HISTORY_UI", "key=$traceKey event=UI_POST ms=${MetaTrace.now() - historyStarted}") }
+                } finally {
+                    MetaTrace.log("HISTORY_LOAD", "key=$traceKey event=END valid=${valid(gen, sn)} ms=${MetaTrace.now() - historyStarted}")
+                }
             }
         }
 

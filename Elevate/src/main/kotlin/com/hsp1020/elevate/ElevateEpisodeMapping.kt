@@ -161,31 +161,42 @@ internal object ElevateEpisodeMapping {
         val provided: Map<Int, ElevateAnimeIdResolver.Mapping> = emptyMap()
     )
 
-    suspend fun initialMappings(plan: SeasonMappingPlan): Map<Int, ElevateAnimeIdResolver.Mapping?> =
+    suspend fun initialMappings(plan: SeasonMappingPlan, origin: String = "SWAP_PREFETCH"): Map<Int, ElevateAnimeIdResolver.Mapping?> =
         withContext(Dispatchers.IO) {
+            val started = MetaTrace.now()
+            MetaTrace.log("SEASON_PLAN", "key=${plan.imdb} origin=$origin event=START seasons=${plan.seasons} provided=${plan.provided.keys} skipped=${plan.skipped}")
             val firstSeason = plan.seasons.firstOrNull { it !in plan.skipped }
             val first = firstSeason?.let { season ->
                 plan.provided[season]?.takeIf { it.imdb == plan.imdb &&
                     (it.tmdbSeason != null || it.tmdbRanges.isNotEmpty()) }
-                    ?: ElevateAnimeIdResolver.resolveImdbSeason(plan.imdb, season)
+                    ?.also { MetaTrace.log("SEASON_PLAN", "key=${plan.imdb} origin=$origin season=$season route=PROVIDED_FIRST") }
+                    ?: ElevateAnimeIdResolver.resolveImdbSeason(plan.imdb, season, origin).also { MetaTrace.log("SEASON_PLAN", "key=${plan.imdb} origin=$origin season=$season route=FIRST_LOOKUP provided=${plan.provided[season] != null}") }
             }
             plan.seasons.map { season ->
                 async {
+                    val seasonStarted = MetaTrace.now()
+                    var route = "PROVIDED"
                     val value = plan.provided[season]?.takeIf { it.imdb == plan.imdb &&
                         (it.tmdbSeason != null || it.tmdbRanges.isNotEmpty()) }
-                        ?: if (season == firstSeason) first else first?.takeIf { item ->
+                        ?: if (season == firstSeason) first.also { route = "FIRST" } else first?.takeIf { item ->
                         val absolute = plan.numbers[season].orEmpty()
                             .mapNotNull { plan.absolutes[season to it] }
                         absolute.isNotEmpty() && absolute.size == plan.numbers[season]?.size &&
                             absolute.all { n -> item.tmdbRanges.any { r ->
                                 n >= r.start && (r.end == null || n <= r.end)
                             } }
-                    } ?: if (season in plan.skipped) {
+                    }?.also { route = "RANGE_REUSE" } ?: if (season in plan.skipped) {
+                        route = "CACHE_ONLY"
                         ElevateAnimeIdResolver.cachedImdbSeason(plan.imdb, season)
-                    } else ElevateAnimeIdResolver.resolveImdbSeason(plan.imdb, season)
+                    } else {
+                        route = "REQUERY"
+                        ElevateAnimeIdResolver.resolveImdbSeason(plan.imdb, season, origin)
+                    }
+                    val supplied = plan.provided[season]
+                    MetaTrace.log("SEASON_PLAN", "key=${plan.imdb} origin=$origin season=$season route=$route provided=${supplied != null} providedImdbMatch=${supplied?.imdb == plan.imdb} providedTmdbSeason=${supplied?.tmdbSeason} providedRanges=${supplied?.tmdbRanges?.size ?: 0} absolute=${plan.numbers[season].orEmpty().count { plan.absolutes[season to it] != null }}/${plan.numbers[season].orEmpty().size} result=${value != null} ms=${MetaTrace.now() - seasonStarted}")
                     season to value
                 }
-            }.awaitAll().toMap()
+            }.awaitAll().toMap().also { MetaTrace.log("SEASON_PLAN", "key=${plan.imdb} origin=$origin event=END matched=${it.values.count { v -> v != null }} ms=${MetaTrace.now() - started}") }
         }
 
     fun logicalEpisodes(base: List<ResultEpisode>): List<ResultEpisode> =
@@ -441,6 +452,10 @@ internal object ElevateEpisodeMapping {
         previous: Resolution? = null): Resolution = coroutineScope {
         val (source, base, nativeResponse, syncData, url, detailId, detailLocale,
             classificationLocale, completeAio) = input
+        val origin = if (includeOmitted) "EPISODE_RATINGS" else "METADATA_SWAP"
+        val mappingStarted = MetaTrace.now()
+        val traceKey = "${url.hashCode()}:$detailId"
+        MetaTrace.log("EPISODE_MAPPING", "key=$traceKey origin=$origin event=START source=${source.source} episodes=${base.size} previous=${previous?.matches?.size ?: 0} completeAio=$completeAio")
         // Pure sorting/deduplication, with the original stable selection order.
         val mappingBase = if (completeAio) base else withContext(Dispatchers.Default) {
             logicalEpisodes(base)
@@ -461,9 +476,10 @@ internal object ElevateEpisodeMapping {
         } ?: directAnimeLookup(ids) else null
         val directMapping = animeLookup?.let { key ->
             val prefetched = directPrefetch?.takeIf { it.first == key }?.second
+            MetaTrace.log("EPISODE_MAPPING", "key=$traceKey origin=$origin step=DIRECT route=${if (prefetched != null) "PREFETCH" else "LOOKUP"} source=${key.first}:${key.second}")
             if (prefetched != null) {
                 prefetched.await()
-            } else ElevateAnimeIdResolver.resolve(key.first, key.second)
+            } else ElevateAnimeIdResolver.resolve(key.first, key.second, origin)
         }
         val aioBySeason = if (completeAio)
             source.videos.groupBy { it.season ?: 0 } else emptyMap()
@@ -478,7 +494,7 @@ internal object ElevateEpisodeMapping {
         }?.imdb else null
         val imdb = if (anime) (ids.imdb ?: mappedImdb
             ?: detailId?.takeIf { source.source == "TMDB" || includeOmitted }
-                ?.let { ElevateIdResolver.imdbForTmdb(it, false) })
+                ?.let { ElevateIdResolver.imdbForTmdb(it, false, if (includeOmitted) "EPISODE_RATINGS" else "METADATA_SWAP") })
             ?.takeIf { it.matches(Regex("tt[0-9]+")) } else null
         // StremioC already exposes Season S as its sole named season.
         val specialSeason = if (completeAio || 0 in seasons) 0 else
@@ -530,8 +546,8 @@ internal object ElevateEpisodeMapping {
             val locale = detailLocale
             async(Dispatchers.IO) {
                 run {
-                    seasonRequests.withPermit {
-                        withTimeoutOrNull(10_000L) { ElevateTmdbMetadata.season(id, 0, locale) }
+                    MetaTrace.permit(seasonRequests, "TMDB_SEASON", traceKey) withPermit@ {
+                        withTimeoutOrNull(10_000L) { ElevateTmdbMetadata.season(id, 0, locale, "$origin:SPECIAL") }
                     }
                 }
             }
@@ -543,7 +559,8 @@ internal object ElevateEpisodeMapping {
                 absoluteByEpisode.toMap(), skipSeasons,
                 ElevateMediaIdentity.seasonMappings(syncData, ids))
             val prefetched = seasonPrefetch?.takeIf { it.first == plan }?.second
-            if (prefetched != null) prefetched.await() else initialMappings(plan)
+            MetaTrace.log("EPISODE_MAPPING", "key=$traceKey origin=$origin step=SEASON_PLAN route=${if (prefetched != null) "PREFETCH" else "NEW"} prefetchExists=${seasonPrefetch != null} provided=${plan.provided.keys} seasons=$regularSeasons")
+            if (prefetched != null) prefetched.await() else initialMappings(plan, origin)
         } else emptyMap()
         // A paged S1 feed may carry absolute numbers without E1 in the page.
         // Only trust them when AIOStreams identifies the exact range.
@@ -577,16 +594,18 @@ internal object ElevateEpisodeMapping {
                             listOf(initial.imdbSeason, initial.tvdbSeason,
                                 initial.traktSeason, initial.tmdbSeason),
                             seasons.size > 1)
+                    MetaTrace.log("SEASON_VERIFY", "key=$traceKey origin=$origin season=$season initial=${initial != null} rangeVerified=$rangeVerified seasonVerified=$seasonVerified route=${if (rangeVerified || seasonVerified) "REUSE" else "VERIFY_EPISODE"}")
                     val selected = if (rangeVerified || seasonVerified) initial else {
                         val probe = numbersBySeason[season].orEmpty()
                             .filterNot { (season to it) in skipFallback }.minOrNull()
                         if (probe == null) null else withTimeoutOrNull(8_000L) {
-                            fallbackLimiter.withPermit {
+                            MetaTrace.permit(fallbackLimiter, "SEASON_VERIFY", "$traceKey:$season") {
                                 ElevateAnimeIdResolver.verifiedEpisode(imdb, season,
                                     probe, feature = "TMDB_SWAP")?.mapping
                             }
                         }
                     }
+                    MetaTrace.log("SEASON_VERIFY", "key=$traceKey origin=$origin season=$season result=${selected != null} tmdbSeason=${selected?.tmdbSeason}")
                     season to selected
                 }
             }.awaitAll().toMap()
@@ -731,9 +750,9 @@ internal object ElevateEpisodeMapping {
                     val response = if (specialPrefetch != null && appSeason == specialSeason &&
                         targetSeason == 0 && id == specialTarget) {
                         specialPrefetch.await()
-                    } else seasonRequests.withPermit {
+                    } else MetaTrace.permit(seasonRequests, "TMDB_SEASON", traceKey) withPermit@ {
                         withTimeoutOrNull(10_000L) {
-                                ElevateTmdbMetadata.season(id, targetSeason, detailLocale)
+                                ElevateTmdbMetadata.season(id, targetSeason, detailLocale, "$origin:PRIMARY")
                             }
                     }
                     val values = response?.optJSONArray("episodes")
@@ -789,7 +808,7 @@ internal object ElevateEpisodeMapping {
                         synchronized(originalLanguages) {
                             originalLanguages.getOrPut(id) {
                                 textScope.async {
-                                    seasonRequests.withPermit {
+                                    MetaTrace.permit(seasonRequests, "TMDB_SEASON", traceKey) withPermit@ {
                                         withTimeoutOrNull(10_000L) {
                                             ElevateTmdbMetadata.originalLanguage(id, false, detailLocale)
                                         }
@@ -822,9 +841,9 @@ internal object ElevateEpisodeMapping {
                         } else synchronized(textResponses) {
                             textResponses.getOrPut(Triple(id, part.second, locale)) {
                                 textScope.async {
-                                    seasonRequests.withPermit {
+                                    MetaTrace.permit(seasonRequests, "TMDB_SEASON", traceKey) withPermit@ {
                                         withTimeoutOrNull(10_000L) {
-                                            ElevateTmdbMetadata.season(id, part.second, locale)
+                                            ElevateTmdbMetadata.season(id, part.second, locale, "$origin:TEXT_FALLBACK")
                                         }
                                     }
                                 }
@@ -1031,19 +1050,22 @@ internal object ElevateEpisodeMapping {
                         result[appSeason to it] == null && (appSeason to it) !in skipFallback
                     } else emptyList()
                 if (missing.isNotEmpty()) {
+                    MetaTrace.log("TVDB_FALLBACK", "key=$traceKey origin=$origin season=$appSeason count=${missing.size} tvdbSeason=$tvdbSeason event=START")
+                    val fallbackStarted = MetaTrace.now()
                     scheduleTextPatches()
                     val tvdbId = tvdbMapping!!.tvdb!!
                     val limit = Semaphore(10)
                     val verified = withTimeoutOrNull(6_000L) {
                         missing.map { number ->
                             async(Dispatchers.IO) {
-                                limit.withPermit {
+                                MetaTrace.permit(limit, "TVDB_VERIFY", "$traceKey:$appSeason:$number") {
                                     number to ElevateAnimeIdResolver.resolveTvdbEpisode(
-                                        tvdbId, tvdbSeason!!, number + tvdbOffset)
+                                        tvdbId, tvdbSeason!!, number + tvdbOffset, origin)
                                 }
                             }
                         }.awaitAll()
                     }.orEmpty()
+                    MetaTrace.log("TVDB_FALLBACK", "key=$traceKey origin=$origin season=$appSeason count=${missing.size} verified=${verified.count { it.second != null }} ms=${MetaTrace.now() - fallbackStarted} event=END")
                     val additionalSeasons = targets.map { (season, episodes) ->
                         (targetId to season) to episodes
                     }.toMap().toMutableMap()
@@ -1061,8 +1083,8 @@ internal object ElevateEpisodeMapping {
                         var episodes = additionalSeasons[part]
                         if (episodes == null) {
                             val response = withTimeoutOrNull(10_000L) {
-                                seasonRequests.withPermit {
-                                    ElevateTmdbMetadata.season(part.first, part.second, detailLocale)
+                                MetaTrace.permit(seasonRequests, "TMDB_SEASON", traceKey) withPermit@ {
+                                    ElevateTmdbMetadata.season(part.first, part.second, detailLocale, "$origin:TVDB_FALLBACK")
                                 }
                             }
                             val values = response?.optJSONArray("episodes")
@@ -1107,6 +1129,7 @@ internal object ElevateEpisodeMapping {
             }
             if (mappedId == id) "$kind:$id" else null
         } else null
+        MetaTrace.log("EPISODE_MAPPING", "key=$traceKey origin=$origin event=END seasons=$seasons mappings=${mappings.size} matches=${targetsByEpisode.size} tmdb=${tmdbEpisodes.size} addon=${verifiedAddon.size} ms=${MetaTrace.now() - mappingStarted}")
         Resolution(tmdbEpisodes, verifiedAddon, targetsByEpisode, ids, localTitle, mappings,
             anime, nativeAnime, specialSeason, imdb)
     }
