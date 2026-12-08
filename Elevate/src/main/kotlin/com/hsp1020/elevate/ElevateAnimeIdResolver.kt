@@ -108,7 +108,7 @@ internal object ElevateAnimeIdResolver {
                 ?: (CompletableDeferred<Pair<Int, String>?>().also { rawFlights[url] = it } to true)
         }
         suspend fun request(): Pair<Int, String> {
-            val response = app.get(url, timeout = 5L)
+            val response = MetaTrace.timed("AIO_HTTP", url.hashCode().toString()) { app.get(url, timeout = 5L) }
             return response.code to response.text
         }
         if (!owner) {
@@ -263,7 +263,6 @@ internal object ElevateAnimeIdResolver {
         val flight = synchronized(verifiedCache) {
             verifiedCache[baseKey]?.takeIf { now - it.first < 3_600_000L }
                 ?.second?.takeIf { it.mapping.hasIds(requiredIds) }?.let {
-                    android.util.Log.d("ElevateSimklAudit", "ROUTE cache feature=$feature S${season}E$episode via=${it.via} kitsu=${it.mapping.kitsu} local=${it.localEpisode}")
                     return it
                 }
             verifiedCache[key]?.takeIf { now - it.first < if (it.second == null) 120_000L else 3_600_000L }
@@ -271,7 +270,6 @@ internal object ElevateAnimeIdResolver {
                     return it.second
                 }
             verifiedFlights[key] ?: scope.async(start = CoroutineStart.LAZY) {
-                val routeStarted = android.os.SystemClock.elapsedRealtime()
                 val source = original?.let { Regex("^(${ElevateMediaIdentity.animePrefixPattern}):([0-9]+)$").matchEntire(it) }
                 // A supplied season mapping only replaces identity discovery. The
                 // original ID / Kitsu episode confirmation is still mandatory.
@@ -356,26 +354,22 @@ internal object ElevateAnimeIdResolver {
                                     return@withTimeoutOrNull VerifiedEpisode(checked, local, "AIO_TVDB")
                             }
                         }
-                        val simklStarted = android.os.SystemClock.elapsedRealtime()
                         val simkl = try { withTimeoutOrNull(4_000L) {
                             val seed = listOfNotNull(mapped, supplied).firstOrNull {
                                 it.imdb == imdb && it.simkl != null && it.tvdb != null
                             } ?: resolveByField("imdbId", imdb, null, allowTrackerOnly = true)
                                 ?.takeIf { it.imdb == imdb && it.simkl != null && it.tvdb != null }
                             val parent = seed?.tvdb
-                            android.util.Log.d("ElevateSimklAudit", "ROUTE Simkl seed=${seed?.simkl} tvdb=$parent feature=$feature S${season}E$episode")
                             if (parent != null) simklEpisode(seed, imdb, parent, season, episode, requiredIds)
                             else null
                         } } catch (e: CancellationException) { throw e }
                         catch (_: Exception) { null }
-                        android.util.Log.d("ElevateSimklAudit", "ROUTE Simkl result=${simkl?.via} S${season}E$episode ms=${android.os.SystemClock.elapsedRealtime() - simklStarted}")
                         simkl?.let { return@withTimeoutOrNull it }
                         if (tvdbId != null && mapped != null && mapped.kitsu != null) {
                             franchiseEpisode(mapped.kitsu, tvdbId, mapped.tvdbSeason, season, episode, feature)
                         } else null
                     } else null
                 }
-                android.util.Log.d("ElevateSimklAudit", "ROUTE final feature=$feature imdb=$imdb S${season}E$episode via=${resolved?.via} kitsu=${resolved?.mapping?.kitsu} local=${resolved?.localEpisode} ms=${android.os.SystemClock.elapsedRealtime() - routeStarted}")
                 // Only explicit cached no-mapping responses establish absence.
                 val confirmedMissing = resolved == null && if (source != null) {
                     val field = when (source.groupValues[1]) {
@@ -504,7 +498,6 @@ internal object ElevateAnimeIdResolver {
         val visited = mutableSetOf(seed)
         var frontier = listOf(seed)
         for (depth in 0..5) {
-            android.util.Log.d("ElevateSimklAudit", "KITSU_API_FRANCHISE feature=$feature S${season}E$episode depth=$depth frontier=$frontier visited=${visited.size}")
             val links = mutableListOf<Pair<String, String>>()
             val matches = mutableListOf<VerifiedEpisode>()
             for (id in frontier) {
@@ -610,10 +603,12 @@ internal object ElevateAnimeIdResolver {
         if (!imdb && key.toLongOrNull()?.let { it > 0 } != true) return null
         val flight = synchronized(kitsuApiCache) {
             kitsuApiCache[key]?.takeIf { System.currentTimeMillis() - it.at in 0 until it.ttl }?.let {
+                MetaTrace.log("KITSU_CACHE", "key=$key state=RAM")
                 return it.root
             }
             kitsuApiFlights[key] ?: scope.async(start = CoroutineStart.LAZY) {
                 ElevateMetadataDiskCache.read("kitsuapi", key)?.let { disk ->
+                    MetaTrace.log("KITSU_CACHE", "key=$key state=DISK")
                     runCatching { compactKitsuApiResponse(JSONObject(disk.body), imdb) }.getOrNull()?.let { root ->
                         val body = root.toString()
                         if (body != disk.body)
@@ -629,7 +624,7 @@ internal object ElevateAnimeIdResolver {
                         val source = if (imdb) key else "kitsu:$key"
                         val response = kitsuLimiter.withPermit {
                             limiter.withPermit {
-                                app.get("https://anime-kitsu.strem.fun/meta/series/$source.json", timeout = 8L)
+                                MetaTrace.timed("KITSU_HTTP", key) { app.get("https://anime-kitsu.strem.fun/meta/series/$source.json", timeout = 8L) }
                             }
                         }
                         val root = compactKitsuApiResponse(JSONObject(response.text), imdb)
@@ -683,7 +678,7 @@ internal object ElevateAnimeIdResolver {
             }
         }
         flight.start()
-        return flight.await()
+        return MetaTrace.timed("KITSU_AWAIT", key) { flight.await() }
     }
 
     /** Kitsu Stremio metadata exposes per-episode absoluteEpisode; never infer offsets. */

@@ -111,6 +111,7 @@ class ElevatePlugin : Plugin() {
     private var nativePanelEnabled = false
     private var subtitleRefresh: ElevateSubtitleRefreshHook? = null
     private var subtitleSourceObserver: ElevateSubtitleSourceObserver? = null
+    private var metadataDiagnostics: MetadataDiagnostics? = null
     private var playbackTrace: ElevatePlaybackTrace? = null
     private var activeSettingsDialog: ElevateSettingsFragment? = null
     private var featurePrefs: SharedPreferences? = null
@@ -144,6 +145,7 @@ class ElevatePlugin : Plugin() {
             app = application
             ElevateJavaAllocationProfile.initialize(application)
             playbackTrace = ElevatePlaybackTrace(application).also { it.start() }
+            metadataDiagnostics = MetadataDiagnostics(application).also { it.start() }
             try {
                 val preferences = application.getSharedPreferences(ElevateFeaturePrefs.FILE, Context.MODE_PRIVATE)
                 featurePrefs = preferences
@@ -277,7 +279,6 @@ class ElevatePlugin : Plugin() {
             watchProgressReporter?.stop()
             watchProgressReporter = null
         }
-        android.util.Log.d("ElevateRatingsAudit", "FEATURE enabled=${enabled(ElevateFeature.ENHANCED_RATINGS)} initialized=${enhancedRatings != null}")
         if (enabled(ElevateFeature.ENHANCED_RATINGS)) {
             if (enhancedRatings == null) {
                 enhancedRatings = ElevateEnhancedRatings(application, resources).also { it.start() }
@@ -610,6 +611,8 @@ class ElevatePlugin : Plugin() {
         thumbnailRatios = null
         httpResponseGuard?.stop()
         httpResponseGuard = null
+        metadataDiagnostics?.stop()
+        metadataDiagnostics = null
         nativeEpisodeOverlay?.stop()
         nativeEpisodeOverlay = null
         compactPlayerControls?.stop()

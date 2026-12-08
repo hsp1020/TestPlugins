@@ -369,7 +369,7 @@ internal object ElevateEpisodeMapping {
         val verifiedAddon: Map<Pair<Int, Int>, EpisodeMeta>, val matches: Map<Pair<Int, Int>, Match>,
         val ids: ElevateMediaIdentity.Ids, val localTitle: String?,
         val mappings: List<ElevateAnimeIdResolver.Mapping>, val anime: Boolean,
-        val nativeAnime: Boolean, val specialSeason: Int?) {
+        val nativeAnime: Boolean, val specialSeason: Int?, val resolvedImdb: String?) {
         fun references(base: List<ResultEpisode>): List<Reference> = base.mapNotNull { ep ->
             val season = ep.seasonIndex?.takeIf { it == ep.season }
                 ?: 1.takeIf { nativeAnime && localTitle != null && ep.season in listOf(null, 1) }
@@ -1108,6 +1108,6 @@ internal object ElevateEpisodeMapping {
             if (mappedId == id) "$kind:$id" else null
         } else null
         Resolution(tmdbEpisodes, verifiedAddon, targetsByEpisode, ids, localTitle, mappings,
-            anime, nativeAnime, specialSeason)
+            anime, nativeAnime, specialSeason, imdb)
     }
 }

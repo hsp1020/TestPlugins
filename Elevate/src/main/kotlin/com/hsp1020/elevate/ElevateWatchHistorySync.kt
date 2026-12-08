@@ -1825,15 +1825,15 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
                         // The season-local Simkl snapshot supplies all displayed fields.
                         // Other trackers already expose their status and episode count.
                         val remote = if (seasonAwareAnime && repo.idPrefix == "simkl") null else {
-                            (nativeScope?.statusForElevate(repo, id) ?: repo.status(id)).getOrNull()
+                            MetaTrace.timed("HISTORY_STATUS", "${repo.idPrefix}:$id") { (nativeScope?.statusForElevate(repo, id) ?: repo.status(id)).getOrNull() }
                         }
                         val simklExact = if (generalSimkl && repo.idPrefix == "simkl")
-                            simklSeasonRead(repo, id, sn, remote as? SimklApi.SimklSyncStatus) else null
+                            MetaTrace.timed("HISTORY_SIMKL_SEASON", "$id:$sn") { simklSeasonRead(repo, id, sn, remote as? SimklApi.SimklSyncStatus) } else null
                         if (generalSimkl && repo.idPrefix == "simkl" && simklExact != null)
                             simklSeasonReplies["simkl"] = simklExact
                         val animeExact = if (seasonAwareAnime &&
                             repo.idPrefix == "simkl" && mappedSeason != null) {
-                            simklAnimeRead(repo, mappedSeason!!)
+                            MetaTrace.timed("HISTORY_SIMKL_ANIME", "$id:$sn") { simklAnimeRead(repo, mappedSeason!!) }
                         } else null
                         if (seasonAwareAnime && repo.idPrefix == "simkl" &&
                             animeExact != null) simklAnimeReplies["simkl"] = animeExact

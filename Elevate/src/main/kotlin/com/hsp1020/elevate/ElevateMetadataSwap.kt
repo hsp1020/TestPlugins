@@ -373,7 +373,7 @@ internal class ElevateMetadataSwap(
             ?.let { "https://image.tmdb.org/t/p/w780$it" }
         val backdrop = json.string("backdrop_path")?.takeIf { it.startsWith("/") }
             ?.let { "https://image.tmdb.org/t/p/original$it" }
-        val (logo, foreign) = tmdbLogo(json, id, movie, locale, addonLogoPreferred)
+        val (logo, foreign) = MetaTrace.timed("SWAP_LOGO_TOTAL", id) { tmdbLogo(json, id, movie, locale, addonLogoPreferred) }
         val year = json.string("release_date", "first_air_date")?.take(4)
             ?.takeIf { it.length == 4 && it.all(Char::isDigit) }
         val rating = json.optDouble("vote_average", Double.NaN).takeIf {
@@ -902,7 +902,7 @@ internal class ElevateMetadataSwap(
         }
 
         private fun publishHostEpisodes(items: Map<Pair<Int, String>, ResultEpisode>) {
-            applyHostEpisodePresentation(items)
+            MetaTrace.timed("SWAP_HOST_INDEX_UPDATE", original?.url?.hashCode().toString()) { applyHostEpisodePresentation(items) }
             // Preserve the host's current page, season, sort order and watch state.
             val visible = originalEpisodes.orEmpty().map { episode ->
                 items[episode.id to episode.data]?.let { episode.withPresentation(it) } ?: episode
@@ -1068,9 +1068,9 @@ internal class ElevateMetadataSwap(
                             !ids.animeIds && ids.simkl != null)
                             ElevateMediaIdentity.enrichSimkl(ids, movie) else ids
                         val aioTask = if (provider == "AIO") async {
-                            val raw = run { Addon.load(
+                            val raw = MetaTrace.timed("SWAP_AIO_LOAD", page.url.hashCode().toString()) { Addon.load(
                                 manifest, movie, aioIds, page.url, locale, policy == "true") }
-                            raw to run {
+                            raw to MetaTrace.timed("SWAP_AIO_PARSE", page.url.hashCode().toString()) {
                                 raw?.let { metadataFromAddon(it, includeActors, locale, preserveCrew) }
                             }
                         } else null
@@ -1078,9 +1078,9 @@ internal class ElevateMetadataSwap(
                             it.toLongOrNull()?.let { number -> number > 0 } == true &&
                                 page.syncData["metadata_tmdb_type"] == (if (movie) "movie" else "tv")
                         }
-                        val id = aioIds.tmdb ?: hint ?: tmdbId(aioIds, movie)
+                        val id = MetaTrace.timed("SWAP_ID_RESOLVE", page.url.hashCode().toString()) { aioIds.tmdb ?: hint ?: tmdbId(aioIds, movie) }
                         val tmdbTask = async {
-                            run {
+                            MetaTrace.timed("SWAP_TMDB_RAW", page.url.hashCode().toString()) {
                                 id?.let { ElevateTmdbMetadata.details(it, movie, locale,
                                     includeCredits = includeActors,
                                     requireCreators = includeActors && !movie && !preserveCrew) }
@@ -1315,8 +1315,9 @@ internal class ElevateMetadataSwap(
                 base, nativeResponse, original?.syncData.orEmpty(), original?.url.orEmpty(),
                 detailId, detailLocale, fragment.context?.let(::tmdbAppLocale).orEmpty(), completeAio)
             episodeJob = scope.launch {
-                val resolution = ElevateEpisodeMapping.resolve(input,
-                    directPrefetch = directPrefetch, seasonPrefetch = seasonPrefetch)
+                val resolution = MetaTrace.timed("SWAP_EPISODE_MAPPING", input.url.hashCode().toString()) {
+                    ElevateEpisodeMapping.resolve(input, directPrefetch = directPrefetch, seasonPrefetch = seasonPrefetch)
+                }
                 val tmdbEpisodes = resolution.tmdbEpisodes
                 val verifiedAddon = resolution.verifiedAddon
                 if (generation != serial || metadata !== source || !fragment.isAdded ||

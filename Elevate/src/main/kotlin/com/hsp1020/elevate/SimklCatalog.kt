@@ -21,8 +21,6 @@ internal object SimklCatalog {
         val rating: Double?, val date: String? = null)
     data class Hit(val title: Title, val row: Row)
 
-    // Temporary diagnostics: catalog IDs only, no auth headers or playback URLs.
-    private fun audit(message: String) = android.util.Log.d("ElevateSimklAudit", message)
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val gate = Semaphore(3)
@@ -33,12 +31,11 @@ internal object SimklCatalog {
         suspend fun get(key: String, load: suspend () -> T?): T? {
             val task = synchronized(values) {
                 values[key]?.takeIf { System.currentTimeMillis() - it.first in 0 until TTL }
-                    ?.let { audit("CATALOG cache key=$key"); return it.second }
-                flights[key]?.also { if (key.startsWith("franchise/")) audit("FRANCHISE join key=$key") }
+                    ?.let { return it.second }
+                flights[key]
                     ?: scope.async(start = CoroutineStart.LAZY) {
-                    val started = android.os.SystemClock.elapsedRealtime()
+
                     val value = load()
-                    audit("CATALOG key=$key success=${value != null} ms=${android.os.SystemClock.elapsedRealtime() - started}")
                     if (value != null) synchronized(values) {
                         values[key] = System.currentTimeMillis() to value
                         while (values.size > 32 || values.values.sumOf { weight(it.second) } > limit)
@@ -92,7 +89,6 @@ internal object SimklCatalog {
                     val response = app.get("https://api.simkl.com/$path",
                         params = key?.let { mapOf("client_id" to it) } ?: emptyMap(),
                         headers = key?.let { mapOf("simkl-api-key" to it) } ?: emptyMap(), timeout = 5L)
-                    audit("HTTP path=$path code=${response.code}")
                     if (response.code == 200) response.text.takeIf { it.length <= 2 * 1024 * 1024 }
                     else null
                 }
@@ -162,7 +158,6 @@ internal object SimklCatalog {
                                 allowRedirects = false, timeout = 4L)
                             val uri = (response.headers["Location"] ?: response.headers["location"])
                                 ?.let(android.net.Uri::parse)
-                            audit("TV_REDIRECT $kind=$value code=${response.code}")
                             if (response.code in 300..399 &&
                                 uri != null && uri.host in setOf("simkl.com", "www.simkl.com") &&
                                 uri.pathSegments.firstOrNull() == "tv")
@@ -204,7 +199,6 @@ internal object SimklCatalog {
                 }
             }
         }
-        audit("RATING INDEX tvdb=$tvdb imdb=$imdb candidates=${candidates.size} requested=${wanted.size} matched=${hits.size} ambiguous=${ambiguous.size} missingCatalogs=$missing")
         // Do not assert uniqueness across an unavailable catalog.
         if (missing == 0) hits else emptyMap()
     }
@@ -219,15 +213,12 @@ internal object SimklCatalog {
     }
 
     private suspend fun findUncached(seed: String, tvdb: String, season: Int, episode: Int): Hit? {
-        val started = android.os.SystemClock.elapsedRealtime()
-        audit("FRANCHISE begin seed=$seed tvdb=$tvdb S${season}E$episode")
+
         val detail = detail(seed)?.takeIf { it.title.ids["tvdb"] == tvdb } ?: run {
-            audit("FRANCHISE no verified detail seed=$seed tvdb=$tvdb")
             return null
         }
         val candidates = (listOf(detail.title) + detail.relations)
             .filter { it.ids["tvdb"] == tvdb && it.type != "movie" }.distinctBy { it.id }
-        audit("FRANCHISE relations=${detail.relations.size} depth=1 candidates=${candidates.map { it.id }}")
         if (candidates.size > 24) return null
         val matches = ArrayList<Hit>()
         for (batch in candidates.chunked(3)) {
@@ -236,22 +227,17 @@ internal object SimklCatalog {
             }.awaitAll() }
             for ((candidate, rows) in results) {
                 if (rows == null) {
-                    audit("FRANCHISE episode list missing id=${candidate.id}")
                     return null
                 }
-                audit("FRANCHISE candidate=${candidate.id} rows=${rows.size}")
                 for (row in rows) if (row.season == season && row.episode == episode) {
                     matches.add(Hit(candidate, row))
                     if (matches.size > 1) {
-                        audit("FRANCHISE ambiguous ids=${matches.map { it.title.id }}")
                         return null
                     }
                 }
             }
         }
-        return matches.singleOrNull().also {
-            audit("FRANCHISE result=${it?.title?.id} local=${it?.row?.local} kitsu=${it?.title?.ids?.get("kitsu")} ms=${android.os.SystemClock.elapsedRealtime() - started}")
-        }
+        return matches.singleOrNull()
     }
 
 }

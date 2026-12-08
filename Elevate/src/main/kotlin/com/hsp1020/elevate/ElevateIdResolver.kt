@@ -71,14 +71,19 @@ internal object ElevateIdResolver {
             ?: return null
         val type = if (movie) "movie" else "tv"
         val key = "${auth?.token?.hashCode() ?: 0}:${clientId.hashCode()}:$type:$tmdbId"
+        val label = "tmdb=$tmdbId type=$type"
         val flight = synchronized(redirectCache) {
             val now = System.currentTimeMillis()
             redirectCache[key]?.takeIf {
                 now - it.at in 0 until (if (it.value == null) MISSING_TTL else 3_600_000L)
             }?.let {
+                MetaTrace.log("SIMKL_REDIRECT_CACHE", "$label state=RAM")
                 return it.value
             }
-            redirectFlights[key] ?: scope.async(start = CoroutineStart.LAZY) {
+            redirectFlights[key]?.also {
+                MetaTrace.log("SIMKL_REDIRECT_CACHE", "$label state=JOIN")
+            } ?: scope.async(start = CoroutineStart.LAZY) {
+                MetaTrace.log("SIMKL_REDIRECT_CACHE", "$label state=MISS")
                 var http = -1
                 var reason = "TIMEOUT"
                 val found = try {
@@ -126,11 +131,17 @@ internal object ElevateIdResolver {
                     reason = error.javaClass.simpleName
                     null
                 }
+                MetaTrace.log("SIMKL_REDIRECT",
+                    "$label http=$http" +
+                        " result=${if (found == null) "EMPTY" else "MATCH"} reason=$reason")
                 if (found != null || reason == "NO_MAPPING") {
                     synchronized(redirectCache) {
                         redirectCache[key] = Cached(System.currentTimeMillis(), found)
                         if (redirectCache.size > 96) redirectCache.remove(redirectCache.keys.first())
                     }
+                    MetaTrace.log("SIMKL_REDIRECT_CACHE", "$label state=WRITE ttl=${if (found == null) "15m" else "1h"}")
+                } else {
+                    MetaTrace.log("SIMKL_REDIRECT_CACHE", "$label state=SKIP_UNVERIFIED")
                 }
                 found
             }.also { task ->
@@ -273,7 +284,7 @@ internal object ElevateIdResolver {
         val flight = synchronized(tmdbCache) {
             tmdbCache[key]?.takeIf {
                  now - it.at in 0 until (if (it.value == null) MISSING_TTL else POSITIVE_TTL)
-            }?.let { return it.value }
+            }?.let { MetaTrace.log("ID_CACHE", "kind=tmdb_imdb key=$key state=RAM"); return it.value }
             tmdbFlights[key] ?: scope.async(start = CoroutineStart.LAZY) {
                 ElevateMetadataDiskCache.read("tmdb_imdb", key)?.let { disk ->
                     if (disk.body == "null" || imdbPattern.matches(disk.body)) {
@@ -282,6 +293,7 @@ internal object ElevateIdResolver {
                             tmdbCache[key] = Cached(disk.at, value)
                             if (tmdbCache.size > 256) tmdbCache.remove(tmdbCache.keys.first())
                         }
+                        MetaTrace.log("ID_CACHE", "kind=tmdb_imdb key=$key state=DISK")
                         return@async value
                     }
                 }
@@ -312,7 +324,8 @@ internal object ElevateIdResolver {
                     }
                     ElevateMetadataDiskCache.write("tmdb_imdb", key, found ?: "null",
                         if (found == null) MISSING_TTL else POSITIVE_TTL)
-                }
+                    MetaTrace.log("ID_CACHE", "kind=tmdb_imdb key=$key state=WRITE noMapping=$noMapping")
+                } else MetaTrace.log("ID_CACHE", "kind=tmdb_imdb key=$key state=SKIP_UNVERIFIED")
                 found
             }.also { task ->
                 tmdbFlights[key] = task
@@ -344,7 +357,7 @@ internal object ElevateIdResolver {
         val task = synchronized(imdbCache) {
             imdbCache[key]?.takeIf {
                  it.value != null && now - it.at in 0 until POSITIVE_TTL
-            }?.let { return it.value }
+            }?.let { MetaTrace.log("ID_CACHE", "kind=imdb_tmdb key=$key state=RAM"); return it.value }
             imdbFlights[key] ?: scope.async(start = CoroutineStart.LAZY) {
                 ElevateMetadataDiskCache.read("imdb_tmdb", key)?.let { disk ->
                     disk.body.toLongOrNull()?.takeIf { it > 0 }?.toString()?.let { value ->
@@ -352,6 +365,7 @@ internal object ElevateIdResolver {
                             imdbCache[key] = Cached(disk.at, value)
                             if (imdbCache.size > 256) imdbCache.remove(imdbCache.keys.first())
                         }
+                        MetaTrace.log("ID_CACHE", "kind=imdb_tmdb key=$key state=DISK")
                         return@async value
                     }
                 }
@@ -368,6 +382,7 @@ internal object ElevateIdResolver {
                 }
                 var directMissing = false
                 val direct = if (ramMissing || diskMissing != null) {
+                    MetaTrace.log("ID_CACHE", "kind=tmdb_find key=$key state=NO_MAPPING_HIT")
                     null
                 } else try {
                     if (apiKey == null) null else tmdbLimiter.withPermit {
@@ -402,6 +417,7 @@ internal object ElevateIdResolver {
                         if (imdbCache.size > 256) imdbCache.remove(imdbCache.keys.first())
                     }
                     ElevateMetadataDiskCache.write("tmdb_find_missing", key, "null", MISSING_TTL)
+                    MetaTrace.log("ID_CACHE", "kind=tmdb_find key=$key state=NO_MAPPING_WRITE")
                 }
                 val result = direct ?: try {
                     if (clientId == null) null else simklLimiter.withPermit {
@@ -433,7 +449,8 @@ internal object ElevateIdResolver {
                         if (imdbCache.size > 256) imdbCache.remove(imdbCache.keys.first())
                     }
                     ElevateMetadataDiskCache.write("imdb_tmdb", key, result, POSITIVE_TTL)
-                }
+                    MetaTrace.log("ID_CACHE", "kind=imdb_tmdb key=$key state=WRITE")
+                } else MetaTrace.log("ID_CACHE", "kind=imdb_tmdb key=$key state=SKIP_UNVERIFIED")
                 result
             }.also { flight ->
                 imdbFlights[key] = flight

@@ -616,8 +616,8 @@ internal class ElevateActorHook(
             }
             loadJob = main.launch {
                 val loaded = try {
-                    resolve(page, response, ids, season, multiSeason,
-                        tmdbAppLocale(fragment.requireContext()))
+                    MetaTrace.timed("CAST_RESOLVE", "${page.url.hashCode()}:$season") { resolve(page, response, ids, season, multiSeason,
+                        tmdbAppLocale(fragment.requireContext())) }
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (error: Exception) {
@@ -658,7 +658,7 @@ internal class ElevateActorHook(
                 castText?.visibility = if (castEnabled() && loaded == null &&
                     actors.isEmpty() && page.actorsText != null)
                     View.VISIBLE else View.GONE
-                list.post { attachClicks() }
+                list.post { attachClicks(); MetaTrace.log("CAST_UI_POST", "key=${page.url.hashCode()} count=${actors.size}") }
             }
         }
         fun render() = attachClicks()

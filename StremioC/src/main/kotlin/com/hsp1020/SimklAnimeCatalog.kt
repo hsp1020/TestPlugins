@@ -52,8 +52,6 @@ internal object SimklAnimeCatalog {
         val date: String? = null)
     data class Hit(val title: Title, val row: Row)
 
-    // Temporary diagnostics: catalog IDs only, no auth headers or playback URLs.
-    private fun audit(message: String) = android.util.Log.d("StremioSimklAudit", message)
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val gate = Semaphore(3)
@@ -67,12 +65,10 @@ internal object SimklAnimeCatalog {
         suspend fun get(key: String, load: suspend () -> T?): T? {
             val task = synchronized(values) {
                 values[key]?.takeIf { System.currentTimeMillis() - it.first in 0 until TTL }
-                    ?.let { audit("CATALOG cache key=$key"); return it.second }
-                flights[key]?.also { if (key.startsWith("franchise/")) audit("FRANCHISE join key=$key") }
+                    ?.let { return it.second }
+                flights[key]
                     ?: scope.async(start = CoroutineStart.LAZY) {
-                    val started = android.os.SystemClock.elapsedRealtime()
                     val value = load()
-                    audit("CATALOG key=$key success=${value != null} ms=${android.os.SystemClock.elapsedRealtime() - started}")
                     if (value != null) synchronized(values) {
                         values[key] = System.currentTimeMillis() to value
                         while (values.size > 32 || values.values.sumOf { weight(it.second) } > limit)
@@ -132,7 +128,6 @@ internal object SimklAnimeCatalog {
                     val response = app.get("https://api.simkl.com/$path",
                         params = key?.let { mapOf("client_id" to it) } ?: emptyMap(),
                         headers = key?.let { mapOf("simkl-api-key" to it) } ?: emptyMap(), timeout = 5L)
-                    audit("HTTP path=$path code=${response.code}")
                     if (response.code == 200) response.text.takeIf { it.length <= 2 * 1024 * 1024 }
                     else null
                 }
@@ -183,15 +178,11 @@ internal object SimklAnimeCatalog {
     }
 
     private suspend fun findUncached(seed: String, tvdb: String, season: Int, episode: Int): Hit? {
-        val started = android.os.SystemClock.elapsedRealtime()
-        audit("FRANCHISE begin seed=$seed tvdb=$tvdb S${season}E$episode")
         val detail = detail(seed)?.takeIf { it.title.ids["tvdb"] == tvdb } ?: run {
-            audit("FRANCHISE no verified detail seed=$seed tvdb=$tvdb")
             return null
         }
         val candidates = (listOf(detail.title) + detail.relations)
             .filter { it.ids["tvdb"] == tvdb && it.type != "movie" }.distinctBy { it.id }
-        audit("FRANCHISE relations=${detail.relations.size} depth=1 candidates=${candidates.map { it.id }}")
         if (candidates.size > 24) return null
         val matches = ArrayList<Hit>()
         for (batch in candidates.chunked(3)) {
@@ -200,31 +191,24 @@ internal object SimklAnimeCatalog {
             }.awaitAll() }
             for ((candidate, rows) in results) {
                 if (rows == null) {
-                    audit("FRANCHISE episode list missing id=${candidate.id}")
                     return null
                 }
-                audit("FRANCHISE candidate=${candidate.id} rows=${rows.size}")
                 for (row in rows) if (row.season == season && row.episode == episode) {
                     matches.add(Hit(candidate, row))
                     if (matches.size > 1) {
-                        audit("FRANCHISE ambiguous ids=${matches.map { it.title.id }}")
                         return null
                     }
                 }
             }
         }
-        return matches.singleOrNull().also {
-            audit("FRANCHISE result=${it?.title?.id} local=${it?.row?.local} kitsu=${it?.title?.ids?.get("kitsu")} ms=${android.os.SystemClock.elapsedRealtime() - started}")
-        }
+        return matches.singleOrNull()
     }
 
     /** Compare only the original namespace; shared series IDs cannot address individual cours. */
     fun sequence(detail: Detail, source: EntryId, sourceType: String,
         existing: Set<Pair<String, String>>, splitRootRelation: String? = null): List<Title>? {
-        audit("RELATION compare source=${source.kind}:${source.value} type=$sourceType current=${detail.title.ids[source.kind]} currentType=${detail.title.mediaType} links=$existing")
         if (existing.isEmpty() || detail.title.mediaType != sourceType ||
             (detail.title.ids[source.kind] != source.value && splitRootRelation == null)) {
-            audit("RELATION source mismatch")
             return null
         }
         val current = detail.title
@@ -242,9 +226,7 @@ internal object SimklAnimeCatalog {
                 else -> null
             }
         }
-        audit("RELATION raw=${detail.relations.map { "${it.relation}:${it.id}:${it.ids[source.kind]}" }} candidates=${candidates.map { it.ids[source.kind] }}")
         if (candidates.none { (it.mediaType to it.ids.getValue(source.kind)) in existing }) {
-            audit("RELATION no overlap")
             return null
         }
         return candidates.distinctBy { it.mediaType to it.ids.getValue(source.kind) }
@@ -298,7 +280,6 @@ internal object SimklAnimeCatalog {
                 }
             }
         }
-        audit("RELATION SORT " + sorted.joinToString { "${it.group}:${it.label}:${it.year}:${it.date}:${it.start}" })
         return sorted.map { it.value }
     }
 }
