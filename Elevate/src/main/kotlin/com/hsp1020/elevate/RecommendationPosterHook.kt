@@ -145,6 +145,8 @@ internal class RecommendationPosterHook(private val application: Application) :
         var custom: String? = null, var failed: Boolean = false,
         var fallback: PosterIds? = null, var fallbackMovie: Boolean = false,
         var fallbackAttempted: Boolean = false,
+        var imdbFallback: PosterIds? = null,
+        var imdbFallbackMovie: Boolean = false,
         var alternativePosters: MutableList<String> = mutableListOf()
     )
 
@@ -247,21 +249,38 @@ internal class RecommendationPosterHook(private val application: Application) :
         private suspend fun loadCustom(image: ImageView, cover: Cover, poster: String) {
             if (covers[image] !== cover || revision != cover.generation ||
                 !image.isAttachedToWindow) return
-            val result = PosterWipe.load(image, poster) {
-                covers[image] === cover && revision == cover.generation
+            if (poster !in unavailable) {
+                val result = PosterWipe.load(image, poster) {
+                    covers[image] === cover && revision == cover.generation
+                }
+                if (covers[image] !== cover || revision != cover.generation ||
+                    result.error == "stale") return
+                if (result.success) return
+                unavailable.add(poster)
             }
-            if (covers[image] !== cover || revision != cover.generation ||
-                result.error == "stale") return
-            if (result.success) {
-                return
-            }
-            unavailable.add(poster)
             while (cover.alternativePosters.isNotEmpty()) {
                 val alternate = cover.alternativePosters.removeAt(0)
                 if (alternate == poster || alternate in unavailable) continue
                 cover.custom = alternate
                 loadCustom(image, cover, alternate)
                 return
+            }
+            cover.imdbFallback?.let { ids ->
+                cover.imdbFallback = null
+                val selected = ids.preferImdb(cover.imdbFallbackMovie, "RECOMMENDATION_POSTER")
+                if (covers[image] !== cover || revision != cover.generation ||
+                    !image.isAttachedToWindow) return
+                val config = setting
+                val version = if (config.service == PosterService.XRDB)
+                    ElevateXrdbVersion.resolve(config) else null
+                val alternate = selected.imdb?.let {
+                    config.image(selected, cover.imdbFallbackMovie, version)
+                }
+                if (alternate != null && alternate != poster && alternate !in unavailable) {
+                    cover.custom = alternate
+                    loadCustom(image, cover, alternate)
+                    return
+                }
             }
             val fallback = cover.fallback?.takeUnless { cover.fallbackAttempted }
             if (fallback != null) {
@@ -363,8 +382,14 @@ internal class RecommendationPosterHook(private val application: Application) :
                     } else null
                     // Never discard a verified IMDb/TMDB ID when mapping fails.
                     val posterIds = season ?: candidate
-                    val selected = if (sourceAnimeId != null) posterIds
-                        else posterIds.preferImdb(mapped.movie, "RECOMMENDATION_POSTER")
+                    val selected = if (sourceAnimeId == null && posterIds.imdb == null)
+                        posterIds.tmdb?.let { tmdb ->
+                            posterIds.copy(imdb = ElevateIdResolver.cachedImdbForTmdb(tmdb, mapped.movie))
+                        } ?: posterIds else posterIds
+                    if (sourceAnimeId == null && selected.imdb == null && selected.tmdb != null) {
+                        current.imdbFallback = selected
+                        current.imdbFallbackMovie = mapped.movie
+                    }
                     val version = if (config.service == PosterService.XRDB)
                         ElevateXrdbVersion.resolve(config) else null
                     val primary = config.image(selected, mapped.movie, version, sourceAnimeId)
@@ -377,7 +402,7 @@ internal class RecommendationPosterHook(private val application: Application) :
                     )
                     val posters = listOfNotNull(primary).plus(alternatives).distinct()
                         .filter { it !in unavailable }
-                    val poster = posters.firstOrNull()
+                    val poster = posters.firstOrNull() ?: primary?.takeIf { current.imdbFallback != null }
                     current.alternativePosters = posters.drop(1).toMutableList()
                     if (sourceAnimeId != null || animeIdentity &&
                         (config.service == PosterService.XRDB ||
@@ -389,7 +414,7 @@ internal class RecommendationPosterHook(private val application: Application) :
                     }
                     if (covers[image] !== current || revision != current.generation ||
                         !image.isAttachedToWindow || view.parent !== list) return@launch
-                    if (poster == null || poster in unavailable) {
+                    if (poster == null) {
                         current.failed = true
                         return@launch
                     }

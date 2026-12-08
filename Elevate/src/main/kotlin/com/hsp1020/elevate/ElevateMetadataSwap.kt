@@ -734,7 +734,7 @@ internal class ElevateMetadataSwap(
             val absolutes = mutableMapOf<Pair<Int, Int>, Int>()
             fillAbsoluteNumbers(numbers, absolutes)
             val plan = SeasonMappingPlan(imdb, regular, numbers, absolutes.toMap(), skipped,
-                ElevateMediaIdentity.seasonMappings(page.syncData, ids))
+                ElevateMediaIdentity.seasonMappings(page.syncData, ids, allowRangeReuse = true))
             seasonPrefetch = plan to scope.async(Dispatchers.IO) {
                 initialMappings(plan, "SWAP_PREFETCH")
             }

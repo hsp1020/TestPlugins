@@ -36,7 +36,13 @@ internal object ElevateIdResolver {
     private val redirectCache = LinkedHashMap<String, Cached<Pair<String, String>?>>(48, .75f, true)
     private val redirectFlights = mutableMapOf<String, Deferred<Pair<String, String>?>>()
     private val tmdbCache = LinkedHashMap<String, Cached<String?>>()
-    private val tmdbFlights = mutableMapOf<String, Deferred<String?>>()
+    private class TmdbFlightState {
+        var httpStarted = false
+        var waiters = 0
+        var nonPoster = false
+    }
+    private data class TmdbFlight(val task: Deferred<String?>, val state: TmdbFlightState)
+    private val tmdbFlights = mutableMapOf<String, TmdbFlight>()
     private val imdbCache = LinkedHashMap<String, Cached<String?>>()
     private val imdbFlights = mutableMapOf<String, Deferred<String?>>()
 
@@ -277,6 +283,27 @@ internal object ElevateIdResolver {
         return flight.await()
     }
 
+    /** Cache-only lookup: a recommendation with TMDB artwork need not start HTTP. */
+    suspend fun cachedImdbForTmdb(rawId: String, movie: Boolean): String? {
+        val id = rawId.toLongOrNull()?.takeIf { it > 0 }?.toString() ?: return null
+        val key = "${if (movie) "movie" else "tv"}:$id"
+        synchronized(tmdbCache) {
+            tmdbCache[key]?.takeIf {
+                System.currentTimeMillis() - it.at in 0 until (if (it.value == null) MISSING_TTL else POSITIVE_TTL)
+            }?.let { return it.value }
+        }
+        val entry = ElevateMetadataDiskCache.read("tmdb_imdb", key) ?: return null
+        if (entry.body != "null" && !imdbPattern.matches(entry.body)) return null
+        val value = entry.body.takeUnless { it == "null" }
+        synchronized(tmdbCache) {
+            val existing = tmdbCache[key]
+            if (existing != null && existing.at >= entry.at) return existing.value
+            tmdbCache[key] = Cached(entry.at, value)
+            if (tmdbCache.size > 256) tmdbCache.remove(tmdbCache.keys.first())
+        }
+        return value
+    }
+
     suspend fun imdbForTmdb(rawId: String, movie: Boolean, origin: String): String? {
         val id = rawId.toLongOrNull()?.takeIf { it > 0 }?.toString() ?: return null
         val key = "${if (movie) "movie" else "tv"}:$id"
@@ -287,62 +314,83 @@ internal object ElevateIdResolver {
             tmdbCache[key]?.takeIf {
                  now - it.at in 0 until (if (it.value == null) MISSING_TTL else POSITIVE_TTL)
             }?.let { MetaTrace.log("ID_CACHE", "kind=tmdb_imdb key=$key state=RAM request=$request origin=$origin"); return it.value }
-            tmdbFlights[key]?.also { MetaTrace.log("ID_CACHE", "kind=tmdb_imdb key=$key state=JOIN request=$request origin=$origin flight=${System.identityHashCode(it)}") } ?: scope.async(start = CoroutineStart.LAZY) {
-                ElevateMetadataDiskCache.read("tmdb_imdb", key)?.let { disk ->
-                    if (disk.body == "null" || imdbPattern.matches(disk.body)) {
-                        val value = disk.body.takeUnless { it == "null" }
+            val active = tmdbFlights[key]?.also { MetaTrace.log("ID_CACHE", "kind=tmdb_imdb key=$key state=JOIN request=$request origin=$origin flight=${System.identityHashCode(it.task)}") } ?: run {
+                val state = TmdbFlightState()
+                val task = scope.async(start = CoroutineStart.LAZY) {
+                    ElevateMetadataDiskCache.read("tmdb_imdb", key)?.let { disk ->
+                        if (disk.body == "null" || imdbPattern.matches(disk.body)) {
+                            val value = disk.body.takeUnless { it == "null" }
+                            synchronized(tmdbCache) {
+                                tmdbCache[key] = Cached(disk.at, value)
+                                if (tmdbCache.size > 256) tmdbCache.remove(tmdbCache.keys.first())
+                            }
+                            MetaTrace.log("ID_CACHE", "kind=tmdb_imdb key=$key state=DISK request=$request origin=$origin")
+                            return@async value
+                        }
+                    }
+                    MetaTrace.log("ID_CACHE", "kind=tmdb_imdb key=$key state=MISS request=$request origin=$origin")
+                    var noMapping = false
+                    val found = try {
+                        val apiKey = tmdbApiKey()
+                        if (apiKey == null) null else MetaTrace.permit(tmdbLimiter, "TMDB_ID", key) {
+                            synchronized(tmdbCache) { state.httpStarted = true }
+                            withTimeoutOrNull(8_000L) {
+                            val type = if (movie) "movie" else "tv"
+                            val response = MetaTrace.timed("TMDB_ID_HTTP", "$request:$key:$origin") {
+                                app.get("https://api.themoviedb.org/3/$type/$id/external_ids",
+                                    params = mapOf("api_key" to apiKey), timeout = 7L)
+                            }
+                            MetaTrace.log("ID_HTTP", "request=$request key=$key origin=$origin status=${response.code}")
+                            val root = JSONObject(response.text)
+                            noMapping = response.code == 404 && root.optInt("status_code") == 34 ||
+                                response.code == 200 && root.optLong("id") == id.toLong() &&
+                                root.has("imdb_id") && root.isNull("imdb_id")
+                            if (response.code == 200 && root.optLong("id") == id.toLong())
+                                root.optString("imdb_id").takeIf(imdbPattern::matches) else null
+                            }
+                        }
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (_: Exception) { null }
+                    if (found != null || noMapping) {
                         synchronized(tmdbCache) {
-                            tmdbCache[key] = Cached(disk.at, value)
+                            tmdbCache[key] = Cached(System.currentTimeMillis(), found)
                             if (tmdbCache.size > 256) tmdbCache.remove(tmdbCache.keys.first())
                         }
-                        MetaTrace.log("ID_CACHE", "kind=tmdb_imdb key=$key state=DISK request=$request origin=$origin")
-                        return@async value
-                    }
+                        ElevateMetadataDiskCache.write("tmdb_imdb", key, found ?: "null",
+                            if (found == null) MISSING_TTL else POSITIVE_TTL)
+                        MetaTrace.log("ID_CACHE", "kind=tmdb_imdb key=$key state=WRITE noMapping=$noMapping")
+                    } else MetaTrace.log("ID_CACHE", "kind=tmdb_imdb key=$key state=SKIP_UNVERIFIED")
+                    found
                 }
-                MetaTrace.log("ID_CACHE", "kind=tmdb_imdb key=$key state=MISS request=$request origin=$origin")
-                var noMapping = false
-                val found = try {
-                    val apiKey = tmdbApiKey()
-                    if (apiKey == null) null else MetaTrace.permit(tmdbLimiter, "TMDB_ID", key) {
-                        withTimeoutOrNull(8_000L) {
-                        val type = if (movie) "movie" else "tv"
-                        val response = MetaTrace.timed("TMDB_ID_HTTP", "$request:$key:$origin") {
-                            app.get("https://api.themoviedb.org/3/$type/$id/external_ids",
-                                params = mapOf("api_key" to apiKey), timeout = 7L)
-                        }
-                        MetaTrace.log("ID_HTTP", "request=$request key=$key origin=$origin status=${response.code}")
-                        val root = JSONObject(response.text)
-                        noMapping = response.code == 404 && root.optInt("status_code") == 34 ||
-                            response.code == 200 && root.optLong("id") == id.toLong() &&
-                            root.has("imdb_id") && root.isNull("imdb_id")
-                        if (response.code == 200 && root.optLong("id") == id.toLong())
-                            root.optString("imdb_id").takeIf(imdbPattern::matches) else null
-                        }
-                    }
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (_: Exception) { null }
-                if (found != null || noMapping) {
-                    synchronized(tmdbCache) {
-                        tmdbCache[key] = Cached(System.currentTimeMillis(), found)
-                        if (tmdbCache.size > 256) tmdbCache.remove(tmdbCache.keys.first())
-                    }
-                    ElevateMetadataDiskCache.write("tmdb_imdb", key, found ?: "null",
-                        if (found == null) MISSING_TTL else POSITIVE_TTL)
-                    MetaTrace.log("ID_CACHE", "kind=tmdb_imdb key=$key state=WRITE noMapping=$noMapping")
-                } else MetaTrace.log("ID_CACHE", "kind=tmdb_imdb key=$key state=SKIP_UNVERIFIED")
-                found
-            }.also { task ->
-                tmdbFlights[key] = task
+                val created = TmdbFlight(task, state)
+                tmdbFlights[key] = created
                 task.invokeOnCompletion {
                     synchronized(tmdbCache) {
-                        if (tmdbFlights[key] === task) tmdbFlights.remove(key)
+                        if (tmdbFlights[key] === created) tmdbFlights.remove(key)
                     }
+                }
+                created
+            }
+            active.state.waiters++
+            if (origin != "RECOMMENDATION_POSTER") active.state.nonPoster = true
+            active
+        }
+        flight.task.start()
+        try {
+            return MetaTrace.timed("ID_AWAIT", "$request:$key:$origin") { flight.task.await() }
+        } finally {
+            synchronized(tmdbCache) {
+                flight.state.waiters--
+                if (flight.state.waiters == 0 && !flight.state.nonPoster &&
+                    !flight.state.httpStarted && !flight.task.isCompleted &&
+                    tmdbFlights[key] === flight) {
+                    tmdbFlights.remove(key)
+                    flight.task.cancel()
+                    MetaTrace.log("ID_CACHE", "kind=tmdb_imdb key=$key state=ABANDONED_QUEUE")
                 }
             }
         }
-        flight.start()
-        return MetaTrace.timed("ID_AWAIT", "$request:$key:$origin") { flight.await() }
     }
 
     fun cachedTmdbForImdb(imdb: String, movie: Boolean): String? = synchronized(imdbCache) {

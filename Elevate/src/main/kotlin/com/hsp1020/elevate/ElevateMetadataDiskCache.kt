@@ -2,6 +2,9 @@ package com.hsp1020.elevate
 
 import android.os.SystemClock
 import com.lagradost.cloudstream3.CloudStreamApp
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -20,6 +23,9 @@ internal object ElevateMetadataDiskCache {
         "tmdb_detail" to 700, "tmdb_season" to 300, "tmdb_logo" to 200,
         "anime_mapping" to 5000, "tmdb_imdb" to 5000, "imdb_tmdb" to 5000,
         "tmdb_find_missing" to 1000, "kitsuapi" to 1000, "plot_translation" to 1200)
+    private val quotaScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private var quotaRunning = false
+    private val changedDuringQuota = HashSet<File>()
     private var quotaChecked = false
     private var writesSinceQuota = 0
     private var lastQuotaCheckMs = 0L
@@ -65,6 +71,41 @@ internal object ElevateMetadataDiskCache {
         } catch (_: Exception) { null }
     } }
 
+    /** Optional provider-published reference to an existing raw TMDB season response.
+     * No plugin class dependency, no copied response in syncData, no API key in the reference. */
+    suspend fun readSourceSeason(sync: Map<String, String>?, id: String, season: Int,
+        locale: String): Entry? = withContext(Dispatchers.IO) {
+        val manifest = sync?.get("metadata_tmdb_season_cache")?.let {
+            runCatching { org.json.JSONObject(it) }.getOrNull()
+        } ?: return@withContext null
+        if (manifest.optString("id") != id || !manifest.optString("locale").equals(locale, true))
+            return@withContext null
+        val name = manifest.optJSONObject("files")?.optString(season.toString())
+            ?.takeIf { it.matches(Regex("season_[0-9a-f]{64}\\.gz")) } ?: return@withContext null
+        val dir = CloudStreamApp.context?.filesDir?.let { File(it, "stremioc-metadata-v1") }
+            ?: return@withContext null
+        val target = File(dir, name)
+        if (!target.isFile || target.length() > MAX_FILE_BYTES) return@withContext null
+        try {
+            GZIPInputStream(target.inputStream()).bufferedReader(Charsets.UTF_8).use { reader ->
+                val stamp = reader.readLine()?.toLongOrNull() ?: return@use null
+                val ttl = 12L * 60 * 60 * 1000
+                if (System.currentTimeMillis() - stamp !in 0 until ttl) return@use null
+                val body = StringBuilder()
+                val chunk = CharArray(8192)
+                while (true) {
+                    val size = reader.read(chunk)
+                    if (size < 0) break
+                    if (body.length + size > MAX_RAW_BYTES) return@use null
+                    body.append(chunk, 0, size)
+                }
+                val value = body.toString()
+                if (value.toByteArray(Charsets.UTF_8).size > MAX_RAW_BYTES) null
+                else Entry(value, stamp, ttl)
+            }
+        } catch (_: Exception) { null }
+    }
+
     suspend fun write(kind: String, key: String, body: String, ttlMs: Long,
         at: Long = System.currentTimeMillis()) {
         if (ttlMs <= 0L || body.contains("data:image/", true) ||
@@ -100,53 +141,21 @@ internal object ElevateMetadataDiskCache {
                 lockQueued = MetaTrace.now()
                 synchronized(lock) {
                     acquiredAt = MetaTrace.now()
-                    val cleanupStarted = acquiredAt
-                    if (!cleanedOldTemps) {
-                        cleanedOldTemps = true
-                        val cutoff = System.currentTimeMillis() - 10L * 60 * 1000
-                        dir.listFiles()?.filter { it.isFile && it.name.endsWith(".tmp") &&
-                            it != temp && it.lastModified() < cutoff }?.forEach { it.delete() }
-                    }
-                    cleanupMs = MetaTrace.now() - cleanupStarted
                     val renameStarted = MetaTrace.now()
-                    val renamed = temp.renameTo(file(dir, kind, key))
+                    val destination = file(dir, kind, key)
+                    val renamed = temp.renameTo(destination)
                     renameMs = MetaTrace.now() - renameStarted
                     result = if (renamed) "STORED" else "RENAME_FAILED"
                     if (renamed) {
+                        if (quotaRunning) changedDuringQuota.add(destination)
                         writesSinceQuota++
                         val now = SystemClock.elapsedRealtime()
-                        if (!quotaChecked || writesSinceQuota >= QUOTA_CHECK_WRITES ||
-                            now - lastQuotaCheckMs >= QUOTA_CHECK_INTERVAL_MS) {
-                            val quotaStarted = MetaTrace.now()
-                            val files = dir.listFiles()?.filter {
-                                it.isFile && it.name.endsWith(".gz")
-                            }.orEmpty()
-                            quotaFiles = files.size
-                            // File names end in an underscore followed by the SHA-256 hash.
-                            val groups = files.groupBy { it.name.substringBeforeLast('_') }
-                            val quotaBytes = files.sumOf { it.length() }
-                            for ((group, limit) in limits) {
-                                val entries = groups[group] ?: continue
-                                if (entries.size <= limit) continue
-                                entries.sortedByDescending { it.lastModified() }
-                                    .drop(limit).forEach { it.delete() }
-                            }
-                            if (quotaBytes > MAX_TOTAL_BYTES) {
-                                // Recalculate from surviving files, including failed deletions.
-                                val remain = files.filter { it.exists() }
-                                var total = remain.sumOf { it.length() }
-                                if (total > MAX_TOTAL_BYTES) {
-                                    for (entry in remain.sortedBy { it.lastModified() }) {
-                                        if (total <= MAX_TOTAL_BYTES) break
-                                        val bytes = entry.length()
-                                        if (entry.delete()) total -= bytes
-                                    }
-                                }
-                            }
-                            quotaChecked = true
+                        if (!quotaRunning && (!quotaChecked || writesSinceQuota >= QUOTA_CHECK_WRITES ||
+                                now - lastQuotaCheckMs >= QUOTA_CHECK_INTERVAL_MS)) {
+                            quotaRunning = true
                             writesSinceQuota = 0
-                            lastQuotaCheckMs = now
-                            quotaMs = MetaTrace.now() - quotaStarted
+                            changedDuringQuota.clear()
+                            quotaScope.launch { pruneQuota(dir) }
                         }
                     }
                     lockHoldMs = MetaTrace.now() - acquiredAt
@@ -159,4 +168,63 @@ internal object ElevateMetadataDiskCache {
             }
         } }
     }
+
+    private fun pruneQuota(dir: File) {
+        while (true) {
+            val started = MetaTrace.now()
+            var count = 0
+            var success = false
+            try {
+                val cleanTemps = synchronized(lock) {
+                    if (cleanedOldTemps) false else { cleanedOldTemps = true; true }
+                }
+                if (cleanTemps) {
+                    val cutoff = System.currentTimeMillis() - 10L * 60 * 1000
+                    dir.listFiles()?.filter { it.isFile && it.name.endsWith(".tmp") &&
+                        it.lastModified() < cutoff }?.forEach { it.delete() }
+                }
+                data class Snapshot(val file: File, val bytes: Long, val touched: Long)
+                val entries = dir.listFiles()?.filter { it.isFile && it.name.endsWith(".gz") }
+                    .orEmpty().map { Snapshot(it, it.length(), it.lastModified()) }
+                count = entries.size
+                var total = entries.sumOf { it.bytes }
+                val removed = HashSet<File>()
+                fun evict(entry: Snapshot) {
+                    val deleted = synchronized(lock) {
+                        entry.file !in changedDuringQuota && entry.file.lastModified() == entry.touched &&
+                            entry.file.length() == entry.bytes && entry.file.delete()
+                    }
+                    if (deleted) { removed.add(entry.file); total -= entry.bytes }
+                }
+                for ((kind, group) in entries.groupBy { it.file.name.substringBeforeLast('_') }) {
+                    val limit = limits[kind] ?: continue
+                    if (group.size > limit) group.sortedByDescending { it.touched }.drop(limit).forEach(::evict)
+                }
+                if (total > MAX_TOTAL_BYTES) {
+                    for (entry in entries.sortedBy { it.touched }) {
+                        if (total <= MAX_TOTAL_BYTES) break
+                        if (entry.file !in removed) evict(entry)
+                    }
+                }
+                success = true
+            } catch (_: Exception) {
+                // Cache maintenance is best effort; a subsequent write retries.
+            }
+            MetaTrace.log("DISK_QUOTA", "files=$count ms=${MetaTrace.now() - started} success=$success")
+            val repeat = synchronized(lock) {
+                quotaChecked = success
+                lastQuotaCheckMs = SystemClock.elapsedRealtime()
+                changedDuringQuota.clear()
+                if (success && writesSinceQuota >= QUOTA_CHECK_WRITES) {
+                    writesSinceQuota = 0
+                    true
+                } else {
+                    quotaRunning = false
+                    false
+                }
+            }
+            if (!repeat) return
+        }
+    }
+
 }

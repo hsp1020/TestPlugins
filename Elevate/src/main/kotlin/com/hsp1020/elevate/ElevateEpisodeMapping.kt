@@ -547,7 +547,7 @@ internal object ElevateEpisodeMapping {
             async(Dispatchers.IO) {
                 run {
                     MetaTrace.permit(seasonRequests, "TMDB_SEASON", traceKey) withPermit@ {
-                        withTimeoutOrNull(10_000L) { ElevateTmdbMetadata.season(id, 0, locale, "$origin:SPECIAL") }
+                        withTimeoutOrNull(10_000L) { ElevateTmdbMetadata.season(id, 0, locale, "$origin:SPECIAL", syncData) }
                     }
                 }
             }
@@ -557,7 +557,7 @@ internal object ElevateEpisodeMapping {
             else if (imdb != null && regularSeasons.isNotEmpty()) {
             val plan = SeasonMappingPlan(imdb, regularSeasons, numbersBySeason,
                 absoluteByEpisode.toMap(), skipSeasons,
-                ElevateMediaIdentity.seasonMappings(syncData, ids))
+                ElevateMediaIdentity.seasonMappings(syncData, ids, allowRangeReuse = true))
             val prefetched = seasonPrefetch?.takeIf { it.first == plan }?.second
             MetaTrace.log("EPISODE_MAPPING", "key=$traceKey origin=$origin step=SEASON_PLAN route=${if (prefetched != null) "PREFETCH" else "NEW"} prefetchExists=${seasonPrefetch != null} provided=${plan.provided.keys} seasons=$regularSeasons")
             if (prefetched != null) prefetched.await() else initialMappings(plan, origin)
@@ -752,7 +752,7 @@ internal object ElevateEpisodeMapping {
                         specialPrefetch.await()
                     } else MetaTrace.permit(seasonRequests, "TMDB_SEASON", traceKey) withPermit@ {
                         withTimeoutOrNull(10_000L) {
-                                ElevateTmdbMetadata.season(id, targetSeason, detailLocale, "$origin:PRIMARY")
+                                ElevateTmdbMetadata.season(id, targetSeason, detailLocale, "$origin:PRIMARY", syncData)
                             }
                     }
                     val values = response?.optJSONArray("episodes")
@@ -843,7 +843,7 @@ internal object ElevateEpisodeMapping {
                                 textScope.async {
                                     MetaTrace.permit(seasonRequests, "TMDB_SEASON", traceKey) withPermit@ {
                                         withTimeoutOrNull(10_000L) {
-                                            ElevateTmdbMetadata.season(id, part.second, locale, "$origin:TEXT_FALLBACK")
+                                            ElevateTmdbMetadata.season(id, part.second, locale, "$origin:TEXT_FALLBACK", syncData)
                                         }
                                     }
                                 }
@@ -1084,7 +1084,7 @@ internal object ElevateEpisodeMapping {
                         if (episodes == null) {
                             val response = withTimeoutOrNull(10_000L) {
                                 MetaTrace.permit(seasonRequests, "TMDB_SEASON", traceKey) withPermit@ {
-                                    ElevateTmdbMetadata.season(part.first, part.second, detailLocale, "$origin:TVDB_FALLBACK")
+                                    ElevateTmdbMetadata.season(part.first, part.second, detailLocale, "$origin:TVDB_FALLBACK", syncData)
                                 }
                             }
                             val values = response?.optJSONArray("episodes")
