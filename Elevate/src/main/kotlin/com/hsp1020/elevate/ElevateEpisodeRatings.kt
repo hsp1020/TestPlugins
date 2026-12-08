@@ -116,7 +116,7 @@ internal class ElevateEpisodeRatings(private val fragment: Fragment, private val
                 if (groups.size > 48) return@withTimeoutOrNull emptyMap()
 
                 val seed = (mappings.firstOrNull { it.simkl != null }?.simkl ?: ids.simkl)
-                    ?.let { SimklAnimeCatalog.detail(it) }
+                    ?.let { SimklCatalog.detail(it) }
                 val titles = (listOfNotNull(seed?.title) + seed?.relations.orEmpty())
                 val gate = Semaphore(3)
                 val direct = groups.map { (key, requested) ->
@@ -129,17 +129,17 @@ internal class ElevateEpisodeRatings(private val fragment: Fragment, private val
                                 mappings.firstOrNull { mappingKey(it, kind) == id && it.simkl != null }
                                     ?: ElevateAnimeIdResolver.resolve(kind, id)
                             val title = relation ?: mapped?.takeIf { mappingKey(it, kind) == id }
-                                ?.simkl?.let { SimklAnimeCatalog.detail(it)?.title }
+                                ?.simkl?.let { SimklCatalog.detail(it)?.title }
                             if (title == null || key !in title.keys) {
                                 audit("RATING identity missing key=$key mapped=${mapped?.simkl}")
-                                return@withPermit emptyList<Pair<String, SimklAnimeCatalog.Hit>>()
+                                return@withPermit emptyList<Pair<String, SimklCatalog.Hit>>()
                             }
-                            val rows = SimklAnimeCatalog.rows(title.id).orEmpty()
+                            val rows = SimklCatalog.rows(title.id).orEmpty()
                                 .groupBy { it.local }.mapNotNull { (n, matches) ->
                                     matches.singleOrNull()?.let { n to it }
                                 }.toMap()
                             val result = requested.mapNotNull { (data, _, n) ->
-                                rows[n]?.let { data to SimklAnimeCatalog.Hit(title, it) }
+                                rows[n]?.let { data to SimklCatalog.Hit(title, it) }
                             }
                             audit("RATING anime key=$key simkl=${title.id} requested=${requested.size} matched=${result.size} rated=${result.count { it.second.row.rating != null }}")
                             result
@@ -199,10 +199,10 @@ internal class ElevateEpisodeRatings(private val fragment: Fragment, private val
                 val tvdbSeason = mapping.tvdbSeason ?: continue
                 val imdbStart = mapping.imdbFromEpisode ?: continue
                 val tvdbStart = mapping.tvdbFromEpisode ?: continue
-                val title = SimklAnimeCatalog.detail(simkl)?.title?.takeIf {
+                val title = SimklCatalog.detail(simkl)?.title?.takeIf {
                     it.ids["imdb"] == imdb && it.ids["tvdb"] == parent
                 } ?: continue
-                val rows = SimklAnimeCatalog.rows(title.id)?.groupBy { it.season to it.episode }
+                val rows = SimklCatalog.rows(title.id)?.groupBy { it.season to it.episode }
                     ?: continue
                 for ((item, season, episode) in items) {
                     if (season != mapping.imdbSeason || episode < imdbStart) continue
@@ -220,8 +220,8 @@ internal class ElevateEpisodeRatings(private val fragment: Fragment, private val
         private data class Anchor(val tvdb: String, val season: Int, val offset: Int)
 
         private suspend fun franchiseRatings(
-            lookups: List<Lookup>, direct: Map<String, SimklAnimeCatalog.Hit>,
-            seed: SimklAnimeCatalog.Detail, mappings: List<ElevateAnimeIdResolver.Mapping>
+            lookups: List<Lookup>, direct: Map<String, SimklCatalog.Hit>,
+            seed: SimklCatalog.Detail, mappings: List<ElevateAnimeIdResolver.Mapping>
         ): Map<String, Double?> {
             // Independent IMDb -> TVDB anchors from already resolved, title-local rows.
             // Never interpret an app season or TMDB episode as a TVDB coordinate.
@@ -311,7 +311,7 @@ internal class ElevateEpisodeRatings(private val fragment: Fragment, private val
             }
             for ((parent, items) in pending) {
                 val wanted = items.map { it.second.season to it.second.episode }.toSet()
-                val index = SimklAnimeCatalog.ratingIndex(seed, parent.first, parent.second, wanted)
+                val index = SimklCatalog.ratingIndex(seed, parent.first, parent.second, wanted)
                 for ((data, key) in items) {
                     val hit = index[key.season to key.episode] ?: continue
                     val expected = day(dates[data])
@@ -337,8 +337,8 @@ internal class ElevateEpisodeRatings(private val fragment: Fragment, private val
             for ((tmdb, items) in groups) {
                 val imdb = ids.imdb.takeIf { ids.tmdb == null || ids.tmdb == tmdb }
                 val known = ids.simkl.takeIf { ids.tmdb == tmdb }
-                val simkl = SimklAnimeCatalog.tvId(tmdb, imdb, known) ?: continue
-                val rows = SimklAnimeCatalog.rows(simkl, tv = true).orEmpty()
+                val simkl = SimklCatalog.tvId(tmdb, imdb, known) ?: continue
+                val rows = SimklCatalog.rows(simkl, tv = true).orEmpty()
                     .filter { it.season != null && it.episode != null }
                     .groupBy { it.season to it.episode }
                 for (input in items) {

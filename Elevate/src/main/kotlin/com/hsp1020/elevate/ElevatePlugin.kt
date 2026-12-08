@@ -80,9 +80,9 @@ class ElevatePlugin : Plugin() {
     private var externalDownloaderLifecycle: ExternalDownloaderLifecycle? = null
     private var externalQueueBridge: ExternalQueueBridge? = null
     private var watchProgressReporter: ElevateWatchProgressReporter? = null
-    private var autoWatched: ElevateAutoWatchedHook? = null
+    private var playbackPositionHook: ElevatePlaybackPositionHook? = null
     private var watchHistoryHook: ElevateWatchHistoryHook? = null
-    private var mdbRatings: ElevateMdbRatings? = null
+    private var enhancedRatings: ElevateEnhancedRatings? = null
     private var downloadPickerPresentation: DownloadPickerPresentationHook? = null
     private var episodeProgress: EpisodeProgressHook? = null
     private var homeRecyclerGuard: HomeRecyclerCacheGuard? = null
@@ -259,12 +259,12 @@ class ElevatePlugin : Plugin() {
         val openingSkipEnabled = enabled(ElevateFeature.OPENING_SKIP_BUTTON)
         val progressSyncEnabled = enabled(ElevateFeature.WATCH_PROGRESS_SYNC)
         if (autoMarkEnabled || openingSkipEnabled || progressSyncEnabled) {
-            val positionHook = autoWatched ?: ElevateAutoWatchedHook(application).also { autoWatched = it }
+            val positionHook = playbackPositionHook ?: ElevatePlaybackPositionHook(application).also { playbackPositionHook = it }
             positionHook.configure(autoMarkEnabled, openingSkipEnabled, progressSyncEnabled)
             positionHook.start()
         } else {
-            autoWatched?.stop()
-            autoWatched = null
+            playbackPositionHook?.stop()
+            playbackPositionHook = null
         }
         if (historySyncEnabled || progressSyncEnabled) {
             if (watchProgressReporter == null) {
@@ -277,14 +277,14 @@ class ElevatePlugin : Plugin() {
             watchProgressReporter?.stop()
             watchProgressReporter = null
         }
-        android.util.Log.d("ElevateRatingsAudit", "FEATURE enabled=${enabled(ElevateFeature.PMDB_RATINGS)} initialized=${mdbRatings != null}")
-        if (enabled(ElevateFeature.PMDB_RATINGS)) {
-            if (mdbRatings == null) {
-                mdbRatings = ElevateMdbRatings(application, resources).also { it.start() }
+        android.util.Log.d("ElevateRatingsAudit", "FEATURE enabled=${enabled(ElevateFeature.ENHANCED_RATINGS)} initialized=${enhancedRatings != null}")
+        if (enabled(ElevateFeature.ENHANCED_RATINGS)) {
+            if (enhancedRatings == null) {
+                enhancedRatings = ElevateEnhancedRatings(application, resources).also { it.start() }
             }
         } else {
-            mdbRatings?.stop()
-            mdbRatings = null
+            enhancedRatings?.stop()
+            enhancedRatings = null
         }
         if (enabled(ElevateFeature.AUDIO_TRACKS) || enabled(ElevateFeature.SKIP) ||
             progressSyncEnabled || autoMarkEnabled) {
@@ -559,10 +559,10 @@ class ElevatePlugin : Plugin() {
         watchHistoryHook = null
         watchProgressReporter?.stop()
         watchProgressReporter = null
-        autoWatched?.stop()
-        autoWatched = null
-        mdbRatings?.stop()
-        mdbRatings = null
+        playbackPositionHook?.stop()
+        playbackPositionHook = null
+        enhancedRatings?.stop()
+        enhancedRatings = null
         externalDownloaderLifecycle?.stop()
         externalDownloaderLifecycle = null
         pipSubtitles?.stop()

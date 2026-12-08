@@ -178,7 +178,7 @@ private object MetadataDiskCache {
     private const val MAX_RAW_BYTES = 2 * 1024 * 1024
     private const val ANIME_EMPTY_TTL_MS = 15L * 60 * 1000
     private val entryLimits = mapOf("detail" to 700, "season" to 300, "find" to 5000,
-        "anime" to 5000, "missing_anime" to 1000, "missing_find" to 1000, "meta" to 200, "kitsu" to 1000)
+        "anime" to 5000, "missing_anime" to 1000, "missing_find" to 1000, "meta" to 200, "kitsuapi" to 1000)
     private val lock = Any()
     private var quotaChecked = false
     private var cleanedOldTemps = false
@@ -227,13 +227,13 @@ private object MetadataDiskCache {
             val stamp = body.substringBefore('\n').toLongOrNull()
             val now = System.currentTimeMillis()
             val firstNewline = body.indexOf('\n')
-            val hasStoredTtl = kind == "meta" || kind == "kitsu"
+            val hasStoredTtl = kind == "meta" || kind == "kitsuapi"
             val secondNewline = if (hasStoredTtl && firstNewline >= 0)
                 body.indexOf('\n', firstNewline + 1) else -1
             val ttl = when (kind) {
                 "season" -> SEASON_TTL_MS
                 "missing_anime", "missing_find" -> ANIME_EMPTY_TTL_MS
-                "meta", "kitsu" -> if (secondNewline > firstNewline)
+                "meta", "kitsuapi" -> if (secondNewline > firstNewline)
                     body.substring(firstNewline + 1, secondNewline).toLongOrNull() ?: 0L else 0L
                 else -> TTL_MS
             }
@@ -259,7 +259,7 @@ private object MetadataDiskCache {
 
     suspend fun write(kind: String, key: String, json: String, ttlMs: Long = TTL_MS,
         at: Long = System.currentTimeMillis()) {
-        if ((kind == "meta" || kind == "kitsu") && ttlMs <= 0L) {
+        if ((kind == "meta" || kind == "kitsuapi") && ttlMs <= 0L) {
             return
         }
         val rawBytes = json.toByteArray(Charsets.UTF_8).size
@@ -278,7 +278,7 @@ private object MetadataDiskCache {
                 GZIPOutputStream(temp.outputStream()).bufferedWriter(Charsets.UTF_8).use {
                     it.write(at.toString())
                     it.newLine()
-                    if (kind == "meta" || kind == "kitsu") {
+                    if (kind == "meta" || kind == "kitsuapi") {
                         it.write(ttlMs.toString())
                         it.newLine()
                     }
@@ -768,18 +768,18 @@ open class StremioC(
             recentRecommendations[url to entry] = cards
             recommendationUpdates.postValue(RecommendationUpdate(url, entry, cards))
         }
-        private data class RelationArtwork(val poster: String?, val mal: String?, val kitsu: String?, val name: String?)
-        private val relationArtCache = lruCacheMap<String, RelationArtwork>(200)
-        private val relationArtSemaphore = Semaphore(3)
-        private fun cachedRelationArt(url: String): RelationArtwork? = relationArtCache[url]
-        private suspend fun loadRelationArt(url: String) = relationArtSemaphore.withPermit {
-            if (relationArtCache.containsKey(url)) return@withPermit
+        private data class RelationMetadata(val poster: String?, val mal: String?, val kitsu: String?, val name: String?)
+        private val relationMetadataCache = lruCacheMap<String, RelationMetadata>(200)
+        private val relationMetadataSemaphore = Semaphore(3)
+        private fun cachedRelationMetadata(url: String): RelationMetadata? = relationMetadataCache[url]
+        private suspend fun loadRelationMetadata(url: String) = relationMetadataSemaphore.withPermit {
+            if (relationMetadataCache.containsKey(url)) return@withPermit
             val artwork = withTimeoutOrNull(5_000L) {
                 runSuspendCatching {
                     val json = parseJson<JsonNode>(fetchAddonMetaText(url))
                     val meta = json.get("meta") ?: json
                     fun id(key: String) = meta.get(key)?.asText()?.trim()?.takeIf { it.isNotBlank() }
-                    RelationArtwork(
+                    RelationMetadata(
                         id("poster")?.takeIf { it.startsWith("https://") || it.startsWith("http://") },
                         id("_malId") ?: id("mal_id"), id("_kitsuId"),
                         (meta.get("name").textOrNull() ?: meta.get("title").textOrNull())
@@ -787,7 +787,7 @@ open class StremioC(
                     )
                 }.getOrNull()
             }
-            if (artwork != null) relationArtCache[url] = artwork
+            if (artwork != null) relationMetadataCache[url] = artwork
         }
         private const val SIMKL_RECOMMENDATION_TTL_MS = 24L * 60 * 60 * 1000
         private const val SIMKL_RECOMMENDATION_EMPTY_TTL_MS = 15L * 60 * 1000
@@ -1614,8 +1614,8 @@ open class StremioC(
         private val tmdbSeasonCache = lruCacheMap<String, Pair<TmdbSeasonDetail, Long>>(300)
         private val tmdbFindCache = lruCacheMap<String, Pair<Pair<String, String>?, Long>>(5000)
         private val animeMappingCache = lruCacheMap<String, Pair<AnimeSeasonMapping, Long>>(5000)
-        private val kitsuEpisodeCache = lruCacheMap<String, Pair<Map<Int, Int>, Long>>(100)
-        private val kitsuImdbEpisodeCache = lruCacheMap<String, Pair<Map<Pair<Int, Int>, KitsuImdbEpisode>, Long>>(40)
+        private val kitsuApiEpisodeCache = lruCacheMap<String, Pair<Map<Int, Int>, Long>>(100)
+        private val kitsuApiImdbEpisodeCache = lruCacheMap<String, Pair<Map<Pair<Int, Int>, KitsuApiImdbEpisode>, Long>>(40)
         private val animeNoMappingCache = lruCacheMap<String, Long>(1000)
         private val detailLoadHints = lruCacheMap<String, DetailUrlHint>(2000)
         private const val METADATA_CACHE_TTL = 24 * 60 * 60 * 1000L
@@ -2088,7 +2088,7 @@ open class StremioC(
         return if (link.startsWith("/")) "https://image.tmdb.org/t/p/w300$link" else link
     }
 
-    private suspend fun fetchTmdbCredits(mediaType: String, tmdbId: String): AioCredits? {
+    private suspend fun fetchTmdbCredits(mediaType: String, tmdbId: String): MediaCredits? {
         val url = buildTmdbUrl("/$mediaType/$tmdbId/credits")
         if (url.isBlank()) return null
         val cached = stremioCacheMemoryRead(tmdbCreditsCache[url], METADATA_CACHE_TTL)
@@ -2101,11 +2101,11 @@ open class StremioC(
             }.getOrNull()
         } ?: return null
 
-        fun person(row: TmdbCreditPerson) = AioPerson(
+        fun person(row: TmdbCreditPerson) = CreditPerson(
             name = row.name, character = row.character,
             photo = getActorUrl(row.profilePath), tmdbId = row.id, originalName = row.originalName
         )
-        return AioCredits(
+        return MediaCredits(
             cast = credits.cast.orEmpty().map(::person),
             directors = credits.crew.orEmpty()
                 .filter { it.job.equals("Director", ignoreCase = true) }.map(::person),
@@ -3603,13 +3603,13 @@ open class StremioC(
     private suspend fun fetchKitsuApiAbsoluteEpisodes(rawId: String?): Map<Int, Int> {
         val id = rawId?.removePrefix("kitsu:")?.substringBefore(':')
             ?.toLongOrNull()?.takeIf { it > 0 }?.toString() ?: return emptyMap()
-        kitsuEpisodeCache[id]?.let {
+        kitsuApiEpisodeCache[id]?.let {
             stremioCacheMemoryRead(it, if (it.first.isEmpty()) MISSING_MAPPING_TTL else METADATA_CACHE_TTL)
                 ?.first?.let { cached ->
                     return cached
                 }
         }
-        val disk = MetadataDiskCache.read("kitsu", id)?.takeIf { entry ->
+        val disk = MetadataDiskCache.read("kitsuapi", id)?.takeIf { entry ->
             runCatching { parseJson<JsonNode>(entry.first).isObject }.getOrDefault(false)
         }
         var noMapping = false
@@ -3627,32 +3627,32 @@ open class StremioC(
                 }.toMap()
         }.getOrNull()
         if (episodes != null && (episodes.isNotEmpty() || noMapping)) {
-            kitsuEpisodeCache[id] = episodes to (disk?.second ?: System.currentTimeMillis())
+            kitsuApiEpisodeCache[id] = episodes to (disk?.second ?: System.currentTimeMillis())
             val body = if (episodes.isEmpty()) mapOf("err" to "not found").toJson()
                 else mapOf("meta" to mapOf("videos" to episodes.map { (episode, absolute) ->
                         mapOf("episode" to episode, "absoluteEpisode" to absolute)
                     })).toJson()
             val ttl = if (episodes.isEmpty()) MISSING_MAPPING_TTL else METADATA_CACHE_TTL
             if (disk != null) {
-                if (body != disk.first) MetadataDiskCache.write("kitsu", id, body, ttl, disk.second)
+                if (body != disk.first) MetadataDiskCache.write("kitsuapi", id, body, ttl, disk.second)
             } else {
-                MetadataDiskCache.write("kitsu", id, body, ttl)
+                MetadataDiskCache.write("kitsuapi", id, body, ttl)
             }
         }
         return episodes.orEmpty()
     }
 
-    private data class KitsuImdbEpisode(val absolute: Int?, val kitsuId: String?, val local: Int?,
+    private data class KitsuApiImdbEpisode(val absolute: Int?, val kitsuId: String?, val local: Int?,
         val identityAmbiguous: Boolean = false)
 
     /** Keep unambiguous absolute numbers and title-local identities independently. */
     private suspend fun fetchKitsuApiImdbEpisodes(imdbId: String?,
-        requiredEpisode: Pair<Int, Int>? = null): Map<Pair<Int, Int>, KitsuImdbEpisode> {
+        requiredEpisode: Pair<Int, Int>? = null): Map<Pair<Int, Int>, KitsuApiImdbEpisode> {
         val imdb = imdbId?.takeIf { IMDB_ID_REGEX.matches(it) } ?: return emptyMap()
-        fun usable(rows: Map<Pair<Int, Int>, KitsuImdbEpisode>): Boolean =
+        fun usable(rows: Map<Pair<Int, Int>, KitsuApiImdbEpisode>): Boolean =
             requiredEpisode == null || rows[requiredEpisode]?.let { it.kitsuId != null && it.local != null } == true
 
-        fun parseRows(root: JsonNode): Map<Pair<Int, Int>, KitsuImdbEpisode> {
+        fun parseRows(root: JsonNode): Map<Pair<Int, Int>, KitsuApiImdbEpisode> {
             val videos = root.get("meta")?.get("videos")?.takeIf { it.isArray } ?: return emptyMap()
             return videos.mapNotNull { row ->
                 val season = row.get("season").intOrNull()?.takeIf { it >= 0 }
@@ -3663,7 +3663,7 @@ open class StremioC(
                 val local = row.get("kitsuEpisode").intOrNull()?.takeIf { it > 0 }
                 val ambiguous = row.get("identityAmbiguous")?.asBoolean() == true
                 if (season != null && episode != null && (absolute != null || kitsu != null && local != null || ambiguous))
-                    (season to episode) to KitsuImdbEpisode(absolute, kitsu, local, ambiguous) else null
+                    (season to episode) to KitsuApiImdbEpisode(absolute, kitsu, local, ambiguous) else null
             }.groupBy({ it.first }, { it.second }).mapNotNull { (coord, rows) ->
                 val absolute = rows.mapNotNull { it.absolute }.distinct().singleOrNull()
                 val identities = rows.mapNotNull { row ->
@@ -3678,22 +3678,22 @@ open class StremioC(
                 val kitsu = if (ambiguous) null else identity?.first ?: ids.singleOrNull()
                 val local = if (ambiguous) null else identity?.second ?: locals.singleOrNull()?.takeIf { kitsu == null }
                 if (absolute == null && identity == null && !ambiguous) null
-                else coord to KitsuImdbEpisode(absolute, kitsu, local, ambiguous)
+                else coord to KitsuApiImdbEpisode(absolute, kitsu, local, ambiguous)
             }.toMap()
         }
 
-        val memory = kitsuImdbEpisodeCache[imdb]?.let {
+        val memory = kitsuApiImdbEpisodeCache[imdb]?.let {
             stremioCacheMemoryRead(it, if (it.first.isEmpty()) MISSING_MAPPING_TTL else METADATA_CACHE_TTL)?.first
         }
         if (memory != null && usable(memory)) return memory
         // Old compact IMDb entries lost conflicting rows. Never use them for playback.
         val diskKey = "$imdb:verified-episodes"
-        val disk = if (memory == null) MetadataDiskCache.read("kitsu", diskKey) else null
+        val disk = if (memory == null) MetadataDiskCache.read("kitsuapi", diskKey) else null
         val diskRoot = disk?.let { runCatching { parseJson<JsonNode>(it.first) }.getOrNull() }
         val cached = memory ?: diskRoot?.let(::parseRows)
         if (disk != null && cached != null &&
             (cached.isNotEmpty() || diskRoot?.get("err")?.asText() == "not found")) {
-            kitsuImdbEpisodeCache[imdb] = cached to disk.second
+            kitsuApiImdbEpisodeCache[imdb] = cached to disk.second
             if (usable(cached)) return cached
         }
         // Playback may request a newly released episode absent from a still-valid cache.
@@ -3705,7 +3705,7 @@ open class StremioC(
         }.getOrNull()
         if (episodes != null && (episodes.isNotEmpty() || noMapping)) {
             val stamp = System.currentTimeMillis()
-            kitsuImdbEpisodeCache[imdb] = episodes to stamp
+            kitsuApiImdbEpisodeCache[imdb] = episodes to stamp
             val body = if (episodes.isEmpty()) mapOf("err" to "not found").toJson()
                 else mapOf("meta" to mapOf("videos" to episodes.map { (se, value) ->
                     mapOf("season" to se.first, "episode" to se.second, "absoluteEpisode" to value.absolute,
@@ -3713,7 +3713,7 @@ open class StremioC(
                         "identityAmbiguous" to value.identityAmbiguous)
                 })).toJson()
             val ttl = if (episodes.isEmpty()) MISSING_MAPPING_TTL else METADATA_CACHE_TTL
-            MetadataDiskCache.write("kitsu", diskKey, body, ttl, stamp)
+            MetadataDiskCache.write("kitsuapi", diskKey, body, ttl, stamp)
         }
         return episodes ?: cached.orEmpty()
     }
@@ -4013,7 +4013,7 @@ open class StremioC(
         // Traverse both relation directions; use priority only for lookup order.
         // At each depth, never select a candidate before evaluating its siblings.
         for (depth in 0..3) {
-            android.util.Log.d("StremioSimklAudit", "KITSU_FRANCHISE S${season}E$episode depth=$depth frontier=$frontier visited=${visited.size}")
+            android.util.Log.d("StremioSimklAudit", "KITSU_API_FRANCHISE S${season}E$episode depth=$depth frontier=$frontier visited=${visited.size}")
             val links = mutableListOf<Pair<String, String>>()
             val matches = mutableListOf<AnimeEpisodeRoute>()
             for (id in frontier) {
@@ -4039,7 +4039,7 @@ open class StremioC(
                     }
                     if (video != null) matches.add(AnimeEpisodeRoute(
                         mapping, id, local, video.get("absoluteEpisode").intOrNull()?.takeIf { it > 0 },
-                        "KITSU_FRANCHISE"
+                        "KITSU_API_FRANCHISE"
                     ))
                 }
                 if (depth == 3) continue
@@ -4132,7 +4132,7 @@ open class StremioC(
                 return AnimeEpisodeRoute(null, null, null, null, "SPECIAL_UNVERIFIED")
             }
             val route = AnimeEpisodeRoute(if (valid) mapped else null, kitsu, local,
-                found.third, "KITSU_IMDB")
+                found.third, "KITSU_API_IMDB")
             return route.also {
                 android.util.Log.d("StremioSimklAudit", "ROUTE final imdb=$imdb source=$source:$sourceId S${season}E$episode via=${it.via} kitsu=${it.kitsuId} local=${it.episode}")
             }
@@ -5105,7 +5105,7 @@ open class StremioC(
         @JsonProperty("originalLanguage") val originalLanguage: String? = null
     )
 
-    private data class AioPerson(
+    private data class CreditPerson(
         @JsonProperty("name") val name: String? = null,
         @JsonProperty("character") val character: String? = null,
         @JsonProperty("photo") val photo: String? = null,
@@ -5113,15 +5113,15 @@ open class StremioC(
         @JsonProperty("original_name") @JsonAlias("originalName") val originalName: String? = null
     )
 
-    private data class AioCredits(
-        @JsonProperty("cast") val cast: List<AioPerson>? = null,
-        @JsonProperty("directors") val directors: List<AioPerson>? = null,
-        @JsonProperty("writers") val writers: List<AioPerson>? = null,
+    private data class MediaCredits(
+        @JsonProperty("cast") val cast: List<CreditPerson>? = null,
+        @JsonProperty("directors") val directors: List<CreditPerson>? = null,
+        @JsonProperty("writers") val writers: List<CreditPerson>? = null,
         @JsonProperty("certificationLocal") val certificationLocal: String? = null,
         @JsonProperty("certifications") val certifications: Map<String, String>? = null
     )
 
-    private data class AioActorRow(val data: ActorData, val id: Int?, val crew: Boolean)
+    private data class ActorRow(val data: ActorData, val id: Int?, val crew: Boolean)
 
     private data class CatalogEntry(
         @JsonProperty("name") val name: String? = null,
@@ -5152,16 +5152,16 @@ open class StremioC(
         @JsonProperty("genre") val genre: List<String>? = null, 
         @JsonProperty("genres") val genres: List<String>? = null,
         @JsonProperty("cast") val cast: List<String>? = null, 
-        @JsonProperty("app_extras") val appExtras: AioCredits? = null,
+        @JsonProperty("app_extras") val appExtras: MediaCredits? = null,
         @JsonProperty("trailers") val trailersSources: List<Trailer>? = null,
         @JsonProperty("trailerStreams") val trailerStreams: List<TrailerStream>? = null, 
         @JsonProperty("links") val links: List<Link>? = null
     ) {
 
-        private fun aioActorRows(credits: AioCredits?): List<AioActorRow> {
+        private fun buildActorRows(credits: MediaCredits?): List<ActorRow> {
             if (credits == null) return emptyList()
-            val crew = linkedMapOf<String, MutableList<Pair<String, AioPerson>>>()
-            fun collect(job: String, people: List<AioPerson>?) {
+            val crew = linkedMapOf<String, MutableList<Pair<String, CreditPerson>>>()
+            fun collect(job: String, people: List<CreditPerson>?) {
                 people.orEmpty().forEach { person ->
                     val name = creditPersonName(person.name, person.originalName) ?: return@forEach
                     val key = person.tmdbId?.takeIf { it > 0 }?.let { "id:$it" }
@@ -5178,7 +5178,7 @@ open class StremioC(
                     .sortedBy { if (it == "Director") 0 else 1 }.joinToString(", ")
                 val photo = jobs.firstNotNullOfOrNull { it.second.photo?.takeIf(String::isNotBlank) }
                     ?: noActorImage
-                AioActorRow(ActorData(Actor(name, photo), roleString = roles),
+                ActorRow(ActorData(Actor(name, photo), roleString = roles),
                     person.tmdbId?.takeIf { it > 0 }, true)
             }.sortedBy { row ->
                 when (row.data.roleString) {
@@ -5189,7 +5189,7 @@ open class StremioC(
             }
             val castRows = credits.cast.orEmpty().mapNotNull { person ->
                 val name = creditPersonName(person.name, person.originalName) ?: return@mapNotNull null
-                AioActorRow(ActorData(Actor(name,
+                ActorRow(ActorData(Actor(name,
                     person.photo?.takeIf(String::isNotBlank) ?: noActorImage),
                     roleString = person.character),
                     person.tmdbId?.takeIf { it > 0 }, false)
@@ -5272,7 +5272,7 @@ open class StremioC(
             suspend fun splitDetail(): Pair<SimklAnimeCatalog.Detail, String>? {
                 if (source.kind !in animePrefixes || sourceType != "series" ||
                     imdb == null || !IMDB_ID_REGEX.matches(imdb)) return null
-                val sourceKitsu = if (source.kind == "kitsu") source.value else
+                val sourceKitsu = if (source.kind == "kitsuapi") source.value else
                     seeds.filter(::matches).filter { it.imdbId == null || it.imdbId == imdb ||
                         it.alternateImdbId == imdb }.mapNotNull { it.kitsuId }.distinct().singleOrNull()
                         ?: provider.resolveAnimeIdForLoad("${source.kind}:${source.value}")
@@ -5483,7 +5483,7 @@ open class StremioC(
             val seen = HashSet<String>()
             val aliases = HashSet<String>()
             for (relation in relations) {
-                val art = StremioC.cachedRelationArt(relation.url)
+                val art = StremioC.cachedRelationMetadata(relation.url)
                 relation.keys.forEach { aliases.add(relation.type + ":" + it) }
                 art?.mal?.let { aliases.add(relation.type + ":mal:$it") }
                 art?.kitsu?.let { aliases.add(relation.type + ":kitsu:$it") }
@@ -5551,11 +5551,11 @@ open class StremioC(
             }
             // Simkl-only cards use their entry namespace’s metadata, even when a poster is already present.
             val missingMeta = relations.filter {
-                (it.poster == null || it.resolveName) && StremioC.cachedRelationArt(it.url) == null
+                (it.poster == null || it.resolveName) && StremioC.cachedRelationMetadata(it.url) == null
             }
             if (missingMeta.isNotEmpty()) {
                 StremioC.simklSuggestionScope.launch {
-                    missingMeta.map { relation -> async { StremioC.loadRelationArt(relation.url) } }.awaitAll()
+                    missingMeta.map { relation -> async { StremioC.loadRelationMetadata(relation.url) } }.awaitAll()
                     val ready = simklJob?.isCompleted == true
                     val rows = if (ready) {
                         try { simklJob?.await().orEmpty() } catch (e: CancellationException) {
@@ -5891,8 +5891,8 @@ open class StremioC(
             kitsuEpisodes: Map<Int, Map<Int, Int>> = emptyMap(),
             sourceStatuses: org.json.JSONArray? = null,
             verifiedKitsu: Set<Pair<Int, Int>> = emptySet(),
-            kitsuImdbId: String? = null,
-            kitsuImdbRows: Map<Pair<Int, Int>, KitsuImdbEpisode> = emptyMap()
+            kitsuApiImdbId: String? = null,
+            kitsuApiImdbRows: Map<Pair<Int, Int>, KitsuApiImdbEpisode> = emptyMap()
         ): List<Episode> {
             val videos = targetVideos ?: emptyList()
 
@@ -6060,10 +6060,10 @@ open class StremioC(
                     if (mappedKey != null) usedTmdb.add(mappedKey)
                     val localKitsuId = mapping?.kitsuId ?: kitsuId
                     val exactKitsuImdb = if (titleScoped && localKitsuId != null &&
-                        kitsuImdbId != null && !isSpecial && (mapping?.alternateImdbId ?: mapping?.imdbId ?: kitsuImdbId) == kitsuImdbId)
-                        kitsuImdbRows.entries.filter { (_, row) ->
+                        kitsuApiImdbId != null && !isSpecial && (mapping?.alternateImdbId ?: mapping?.imdbId ?: kitsuApiImdbId) == kitsuApiImdbId)
+                        kitsuApiImdbRows.entries.filter { (_, row) ->
                         row.kitsuId == localKitsuId && row.local == displayEpisode
-                    }.singleOrNull()?.key?.let { (season, number) -> "$kitsuImdbId:$season:$number" } else null
+                    }.singleOrNull()?.key?.let { (season, number) -> "$kitsuApiImdbId:$season:$number" } else null
                     val ep = video.toEpisode(
                         provider, type, epImdbId, episodeTmdbMeta, 
                         displaySeason, displayEpisode, showTitle, tmdbId, 
@@ -6246,14 +6246,14 @@ open class StremioC(
                 this@CatalogEntry.background, this@CatalogEntry.backdrop)
                 .firstOrNull { !it.isNullOrBlank() }
                         val finalType = detailedEntry.type ?: this@CatalogEntry.type
-            val extraActors = aioActorRows(detailedEntry.appExtras)
-                .ifEmpty { aioActorRows(this@CatalogEntry.appExtras) }
+            val extraActors = buildActorRows(detailedEntry.appExtras)
+                .ifEmpty { buildActorRows(this@CatalogEntry.appExtras) }
             val nativeActors = if (extraActors.any { !it.crew }) extraActors else {
                 fun plainCast(names: List<String>?) = names.orEmpty()
                     .mapNotNull { it.trim().takeIf { name -> name.isNotBlank() &&
                         !name.equals("null", ignoreCase = true) } }
                     .distinct()
-                    .map { AioActorRow(ActorData(Actor(it, noActorImage)), null, false) }
+                    .map { ActorRow(ActorData(Actor(it, noActorImage)), null, false) }
                 extraActors + plainCast(detailedEntry.cast)
                     .ifEmpty { plainCast(this@CatalogEntry.cast) }
             }
@@ -6338,7 +6338,7 @@ open class StremioC(
                 castTmdbId != null && castTmdbType != null &&
                 (!nonstandardType || eligibleNonstandardId)) {
                 async(Dispatchers.IO) {
-                    aioActorRows(provider.fetchTmdbCredits(castTmdbType, castTmdbId))
+                    buildActorRows(provider.fetchTmdbCredits(castTmdbType, castTmdbId))
                 }
             } else null
 
@@ -6527,7 +6527,7 @@ open class StremioC(
                         }.getOrDefault(false)
                 }
             }
-            val kitsuImdbDeferred = earlyKitsu ?: if (needsKitsu) async(Dispatchers.IO) {
+            val kitsuApiImdbDeferred = earlyKitsu ?: if (needsKitsu) async(Dispatchers.IO) {
                 provider.fetchKitsuApiImdbEpisodes(finalImdbId)
             } else null
             val imdbSyncMapping = detailSyncMapping?.await()
@@ -6638,7 +6638,7 @@ open class StremioC(
                 val creatorRows = creators.orEmpty().mapNotNull { person ->
                     val name = creditPersonName(person.name, person.originalName) ?: return@mapNotNull null
                     val id = person.id?.takeIf { it > 0 } ?: return@mapNotNull null
-                    AioActorRow(ActorData(Actor(name, provider.getActorUrl(person.profilePath)
+                    ActorRow(ActorData(Actor(name, provider.getActorUrl(person.profilePath)
                         ?: noActorImage), roleString = "Creator"), id, true)
                 }.distinctBy { it.id }
                 fun crew(role: String) = sourceActors.filter {
@@ -6766,7 +6766,7 @@ open class StremioC(
 
             } else {
                 val representativeRunTime = stremioRuntimeMinutes(detailedEntry.runtime ?: this@CatalogEntry.runtime)
-                val kitsuImdb = kitsuImdbDeferred?.await().orEmpty()
+                val kitsuImdb = kitsuApiImdbDeferred?.await().orEmpty()
                 val verifiedKitsu = mutableSetOf<Pair<Int, Int>>()
                 val kitsuEpisodes = (videoSeasons +
                     (if (finalVideos.orEmpty().any { it.seasonNumber == 0 }) listOf(0)

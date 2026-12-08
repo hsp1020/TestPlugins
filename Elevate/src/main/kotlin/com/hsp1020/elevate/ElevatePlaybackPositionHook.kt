@@ -28,7 +28,7 @@ import com.lagradost.cloudstream3.ui.result.VideoWatchState
 import com.lagradost.cloudstream3.utils.DataStoreHelper
 
 /** Reuses native position events; never adds timers, polling or Media3 listeners. */
-internal class ElevateAutoWatchedHook(private val application: Application) :
+internal class ElevatePlaybackPositionHook(private val application: Application) :
     Application.ActivityLifecycleCallbacks {
     private var started = false
     private var autoMarkEnabled = false

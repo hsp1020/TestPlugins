@@ -10,7 +10,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 /** Public catalog only. Never use a user's token or cache personal history here. */
-internal object SimklAnimeCatalog {
+internal object SimklCatalog {
     data class Title(val ids: Map<String, String>, val type: String) {
         val id: String get() = ids.getValue("simkl")
         val keys: Set<String> get() = listOf("simkl", "mal", "anilist", "kitsu")

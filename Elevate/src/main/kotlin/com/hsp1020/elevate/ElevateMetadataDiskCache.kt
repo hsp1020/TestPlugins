@@ -19,7 +19,7 @@ internal object ElevateMetadataDiskCache {
     private val limits = mapOf("manifest" to 100, "meta" to 200,
         "tmdb_detail" to 700, "tmdb_season" to 300, "tmdb_logo" to 200,
         "anime_mapping" to 5000, "tmdb_imdb" to 5000, "imdb_tmdb" to 5000,
-        "tmdb_find_missing" to 1000, "kitsu" to 1000, "plot_translation" to 1200)
+        "tmdb_find_missing" to 1000, "kitsuapi" to 1000, "plot_translation" to 1200)
     private var quotaChecked = false
     private var writesSinceQuota = 0
     private var lastQuotaCheckMs = 0L

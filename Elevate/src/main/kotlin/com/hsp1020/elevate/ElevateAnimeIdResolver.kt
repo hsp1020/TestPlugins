@@ -82,12 +82,12 @@ internal object ElevateAnimeIdResolver {
         "aiostreamsfortheweebsstable.midnightignite.me",
         "aio.atbphosting.com", "aiostreams.stremio.ru", "aiostreams.viren070.me"
     )
-    private data class KitsuEntry(val root: JSONObject, val at: Long, val ttl: Long)
-    private val kitsuCache = object : LinkedHashMap<String, KitsuEntry>(96, .75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, KitsuEntry>) =
+    private data class KitsuApiEntry(val root: JSONObject, val at: Long, val ttl: Long)
+    private val kitsuApiCache = object : LinkedHashMap<String, KitsuApiEntry>(96, .75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, KitsuApiEntry>) =
             size > 96
     }
-    private val kitsuFlights = mutableMapOf<String, Deferred<JSONObject?>>()
+    private val kitsuApiFlights = mutableMapOf<String, Deferred<JSONObject?>>()
     private val verifiedCache = object : LinkedHashMap<String, Pair<Long, VerifiedEpisode?>>(48, .75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Pair<Long, VerifiedEpisode?>>) = size > 96
     }
@@ -320,7 +320,7 @@ internal object ElevateAnimeIdResolver {
                                 else if (candidate.hasIds(requiredIds)) candidate
                                 else supplementSeason(candidate, resolve("kitsu", exact.first))
                             if (m != null && m.kitsu == exact.first)
-                                return@withTimeoutOrNull VerifiedEpisode(m, exact.second, "KITSU_IMDB")
+                                return@withTimeoutOrNull VerifiedEpisode(m, exact.second, "KITSU_API_IMDB")
                         }
                         if (season == 0) return@withTimeoutOrNull null
                         suspend fun verifyRange(candidate: Mapping?): VerifiedEpisode? {
@@ -385,11 +385,11 @@ internal object ElevateAnimeIdResolver {
                     }
                     knownMissingMapping("$field:${source.groupValues[2]}")
                 } else if (imdb != null && season != null && season >= 0) {
-                    val kitsuMissing = synchronized(kitsuCache) {
-                        kitsuCache[imdb]?.let { it.root.optString("err") == "not found" &&
+                    val kitsuApiMissing = synchronized(kitsuApiCache) {
+                        kitsuApiCache[imdb]?.let { it.root.optString("err") == "not found" &&
                             System.currentTimeMillis() - it.at in 0 until it.ttl } == true
                     }
-                    kitsuMissing && (season == 0 || knownMissingMapping("imdbId:$imdb:$season:episode-mapping"))
+                    kitsuApiMissing && (season == 0 || knownMissingMapping("imdbId:$imdb:$season:episode-mapping"))
                 } else false
                 if (resolved != null || confirmedMissing) synchronized(verifiedCache) {
                     val entry = System.currentTimeMillis() to resolved
@@ -445,7 +445,7 @@ internal object ElevateAnimeIdResolver {
 
     private suspend fun simklEpisode(seed: Mapping?, imdb: String, tvdb: String,
         season: Int, episode: Int, required: Set<String>): VerifiedEpisode? {
-        val hit = SimklAnimeCatalog.find(seed?.simkl, tvdb, season, episode) ?: return null
+        val hit = SimklCatalog.find(seed?.simkl, tvdb, season, episode) ?: return null
         val ids = hit.title.ids
         if (ids["imdb"] != imdb) return null
         val kitsu = ids["kitsu"] ?: return null
@@ -504,7 +504,7 @@ internal object ElevateAnimeIdResolver {
         val visited = mutableSetOf(seed)
         var frontier = listOf(seed)
         for (depth in 0..5) {
-            android.util.Log.d("ElevateSimklAudit", "KITSU_FRANCHISE feature=$feature S${season}E$episode depth=$depth frontier=$frontier visited=${visited.size}")
+            android.util.Log.d("ElevateSimklAudit", "KITSU_API_FRANCHISE feature=$feature S${season}E$episode depth=$depth frontier=$frontier visited=${visited.size}")
             val links = mutableListOf<Pair<String, String>>()
             val matches = mutableListOf<VerifiedEpisode>()
             for (id in frontier) {
@@ -517,7 +517,7 @@ internal object ElevateAnimeIdResolver {
                         (episode - (candidate.tvdbFromEpisode ?: 1) + 1).takeIf { it > 0 }
                         else null
                     if (local != null && hasLocal(meta, id, local))
-                        matches.add(VerifiedEpisode(candidate!!, local, "KITSU_FRANCHISE"))
+                        matches.add(VerifiedEpisode(candidate!!, local, "KITSU_API_FRANCHISE"))
                 }
                 if (depth == 5) continue
                 val array = meta.optJSONArray("links") ?: continue
@@ -608,18 +608,18 @@ internal object ElevateAnimeIdResolver {
     private suspend fun kitsuApiRoot(key: String): JSONObject? {
         val imdb = key.matches(Regex("tt[0-9]+"))
         if (!imdb && key.toLongOrNull()?.let { it > 0 } != true) return null
-        val flight = synchronized(kitsuCache) {
-            kitsuCache[key]?.takeIf { System.currentTimeMillis() - it.at in 0 until it.ttl }?.let {
+        val flight = synchronized(kitsuApiCache) {
+            kitsuApiCache[key]?.takeIf { System.currentTimeMillis() - it.at in 0 until it.ttl }?.let {
                 return it.root
             }
-            kitsuFlights[key] ?: scope.async(start = CoroutineStart.LAZY) {
-                ElevateMetadataDiskCache.read("kitsu", key)?.let { disk ->
+            kitsuApiFlights[key] ?: scope.async(start = CoroutineStart.LAZY) {
+                ElevateMetadataDiskCache.read("kitsuapi", key)?.let { disk ->
                     runCatching { compactKitsuApiResponse(JSONObject(disk.body), imdb) }.getOrNull()?.let { root ->
                         val body = root.toString()
                         if (body != disk.body)
-                            ElevateMetadataDiskCache.write("kitsu", key, body, disk.ttlMs, disk.at)
-                        synchronized(kitsuCache) {
-                            kitsuCache[key] = KitsuEntry(root, disk.at, disk.ttlMs)
+                            ElevateMetadataDiskCache.write("kitsuapi", key, body, disk.ttlMs, disk.at)
+                        synchronized(kitsuApiCache) {
+                            kitsuApiCache[key] = KitsuApiEntry(root, disk.at, disk.ttlMs)
                         }
                         return@async root
                     }
@@ -661,10 +661,10 @@ internal object ElevateAnimeIdResolver {
                         }
                         if (ttl > 0L) {
                             if (body.toByteArray(Charsets.UTF_8).size <= 2 * 1024 * 1024) {
-                                synchronized(kitsuCache) {
-                                    kitsuCache[key] = KitsuEntry(root, System.currentTimeMillis(), ttl)
+                                synchronized(kitsuApiCache) {
+                                    kitsuApiCache[key] = KitsuApiEntry(root, System.currentTimeMillis(), ttl)
                                 }
-                                ElevateMetadataDiskCache.write("kitsu", key, body, ttl)
+                                ElevateMetadataDiskCache.write("kitsuapi", key, body, ttl)
                             }
                         }
                         root
@@ -674,10 +674,10 @@ internal object ElevateAnimeIdResolver {
                       null
                   }
             }.also { task ->
-                kitsuFlights[key] = task
+                kitsuApiFlights[key] = task
                 task.invokeOnCompletion {
-                    synchronized(kitsuCache) {
-                        if (kitsuFlights[key] === task) kitsuFlights.remove(key)
+                    synchronized(kitsuApiCache) {
+                        if (kitsuApiFlights[key] === task) kitsuApiFlights.remove(key)
                     }
                 }
             }

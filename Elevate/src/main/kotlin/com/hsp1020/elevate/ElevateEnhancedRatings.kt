@@ -58,7 +58,7 @@ import kotlin.math.round
 import kotlin.math.roundToInt
 
 /** Title and episode ratings on native screens, independent of any metadata provider plugin. */
-internal class ElevateMdbRatings(
+internal class ElevateEnhancedRatings(
     private val application: Application,
     private val artwork: Resources?
 ) : Application.ActivityLifecycleCallbacks {
@@ -116,8 +116,8 @@ internal class ElevateMdbRatings(
 
         private fun update() {
             if (fragment.view !== root || !fragment.isAdded ||
-                !prefs.getBoolean(ElevateFeature.PMDB_RATINGS.name, false)) {
-                audit("EPISODE skip inactive added=${fragment.isAdded} sameView=${fragment.view === root} enabled=${prefs.getBoolean(ElevateFeature.PMDB_RATINGS.name, false)}")
+                !prefs.getBoolean(ElevateFeature.ENHANCED_RATINGS.name, false)) {
+                audit("EPISODE skip inactive added=${fragment.isAdded} sameView=${fragment.view === root} enabled=${prefs.getBoolean(ElevateFeature.ENHANCED_RATINGS.name, false)}")
                 reset(); return
             }
             val page = (model.page.value as? Resource.Success<ResultData>)?.value
@@ -190,7 +190,7 @@ internal class ElevateMdbRatings(
                     fragment.isAdded && fragment.view === root &&
                     (model.page.value as? Resource.Success<ResultData>)?.value?.url == response.url &&
                     runCatching { responseField?.get(model) === response }.getOrDefault(false) &&
-                    prefs.getBoolean(ElevateFeature.PMDB_RATINGS.name, false)
+                    prefs.getBoolean(ElevateFeature.ENHANCED_RATINGS.name, false)
                 audit("EPISODE mapped generation=$requested ids=${resolution.ids.asMap()} anime=${resolution.anime} references=${references.size} matches=${resolution.matches.size} inputs=${inputs.size} targets=${inputs.count { it.target != null }} tmdb=${tmdbScores.size}")
                 withContext(Dispatchers.Main.immediate) {
                     val current = stillCurrent()
