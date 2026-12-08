@@ -729,12 +729,17 @@ internal class ElevateMetadataSwap(
             val regular = seasons.filter { it > 0 }
             if (regular.isEmpty() || (regular == listOf(1) &&
                     titleScopedAnimeId(ids.original) != null)) return
+            val statuses = ElevateEpisodeMapping.sourceEpisodeStatuses(page.syncData)
+            val special = if (0 in seasons) 0 else response.seasonNames?.singleOrNull()?.season
+                ?.takeIf { page.syncData["metadata_swap_allowed"] == "true" }
+            val sourceTargets = ElevateEpisodeMapping.sourceTmdbTargets(page.syncData, ids.tmdb, special, statuses)
+            val exactSeasons = ElevateEpisodeMapping.exactSourceSeasons(numbers, sourceTargets)
             val skipped = unavailableSeasons(seasons, numbers, sourceFallbackSkips(page.syncData))
             if (regular.all { it in skipped }) return
-            val absolutes = mutableMapOf<Pair<Int, Int>, Int>()
+            val absolutes = statuses.mapNotNull { (key, value) -> value.absolute?.let { key to it } }.toMap().toMutableMap()
             fillAbsoluteNumbers(numbers, absolutes)
             val plan = SeasonMappingPlan(imdb, regular, numbers, absolutes.toMap(), skipped,
-                ElevateMediaIdentity.seasonMappings(page.syncData, ids, allowRangeReuse = true))
+                ElevateMediaIdentity.seasonMappings(page.syncData, ids, allowRangeReuse = true), exactSeasons)
             seasonPrefetch = plan to scope.async(Dispatchers.IO) {
                 initialMappings(plan, "SWAP_PREFETCH")
             }

@@ -1552,7 +1552,10 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
                 try {
                 // A speculative native anime ID must not preempt the shared Simkl
                 // classification even when the native page also has an IMDb ID.
-                val checkSimkl = provided == null && (speculative || initialIds.simkl != null &&
+                val localOnly = initialAnime && !speculative && !needsSimkl &&
+                    requiredAnime.isNotEmpty() && reuseLocal &&
+                    (multi || sn <= 1 || ElevateWatchHistoryRules.originalSeasonId(initialIds.original, true).isNotEmpty())
+                val checkSimkl = !localOnly && provided == null && (speculative || initialIds.simkl != null &&
                     (!initialAnime || initialIds.imdb == null) ||
                     !initialAnime && (initialIds.imdb != null || initialIds.tmdb != null))
                 val simkl = if (checkSimkl) try { withContext(Dispatchers.IO) {
@@ -1682,6 +1685,7 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
                         ElevateWatchHistoryRules.originalSeasonId(initialIds.original, true).isEmpty()
                     val mapped = try { withContext(Dispatchers.IO) {
                         if (provided != null) fillProvided(provided)
+                        else if (!verifySeason && seasonMapping != null && !needsMapping(seasonMapping)) seasonMapping
                         else if (reuseLocal && !verifySeason) null
                         else if (verifySeason) probeEpisode?.let { episode ->
                             ElevateAnimeIdResolver.verifiedEpisode(

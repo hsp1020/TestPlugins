@@ -40,7 +40,7 @@ internal fun tmdbAppLocale(context: Context): String =
 /** Shared work-level TMDB language and credits cache, independent of providers. */
 internal object ElevateTmdbMetadata {
     private const val TTL = 24L * 60 * 60 * 1000
-    private const val SEASON_TTL = 12L * 60 * 60 * 1000
+    internal const val SEASON_TTL = 12L * 60 * 60 * 1000
     private data class Entry(
         val languageAt: Long, val detailLoaded: Boolean, val originalLanguage: String?,
         val creditsLocale: String?, val credits: JSONObject?,
@@ -250,8 +250,7 @@ internal object ElevateTmdbMetadata {
     }
 
     /** Shared season response, cached by title, season and locale. */
-    suspend fun season(id: String, season: Int, locale: String, origin: String = MetaTrace.caller(),
-        sourceSync: Map<String, String>? = null): JSONObject? {
+    suspend fun season(id: String, season: Int, locale: String, origin: String = MetaTrace.caller()): JSONObject? {
         val number = id.toLongOrNull()?.takeIf { it > 0 } ?: return null
         if (season !in 0..99) return null
         val key = "$number:$season:${locale.lowercase(Locale.ROOT)}"
@@ -281,20 +280,6 @@ internal object ElevateTmdbMetadata {
                             cacheSource = "DISK"
                             MetaTrace.log("TMDB_SEASON_CACHE", "key=$key origin=$origin state=DISK")
                             status = "OK"
-                            return@async json
-                        }
-                    }
-                    ElevateMetadataDiskCache.readSourceSeason(sourceSync, number.toString(), season, locale)?.let { entry ->
-                        val json = runCatching { JSONObject(entry.body) }.getOrNull()
-                        if (json != null && json.optInt("season_number", -1) == season &&
-                            json.optJSONArray("episodes") != null) {
-                            synchronized(seasonCache) {
-                                seasonCache[key] = entry.at to json
-                                if (seasonCache.size > 128) seasonCache.remove(seasonCache.keys.first())
-                            }
-                            cacheSource = "SOURCE"
-                            status = "OK"
-                            MetaTrace.log("TMDB_SEASON_CACHE", "key=$key origin=$origin state=SOURCE")
                             return@async json
                         }
                     }

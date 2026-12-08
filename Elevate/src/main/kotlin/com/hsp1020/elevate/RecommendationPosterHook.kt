@@ -147,6 +147,7 @@ internal class RecommendationPosterHook(private val application: Application) :
         var fallbackAttempted: Boolean = false,
         var imdbFallback: PosterIds? = null,
         var imdbFallbackMovie: Boolean = false,
+        var attemptedImdbFallback: Pair<String, Boolean>? = null,
         var alternativePosters: MutableList<String> = mutableListOf()
     )
 
@@ -246,6 +247,27 @@ internal class RecommendationPosterHook(private val application: Application) :
             }
         }
 
+        // Both the primary and anime fallback paths use the same ID policy.
+        private suspend fun posterOptions(cover: Cover, ids: PosterIds, movie: Boolean,
+            config: PosterConfig, version: String?, originalAnimeId: String? = null): List<String> {
+            val selected = if (originalAnimeId == null && ids.imdb == null)
+                ids.tmdb?.let { tmdb ->
+                    ids.copy(imdb = ElevateIdResolver.cachedImdbForTmdb(tmdb, movie))
+                } ?: ids else ids
+            cover.imdbFallback = selected.takeIf {
+                originalAnimeId == null && it.imdb == null && it.tmdb != null &&
+                    cover.attemptedImdbFallback != (it.tmdb to movie)
+            }
+            cover.imdbFallbackMovie = movie
+            return listOfNotNull(
+                config.image(selected, movie, version, originalAnimeId),
+                if (originalAnimeId != null && selected.imdb != null)
+                    config.image(selected, movie, version) else null,
+                if (selected.imdb != null && selected.tmdb != null)
+                    config.image(selected.copy(imdb = null), movie, version) else null
+            ).distinct()
+        }
+
         private suspend fun loadCustom(image: ImageView, cover: Cover, poster: String) {
             if (covers[image] !== cover || revision != cover.generation ||
                 !image.isAttachedToWindow) return
@@ -267,6 +289,7 @@ internal class RecommendationPosterHook(private val application: Application) :
             }
             cover.imdbFallback?.let { ids ->
                 cover.imdbFallback = null
+                ids.tmdb?.let { cover.attemptedImdbFallback = it to cover.imdbFallbackMovie }
                 val selected = ids.preferImdb(cover.imdbFallbackMovie, "RECOMMENDATION_POSTER")
                 if (covers[image] !== cover || revision != cover.generation ||
                     !image.isAttachedToWindow) return
@@ -290,15 +313,14 @@ internal class RecommendationPosterHook(private val application: Application) :
                 if (covers[image] !== cover || revision != cover.generation ||
                     !image.isAttachedToWindow) return
                 val config = setting
-                val selected = mapped?.preferImdb(cover.fallbackMovie, "RECOMMENDATION_POSTER")
                 val version = if (config.service == PosterService.XRDB)
                     ElevateXrdbVersion.resolve(config) else null
-                val options = listOfNotNull(
-                    selected?.let { config.image(it, cover.fallbackMovie, version) },
-                    selected?.takeIf { it.imdb != null && it.tmdb != null }?.let {
-                        config.image(it.copy(imdb = null), cover.fallbackMovie, version)
-                    }
-                ).distinct().filter { it != poster && it !in unavailable }
+                val options = mapped?.let {
+                    posterOptions(cover, it, cover.fallbackMovie, config, version)
+                }.orEmpty()
+                if (covers[image] !== cover || revision != cover.generation ||
+                    !image.isAttachedToWindow) return
+                // Even a previously failed TMDB URL must reach the IMDb fallback.
                 if (options.isNotEmpty()) {
                     cover.alternativePosters.addAll(options.drop(1))
                     cover.custom = options.first()
@@ -382,28 +404,11 @@ internal class RecommendationPosterHook(private val application: Application) :
                     } else null
                     // Never discard a verified IMDb/TMDB ID when mapping fails.
                     val posterIds = season ?: candidate
-                    val selected = if (sourceAnimeId == null && posterIds.imdb == null)
-                        posterIds.tmdb?.let { tmdb ->
-                            posterIds.copy(imdb = ElevateIdResolver.cachedImdbForTmdb(tmdb, mapped.movie))
-                        } ?: posterIds else posterIds
-                    if (sourceAnimeId == null && selected.imdb == null && selected.tmdb != null) {
-                        current.imdbFallback = selected
-                        current.imdbFallbackMovie = mapped.movie
-                    }
                     val version = if (config.service == PosterService.XRDB)
                         ElevateXrdbVersion.resolve(config) else null
-                    val primary = config.image(selected, mapped.movie, version, sourceAnimeId)
-                    val alternatives = listOfNotNull(
-                        if (sourceAnimeId != null && selected.imdb != null)
-                            config.image(selected, mapped.movie, version) else null,
-                        if (selected.imdb != null && selected.tmdb != null)
-                            config.image(selected.copy(imdb = null), mapped.movie, version)
-                        else null
-                    )
-                    val posters = listOfNotNull(primary).plus(alternatives).distinct()
-                        .filter { it !in unavailable }
-                    val poster = posters.firstOrNull() ?: primary?.takeIf { current.imdbFallback != null }
-                    current.alternativePosters = posters.drop(1).toMutableList()
+                    val posters = posterOptions(current, posterIds, mapped.movie, config, version, sourceAnimeId)
+                    val poster = posters.firstOrNull { it !in unavailable } ?: posters.firstOrNull()
+                    current.alternativePosters = posters.filter { it != poster }.toMutableList()
                     if (sourceAnimeId != null || animeIdentity &&
                         (config.service == PosterService.XRDB ||
                             season != null && (candidate.imdb != null || candidate.tmdb != null))) {

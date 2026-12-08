@@ -96,8 +96,7 @@ internal object ElevateMediaIdentity {
         val saved = readIdFromString(values["simkl"])
         return Ids(
             imdb(values["imdb"]) ?: imdb(saved[SimklSyncServices.Imdb]),
-            number(values["tmdb"], "tmdb") ?: number(values["metadata_tmdb_id"], "tmdb")
-                ?: number(saved[SimklSyncServices.Tmdb], "tmdb"),
+            number(values["tmdb"], "tmdb") ?: number(saved[SimklSyncServices.Tmdb], "tmdb"),
             number(values["mal"], "mal") ?: number(saved[SimklSyncServices.Mal], "mal"),
             number(values["anilist"], "anilist") ?: number(saved[SimklSyncServices.AniList], "anilist"),
             number(values["kitsu"], "kitsu"),
@@ -174,7 +173,19 @@ internal object ElevateMediaIdentity {
         val fromUrls = (listOfNotNull(response?.url) + urls).fold(Ids()) { ids, url ->
             ids.merge(parseUrl(url))
         }
-        return input.merge(fromUrls).copy(original = fromUrls.original ?: input.original)
+        val existing = input.merge(fromUrls)
+        val mediaType = when (response?.type) {
+            TvType.Movie, TvType.AnimeMovie -> "movie"
+            TvType.TvSeries, TvType.Anime, TvType.OVA -> "tv"
+            else -> null
+        }
+        val hint = sequenceOf(response?.syncData, extraSync).firstNotNullOfOrNull { sync ->
+            number(sync?.get("metadata_tmdb_id"), "tmdb")?.takeIf {
+                mediaType != null && sync?.get("metadata_tmdb_type") == mediaType
+            }
+        }
+        return existing.copy(tmdb = existing.tmdb ?: hint,
+            original = fromUrls.original ?: input.original)
     }
     /** Optional source-provided data, never a substitute for exact episode verification.
      * The same parser accepts any provider's metadata; no provider name or cache access. */
@@ -222,7 +233,8 @@ internal object ElevateMediaIdentity {
                     ElevateWatchHistoryRules.preferredSeason(claims) == season
                 // Range-only reuse is for TMDB episode metadata, never tracker or cast IDs.
                 val rangeCandidate = allowRangeReuse && !directMatch &&
-                    imdb != null && imdb == identity.imdb && tmdb != null && tmdb == anchorTmdb
+                    imdb != null && imdb == identity.imdb && tmdb != null && tmdb == anchorTmdb &&
+                    sync?.get("metadata_tmdb_id") == tmdb && sync?.get("metadata_tmdb_type") == "tv"
                 if (!directMatch && !rangeCandidate) {
                     MetaTrace.log("SOURCE_MAPPING", "payload=${raw.hashCode()} season=$season result=IDENTITY_OR_SEASON_MISMATCH expectedImdb=${identity.imdb} expectedTmdb=$anchorTmdb rowImdb=$imdb rowTmdb=$tmdb claims=$claims preferred=${ElevateWatchHistoryRules.preferredSeason(claims)}")
                     continue
@@ -265,17 +277,18 @@ internal object ElevateMediaIdentity {
                     val rows = sourceStatuses.filterKeys { it.first == season }.values
                     if (rows.isEmpty() || rows.any { status ->
                             val absolute = status.absolute
-                            absolute == null || tmdbRanges.count { range ->
-                                absolute >= range.start && (range.end == null || absolute <= range.end)
-                            } != 1
+                            val target = status.tmdbTarget
+                            absolute == null || target == null || target.second != absolute ||
+                                tmdbRanges.singleOrNull { range ->
+                                    absolute >= range.start && (range.end == null || absolute <= range.end)
+                                }?.season != target.first
                         }) {
                         MetaTrace.log("SOURCE_MAPPING", "season=$season result=RANGE_NOT_PROVEN")
                         continue
                     }
-                    put(season, ElevateAnimeIdResolver.Mapping(null, null, null, imdb, tmdb,
-                        tmdbRanges = tmdbRanges))
-                    MetaTrace.log("SOURCE_MAPPING", "season=$season result=RANGE_ONLY_REUSE")
-                    continue
+                    // Preserve the original supplier claims and offsets. The map key
+                    // is the app season, not a replacement for any supplier season.
+                    MetaTrace.log("SOURCE_MAPPING", "season=$season result=RANGE_REUSE")
                 }
                 val alternate = row.optString("alternateImdbId").takeIf(imdbPattern::matches)
                 val imdbFirst = n("alternateImdbFromEpisode").takeIf { alternate == null || alternate == imdb }

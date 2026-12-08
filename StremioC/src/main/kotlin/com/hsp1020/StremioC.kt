@@ -201,9 +201,6 @@ private object MetadataDiskCache {
         return File(dir, "${kind}_${hash}.gz")
     }
 
-    fun seasonReference(key: String): String? =
-        directory()?.let { target(it, "season", key).name }
-
     suspend fun invalidate(kind: String, key: String) = withContext(Dispatchers.IO) {
         val dir = directory() ?: return@withContext
         val file = target(dir, kind, key)
@@ -340,6 +337,7 @@ private object MetadataDiskCache {
     }
 
     private fun pruneQuota(dir: File) {
+        var retried = false
         while (true) {
             val started = MetaTrace.now()
             var count = 0
@@ -354,8 +352,9 @@ private object MetadataDiskCache {
                         it.lastModified() < cutoff }?.forEach { it.delete() }
                 }
                 data class Snapshot(val file: File, val bytes: Long, val touched: Long)
-                val entries = dir.listFiles()?.filter { it.isFile && it.name.endsWith(".gz") }
-                    .orEmpty().map { Snapshot(it, it.length(), it.lastModified()) }
+                val files = dir.listFiles() ?: throw java.io.IOException("Cache directory listing failed")
+                val entries = files.filter { it.isFile && it.name.endsWith(".gz") }
+                    .map { Snapshot(it, it.length(), it.lastModified()) }
                 count = entries.size
                 var total = entries.sumOf { it.bytes }
                 val removed = HashSet<File>()
@@ -376,16 +375,19 @@ private object MetadataDiskCache {
                         if (entry.file !in removed) evict(entry)
                     }
                 }
-                success = true
+                success = total <= MAX_BYTES && entries.groupBy { it.file.name.substringBeforeLast('_') }
+                    .all { (kind, group) -> group.count { it.file !in removed } <= (entryLimits[kind] ?: Int.MAX_VALUE) }
             } catch (_: Exception) {
                 // Cache maintenance is best effort; a subsequent write retries.
             }
-            MetaTrace.log("DISK_QUOTA", "files=$count ms=${MetaTrace.now() - started} success=$success")
             val repeat = synchronized(lock) {
-                quotaChecked = success
+                // A concurrent rename/invalidation changes the snapshot's actual quota.
+                val changed = changedDuringQuota.isNotEmpty()
+                quotaChecked = success && !changed
+                MetaTrace.log("DISK_QUOTA", "files=$count ms=${MetaTrace.now() - started} success=$quotaChecked changed=$changed")
                 lastQuotaCheckAtMs = android.os.SystemClock.elapsedRealtime()
                 changedDuringQuota.clear()
-                if (success && writesSinceQuotaCheck >= QUOTA_CHECK_WRITES) {
+                if (!retried && (changed || !success && writesSinceQuotaCheck > 0)) {
                     writesSinceQuotaCheck = 0
                     true
                 } else {
@@ -394,6 +396,7 @@ private object MetadataDiskCache {
                 }
             }
             if (!repeat) return
+            retried = true
         }
     }
 }
@@ -5143,7 +5146,9 @@ open class StremioC(
         val fetchedPoster: String? = null,
         val fetchedGenres: List<String> = emptyList(),
         val verifiedTmdbId: String? = null,
-        val creators: List<TmdbCreditPerson>? = null
+        val creators: List<TmdbCreditPerson>? = null,
+        val episodeTmdbStamps: Map<Int, Long> = emptyMap(),
+        val episodeTmdbLocale: String? = null
     )
 
     private data class ProviderArtInfo(
@@ -5668,6 +5673,7 @@ open class StremioC(
             )
 
             val episodeTmdbMeta = ConcurrentHashMap<String, TmdbEpisode>()
+            val episodeTmdbStamps = ConcurrentHashMap<Int, Long>()
 
             val langCode = StremioTmdb.language()
 
@@ -5726,6 +5732,7 @@ open class StremioC(
                                         }
 
                                         MetaTrace.log("TMDB_SEASON_CACHE", "id=$tmdbIdStr season=$seasonNum locale=$langCode key=${seasonUrl.hashCode()} origin=STREMIOC_LOAD state=${if (ram != null) "RAM" else if (cachedSeason != null) "DISK" else "MISS"}")
+                                        var stamp = cachedSeason?.second
                                         val seasonRes = if (cachedSeason != null) {
                                             cachedSeason.first
                                         } else {
@@ -5734,13 +5741,23 @@ open class StremioC(
                                                 if (fetchedSeasonText.isNotBlank()) parseJson<TmdbSeasonDetail>(fetchedSeasonText) else null
                                             }
                                             if (fetchedSeason != null) {
-                                                tmdbSeasonCache[seasonCacheKey] = Pair(fetchedSeason, System.currentTimeMillis())
-                                                MetadataDiskCache.write("season", seasonCacheKey, fetchedSeasonText)
+                                                val fetchedAt = System.currentTimeMillis()
+                                                stamp = fetchedAt
+                                                tmdbSeasonCache[seasonCacheKey] = Pair(fetchedSeason, fetchedAt)
+                                                MetadataDiskCache.write("season", seasonCacheKey, fetchedSeasonText, at = fetchedAt)
                                             }
                                             fetchedSeason
                                         }
 
                                         seasonRes?.episodes?.forEach { ep -> if (ep.episodeNumber != null) episodeTmdbMeta["${seasonNum}_${ep.episodeNumber}"] = ep }
+                                        val seasonRows = seasonRes?.episodes
+                                        if (seasonRes?.seasonNumber == seasonNum &&
+                                            !seasonRows.isNullOrEmpty() &&
+                                            seasonRows.all { (it.episodeNumber ?: 0) > 0 } &&
+                                            seasonRows.map { it.episodeNumber }.distinct().size == seasonRows.size &&
+                                            seasonUrl.toHttpUrlOrNull()?.queryParameter("language").equals(langCode, true)) {
+                                            stamp?.let { episodeTmdbStamps[seasonNum] = it }
+                                        }
                                     }
                                 }
                                 Unit
@@ -5902,7 +5919,8 @@ open class StremioC(
                 detailRes.id?.toString()?.takeIf { it == tmdbIdStr &&
                     finalImdbId?.let { imdb -> IMDB_ID_REGEX.matches(imdb) &&
                         detailRes.external_ids?.imdb_id == imdb } == true },
-                detailRes.createdBy?.takeIf { !isMovie && detailRes.id?.toString() == tmdbIdStr }
+                detailRes.createdBy?.takeIf { !isMovie && detailRes.id?.toString() == tmdbIdStr },
+                episodeTmdbStamps.toMap(), langCode
             )
         }
 
@@ -6121,7 +6139,13 @@ open class StremioC(
                         .put("available", video.available ?: org.json.JSONObject.NULL)
                         .put("released", video.released ?: org.json.JSONObject.NULL)
                         .put("firstAired", video.firstAired ?: org.json.JSONObject.NULL)
-                        .put("absolute", video.absoluteEpisode ?: org.json.JSONObject.NULL))
+                        .put("absolute", video.absoluteEpisode ?: org.json.JSONObject.NULL)
+                        .apply {
+                            if (mappedKey != null) {
+                                put("tmdbSeason", mappedKey.substringBefore('_').toIntOrNull())
+                                put("tmdbEpisode", mappedKey.substringAfter('_').toIntOrNull())
+                            }
+                        })
                     processedEpisodes.add(ep)
                 }
             }
@@ -6432,7 +6456,7 @@ open class StremioC(
                     val jobs = mutableMapOf<Int, Deferred<AnimeSeasonMapping?>>()
                     for (season in eligible) {
                         val rows = regular[season].orEmpty()
-                        if (rows.isEmpty() || rows.any { it.absoluteEpisode == null })
+                        if (season == eligible.firstOrNull() || rows.isEmpty() || rows.any { it.absoluteEpisode == null })
                             jobs[season] = async(Dispatchers.IO) { lookup(season) }
                     }
                     var sharedRanges: AnimeSeasonMapping? = null
@@ -6444,9 +6468,10 @@ open class StremioC(
                             reused
                         } else jobs[season]?.await() ?: if (season in jobs) null else lookup(season)
                         if (mapping != null) results[season] = mapping
-                        if (sharedRanges == null && mapping?.tmdbRanges?.isNotEmpty() == true) {
+                        if (sharedRanges == null && mapping?.tmdbRanges?.isNotEmpty() == true)
                             sharedRanges = mapping
-                            for (next in eligible.drop(index + 1)) {
+                        if (index == 0) {
+                            for (next in eligible.drop(1)) {
                                 if (next !in jobs && reusable(next, sharedRanges) == null)
                                     jobs[next] = async(Dispatchers.IO) { lookup(next) }
                             }
@@ -6735,18 +6760,34 @@ open class StremioC(
                     syncData["metadata_tmdb_id"] = id
                     tmdbType?.let { syncData["metadata_tmdb_type"] = it }
                     if (tmdbType == "tv") {
-                        val references = org.json.JSONObject()
-                        tmdbData?.episodeTmdbMeta?.keys.orEmpty().mapNotNull {
-                            it.substringBefore('_').toIntOrNull()?.takeIf { n -> n in 0..99 }
-                        }.distinct().forEach { season ->
-                            val url = provider.buildTmdbUrl("/tv/$id/season/$season")
-                            if (url.isNotBlank()) MetadataDiskCache.seasonReference(url)?.let {
-                                references.put(season.toString(), it)
+                        // Portable metadata only: no consumer or disk-cache dependency.
+                        tmdbData?.let { data ->
+                            val seasons = org.json.JSONObject()
+                            data.episodeTmdbMeta.entries.groupBy {
+                                it.key.substringBefore('_').toIntOrNull()
+                            }.forEach { (season, rows) ->
+                                if (season == null || season < 0) return@forEach
+                                val stamp = data.episodeTmdbStamps[season] ?: return@forEach
+                                val episodes = org.json.JSONArray()
+                                rows.forEach { (_, ep) ->
+                                    episodes.put(org.json.JSONObject()
+                                        .put("episode_number", ep.episodeNumber)
+                                        .put("name", ep.name).put("overview", ep.overview)
+                                        .put("air_date", ep.airDate).put("vote_average", ep.voteAverage?.takeIf { it.isFinite() })
+                                        .put("runtime", ep.runtime).put("still_path", ep.stillPath))
+                                }
+                                seasons.put(season.toString(), org.json.JSONObject()
+                                    .put("at", stamp).put("count", rows.size).put("episodes", episodes))
+                            }
+                            if (seasons.length() > 0 && data.episodeTmdbLocale != null) {
+                                val payload = org.json.JSONObject()
+                                    .put("id", id).put("locale", data.episodeTmdbLocale)
+                                    .put("seasons", seasons).toString()
+                                if (payload.length <= 2 * 1024 * 1024 &&
+                                    payload.toByteArray(Charsets.UTF_8).size <= 2 * 1024 * 1024)
+                                    syncData["metadata_tmdb_episode_data"] = payload
                             }
                         }
-                        if (references.length() > 0) syncData["metadata_tmdb_season_cache"] =
-                            org.json.JSONObject().put("id", id).put("locale", StremioTmdb.language())
-                                .put("files", references).toString()
                     }
                 }
 
@@ -7568,7 +7609,8 @@ private data class TmdbReleaseDateResult(@JsonProperty("iso_3166_1") val iso_316
 private data class TmdbReleaseDate(@JsonProperty("certification") val certification: String?)
 private data class TmdbContentRatings(@JsonProperty("results") val results: List<TmdbContentRatingResult>?)
 private data class TmdbContentRatingResult(@JsonProperty("iso_3166_1") val iso_3166_1: String?, @JsonProperty("rating") val rating: String?)
-private data class TmdbSeasonDetail(@JsonProperty("episodes") val episodes: List<TmdbEpisode>? = null)
+private data class TmdbSeasonDetail(@JsonProperty("episodes") val episodes: List<TmdbEpisode>? = null,
+    @JsonProperty("season_number") val seasonNumber: Int? = null)
 private data class TmdbEpisode(@JsonProperty("name") val name: String?, @JsonProperty("overview") val overview: String?, @JsonProperty("episode_number") val episodeNumber: Int?, @JsonProperty("air_date") val airDate: String?, @JsonProperty("vote_average") val voteAverage: Double?, @JsonProperty("runtime") val runtime: Int?, @JsonProperty("still_path") val stillPath: String? = null)
 
 private data class TmdbCreditsResponse(

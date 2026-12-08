@@ -71,41 +71,6 @@ internal object ElevateMetadataDiskCache {
         } catch (_: Exception) { null }
     } }
 
-    /** Optional provider-published reference to an existing raw TMDB season response.
-     * No plugin class dependency, no copied response in syncData, no API key in the reference. */
-    suspend fun readSourceSeason(sync: Map<String, String>?, id: String, season: Int,
-        locale: String): Entry? = withContext(Dispatchers.IO) {
-        val manifest = sync?.get("metadata_tmdb_season_cache")?.let {
-            runCatching { org.json.JSONObject(it) }.getOrNull()
-        } ?: return@withContext null
-        if (manifest.optString("id") != id || !manifest.optString("locale").equals(locale, true))
-            return@withContext null
-        val name = manifest.optJSONObject("files")?.optString(season.toString())
-            ?.takeIf { it.matches(Regex("season_[0-9a-f]{64}\\.gz")) } ?: return@withContext null
-        val dir = CloudStreamApp.context?.filesDir?.let { File(it, "stremioc-metadata-v1") }
-            ?: return@withContext null
-        val target = File(dir, name)
-        if (!target.isFile || target.length() > MAX_FILE_BYTES) return@withContext null
-        try {
-            GZIPInputStream(target.inputStream()).bufferedReader(Charsets.UTF_8).use { reader ->
-                val stamp = reader.readLine()?.toLongOrNull() ?: return@use null
-                val ttl = 12L * 60 * 60 * 1000
-                if (System.currentTimeMillis() - stamp !in 0 until ttl) return@use null
-                val body = StringBuilder()
-                val chunk = CharArray(8192)
-                while (true) {
-                    val size = reader.read(chunk)
-                    if (size < 0) break
-                    if (body.length + size > MAX_RAW_BYTES) return@use null
-                    body.append(chunk, 0, size)
-                }
-                val value = body.toString()
-                if (value.toByteArray(Charsets.UTF_8).size > MAX_RAW_BYTES) null
-                else Entry(value, stamp, ttl)
-            }
-        } catch (_: Exception) { null }
-    }
-
     suspend fun write(kind: String, key: String, body: String, ttlMs: Long,
         at: Long = System.currentTimeMillis()) {
         if (ttlMs <= 0L || body.contains("data:image/", true) ||
@@ -170,6 +135,7 @@ internal object ElevateMetadataDiskCache {
     }
 
     private fun pruneQuota(dir: File) {
+        var retried = false
         while (true) {
             val started = MetaTrace.now()
             var count = 0
@@ -184,8 +150,9 @@ internal object ElevateMetadataDiskCache {
                         it.lastModified() < cutoff }?.forEach { it.delete() }
                 }
                 data class Snapshot(val file: File, val bytes: Long, val touched: Long)
-                val entries = dir.listFiles()?.filter { it.isFile && it.name.endsWith(".gz") }
-                    .orEmpty().map { Snapshot(it, it.length(), it.lastModified()) }
+                val files = dir.listFiles() ?: throw java.io.IOException("Cache directory listing failed")
+                val entries = files.filter { it.isFile && it.name.endsWith(".gz") }
+                    .map { Snapshot(it, it.length(), it.lastModified()) }
                 count = entries.size
                 var total = entries.sumOf { it.bytes }
                 val removed = HashSet<File>()
@@ -206,16 +173,19 @@ internal object ElevateMetadataDiskCache {
                         if (entry.file !in removed) evict(entry)
                     }
                 }
-                success = true
+                success = total <= MAX_TOTAL_BYTES && entries.groupBy { it.file.name.substringBeforeLast('_') }
+                    .all { (kind, group) -> group.count { it.file !in removed } <= (limits[kind] ?: Int.MAX_VALUE) }
             } catch (_: Exception) {
                 // Cache maintenance is best effort; a subsequent write retries.
             }
-            MetaTrace.log("DISK_QUOTA", "files=$count ms=${MetaTrace.now() - started} success=$success")
             val repeat = synchronized(lock) {
-                quotaChecked = success
+                // A concurrent rename/invalidation changes the snapshot's actual quota.
+                val changed = changedDuringQuota.isNotEmpty()
+                quotaChecked = success && !changed
+                MetaTrace.log("DISK_QUOTA", "files=$count ms=${MetaTrace.now() - started} success=$quotaChecked changed=$changed")
                 lastQuotaCheckMs = SystemClock.elapsedRealtime()
                 changedDuringQuota.clear()
-                if (success && writesSinceQuota >= QUOTA_CHECK_WRITES) {
+                if (!retried && (changed || !success && writesSinceQuota > 0)) {
                     writesSinceQuota = 0
                     true
                 } else {
@@ -224,6 +194,7 @@ internal object ElevateMetadataDiskCache {
                 }
             }
             if (!repeat) return
+            retried = true
         }
     }
 

@@ -11,6 +11,8 @@ import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
@@ -297,7 +299,9 @@ internal object ElevateIdResolver {
         val value = entry.body.takeUnless { it == "null" }
         synchronized(tmdbCache) {
             val existing = tmdbCache[key]
-            if (existing != null && existing.at >= entry.at) return existing.value
+            if (existing != null && existing.at >= entry.at &&
+                System.currentTimeMillis() - existing.at in 0 until
+                    (if (existing.value == null) MISSING_TTL else POSITIVE_TTL)) return existing.value
             tmdbCache[key] = Cached(entry.at, value)
             if (tmdbCache.size > 256) tmdbCache.remove(tmdbCache.keys.first())
         }
@@ -334,6 +338,7 @@ internal object ElevateIdResolver {
                         val apiKey = tmdbApiKey()
                         if (apiKey == null) null else MetaTrace.permit(tmdbLimiter, "TMDB_ID", key) {
                             synchronized(tmdbCache) { state.httpStarted = true }
+                            currentCoroutineContext().ensureActive()
                             withTimeoutOrNull(8_000L) {
                             val type = if (movie) "movie" else "tv"
                             val response = MetaTrace.timed("TMDB_ID_HTTP", "$request:$key:$origin") {
