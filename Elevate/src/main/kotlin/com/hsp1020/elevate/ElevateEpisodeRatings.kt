@@ -24,6 +24,11 @@ internal class ElevateEpisodeRatings(private val fragment: Fragment, private val
     data class Input(val data: String, val season: Int, val number: Int,
         val target: Triple<String, Int, Int>? = null, val date: String? = null)
 
+    data class Request(
+        val inputs: List<Input>, val ids: ElevateMediaIdentity.Ids, val titleId: String?,
+        val mappings: List<ElevateAnimeIdResolver.Mapping>, val tmdbKeys: Set<String>, val anime: Boolean
+    )
+
     companion object {
         private fun audit(message: String) = android.util.Log.d("ElevateSimklAudit", message)
         private val localId = Regex("^(${ElevateMediaIdentity.animePrefixPattern}):([1-9][0-9]*)(?::([0-9]+))?(?::([1-9][0-9]*))?$")

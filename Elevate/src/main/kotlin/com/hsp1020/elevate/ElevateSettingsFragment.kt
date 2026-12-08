@@ -46,13 +46,13 @@ internal enum class ElevateFeature(
     val description: String
 ) {
     DETAIL_SEARCH("Navigation & Search", "Native Detail Search",
-        "Open full CloudStream search from the title details and retain back navigation."),
+        "Open CloudStream search from title details."),
     ACTOR_INFORMATION("Navigation & Search", "Actor Information",
-        "Show shared TMDB and AniList actor details, character/voice cast, creators and directors from sync IDs."),
+        "Show actor details, characters, voice actors, creators and directors."),
     PROVIDER_ORDER("Navigation & Search", "Provider Ordering",
-        "Use saved provider order on Home and Search, including related search providers."),
+        "Apply saved provider order to Home and Search."),
     LOCALIZED_SEARCH_SUGGESTIONS("Navigation & Search", "Localized Search Suggestions",
-        "Show TMDB titles in the app language and request suggestions 120ms after typing stops."),
+        "Show TMDB search suggestions in the app language."),
     ARTWORK_TRAILERS("Home & Library", "Detail Backdrop & Trailer Picker",
         "Keep detail backgrounds and logos visible, and play trailers from a separate picker instead of replacing the artwork."),
     HERO_CAROUSEL("Home & Library", "Hide Home Hero Carousel",
@@ -60,7 +60,7 @@ internal enum class ElevateFeature(
     PHONE_HERO_LAYOUT("Home & Library", "Phone Home Hero Layout",
         "Rearrange the phone Home hero artwork, title, ratings and plot. Unavailable when Hide Home Hero Carousel is enabled."),
     LIVE_HOME_AUTOPLAY("Home & Library", "Live Home Autoplay",
-        "Play live streams directly when selecting a Home catalog card; keep native player back navigation."),
+        "Play live streams directly from Home."),
     HOME_REPAIR("Home & Library", "Home Poster Refresh",
         "Repair stale Home cards when switching providers."),
     ORIGINAL_THUMBNAIL_RATIOS("Home & Library", "Original Thumbnail Ratios",
@@ -73,10 +73,10 @@ internal enum class ElevateFeature(
         "Swap displayed detail metadata from TMDB or an AIOMetadata addon without changing playback and sync data."),
     PLOT_TRANSLATION("Home & Library", "Plot Translation",
         "Translate content descriptions, episode titles and episode descriptions into the app language, retaining original episode titles in parentheses."),
-    PMDB_RATINGS("Home & Library", "PMDB Ratings",
-        "Show PublicMetaDB ratings on home previews and detail pages without an API key."),
+    PMDB_RATINGS("Home & Library", "Enhanced Ratings",
+        "Show PublicMetaDB ratings on home previews and detail pages, plus IMDb and TMDB episode ratings in TMDB Metadata Swap mode."),
     EXTERNAL_DOWNLOADS("Home & Library", "External Downloads",
-        "Send native download requests directly to the selected app and recognize files in CloudStream's download folder."),
+        "Download videos using an external app and recognize downloaded files in CloudStream."),
     LIBRARY_POSTERS("Home & Library", "Custom Posters",
         "Replace library and detail recommendation covers via RPDB, XRDB, OPDB, AIORatings, TOP Posters or EasyRatingsDB."),
     AUTO_MARK_WATCHED("Home & Library", "Auto Mark Episodes Watched at 80%",
@@ -94,15 +94,15 @@ internal enum class ElevateFeature(
     SUBTITLE_REFRESH("Playback & Subtitles", "Subtitle Refresh",
         "Enable manual and long-press automatic refresh for external text subtitles across providers."),
     EMBEDDED_SUBTITLES("Playback & Subtitles", "Embedded Subtitle Management",
-        "Prefer embedded subtitles matching CloudStream's subtitle auto-select language and remove stale tracks when videos change."),
+        "Automatically select embedded subtitles in the preferred language and manage tracks."),
     SUBTITLE_LANGUAGE_NAMES("Playback & Subtitles", "Subtitle Language Names",
-        "Localize online subtitle languages and group matching tracks using CloudStream's native language names."),
+        "Localize subtitle language names and group matching tracks."),
     AUDIO_TRACKS("Playback & Subtitles", "Automatic Audio Language",
         "Select app-language audio, then the title's original language, then English. Keep the default if none match."),
     SKIP("Playback & Subtitles", "Unified Skip Intervals",
         "Provide skip segments using native timestamps, AniSkip, Anime Skip, IntroDb and TheIntroDB. Configure automatic skipping separately below."),
     OPENING_SKIP_BUTTON("Playback & Subtitles", "Opening Skip Button",
-        "Enable the native opening skip button for TV series without changing their content type."),
+        "Show the opening skip button for TV series."),
     PIP_LIBRARY_BROWSE("Playback & Subtitles", "Browse Library in PiP",
         "Keep native Android PiP playback while browsing CloudStream Home, Search and Library."),
     PIP_BUTTON("Playback & Subtitles", "Picture-in-Picture Button",
@@ -112,11 +112,11 @@ internal enum class ElevateFeature(
     BLOCK_DONATION_POPUPS("Stability & Repairs", "Block Donation Popups",
         "Prevent extension donation dialogs from appearing."),
     HTTP_RESPONSE_CLEANUP("Stability & Repairs", "HTTP Response Cleanup",
-        "Release unused network responses from StreamPlay/CineStream and header-only requests to help prevent connection leaks."),
+        "Help prevent network connection leaks."),
     NATIVE_LISTENER_CLEANUP("Stability & Repairs", "List Scroll Listener Cleanup",
-        "Remove duplicate, outdated scroll listeners from Home and the player episode list while keeping current listeners active."),
+        "Prevent scrolling issues caused by duplicate listeners."),
     SUBTITLE_SYNC_REPAIR("Stability & Repairs", "Subtitle Sync List Recovery",
-        "Restore the subtitle sync list from the active subtitle renderer if CloudStream loses its decoder reference.")
+        "Restore missing subtitle sync lists.")
 }
 
 internal object ElevateFeaturePrefs {
@@ -735,8 +735,8 @@ class ElevateSettingsFragment(private val host: FragmentActivity) {
         content.addView(allocationRow)
         content.addView(allocationControls)
         allocationControls.addView(TextView(ctx).apply {
-            text = "Start the 10-minute allocation sampling (two 5-minute Perfetto segments), reproduce the issue, " +
-                "then press Stop once (or let 10 minutes finish automatically). HPROF starts without waiting for the Perfetto file; a Java heap " +
+            text = "Start the 10-minute allocation sampling, reproduce the issue, " +
+                "then press Stop or let recording finish automatically. A Java heap " +
                 "dump may pause the app. Export both files and timing notes together as one ZIP."
             applyElevateSettingsText(13f, 400, 17f)
             alpha = 0.80f

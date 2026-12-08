@@ -48,12 +48,13 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.util.Locale
 import kotlin.math.round
 import kotlin.math.roundToInt
 
-/** PMDB ratings on native result screens, independent of any metadata provider plugin. */
+/** Title and episode ratings on native screens, independent of any metadata provider plugin. */
 internal class ElevateMdbRatings(
     private val application: Application,
     private val artwork: Resources?
@@ -65,6 +66,63 @@ internal class ElevateMdbRatings(
     private var previewModel: ResultViewModel2? = null
     private var previewObserver: Observer<Resource<ResultData>?>? = null
     private val bindings = mutableMapOf<Fragment, Binding>()
+    private val episodeBindings = mutableMapOf<Fragment, EpisodeBinding>()
+    private val prefs = application.getSharedPreferences(ElevateFeaturePrefs.FILE, android.content.Context.MODE_PRIVATE)
+
+    private fun episodeRatingsEnabled(): Boolean =
+        prefs.getBoolean(ElevateFeature.PMDB_RATINGS.name, false) &&
+            prefs.getBoolean(ElevateFeature.METADATA_SWAP.name, false) &&
+            prefs.getString(ElevateFeaturePrefs.METADATA_SWAP_PROVIDER, "TMDB") == "TMDB"
+
+    private inner class EpisodeBinding(val fragment: Fragment, val request: ElevateEpisodeRatings.Request) {
+        private val root = fragment.view
+        private val presentation = ElevateEpisodeRatings(fragment, artwork)
+        private var job: Job? = null
+
+        fun start() {
+            presentation.show(emptyMap(), request.tmdbKeys)
+            android.util.Log.d("ElevateSimklAudit",
+                "RATING schedule anime=${request.anime} title=${request.titleId} inputs=${request.inputs.size} tmdb=${request.tmdbKeys.size}")
+            if (request.inputs.isEmpty()) return
+            job = io.launch {
+                val scores = try {
+                    ElevateEpisodeRatings.fetch(request.inputs, request.ids, request.titleId,
+                        request.mappings, request.anime)
+                } catch (e: CancellationException) { throw e }
+                catch (_: Exception) { emptyMap() }
+                withContext(Dispatchers.Main.immediate) {
+                    if (episodeBindings[fragment] !== this@EpisodeBinding ||
+                        !episodeRatingsEnabled() || !fragment.isAdded || fragment.view !== root) return@withContext
+                    android.util.Log.d("ElevateSimklAudit",
+                        "RATING publish matched=${scores.size} rated=${scores.values.count { it != null }} tmdb=${request.tmdbKeys.size}")
+                    presentation.show(scores, request.tmdbKeys)
+                }
+            }
+        }
+
+        fun stop() {
+            job?.cancel()
+            job = null
+            presentation.clear()
+        }
+    }
+
+    fun setEpisodeRatings(fragment: Fragment, request: ElevateEpisodeRatings.Request?) {
+        if (request == null || !episodeRatingsEnabled() || !fragment.isAdded || fragment.view == null) {
+            episodeBindings.remove(fragment)?.stop()
+            return
+        }
+        if (episodeBindings[fragment]?.request === request) return
+        episodeBindings.remove(fragment)?.stop()
+        val binding = EpisodeBinding(fragment, request)
+        episodeBindings[fragment] = binding
+        binding.start()
+    }
+
+    private fun clearEpisodeRatings() {
+        episodeBindings.values.toList().forEach { it.stop() }
+        episodeBindings.clear()
+    }
     private var homeBinding: HomeBinding? = null
     private data class Key(val provider: String, val id: String, val movie: Boolean)
     private data class Cached(val until: Long, val values: List<String>)
@@ -312,13 +370,14 @@ internal class ElevateMdbRatings(
         override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
         override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
         override fun afterTextChanged(s: Editable?) { if (!rendering) render() }
+        private val pageObserver = Observer<Resource<ResultData>?> { state ->
+            (state as? Resource.Success<ResultData>)?.value?.let(::update)
+        }
+
         fun start() {
             view.addTextChangedListener(this)
             nativeRating?.addTextChangedListener(ratingWatcher)
-            model.page.observe(fragment.viewLifecycleOwner) { state ->
-                val data = (state as? Resource.Success<ResultData>)?.value ?: return@observe
-                update(data)
-            }
+            model.page.observe(fragment.viewLifecycleOwner, pageObserver)
             (model.page.value as? Resource.Success<ResultData>)?.value?.let(::update)
         }
         fun update(data: ResultData) {
@@ -400,6 +459,7 @@ internal class ElevateMdbRatings(
         fun stop() {
             active = false
             generation++
+            model.page.removeObserver(pageObserver)
             view.removeCallbacks(tvPopup)
             nativeRating?.removeCallbacks(ratingRefresh)
             nativeRating?.removeTextChangedListener(ratingWatcher)
@@ -799,6 +859,7 @@ internal class ElevateMdbRatings(
             bindings[f]?.let { it.render() } ?: f.view?.let { attach(f, it) }
         }
         override fun onFragmentViewDestroyed(fm: FragmentManager, f: Fragment) {
+            episodeBindings.remove(f)?.stop()
             bindings.remove(f)?.stop()
             if (homeBinding?.fragment === f) {
                 homeBinding?.stop()
@@ -868,6 +929,7 @@ internal class ElevateMdbRatings(
         if (host === activity) return
         host?.supportFragmentManager?.unregisterFragmentLifecycleCallbacks(fragments)
         detachPreview()
+        clearEpisodeRatings()
         bindings.values.toList().forEach { it.stop() }
         bindings.clear()
         homeBinding?.stop()
@@ -898,6 +960,7 @@ internal class ElevateMdbRatings(
         homeBinding?.stop()
         homeBinding = null
         host = null
+        clearEpisodeRatings()
         bindings.values.toList().forEach { it.stop() }
         bindings.clear()
         io.cancel()
@@ -913,6 +976,7 @@ internal class ElevateMdbRatings(
             homeBinding?.stop()
             homeBinding = null
             host = null
+            clearEpisodeRatings()
             bindings.values.toList().forEach { it.stop() }
             bindings.clear()
         }

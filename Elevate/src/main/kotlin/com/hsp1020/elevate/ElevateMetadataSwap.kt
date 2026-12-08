@@ -59,7 +59,7 @@ import java.lang.reflect.InvocationTargetException
 /** Metadata presentation only: playback, episode identity and sync data remain provider-owned. */
 internal class ElevateMetadataSwap(
     private val application: Application,
-    private val artwork: android.content.res.Resources?,
+    private val onEpisodeRatingContext: (Fragment, ElevateEpisodeRatings.Request?) -> Unit,
     private val onPlotReady: (Fragment) -> Unit = {}
 ) :
     Application.ActivityLifecycleCallbacks {
@@ -880,45 +880,17 @@ internal class ElevateMetadataSwap(
         private var detailLocale: String = ""
         private var job: Job? = null
         private var episodeJob: Job? = null
-        private var ratingJob: Job? = null
-        private val episodeRatings = ElevateEpisodeRatings(fragment, artwork)
+        // Retain only the verified metadata coordinates so Ratings can be enabled
+        // on an already-loaded page without repeating Metadata Swap.
+        private var ratingContext: ElevateEpisodeRatings.Request? = null
 
-        private fun clearEpisodeRatings() {
-            ratingJob?.cancel()
-            ratingJob = null
-            episodeRatings.clear()
+        private fun setRatingContext(context: ElevateEpisodeRatings.Request?) {
+            ratingContext = context
+            onEpisodeRatingContext(fragment, context)
         }
 
-        private fun requestEpisodeRatings(
-            inputs: List<ElevateEpisodeRatings.Input>,
-            ids: ElevateMediaIdentity.Ids,
-            animeId: String?,
-            mappings: List<ElevateAnimeIdResolver.Mapping>,
-            tmdbKeys: Set<String>, anime: Boolean
-        ) {
-            if (metadata?.source != "TMDB" ||
-                prefs.getString(ElevateFeaturePrefs.METADATA_SWAP_PROVIDER, "TMDB") != "TMDB") return
-            val generation = serial
-            ratingJob?.cancel()
-            // TMDB presentation is independent of the IMDb request and its outcome.
-            episodeRatings.show(emptyMap(), tmdbKeys)
-            android.util.Log.d("ElevateSimklAudit",
-                "RATING schedule anime=$anime title=$animeId inputs=${inputs.size} tmdb=${tmdbKeys.size}")
-            if (inputs.isEmpty()) return
-            ratingJob = scope.launch {
-                val ratings = try { withContext(Dispatchers.IO) {
-                    ElevateEpisodeRatings.fetch(inputs, ids, animeId, mappings, anime)
-                } } catch (e: CancellationException) { throw e }
-                catch (_: Exception) { emptyMap() }
-                if (generation == serial && fragment.isAdded &&
-                    metadata?.source == "TMDB" &&
-                    prefs.getString(ElevateFeaturePrefs.METADATA_SWAP_PROVIDER, "TMDB") == "TMDB" &&
-                    prefs.getBoolean(ElevateFeature.METADATA_SWAP.name, false)) {
-                    android.util.Log.d("ElevateSimklAudit",
-                        "RATING publish matched=${ratings.size} rated=${ratings.values.count { it != null }} tmdb=${tmdbKeys.size}")
-                    episodeRatings.show(ratings, tmdbKeys)
-                }
-            }
+        fun replayRatingContext() {
+            ratingContext?.let { onEpisodeRatingContext(fragment, it) }
         }
         private var directPrefetch: Pair<Pair<String, String>, Deferred<ElevateAnimeIdResolver.Mapping?>>? = null
         private var seasonPrefetch: Pair<SeasonMappingPlan, Deferred<Map<Int, ElevateAnimeIdResolver.Mapping?>>>? = null
@@ -998,7 +970,7 @@ internal class ElevateMetadataSwap(
                     swappedEpisodes = null
                     finalPlotEpisodes = null
                     metadata = null
-                    clearEpisodeRatings()
+                    setRatingContext(null)
                     pendingPage = null
                     nativeResponse = null
                     nativeSeries = null
@@ -1219,7 +1191,7 @@ internal class ElevateMetadataSwap(
             original = page
             swapped = null
             metadata = null
-            clearEpisodeRatings()
+            setRatingContext(null)
             detailId = null
             nativeResponse = runCatching { responseField?.get(model) as? LoadResponse }.getOrNull()
             pendingPage = null
@@ -1664,6 +1636,7 @@ internal class ElevateMetadataSwap(
                     return
                 }
                 if (pendingHostBase == base && episodeJob?.isActive == true) return
+                setRatingContext(null)
                 resolvedHostBase = null
                 resolvedHostResult = null
                 pendingHostBase = base
@@ -2408,7 +2381,8 @@ internal class ElevateMetadataSwap(
                         ElevateEpisodeRatings.Input(ep.data, s, ep.episode,
                             ratingTargets[key], tmdbEpisodes[key]?.date)
                     }
-                    requestEpisodeRatings(ratingInputs, ids, ratingTitle, ratingMappings, tmdbKeys, anime)
+                    setRatingContext(ElevateEpisodeRatings.Request(
+                        ratingInputs, ids, ratingTitle, ratingMappings, tmdbKeys, anime))
                 }
             }
         }
@@ -2432,7 +2406,7 @@ internal class ElevateMetadataSwap(
 
         fun stop(restoreOriginal: Boolean = false) {
             clearPresentation(model, clearPlayer = restoreOriginal)
-            clearEpisodeRatings()
+            setRatingContext(null)
             job?.cancel()
             resetMappingPrefetch()
             episodeJob?.cancel()
@@ -2496,6 +2470,10 @@ internal class ElevateMetadataSwap(
 
     fun plotReady(fragment: Fragment, episodes: Boolean): Boolean =
         screens[fragment]?.plotReady(episodes) ?: false
+
+    fun replayEpisodeRatings() {
+        screens.values.toList().forEach { it.replayRatingContext() }
+    }
 
     fun refresh() {
         if (lastPlayerPlot?.matchesSettings() == false) lastPlayerPlot = null
