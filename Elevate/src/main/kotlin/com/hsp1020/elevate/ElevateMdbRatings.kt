@@ -34,6 +34,8 @@ import com.lagradost.cloudstream3.app
 import com.lagradost.cloudstream3.mvvm.Resource
 import com.lagradost.cloudstream3.ui.result.ResultData
 import com.lagradost.cloudstream3.ui.result.ResultEpisode
+import com.lagradost.cloudstream3.ui.result.ResultFragmentPhone
+import com.lagradost.cloudstream3.ui.result.ResultFragmentTv
 import com.lagradost.cloudstream3.ui.result.ResultViewModel2
 import com.lagradost.cloudstream3.utils.AppContextUtils.html
 import kotlinx.coroutines.CancellationException
@@ -958,9 +960,7 @@ internal class ElevateMdbRatings(
     }
 
     private fun attach(fragment: Fragment, root: View) {
-        if (fragment.javaClass.name in setOf(
-                "com.lagradost.cloudstream3.ui.result.ResultFragmentPhone",
-                "com.lagradost.cloudstream3.ui.result.ResultFragmentTv") &&
+        if ((fragment is ResultFragmentPhone || fragment is ResultFragmentTv) &&
             !episodeBindings.containsKey(fragment)) {
             runCatching { EpisodeBinding(fragment, root).also { episodeBindings[fragment] = it; it.start() } }
                 .onFailure { audit("EPISODE attach error=${it.javaClass.simpleName} at=${it.stackTrace.firstOrNull()}") }
