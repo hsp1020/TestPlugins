@@ -3,12 +3,6 @@ package com.hsp1020.elevate
 import android.app.Activity
 import android.app.Application
 import android.content.Context
-import androidx.navigation.NavOptions
-import com.lagradost.cloudstream3.utils.UIHelper.navigate
-import android.view.ViewTreeObserver
-import com.google.android.material.chip.Chip
-import com.google.android.material.chip.ChipGroup
-import com.lagradost.cloudstream3.utils.AppContextUtils.loadResult
 import android.net.Uri
 import android.os.Bundle
 import android.util.Log
@@ -65,6 +59,7 @@ import java.lang.reflect.InvocationTargetException
 /** Metadata presentation only: playback, episode identity and sync data remain provider-owned. */
 internal class ElevateMetadataSwap(
     private val application: Application,
+    private val artwork: android.content.res.Resources?,
     private val onPlotReady: (Fragment) -> Unit = {}
 ) :
     Application.ActivityLifecycleCallbacks {
@@ -92,8 +87,6 @@ internal class ElevateMetadataSwap(
         val title: Boolean, val plot: Boolean, val unavailable: Boolean
     )
 
-    private data class AddonLink(val name: String, val category: String, val url: String)
-
     private data class AioVideo(
         val season: Int?, val number: Int?,
         val meta: EpisodeMeta, val id: String?, val imdbId: String?,
@@ -117,7 +110,6 @@ internal class ElevateMetadataSwap(
         val tmdbAnimation: Boolean = false,
         val tmdbNonAnimation: Boolean = false,
         val tmdbSeasons: Map<Int, Int> = emptyMap(),
-        val links: List<AddonLink> = emptyList(),
         val aioTmdbId: String? = null,
         val aioLocale: String? = null,
         val aioId: String? = null
@@ -144,8 +136,7 @@ internal class ElevateMetadataSwap(
                 originalLanguage = originalLanguage ?: other.originalLanguage,
                 tmdbAnimation = tmdbAnimation || other.tmdbAnimation,
                 tmdbNonAnimation = tmdbNonAnimation || other.tmdbNonAnimation,
-                tmdbSeasons = tmdbSeasons.ifEmpty { other.tmdbSeasons },
-                links = links.ifEmpty { other.links }
+                tmdbSeasons = tmdbSeasons.ifEmpty { other.tmdbSeasons }
             )
         }
 
@@ -285,18 +276,6 @@ internal class ElevateMetadataSwap(
             { it.number ?: 0 }))
     }
 
-    private fun addonLinks(meta: JSONObject): List<AddonLink> {
-        val values = meta.optJSONArray("links") ?: return emptyList()
-        return (0 until values.length()).mapNotNull { index ->
-            val item = values.optJSONObject(index) ?: return@mapNotNull null
-            val category = item.string("category") ?: return@mapNotNull null
-            if (!category.equals("prequel", true) && !category.equals("sequel", true))
-                return@mapNotNull null
-            val url = item.string("url")?.takeIf { it.startsWith("stremio:///") }
-                ?: return@mapNotNull null
-            AddonLink(item.string("name") ?: return@mapNotNull null, category, url)
-        }.distinctBy { it.category to it.url }
-    }
 
     private fun addonActors(meta: JSONObject, preserveCrew: Boolean): Pair<List<ActorData>?, String?> {
         val extra = meta.optJSONObject("app_extras") ?: return null to null
@@ -545,7 +524,6 @@ internal class ElevateMetadataSwap(
             englishTitle = meta.string("english_title", "englishTitle"), videos = videos,
             originalLanguage = meta.string("original_language")
                 ?: meta.optJSONObject("_providerArt")?.string("originalLanguage"),
-            links = addonLinks(meta),
             aioTmdbId = meta.string("_tmdbId")?.takeIf {
                 meta.string("_metaProvider").equals("tmdb", true)
             },
@@ -902,6 +880,36 @@ internal class ElevateMetadataSwap(
         private var detailLocale: String = ""
         private var job: Job? = null
         private var episodeJob: Job? = null
+        private var ratingJob: Job? = null
+        private val episodeRatings = ElevateEpisodeRatings(fragment, artwork)
+
+        private fun clearEpisodeRatings() {
+            ratingJob?.cancel()
+            ratingJob = null
+            episodeRatings.clear()
+        }
+
+        private fun requestEpisodeRatings(
+            inputs: List<ElevateEpisodeRatings.Input>,
+            ids: ElevateMediaIdentity.Ids,
+            animeId: String?,
+            mappings: List<ElevateAnimeIdResolver.Mapping>,
+            tmdbKeys: Set<String>
+        ) {
+            if (inputs.isEmpty()) return
+            val generation = serial
+            ratingJob?.cancel()
+            ratingJob = scope.launch {
+                val ratings = try { withContext(Dispatchers.IO) {
+                    ElevateEpisodeRatings.fetch(inputs, ids, animeId, mappings)
+                } } catch (e: CancellationException) { throw e }
+                catch (_: Exception) { emptyMap() }
+                if (generation == serial && fragment.isAdded &&
+                    prefs.getBoolean(ElevateFeature.METADATA_SWAP.name, false)) {
+                    episodeRatings.show(ratings, tmdbKeys)
+                }
+            }
+        }
         private var directPrefetch: Pair<Pair<String, String>, Deferred<ElevateAnimeIdResolver.Mapping?>>? = null
         private var seasonPrefetch: Pair<SeasonMappingPlan, Deferred<Map<Int, ElevateAnimeIdResolver.Mapping?>>>? = null
 
@@ -945,106 +953,6 @@ internal class ElevateMetadataSwap(
                 initialMappings(plan)
             }
         }
-        private val relationChips = mutableListOf<Chip>()
-        private var linksWatching = false
-        private val linksLayoutListener = ViewTreeObserver.OnGlobalLayoutListener { bindLinks() }
-
-        private fun clearLinks() {
-            if (linksWatching) {
-                fragment.view?.viewTreeObserver?.takeIf { it.isAlive }
-                    ?.removeOnGlobalLayoutListener(linksLayoutListener)
-                linksWatching = false
-            }
-            relationChips.forEach { (it.parent as? android.view.ViewGroup)?.removeView(it) }
-            relationChips.clear()
-        }
-
-        private fun activateLinks() {
-            if (metadata?.source != "AIO" || metadata?.links.isNullOrEmpty()) return
-            fragment.view?.viewTreeObserver?.addOnGlobalLayoutListener(linksLayoutListener)
-            linksWatching = true
-            fragment.view?.post { bindLinks() }
-        }
-
-        private fun followLink(link: AddonLink) {
-            val uri = Uri.parse(link.url)
-            val parts = uri.pathSegments
-            if (uri.scheme != "stremio" || !uri.host.isNullOrEmpty() ||
-                parts.size != 3 || parts[0] != "detail" ||
-                parts[1] !in setOf("movie", "series")) return
-
-            // Confirm the provider can load the target rather than guessing from its class.
-            fragment.viewLifecycleOwner.lifecycleScope.launch {
-                val provider = model.currentRepo?.api
-                val pageUrl = original?.url.orEmpty()
-                val base = pageUrl.substringBefore("/meta/", "").trimEnd('/')
-                val linkedId = parts[2]
-                val source = linkedId.substringBefore(':')
-                val animeId = linkedId.substringAfter(':', "").toLongOrNull()
-                    ?.takeIf { it > 0L }
-                val canProbe = provider != null && pageUrl.contains("/meta/") &&
-                    base.isNotEmpty() && source in setOf("kitsu", "mal", "anilist") &&
-                    animeId != null
-                val verified = if (canProbe && provider != null) withContext(Dispatchers.IO) {
-                    withTimeoutOrNull(9_000L) {
-                        suspend fun tryId(id: String): String? {
-                            val url = "${base}/meta/${parts[1]}/${Uri.encode(id)}.json"
-                            val loaded = try { provider.load(url) }
-                                catch (cancelled: CancellationException) { throw cancelled }
-                                catch (_: Exception) { null }
-                            return url.takeIf { loaded != null }
-                        }
-                        tryId(linkedId) ?: ElevateAnimeIdResolver.resolve(source, animeId.toString())
-                            ?.let { mapped ->
-                                listOfNotNull(mapped.imdb, mapped.tmdb?.let { "tmdb:$it" })
-                                    .firstNotNullOfOrNull { tryId(it) }
-                            }
-                    }
-                } else null
-                if (!fragment.isAdded) return@launch
-                if (verified != null && provider != null) {
-                    fragment.activity?.loadResult(verified, provider.name, link.name)
-                    return@launch
-                }
-
-                // Actor-information fallback: unsupported routes open native global search.
-                val activity = fragment.activity ?: return@launch
-                val searchId = activity.resources.getIdentifier(
-                    "navigation_search", "id", activity.packageName)
-                if (searchId == 0) return@launch
-                val enter = activity.resources.getIdentifier("enter_anim", "anim", activity.packageName)
-                val exit = activity.resources.getIdentifier("exit_anim", "anim", activity.packageName)
-                activity.navigate(searchId, Bundle().apply {
-                    putString("search_query", link.name)
-                    putBoolean("global_detail_search", true)
-                }, NavOptions.Builder().setEnterAnim(enter).setExitAnim(exit)
-                    .setPopEnterAnim(enter).setPopExitAnim(exit).build())
-            }
-        }
-
-        private fun bindLinks() {
-            val links = metadata?.takeIf { it.source == "AIO" }?.links.orEmpty()
-            val group = fragment.view?.findViewById<ChipGroup>(R.id.result_tag) ?: return
-            if (links.isEmpty()) return
-            // Keep the host's existing genre chips and click handlers untouched.
-            val shortcuts = links.take(12)
-            if (relationChips.size != shortcuts.size ||
-                relationChips.any { it.parent !== group }) {
-                relationChips.forEach { (it.parent as? android.view.ViewGroup)?.removeView(it) }
-                relationChips.clear()
-                for (link in shortcuts) {
-                    val chip = Chip(group.context).apply {
-                        text = "${link.category.replaceFirstChar { it.uppercase() }} · ${link.name}"
-                        isCheckable = false
-                        isFocusable = true
-                        setOnClickListener { followLink(link) }
-                    }
-                    group.addView(chip)
-                    relationChips.add(chip)
-                }
-            }
-        }
-
         private fun publishSwap(page: ResultData) {
             val source = metadata?.overview?.takeIf(String::isNotBlank)
             val response = nativeResponse
@@ -1080,7 +988,7 @@ internal class ElevateMetadataSwap(
                     swappedEpisodes = null
                     finalPlotEpisodes = null
                     metadata = null
-                    clearLinks()
+                    clearEpisodeRatings()
                     pendingPage = null
                     nativeResponse = null
                     nativeSeries = null
@@ -1301,7 +1209,7 @@ internal class ElevateMetadataSwap(
             original = page
             swapped = null
             metadata = null
-            clearLinks()
+            clearEpisodeRatings()
             detailId = null
             nativeResponse = runCatching { responseField?.get(model) as? LoadResponse }.getOrNull()
             pendingPage = null
@@ -1455,7 +1363,6 @@ internal class ElevateMetadataSwap(
                 swapped = current.toPage(page, movie, includeActors)
                 pendingPage = null
                 swapped?.let(::publishSwap)
-                activateLinks()
                 suppressNativeTrailers()
                 updateEpisodes()
             }
@@ -1515,8 +1422,9 @@ internal class ElevateMetadataSwap(
                 val info = video.meta.withoutDefaultAt(target?.tmdbNumber).withFallback(target)
                 info.realName.isNullOrBlank() || info.description.isNullOrBlank()
             }
-            val originalText = if (needsOriginalText) originalEpisodeText(response, source.videos)
-                else emptyMap()
+            val preserveSourceRating = response.syncData.containsKey("metadata_swap_allowed")
+            val originalText = if (needsOriginalText || preserveSourceRating)
+                originalEpisodeText(response, source.videos) else emptyMap()
             val episodes = source.videos.mapIndexed { index, video ->
                 val season = if (video.season == 0) specialSeason else video.season
                 val number = video.number ?: index + 1
@@ -1565,7 +1473,8 @@ internal class ElevateMetadataSwap(
                 episode.name = name
                 episode.posterUrl = info.poster
                 episode.description = description
-                episode.score = info.rating?.let { Score.from10(it) }
+                episode.score = if (preserveSourceRating && fallback != null) fallback.score
+                    else info.rating?.let { Score.from10(it) }
                 episode.date = date(info.date)
                 episode.runTime = info.runTime
                 episode
@@ -2392,6 +2301,8 @@ internal class ElevateMetadataSwap(
                     (!completeAio && pendingHostBase != base)) {
                     return@launch
                 }
+                val ratingMappings = (listOfNotNull(directMapping) + seasonMappings.values.filterNotNull()).distinct()
+                val preserveSourceRating = original?.syncData?.containsKey("metadata_swap_allowed") == true
                 if (completeAio) {
                     val response = nativeSeries
                         ?: (runCatching { responseField?.get(model) as? TvSeriesLoadResponse }.getOrNull())
@@ -2410,6 +2321,11 @@ internal class ElevateMetadataSwap(
                             }
                             rebuildingHost = false
                             if (published) {
+                                if (anime) requestEpisodeRatings(rebuilt.episodes.mapNotNull { ep ->
+                                    val s = ep.season ?: return@mapNotNull null
+                                    val n = ep.episode ?: return@mapNotNull null
+                                    ElevateEpisodeRatings.Input(ep.data, s, n)
+                                }, ids, titleId?.takeIf { titleScoped }, ratingMappings, emptySet())
                                 onPlotReady(fragment)
                                 return@launch
                             }
@@ -2441,7 +2357,8 @@ internal class ElevateMetadataSwap(
                                 ?: info.name ?: episode.name,
                             description = info.description ?: episode.description,
                             poster = info.poster ?: episode.poster,
-                            score = info.rating?.let { Score.from10(it) } ?: episode.score,
+                            score = if (preserveSourceRating) episode.score
+                                else info.rating?.let { Score.from10(it) } ?: episode.score,
                             airDate = date(info.date) ?: episode.airDate,
                             runTime = info.runTime ?: episode.runTime
                         )
@@ -2454,6 +2371,18 @@ internal class ElevateMetadataSwap(
                 resolvedHostBase = base
                 resolvedHostResult = indexedResult
                 publishHostEpisodes(indexedResult)
+                if (anime) {
+                    val tmdbKeys = if (preserveSourceRating) emptySet() else base.mapNotNull { ep ->
+                        val key = ep.seasonIndex?.let { it to ep.episode }
+                        val tmdbRating = key?.let { tmdbEpisodes[it]?.rating }
+                        val addonRating = key?.let { verifiedAddon[it]?.rating }
+                        ep.data.takeIf { tmdbRating != null && (source.source != "AIO" || addonRating == null) }
+                    }.toSet()
+                    requestEpisodeRatings(base.mapNotNull { ep ->
+                        val s = ep.seasonIndex?.takeIf { it == ep.season } ?: return@mapNotNull null
+                        ElevateEpisodeRatings.Input(ep.data, s, ep.episode)
+                    }, ids, titleId?.takeIf { titleScoped }, ratingMappings, tmdbKeys)
+                }
             }
         }
 
@@ -2476,7 +2405,7 @@ internal class ElevateMetadataSwap(
 
         fun stop(restoreOriginal: Boolean = false) {
             clearPresentation(model, clearPlayer = restoreOriginal)
-            clearLinks()
+            clearEpisodeRatings()
             job?.cancel()
             resetMappingPrefetch()
             episodeJob?.cancel()
@@ -2743,7 +2672,7 @@ internal class ElevateMetadataSwap(
                         "rating", "runtime", "status", "contentRating", "certification",
                         "app_extras", "trailers", "trailerStreams", "_providerArt",
                         "original_title", "originalTitle", "english_title", "englishTitle",
-                        "original_language", "links", "_metaProvider", "_tmdbId", "locale")) {
+                        "original_language", "_metaProvider", "_tmdbId", "locale")) {
                         if (data.has(field)) slim.put(field, data.get(field))
                     }
                     data.optJSONArray("videos")?.let { videos ->

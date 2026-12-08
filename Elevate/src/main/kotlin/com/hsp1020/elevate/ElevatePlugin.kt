@@ -345,7 +345,7 @@ class ElevatePlugin : Plugin() {
         }
         if (enabled(ElevateFeature.METADATA_SWAP)) {
             if (metadataSwap == null) {
-                metadataSwap = ElevateMetadataSwap(application) { fragment ->
+                metadataSwap = ElevateMetadataSwap(application, resources) { fragment ->
                     plotTranslation?.refresh(fragment)
                 }.also { it.start() }
             }

@@ -3914,6 +3914,43 @@ open class StremioC(
                 video.get("id").textOrNull() == "kitsu:$kitsuId:$local"
         } == true
 
+    private suspend fun resolveSimklFranchise(seed: AnimeSeasonMapping?, imdb: String,
+        tvdb: Int?, season: Int, episode: Int): AnimeEpisodeRoute? {
+        val hit = SimklAnimeCatalog.find(seed?.simklId?.toString(), tvdb?.toString(),
+            season, episode) ?: return null
+        val ids = hit.title.ids
+        if (ids["imdb"] != imdb) return null
+        val kitsu = ids["kitsu"] ?: return null
+        val local = hit.row.local
+        val meta = fetchKitsuFranchiseMeta(kitsu) ?: return null
+        val video = meta.get("videos")?.filter { item ->
+            (item.get("episode").intOrNull() ?: item.get("number").intOrNull()) == local &&
+                (item.get("season").intOrNull() ?: 1) > 0 &&
+                item.get("id").textOrNull() == "kitsu:$kitsu:$local"
+        }?.singleOrNull() ?: return null
+        fun matches(m: AnimeSeasonMapping): Boolean =
+            m.kitsuId == kitsu && (m.simklId == null || m.simklId.toString() == hit.title.id) &&
+                (m.tvdbId == null || m.tvdbId == tvdb) &&
+                (m.imdbId == null || m.imdbId == imdb) &&
+                (m.tmdbId == null || ids["tmdb"] == null || m.tmdbId.toString() == ids["tmdb"]) &&
+                (m.malId == null || ids["mal"] == null || m.malId.toString() == ids["mal"]) &&
+                (m.aniListId == null || ids["anilist"] == null || m.aniListId.toString() == ids["anilist"])
+        val mapped = seed?.takeIf(::matches) ?: resolveAnimeIdForLoad("kitsu:$kitsu")
+        if (mapped != null && !matches(mapped)) return null
+        // Never synthesize IMDb/TMDB season or episode offsets from TVDB.
+        val result = mapped?.copy(
+            malId = mapped.malId ?: ids["mal"]?.toIntOrNull(),
+            aniListId = mapped.aniListId ?: ids["anilist"]?.toIntOrNull(),
+            simklId = hit.title.id.toIntOrNull(), tvdbId = tvdb
+        ) ?: AnimeSeasonMapping(kitsuId = kitsu, malId = ids["mal"]?.toIntOrNull(),
+            aniListId = ids["anilist"]?.toIntOrNull(), tmdbId = ids["tmdb"]?.toIntOrNull(),
+            simklId = hit.title.id.toIntOrNull(), tvdbId = tvdb, tmdbSeason = null,
+            tmdbEpisode = null, title = hit.title.name, imdbId = imdb, tvdbSeason = null,
+            imdbSeason = null, traktSeason = null)
+        return AnimeEpisodeRoute(result, kitsu, local,
+            video.get("absoluteEpisode").intOrNull()?.takeIf { it > 0 }, "SIMKL_TVDB")
+    }
+
     private suspend fun resolveKitsuFranchiseFallback(
         seedKitsuId: String?, tvdbId: Int?, seedTvdbSeason: Int?,
         season: Int, episode: Int
@@ -4119,6 +4156,20 @@ open class StremioC(
                     val route = AnimeEpisodeRoute(selected, kitsuId, tvdbEpisode, null, "AIO_TVDB_LOOKUP")
                     return route
                 }
+            }
+            if (season > 0) {
+                val simkl = try { withTimeoutOrNull(4_000L) {
+                    val simklSeed = listOfNotNull(mapped, fallbackMapping).firstOrNull {
+                        it.simklId != null && it.tvdbId == tvdbId
+                    } ?: fetchAnimeSeasonMapping(
+                        loadData.copy(season = null, episode = null, imdbSeason = null, imdbEpisode = null)
+                    )?.takeIf { it.simklId != null && (tvdbId == null || it.tvdbId == tvdbId) }
+                    if (simklSeed != null) resolveSimklFranchise(
+                        simklSeed, imdb, simklSeed.tvdbId, season, episode
+                    ) else null
+                } } catch (e: CancellationException) { throw e }
+                catch (_: Exception) { null }
+                if (simkl != null) return simkl
             }
             val franchise = withTimeoutOrNull(15000L) {
                 resolveKitsuFranchiseFallback(
@@ -4971,7 +5022,7 @@ open class StremioC(
         @JsonProperty("category") val category: String? = null,
         @JsonProperty("url") val url: String? = null
     )
-    private data class RelationSuggestion(val type: String, val id: String, val name: String, val url: String, val kind: String)
+    private data class RelationSuggestion(val type: String, val id: String, val name: String, val url: String, val kind: String, val poster: String? = null, val keys: Set<String> = setOf(id))
 
     // Preserve scoring inputs across the 150ms initial wait and asynchronous refresh.
     private data class RecommendationCandidate(
@@ -5138,17 +5189,54 @@ open class StremioC(
                     parts[0] != "detail" || parts[1] !in listOf("movie", "series"))
                     return@mapNotNull null
                 val id = parts[2]
-                if (id.substringBefore(':').lowercase() !in setOf("kitsu", "mal") ||
+                if (id.substringBefore(':').lowercase() !in setOf("kitsu", "mal", "anilist") ||
                     id.substringAfter(':', "").toIntOrNull()?.let { it > 0 } != true ||
                     id == this.id || id == detail.id) return@mapNotNull null
                 RelationSuggestion(parts[1], id, link.name?.takeIf { it.isNotBlank() } ?: id,
                     provider.getUnifiedMetaUrl(parts[1], id),
                     if (link.category.equals("prequel", true)) "prequel" else "sequel")
-            }.distinctBy { it.type to it.id }.take(12).sortedBy { relation ->
+            }.distinctBy { it.type to it.id }.sortedBy { relation ->
                 if ((detail.links.orEmpty() + links.orEmpty()).any {
                     it.category.equals("prequel", true) && it.url?.endsWith(relation.id) == true
                 }) 0 else 1
             }
+
+        private fun relatedIdentityKeys(detail: CatalogEntry): Set<String> =
+            (detail.links.orEmpty() + links.orEmpty()).mapNotNull { link ->
+                if (!link.category.equals("prequel", true) && !link.category.equals("sequel", true))
+                    return@mapNotNull null
+                val uri = runCatching { android.net.Uri.parse(link.url ?: "") }.getOrNull()
+                    ?: return@mapNotNull null
+                val parts = uri.pathSegments
+                if (uri.scheme != "stremio" || !uri.host.isNullOrEmpty() || parts.size != 3 ||
+                    parts[0] != "detail" || parts[1] !in setOf("movie", "series")) return@mapNotNull null
+                val raw = parts[2]
+                val kind = raw.substringBefore(':').lowercase()
+                val id = raw.substringAfter(':', "").toLongOrNull()?.takeIf { it > 0 }
+                if (kind in setOf("simkl", "anilist", "mal", "kitsu") && id != null) "$kind:$id" else null
+            }.toSet()
+
+        private suspend fun expandRelations(provider: StremioC, current: List<RelationSuggestion>,
+            seed: AnimeSeasonMapping?, sourceId: String?, rawKeys: Set<String>): List<RelationSuggestion> {
+            if (rawKeys.isEmpty()) return current
+            val mapped = seed?.takeIf { it.simklId != null }
+                ?: sourceId?.let { provider.resolveAnimeIdForLoad(it) }
+                ?: return current
+            val detail = SimklAnimeCatalog.detail(mapped.simklId?.toString()) ?: return current
+            if (sourceId != null && sourceId !in detail.title.keys) return current
+            val aliases = rawKeys + current.flatMap { item ->
+                val art = StremioC.cachedRelationArt(item.url)
+                item.keys + listOfNotNull(art?.mal?.let { "mal:$it" }, art?.kitsu?.let { "kitsu:$it" })
+            }
+            val rows = SimklAnimeCatalog.sequence(detail, aliases) ?: return current
+            return rows.map { row ->
+                val old = current.firstOrNull { item -> item.keys.any(row.keys::contains) }
+                val id = old?.id ?: row.animeKey!!
+                RelationSuggestion(old?.type ?: row.mediaType, id, old?.name ?: row.name,
+                    old?.url ?: provider.getUnifiedMetaUrl(row.mediaType, id), row.relation,
+                    row.poster, row.keys)
+            }
+        }
 
         private fun mergeRecommendations(
             provider: StremioC, relations: List<RelationSuggestion>,
@@ -5185,6 +5273,7 @@ open class StremioC(
             val aliases = HashSet<String>()
             for (relation in relations) {
                 val art = StremioC.cachedRelationArt(relation.url)
+                aliases.addAll(relation.keys)
                 art?.mal?.let { aliases.add("mal:$it") }
                 art?.kitsu?.let { aliases.add("kitsu:$it") }
                 if (!seen.add(relation.type + ":" + relation.id)) {
@@ -5192,7 +5281,7 @@ open class StremioC(
                 }
                 cards += provider.newMovieSearchResponse(relation.name, relation.url,
                     if (relation.type == "movie") TvType.AnimeMovie else TvType.Anime
-                ) { posterUrl = art?.poster ?: TRANSPARENT_PIXEL }
+                ) { posterUrl = art?.poster ?: relation.poster ?: TRANSPARENT_PIXEL }
             }
             fun add(card: SearchResponse, id: String, type: String) {
                 if (id in aliases) {
@@ -5201,9 +5290,7 @@ open class StremioC(
                 if (!seen.add(type + ":" + id)) {
                     return
                 }
-                if (cards.size < 50) {
-                    cards += card
-                }
+                cards += card
             }
             ranked.take(50).forEach { rec ->
                 val canonical = rec.tmdbId?.let { "tmdb:$it" } ?: rec.id
@@ -5217,14 +5304,28 @@ open class StremioC(
                 add(card, canonical, rec.type)
                 seen.add(rec.type + ":" + rec.id)
             }
-            return cards.take(50)
+            return cards
         }
 
         private fun scheduleRecommendationRefresh(
             provider: StremioC, url: String, relations: List<RelationSuggestion>,
             original: List<RecommendationCandidate>?, simklJob: Deferred<List<SimklSuggestion>>?,
-            currentTmdbId: String?
+            currentTmdbId: String?, expanded: Deferred<List<RelationSuggestion>>? = null
         ) {
+            if (expanded != null) {
+                StremioC.simklSuggestionScope.launch {
+                    val selected = try { expanded.await() } catch (e: CancellationException) { throw e }
+                        catch (_: Exception) { relations }
+                    val ready = simklJob?.isCompleted == true
+                    val initial = if (ready) try { simklJob?.await().orEmpty() }
+                        catch (e: CancellationException) { throw e } catch (_: Exception) { emptyList() }
+                        else emptyList()
+                    StremioC.publishRecommendations(url,
+                        mergeRecommendations(provider, selected, original, initial, currentTmdbId))
+                    scheduleRecommendationRefresh(provider, url, selected, original, simklJob, currentTmdbId)
+                }
+                return
+            }
             if (simklJob != null) StremioC.simklSuggestionScope.launch {
                 val rows = try { simklJob.await() } catch (e: CancellationException) {
                     throw e
@@ -5234,9 +5335,9 @@ open class StremioC(
                 val cards = mergeRecommendations(provider, relations, original, rows, currentTmdbId)
                 StremioC.publishRecommendations(url, cards)
             }
-            if (relations.any { StremioC.cachedRelationArt(it.url) == null }) {
+            if (relations.any { it.poster == null && StremioC.cachedRelationArt(it.url) == null }) {
                 StremioC.simklSuggestionScope.launch {
-                    relations.map { relation -> async { StremioC.loadRelationArt(relation.url) } }.awaitAll()
+                    relations.filter { it.poster == null }.map { relation -> async { StremioC.loadRelationArt(relation.url) } }.awaitAll()
                     val ready = simklJob?.isCompleted == true
                     val rows = if (ready) {
                         try { simklJob?.await().orEmpty() } catch (e: CancellationException) {
@@ -6230,6 +6331,26 @@ open class StremioC(
                     throw e
                 } catch (_: Exception) { emptyList() }
             } else emptyList()
+            val relationSourceId = originalAnimeId ?: fetchedKitsuId?.let { "kitsu:$it" }
+                ?: detailedEntry.kitsuIdExt?.let { "kitsu:$it" }
+                ?: fetchedMalId?.let { "mal:$it" } ?: detailedEntry.malIdExt?.let { "mal:$it" }
+                ?: fetchedAniListId?.let { "anilist:$it" }
+            val relationSeed = animeEpisodeSeasons.values.filter { m ->
+                m.simklId != null && (relationSourceId == null || relationSourceId in listOfNotNull(
+                    m.kitsuId?.let { "kitsu:$it" }, m.malId?.let { "mal:$it" },
+                    m.aniListId?.let { "anilist:$it" }))
+            }.distinctBy { it.simklId }.singleOrNull()
+                ?: imdbSyncMapping?.takeIf { it.simklId != null && animeEpisodeSeasons.isEmpty() &&
+                    (relationSourceId == null || relationSourceId in listOfNotNull(
+                        it.kitsuId?.let { id -> "kitsu:$id" }, it.malId?.let { id -> "mal:$id" },
+                        it.aniListId?.let { id -> "anilist:$id" })) }
+            val relationKeys = relatedIdentityKeys(detailedEntry)
+            val expandedRelations = if (relationKeys.isNotEmpty() && (relationSeed != null || relationSourceId != null))
+                StremioC.simklSuggestionScope.async {
+                    withTimeoutOrNull(8_000L) {
+                        expandRelations(provider, relations, relationSeed, relationSourceId, relationKeys)
+                    } ?: relations
+                } else null
             val recommendationsForPage = mergeRecommendations(
                 provider, relations, tmdbRecommendations, readySimklRows, tmdbIdStr
             )
@@ -6416,7 +6537,7 @@ open class StremioC(
                     finalLogo?.let { this.logoUrl = it }
 
                 } }
-                scheduleRecommendationRefresh(provider, metaUrl, relations, tmdbRecommendations, resolvedSimklJob, tmdbIdStr)
+                scheduleRecommendationRefresh(provider, metaUrl, relations, tmdbRecommendations, resolvedSimklJob, tmdbIdStr, expandedRelations)
                 return@coroutineScope run { response.apply { attachMappedIds() } }
 
             } else {
@@ -6530,7 +6651,7 @@ open class StremioC(
                     finalLogo?.let { this.logoUrl = it }
 
                 } }
-                scheduleRecommendationRefresh(provider, metaUrl, relations, tmdbRecommendations, resolvedSimklJob, tmdbIdStr)
+                scheduleRecommendationRefresh(provider, metaUrl, relations, tmdbRecommendations, resolvedSimklJob, tmdbIdStr, expandedRelations)
                 return@coroutineScope run { response.apply { attachMappedIds() } }
             }
         }

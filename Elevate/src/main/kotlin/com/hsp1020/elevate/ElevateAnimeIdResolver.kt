@@ -330,6 +330,17 @@ internal object ElevateAnimeIdResolver {
                                     return@withTimeoutOrNull VerifiedEpisode(checked, local, "AIO_TVDB")
                             }
                         }
+                        val simkl = try { withTimeoutOrNull(4_000L) {
+                            val seed = listOfNotNull(mapped, supplied).firstOrNull {
+                                it.imdb == imdb && it.simkl != null && it.tvdb != null
+                            } ?: resolveByField("imdbId", imdb, null, allowTrackerOnly = true)
+                                ?.takeIf { it.imdb == imdb && it.simkl != null && it.tvdb != null }
+                            val parent = seed?.tvdb
+                            if (parent != null) simklEpisode(seed, imdb, parent, season, episode, requiredIds)
+                            else null
+                        } } catch (e: CancellationException) { throw e }
+                        catch (_: Exception) { null }
+                        simkl?.let { return@withTimeoutOrNull it }
                         if (tvdbId != null && mapped != null && mapped.kitsu != null) {
                             franchiseEpisode(mapped.kitsu, tvdbId, mapped.tvdbSeason, season, episode, feature)
                         } else null
@@ -401,6 +412,57 @@ internal object ElevateAnimeIdResolver {
 
     private suspend fun kitsuEpisodeExists(kitsu: String, local: Int): Boolean =
         kitsuMeta(kitsu)?.let { hasLocal(it, kitsu, local) } == true
+
+    private suspend fun simklEpisode(seed: Mapping?, imdb: String, tvdb: String,
+        season: Int, episode: Int, required: Set<String>): VerifiedEpisode? {
+        val hit = SimklAnimeCatalog.find(seed?.simkl, tvdb, season, episode) ?: return null
+        val ids = hit.title.ids
+        if (ids["imdb"] != imdb) return null
+        val kitsu = ids["kitsu"] ?: return null
+        val local = hit.row.local
+        if (!kitsuEpisodeExists(kitsu, local)) return null
+        fun matches(m: Mapping): Boolean =
+            m.kitsu == kitsu && (m.simkl == null || m.simkl == hit.title.id) &&
+                (m.tvdb == null || m.tvdb == tvdb) &&
+                (m.imdb == null || m.imdb == imdb) &&
+                (m.tmdb == null || ids["tmdb"] == null || m.tmdb == ids["tmdb"]) &&
+                (m.mal == null || ids["mal"] == null || m.mal == ids["mal"]) &&
+                (m.anilist == null || ids["anilist"] == null || m.anilist == ids["anilist"])
+        // Only the selected title needs AIO's independent IMDb/TMDB coordinates.
+        val mapped = seed?.takeIf(::matches) ?: resolve("kitsu", kitsu)
+        if (mapped != null && !matches(mapped)) return null
+        val result = mapped?.copy(mal = mapped.mal ?: ids["mal"],
+            anilist = mapped.anilist ?: ids["anilist"], simkl = hit.title.id,
+            tvdb = tvdb) ?: Mapping(kitsu, ids["mal"], ids["anilist"],
+            ids["imdb"], ids["tmdb"], simkl = hit.title.id, tvdb = tvdb)
+        return result.takeIf { it.hasIds(required) }?.let {
+            VerifiedEpisode(it, local, "SIMKL_TVDB")
+        }
+    }
+
+    /** Reuse an already verified episode without starting any request. */
+    fun cachedVerifiedEpisode(imdb: String, season: Int, episode: Int): VerifiedEpisode? =
+        synchronized(verifiedCache) {
+            verifiedCache[listOf(imdb, season, episode, null).joinToString("|")]
+                ?.takeIf { System.currentTimeMillis() - it.first in 0 until 3_600_000L }
+                ?.second
+        }
+
+    /** Exact source coordinates, for presentation-only episode metadata. */
+    suspend fun kitsuImdbIdentities(imdb: String): Map<Pair<Int, Int>, Pair<String, Int>> {
+        val videos = kitsuRoot(imdb)?.optJSONObject("meta")?.optJSONArray("videos")
+        return (0 until (videos?.length() ?: 0)).mapNotNull { index ->
+            val row = videos?.optJSONObject(index) ?: return@mapNotNull null
+            val season = row.optInt("season", -1)
+            val episode = row.optInt("episode", row.optInt("number", -1))
+            val kitsu = row.optString("kitsu_id").toLongOrNull()?.takeIf { it > 0 }?.toString()
+            val local = row.optInt("kitsuEpisode")
+            if (season <= 0 || episode <= 0 || kitsu == null || local <= 0) null
+            else (season to episode) to (kitsu to local)
+        }.groupBy({ it.first }, { it.second }).mapNotNull { (key, values) ->
+            values.distinct().singleOrNull()?.let { key to it }
+        }.toMap()
+    }
 
     private suspend fun franchiseEpisode(seed: String, tvdb: String, seedSeason: Int?,
         season: Int, episode: Int, feature: String): VerifiedEpisode? {

@@ -1,0 +1,285 @@
+package com.hsp1020.elevate
+
+import android.content.res.Resources
+import android.text.Annotation
+import android.text.SpannableStringBuilder
+import android.text.Spanned
+import android.text.style.ImageSpan
+import android.view.View
+import android.view.ViewTreeObserver
+import android.widget.TextView
+import androidx.fragment.app.Fragment
+import androidx.recyclerview.widget.RecyclerView
+import com.lagradost.cloudstream3.R
+import com.lagradost.cloudstream3.ui.result.EpisodeAdapter
+import kotlinx.coroutines.*
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
+import org.json.JSONObject
+import java.util.Locale
+import kotlin.math.roundToInt
+
+/** Presentation only. The native episode score, identity and playback payload remain untouched. */
+internal class ElevateEpisodeRatings(private val fragment: Fragment, private val artwork: Resources?) {
+    data class Input(val data: String, val season: Int, val number: Int)
+
+    companion object {
+        private val localId = Regex("^(kitsu|mal|anilist):([1-9][0-9]*)(?::([0-9]+))?(?::([1-9][0-9]*))?$")
+        private val imdbId = Regex("^tt[0-9]+$")
+        private val imdbEpisode = Regex("^(tt[0-9]+):([0-9]+):([1-9][0-9]*)$")
+        private data class Lookup(val input: Input, val key: String?, val number: Int,
+            val imdb: String? = null, val season: Int? = null)
+
+        private fun lookup(input: Input, ids: ElevateMediaIdentity.Ids, titleId: String?): Lookup? {
+            if (input.season <= 0 || input.number <= 0) return null
+            val json = runCatching { JSONObject(input.data) }.getOrNull()
+            fun text(key: String) = json?.optString(key)?.takeIf { it.isNotBlank() && it != "null" }
+            fun number(key: String) = json?.optInt(key, -1)?.takeIf { it >= 0 }
+            if (number("season") == 0 || number("imdbSeason") == 0) return null
+            val raw = text("id")
+            val local = localId.matchEntire(raw.orEmpty())
+                ?: localId.matchEntire(text("originalAnimeId").orEmpty())
+                ?: localId.matchEntire(titleId.orEmpty())
+            if (local != null) {
+                val kind = local.groupValues[1]
+                val id = local.groupValues[2]
+                val a = local.groupValues[3].toIntOrNull()
+                val b = local.groupValues[4].toIntOrNull()
+                if (b != null && a == 0) return null
+                if (a == null && input.season != 1) return null
+                val n = b ?: a ?: input.number
+                if (n <= 0) return null
+                return Lookup(input, "$kind:$id", n)
+            }
+            val explicit = listOfNotNull(raw, text("streamImdbEpisodeId"))
+                .firstNotNullOfOrNull { imdbEpisode.matchEntire(it) }
+            if (explicit != null) {
+                val s = explicit.groupValues[2].toIntOrNull()?.takeIf { it > 0 } ?: return null
+                val n = explicit.groupValues[3].toIntOrNull()?.takeIf { it > 0 } ?: return null
+                return Lookup(input, null, n, explicit.groupValues[1], s)
+            }
+            val imdb = (text("imdbId") ?: raw?.takeIf(imdbId::matches) ?: ids.imdb)
+                ?.takeIf(imdbId::matches) ?: return null
+            if (raw?.startsWith("tmdb:") == true &&
+                (number("imdbSeason") == null || number("imdbEpisode") == null)) return null
+            val s = number("imdbSeason") ?: input.season
+            val n = number("imdbEpisode") ?: input.number
+            if (s <= 0 || n <= 0) return null
+            return Lookup(input, null, n, imdb, s)
+        }
+
+        /** Resolve title-local rows once per distinct source title, never once per episode. */
+        suspend fun fetch(inputs: List<Input>, ids: ElevateMediaIdentity.Ids, titleId: String?,
+            mappings: List<ElevateAnimeIdResolver.Mapping>): Map<String, Double?> = coroutineScope {
+            withTimeoutOrNull(12_000L) {
+                val lookups = inputs.mapNotNull { lookup(it, ids, titleId) }
+                val imdbs = lookups.mapNotNull { it.imdb }.distinct()
+                if (imdbs.size > 8) return@withTimeoutOrNull emptyMap()
+                val exact = imdbs.map { imdb ->
+                    async { imdb to ElevateAnimeIdResolver.kitsuImdbIdentities(imdb) }
+                }.awaitAll().toMap()
+                val local = lookups.mapNotNull { item ->
+                    if (item.key != null) Triple(item.input.data, item.key, item.number)
+                    else {
+                        val imdb = item.imdb ?: return@mapNotNull null
+                        val season = item.season ?: return@mapNotNull null
+                        val pair = exact[imdb]?.get(season to item.number)
+                            ?: ElevateAnimeIdResolver.cachedVerifiedEpisode(imdb, season, item.number)
+                                ?.let { hit -> hit.mapping.kitsu?.let { it to hit.localEpisode } }
+                        pair?.let { (kitsu, episode) ->
+                            Triple(item.input.data, "kitsu:$kitsu", episode)
+                        }
+                    }
+                }.groupBy { it.first }.mapNotNull { (_, rows) -> rows.distinct().singleOrNull() }
+                val groups = local.groupBy { it.second }
+                if (groups.size > 48) return@withTimeoutOrNull emptyMap()
+
+                val seed = (mappings.firstOrNull { it.simkl != null }?.simkl ?: ids.simkl)
+                    ?.let { SimklAnimeCatalog.detail(it) }
+                val titles = (listOfNotNull(seed?.title) + seed?.relations.orEmpty())
+                val gate = Semaphore(3)
+                fun mappingKey(m: ElevateAnimeIdResolver.Mapping, kind: String): String? = when (kind) {
+                    "kitsu" -> m.kitsu
+                    "mal" -> m.mal
+                    "anilist" -> m.anilist
+                    else -> null
+                }
+
+                groups.map { (key, requested) ->
+                    async {
+                        gate.withPermit {
+                            val kind = key.substringBefore(':')
+                            val id = key.substringAfter(':')
+                            val relation = titles.filter { key in it.keys }.singleOrNull()
+                            val mapped = if (relation != null) null else
+                                mappings.firstOrNull { mappingKey(it, kind) == id && it.simkl != null }
+                                    ?: ElevateAnimeIdResolver.resolve(kind, id)
+                            val title = relation ?: mapped?.takeIf { mappingKey(it, kind) == id }
+                                ?.simkl?.let { SimklAnimeCatalog.detail(it)?.title }
+                            if (title == null || key !in title.keys)
+                                return@withPermit emptyList<Pair<String, Double?>>()
+                            val rows = SimklAnimeCatalog.rows(title.id).orEmpty()
+                                .groupBy { it.local }.mapNotNull { (n, matches) ->
+                                    matches.singleOrNull()?.let { n to it.rating }
+                                }.toMap()
+                            requested.mapNotNull { (data, _, n) ->
+                                if (n in rows) data to rows[n] else null
+                            }
+                        }
+                    }
+                }.awaitAll().flatten().toMap()
+            } ?: emptyMap()
+        }
+    }
+
+    private data class Owned(val original: CharSequence, val visibility: Int, val data: String,
+        val imdb: Double?, val other: Float?, val tmdb: Boolean, val size: Float)
+    private val owned = mutableMapOf<TextView, Owned>()
+    private var scores = emptyMap<String, Double?>()
+    private var tmdbKeys = emptySet<String>()
+    private var tree: ViewTreeObserver? = null
+    private var list: RecyclerView? = null
+    private var adapter: RecyclerView.Adapter<*>? = null
+    private var pendingTree: ViewTreeObserver? = null
+    private fun owns(view: TextView): Boolean = (view.text as? Spanned)
+        ?.getSpans(0, view.text.length, Annotation::class.java)
+        ?.any { it.key == "elevate_episode_ratings" } == true
+
+    private fun restore(view: TextView) {
+        val state = owned.remove(view) ?: return
+        if (owns(view)) {
+            view.text = state.original
+            view.visibility = state.visibility
+        }
+    }
+    private val children = object : RecyclerView.OnChildAttachStateChangeListener {
+        override fun onChildViewAttachedToWindow(view: View) = schedule()
+        override fun onChildViewDetachedFromWindow(view: View) {
+            view.findViewById<TextView>(R.id.episode_rating)?.let(::restore)
+        }
+    }
+
+    private fun draw(view: TextView, imdb: Double?, other: Float?, tmdb: Boolean): CharSequence {
+        val text = SpannableStringBuilder()
+        val height = (view.textSize * .92f).roundToInt().coerceAtLeast(12)
+        fun append(asset: String?, label: String, value: Number) {
+            if (text.isNotEmpty()) text.append("  ")
+            val start = text.length
+            text.append(label)
+            val drawable = if (asset == null) runCatching {
+                view.context.getDrawable(android.R.drawable.star_on)?.mutate()
+            }.getOrNull() else runCatching {
+                val id = artwork?.getIdentifier(asset, "drawable", "com.example") ?: 0
+                if (id != 0) artwork?.getDrawable(id, null)?.mutate() else null
+            }.getOrNull()
+            if (drawable != null) {
+                val width = (height.toFloat() * drawable.intrinsicWidth.coerceAtLeast(1) /
+                    drawable.intrinsicHeight.coerceAtLeast(1)).roundToInt().coerceIn(height / 2, height * 3)
+                drawable.setBounds(0, 0, width, height)
+                text.setSpan(ImageSpan(drawable, ImageSpan.ALIGN_BOTTOM), start, text.length,
+                    Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            }
+            text.append(" ").append(String.format(Locale.getDefault(), "%.1f", value.toDouble()))
+        }
+        if (imdb != null) append("rating_imdb", "IMDb", imdb)
+        if (other != null) append(if (tmdb) "rating_tmdb" else null, if (tmdb) "TMDB" else "★", other)
+        text.setSpan(Annotation("elevate_episode_ratings", "1"), 0, text.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        return text
+    }
+
+    private val observer = object : RecyclerView.AdapterDataObserver() {
+        override fun onChanged() = schedule()
+        override fun onItemRangeChanged(positionStart: Int, itemCount: Int) = schedule()
+        override fun onItemRangeChanged(positionStart: Int, itemCount: Int, payload: Any?) = schedule()
+        override fun onItemRangeInserted(positionStart: Int, itemCount: Int) = schedule()
+        override fun onItemRangeRemoved(positionStart: Int, itemCount: Int) = schedule()
+        override fun onItemRangeMoved(fromPosition: Int, toPosition: Int, itemCount: Int) = schedule()
+    }
+    private val globalLayout = ViewTreeObserver.OnGlobalLayoutListener { syncList() }
+
+    private fun syncList() {
+        val target = fragment.view?.findViewById<RecyclerView>(R.id.result_episodes)
+        val next = target?.adapter
+        if (target !== list || next !== adapter) {
+            list?.removeOnChildAttachStateChangeListener(children)
+            adapter?.unregisterAdapterDataObserver(observer)
+            owned.keys.toList().forEach(::restore)
+            list = target
+            adapter = next
+            target?.addOnChildAttachStateChangeListener(children)
+            next?.registerAdapterDataObserver(observer)
+            schedule()
+        }
+    }
+
+    private fun cancelDraw() {
+        pendingTree?.takeIf { it.isAlive }?.removeOnPreDrawListener(preDraw)
+        pendingTree = null
+    }
+
+    private fun schedule() {
+        if (pendingTree != null) return
+        pendingTree = fragment.view?.viewTreeObserver?.takeIf { it.isAlive }?.also {
+            it.addOnPreDrawListener(preDraw)
+        }
+        fragment.view?.invalidate()
+    }
+
+    private val preDraw = ViewTreeObserver.OnPreDrawListener {
+        cancelDraw()
+        val target = list
+        val adapter = adapter as? EpisodeAdapter
+        if (target != null && adapter != null) {
+            for (i in 0 until target.childCount) {
+                val row = target.getChildAt(i)
+                val view = row.findViewById<TextView>(R.id.episode_rating) ?: continue
+                val position = target.getChildViewHolder(row).bindingAdapterPosition
+                val item = if (position == RecyclerView.NO_POSITION) null
+                    else adapter.getItemOrNull(position - adapter.headers)
+                if (item == null || item.data !in scores) { restore(view); continue }
+                val imdb = scores[item.data]
+                val other = item.score?.toFloat(10)?.takeIf { it.isFinite() && it > 0.1f && it <= 10f }
+                if (imdb == null && other == null) { restore(view); continue }
+                val tmdb = item.data in tmdbKeys
+                val previous = owned[view]
+                val wasOwned = owns(view)
+                if (wasOwned && previous != null && previous.data == item.data &&
+                    previous.imdb == imdb && previous.other == other && previous.tmdb == tmdb &&
+                    previous.size == view.textSize) continue
+                val original = if (!wasOwned) view.text else if (previous != null && previous.data == item.data)
+                    previous.original else other?.let { view.context.getString(R.string.rated_format).format(it) }.orEmpty()
+                val visibility = if (!wasOwned) view.visibility else if (previous != null && previous.data == item.data)
+                    previous.visibility else if (other == null) View.GONE else View.VISIBLE
+                owned[view] = Owned(original, visibility, item.data, imdb, other, tmdb, view.textSize)
+                view.text = draw(view, imdb, other, tmdb)
+                view.visibility = View.VISIBLE
+            }
+        } else owned.keys.toList().forEach(::restore)
+        true
+    }
+
+    fun show(values: Map<String, Double?>, tmdb: Set<String>) {
+        clear()
+        if (values.isEmpty()) return
+        scores = values
+        tmdbKeys = tmdb
+        tree = fragment.view?.viewTreeObserver?.takeIf { it.isAlive }?.also {
+            it.addOnGlobalLayoutListener(globalLayout)
+        }
+        syncList()
+        schedule()
+    }
+
+    fun clear() {
+        tree?.takeIf { it.isAlive }?.removeOnGlobalLayoutListener(globalLayout)
+        tree = null
+        cancelDraw()
+        list?.removeOnChildAttachStateChangeListener(children)
+        adapter?.unregisterAdapterDataObserver(observer)
+        adapter = null
+        list = null
+        owned.keys.toList().forEach(::restore)
+        scores = emptyMap()
+        tmdbKeys = emptySet()
+    }
+}
