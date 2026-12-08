@@ -78,7 +78,8 @@ internal class ElevateWatchProgressReporter(private val application: Application
         val anime: Boolean, val progressAllowed: Boolean?, val preferKitsu: Boolean,
         val originalAnimeId: String?,
         val ids: Map<String, String>, val imdbNumbers: Pair<Int?, Int?>?, val urlId: String?,
-        val expectedDurationMs: Long?, val offline: ExtractorUri? = null
+        val expectedDurationMs: Long?, val offline: ExtractorUri? = null,
+        val providedMapping: ElevateAnimeIdResolver.Mapping? = null
     ) { val key: String get() = url + "#" + id }
 
     /** An explicit per-catalog policy is honored without inspecting the provider class. */
@@ -157,7 +158,9 @@ internal class ElevateWatchProgressReporter(private val application: Application
             if (movie) null else episode.season, if (movie) null else episode.episode,
             ElevateMediaIdentity.anime(response, episode, collected),
             policy.first, policy.second, originalAnimeId(episode.data, collected), ids, imdbNumbers, urlId,
-            ElevateWatchProgressRules.expectedDurationMs(response, episode))
+            ElevateWatchProgressRules.expectedDurationMs(response, episode),
+            providedMapping = ElevateMediaIdentity.seasonMapping(response.syncData, collected,
+                collected.imdbSeason ?: episode.season))
     }
 
     private fun progressEndpointBase(): String? {
@@ -455,7 +458,10 @@ internal class ElevateWatchProgressReporter(private val application: Application
     } as Media3Player.Listener
 
     private val fragments = object : FragmentManager.FragmentLifecycleCallbacks() {
-        override fun onFragmentCreated(fm: FragmentManager, f: Fragment, state: Bundle?) = prepare(f)
+        override fun onFragmentCreated(fm: FragmentManager, f: Fragment, state: Bundle?) {
+            if (f is GeneratorPlayer) ElevateAniListAudit.ensureInstalled()
+            prepare(f)
+        }
         override fun onFragmentDestroyed(fm: FragmentManager, f: Fragment) {
             nativeScopes.remove(f)?.restore()
         }
@@ -668,6 +674,8 @@ internal class ElevateWatchProgressReporter(private val application: Application
             originalAnimeId = recoveredOriginal.takeIf { episodeData == null }
                 ?: originalAnimeId(episodeData, collected),
             ids = ids, imdbNumbers = imdbNumbers, urlId = urlId,
+            providedMapping = ElevateMediaIdentity.seasonMapping(detail?.syncData, collected,
+                imdbNumbers?.first ?: file.season),
             expectedDurationMs = ElevateWatchProgressRules.expectedDurationMs(
                 if (movie) (detail as? MovieLoadResponse)?.duration
                 else matchedEpisode?.runTime
@@ -702,7 +710,7 @@ internal class ElevateWatchProgressReporter(private val application: Application
             originalEpisode > 0)
             ElevateAnimeIdResolver.verifiedEpisode(ids["imdb"], originalSeason,
                 if (original != null) item.episode ?: originalEpisode else originalEpisode,
-                original, "PROGRESS") else null
+                original, "PROGRESS", item.providedMapping) else null
         if (verified != null) {
             verified.mapping.kitsu?.let { ids["kitsu"] = it }
             verified.mapping.mal?.let { ids["mal"] = it }

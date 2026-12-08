@@ -814,18 +814,23 @@ internal class ElevateMetadataSwap(
         val seasons: List<Int>,
         val numbers: Map<Int, List<Int>>,
         val absolutes: Map<Pair<Int, Int>, Int>,
-        val skipped: Set<Int>
+        val skipped: Set<Int>,
+        val provided: Map<Int, ElevateAnimeIdResolver.Mapping> = emptyMap()
     )
 
     private suspend fun initialMappings(plan: SeasonMappingPlan): Map<Int, ElevateAnimeIdResolver.Mapping?> =
         withContext(Dispatchers.IO) {
             val firstSeason = plan.seasons.firstOrNull { it !in plan.skipped }
             val first = firstSeason?.let { season ->
-                ElevateAnimeIdResolver.resolveImdbSeason(plan.imdb, season)
+                plan.provided[season]?.takeIf { it.imdb == plan.imdb &&
+                    (it.tmdbSeason != null || it.tmdbRanges.isNotEmpty()) }
+                    ?: ElevateAnimeIdResolver.resolveImdbSeason(plan.imdb, season)
             }
             plan.seasons.map { season ->
                 async {
-                    val value = if (season == firstSeason) first else first?.takeIf { item ->
+                    val value = plan.provided[season]?.takeIf { it.imdb == plan.imdb &&
+                        (it.tmdbSeason != null || it.tmdbRanges.isNotEmpty()) }
+                        ?: if (season == firstSeason) first else first?.takeIf { item ->
                         val absolute = plan.numbers[season].orEmpty()
                             .mapNotNull { plan.absolutes[season to it] }
                         absolute.isNotEmpty() && absolute.size == plan.numbers[season]?.size &&
@@ -934,7 +939,8 @@ internal class ElevateMetadataSwap(
             if (regular.all { it in skipped }) return
             val absolutes = mutableMapOf<Pair<Int, Int>, Int>()
             fillAbsoluteNumbers(numbers, absolutes)
-            val plan = SeasonMappingPlan(imdb, regular, numbers, absolutes.toMap(), skipped)
+            val plan = SeasonMappingPlan(imdb, regular, numbers, absolutes.toMap(), skipped,
+                ElevateMediaIdentity.seasonMappings(page.syncData, ids))
             seasonPrefetch = plan to scope.async(Dispatchers.IO) {
                 initialMappings(plan)
             }
@@ -1365,7 +1371,9 @@ internal class ElevateMetadataSwap(
                     val imdb = ids.imdb
                     launch(Dispatchers.IO) {
                         try {
-                            ElevateAnimeIdResolver.resolveImdbSeason(imdb, firstNativeSeason)
+                            ElevateMediaIdentity.seasonMapping(page.syncData, ids, firstNativeSeason)
+                                ?.takeIf { it.imdb == imdb && (it.tmdbSeason != null || it.tmdbRanges.isNotEmpty()) }
+                                ?: ElevateAnimeIdResolver.resolveImdbSeason(imdb, firstNativeSeason)
                         } catch (e: CancellationException) { throw e }
                           catch (_: Exception) { }
                     }
@@ -1848,7 +1856,8 @@ internal class ElevateMetadataSwap(
                 val initialSeasonMappings = if (titleScoped) mapOf(1 to directMapping)
                     else if (imdb != null && regularSeasons.isNotEmpty()) {
                     val plan = SeasonMappingPlan(imdb, regularSeasons, numbersBySeason,
-                        absoluteByEpisode.toMap(), skipSeasons)
+                        absoluteByEpisode.toMap(), skipSeasons,
+                        ElevateMediaIdentity.seasonMappings(original?.syncData, ids))
                     val prefetched = seasonPrefetch?.takeIf { it.first == plan }?.second
                     if (prefetched != null) prefetched.await() else initialMappings(plan)
                 } else emptyMap()

@@ -250,7 +250,9 @@ internal class ElevateAudioTrackSelector(private val application: Application) :
                 ElevateOfflineMedia.originalLanguage(application, it)
             })
         val ids = ElevateMediaIdentity.collect(response, episode?.data)
-        lookupTmdb = offlineIdentity?.tmdb ?: ids.tmdb
+        lookupTmdb = offlineIdentity?.tmdb ?: ids.tmdb ?:
+            ElevateMediaIdentity.seasonMapping(response?.syncData, ids,
+                ids.imdbSeason ?: episode?.season)?.tmdb
         lookupImdb = offlineIdentity?.imdb ?: ids.imdb
         lookupSimkl = offlineIdentity?.simkl ?: ids.simkl
         lookupAnimeIds = listOfNotNull(

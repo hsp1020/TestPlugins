@@ -532,6 +532,7 @@ class ElevatePlugin : Plugin() {
             pipSubtitles?.stop()
             pipSubtitles = null
         }
+        ElevateAniListAudit.ensureInstalled()
     }
 
     private fun stopAll() {

@@ -1143,7 +1143,8 @@ internal object ElevateSkipRepository {
         val simkl: String? = null, val original: String? = null,
         val imdbSeason: Int? = null, val imdbEpisode: Int? = null,
         val episodeMal: String? = null, val episodeAniList: String? = null,
-        val singleSeason: Boolean = false
+        val singleSeason: Boolean = false,
+        val providedMapping: ElevateAnimeIdResolver.Mapping? = null
     ) {
         val key: String
             get() = listOf(imdb, tmdb, mal, anilist, kitsu, simkl, original,
@@ -1182,7 +1183,8 @@ internal object ElevateSkipRepository {
             ElevateMediaIdentity.anime(response, episode, ids),
             movie, duration, episode.totalEpisodeIndex, ids.simkl, ids.original,
             ids.imdbSeason, ids.imdbEpisode, episodeIds.mal, episodeIds.anilist,
-            singleSeason)
+            singleSeason, ElevateMediaIdentity.seasonMapping(response.syncData, ids,
+                ids.imdbSeason ?: episode.season))
     }
 
     fun titleIdentity(response: LoadResponse, movie: Boolean, anime: Boolean): Identity? {
@@ -1251,7 +1253,8 @@ internal object ElevateSkipRepository {
             file.season ?: matched?.season ?: ids.imdbSeason, file.episode ?: 0,
             anime, movie, 0L, null, ids.simkl, ids.original, ids.imdbSeason,
             ids.imdbEpisode, episodeIds.mal, episodeIds.anilist,
-            episodes.mapNotNull { it.season }.distinct().size == 1
+            episodes.mapNotNull { it.season }.distinct().size == 1,
+            ElevateMediaIdentity.seasonMapping(response?.syncData, ids, ids.imdbSeason ?: file.season)
         )
         synchronized(offlineIds) {
             offlineIds[key] = Timed(found, now + if (found != null) DAY else MISS)
@@ -1314,7 +1317,7 @@ internal object ElevateSkipRepository {
         val result = if (i.imdb != null) {
             ElevateAnimeIdResolver.verifiedEpisode(i.imdb,
                 i.imdbSeason ?: i.season, i.imdbEpisode ?: i.episode,
-                original, "SKIP")?.let { verified ->
+                original, "SKIP", i.providedMapping)?.let { verified ->
                 val m = verified.mapping
                 ElevateAnimeIdResolver.EpisodeMapping(m.mal, m.anilist,
                     verified.localEpisode, m.kitsu,

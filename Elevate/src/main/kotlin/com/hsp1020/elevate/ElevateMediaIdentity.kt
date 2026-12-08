@@ -174,6 +174,86 @@ internal object ElevateMediaIdentity {
         }
         return input.merge(fromUrls).copy(original = fromUrls.original ?: input.original)
     }
+    /** Optional source-provided data, never a substitute for exact episode verification.
+     * The same parser accepts any provider's metadata; no provider name or cache access. */
+    private data class ParsedSeasonMappings(val raw: String, val imdb: String?, val tmdb: String?,
+        val result: Map<Int, ElevateAnimeIdResolver.Mapping>)
+    @Volatile private var parsedSeasonMappings: ParsedSeasonMappings? = null
+
+    fun seasonMappings(sync: Map<String, String>?, identity: Ids):
+        Map<Int, ElevateAnimeIdResolver.Mapping> {
+        val raw = sync?.get("metadata_season_mappings") ?: return emptyMap()
+        val anchorTmdb = identity.tmdb ?: number(sync?.get("metadata_tmdb_id"), "tmdb")
+        parsedSeasonMappings?.takeIf {
+            it.raw == raw && it.imdb == identity.imdb && it.tmdb == anchorTmdb
+        }?.let { return it.result }
+        val root = runCatching { JSONObject(raw) }.getOrNull() ?: return emptyMap()
+        val result = buildMap {
+            for (key in root.keys()) {
+                val season = key.toIntOrNull()?.takeIf { it > 0 } ?: continue
+                val row = root.optJSONObject(key) ?: continue
+                fun n(name: String) = row.optInt(name).takeIf { it > 0 }
+                fun id(name: String) = row.optString(name).toLongOrNull()
+                    ?.takeIf { it > 0 }?.toString()
+                val imdb = imdb(row.optString("imdbId"))
+                val tmdb = id("tmdbId")
+                val claims = listOf(n("imdbSeason"), n("tvdbSeason"), n("traktSeason"), n("tmdbSeason"))
+                if (!ElevateWatchHistoryRules.matchingAnimeIdentity(
+                        identity.imdb, anchorTmdb, imdb, tmdb, season, claims) ||
+                    ElevateWatchHistoryRules.preferredSeason(claims) != season) continue
+                val mal = id("malId")
+                val anilist = id("aniListId") ?: id("anilistId")
+                val kitsu = id("kitsuId")
+                if (mal == null && anilist == null && kitsu == null) continue
+                val tmdbRanges = row.optJSONArray("tmdbRanges")?.let { array ->
+                    (0 until array.length()).mapNotNull { i ->
+                        val r = array.optJSONObject(i) ?: return@mapNotNull null
+                        val sn = r.optInt("season").takeIf { it > 0 } ?: return@mapNotNull null
+                        val start = r.optInt("start").takeIf { it > 0 } ?: return@mapNotNull null
+                        val end = r.optInt("end").takeIf { it >= start }
+                        if (r.has("end") && !r.isNull("end") && end == null) return@mapNotNull null
+                        ElevateAnimeIdResolver.TmdbRange(sn, start, end)
+                    }
+                }.orEmpty()
+                val tvdbRanges = row.optJSONArray("tvdbRanges")?.let { array ->
+                    (0 until array.length()).mapNotNull { i ->
+                        val r = array.optJSONObject(i) ?: return@mapNotNull null
+                        val sn = r.optInt("season").takeIf { it > 0 } ?: return@mapNotNull null
+                        val start = r.optInt("start").takeIf { it > 0 } ?: return@mapNotNull null
+                        val end = r.optInt("end").takeIf { it >= start }
+                        if (r.has("end") && !r.isNull("end") && end == null) return@mapNotNull null
+                        val offset = r.opt("offset")?.toString()?.toIntOrNull() ?: return@mapNotNull null
+                        ElevateAnimeIdResolver.TvdbRange(sn, start, end, offset)
+                    }
+                }.orEmpty()
+                // Reject malformed ranges rather than treating them as absent.
+                if (row.optJSONArray("tmdbRanges")?.length()?.let { it != tmdbRanges.size } == true ||
+                    row.optJSONArray("tvdbRanges")?.length()?.let { it != tvdbRanges.size } == true) continue
+                val alternate = row.optString("alternateImdbId").takeIf(imdbPattern::matches)
+                val imdbFirst = n("alternateImdbFromEpisode").takeIf { alternate == null || alternate == imdb }
+                val first = listOf("imdb" to imdbFirst, "tvdb" to n("tvdbFromEpisode"),
+                    "trakt" to n("traktFromEpisode"), "tmdb" to n("tmdbFromEpisode"))
+                    .firstOrNull { (prefix, _) -> n(prefix + "Season") == season }?.second
+                put(season, ElevateAnimeIdResolver.Mapping(
+                    kitsu = kitsu, mal = mal, anilist = anilist, imdb = imdb, tmdb = tmdb,
+                    fromEpisode = first, simkl = id("simklId"), tvdb = id("tvdbId"),
+                    tvdbSeason = n("tvdbSeason"), tmdbSeason = n("tmdbSeason"),
+                    traktSeason = n("traktSeason"), imdbSeason = n("imdbSeason"),
+                    tmdbFromEpisode = n("tmdbFromEpisode"), tmdbRanges = tmdbRanges,
+                    tvdbFromEpisode = n("tvdbFromEpisode"),
+                    tvdbAbsoluteOrder = row.opt("tvdbAbsoluteOrder") as? Boolean,
+                    tvdbRanges = tvdbRanges,
+                    imdbFromEpisode = imdbFirst,
+                    traktFromEpisode = n("traktFromEpisode")))
+            }
+        }
+        parsedSeasonMappings = ParsedSeasonMappings(raw, identity.imdb, anchorTmdb, result)
+        return result
+    }
+
+    fun seasonMapping(sync: Map<String, String>?, identity: Ids, season: Int?):
+        ElevateAnimeIdResolver.Mapping? = season?.let { seasonMappings(sync, identity)[it] }
+
     fun episodes(response: LoadResponse?): List<Episode> = when (response) {
         is TvSeriesLoadResponse -> response.episodes
         is AnimeLoadResponse -> response.episodes.values.flatten()

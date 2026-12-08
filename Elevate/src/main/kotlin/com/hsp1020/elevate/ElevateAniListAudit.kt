@@ -4,7 +4,8 @@ import android.os.SystemClock
 import android.util.Log
 import com.lagradost.cloudstream3.app
 import okhttp3.Call
-import okhttp3.EventListener
+import android.os.Handler
+import android.os.Looper
 import okhttp3.FormBody
 import kotlinx.coroutines.asContextElement
 import kotlinx.coroutines.withContext
@@ -30,7 +31,15 @@ internal object ElevateAniListAudit {
     @Volatile private var flags = "unset"
     private val explicitOwner = ThreadLocal<String?>()
     private val callers = Collections.synchronizedMap(WeakHashMap<Call, String>())
-    private var priorFactory: EventListener.Factory? = null
+    private val handler = Handler(Looper.getMainLooper())
+    private var observedClient: okhttp3.OkHttpClient? = null
+    private val checkClient = object : Runnable {
+        override fun run() {
+            if (!active) return
+            ensureInstalled()
+            if (active) handler.postDelayed(this, 2_000L)
+        }
+    }
     private val safeKey = Regex("""[A-Za-z0-9_:|=\-]{1,160}""")
     private val numericId = Regex("""(?:tt)?[0-9]+""")
     private val mediaId = Regex("""(?:tt[0-9]+|(?:kitsu|mal|anilist|tmdb):[0-9]+)(?::[0-9]+){0,2}""")
@@ -88,7 +97,7 @@ internal object ElevateAniListAudit {
     suspend fun <T> owned(caller: String, block: suspend () -> T): T =
         withContext(context(caller)) { block() }
 
-    private val factory = EventListener.Factory { call ->
+    private fun recordCaller(call: Call) {
         if (active && provider(call.request()) != null) {
             val caller = runCatching { owner() }.getOrDefault("UNKNOWN")
             callers[call] = if (caller == "UNKNOWN" && provider(call.request()) == "ANILIST") {
@@ -102,7 +111,6 @@ internal object ElevateAniListAudit {
                 "$caller origin=$origin"
             } else caller
         }
-        priorFactory?.create(call) ?: EventListener.NONE
     }
 
     fun settings(application: android.app.Application) {
@@ -267,35 +275,43 @@ internal object ElevateAniListAudit {
         if (active) Log.i(TAG, "stage=LOCAL_BLOCK ms=${SystemClock.elapsedRealtime()} retrySeconds=$seconds")
     }
 
-    fun start() {
+    @Synchronized fun ensureInstalled() {
+        if (!active) return
         runCatching {
             val client = app.baseClient
-            val installed = client.networkInterceptors.any { it === interceptor }
-            val hasFactory = client.eventListenerFactory === factory
-            if (!hasFactory) priorFactory = client.eventListenerFactory
-            if (!installed || !hasFactory) {
-                app.baseClient = client.newBuilder().apply {
-                    if (!installed) addNetworkInterceptor(interceptor)
-                    if (!hasFactory) eventListenerFactory(factory)
-                }.build()
-            }
-            active = true
-            Log.i(TAG, "stage=START ms=${SystemClock.elapsedRealtime()}")
+            if (client === observedClient) return
+            val missing = client.networkInterceptors.none { it === interceptor }
+            if (missing) app.baseClient = client.newBuilder().addNetworkInterceptor(interceptor).build()
+            ElevateHttpCallHooks.ensureInstalled()
+            observedClient = app.baseClient
+            Log.i(TAG, "stage=CLIENT_CHANGED ms=${SystemClock.elapsedRealtime()} networkReattached=$missing")
         }.onFailure { Log.w(TAG, "stage=INSTALL_FAILED error=${it.javaClass.simpleName}") }
+    }
+
+    fun start() {
+        if (active) return
+        active = true
+        runCatching { ElevateHttpCallHooks.set(this, ::recordCaller) }
+        ensureInstalled()
+        handler.removeCallbacks(checkClient)
+        handler.postDelayed(checkClient, 2_000L)
+        Log.i(TAG, "stage=START ms=${SystemClock.elapsedRealtime()}")
     }
 
     fun stop() {
         active = false
+        handler.removeCallbacks(checkClient)
+        observedClient = null
         callers.clear()
         flags = "unset"
         runCatching {
             val client = app.baseClient
-            if (client.networkInterceptors.any { it === interceptor } || client.eventListenerFactory === factory) {
+            if (client.networkInterceptors.any { it === interceptor }) {
                 app.baseClient = client.newBuilder().apply {
                     networkInterceptors().removeAll { it === interceptor }
-                    if (client.eventListenerFactory === factory) priorFactory?.let { eventListenerFactory(it) }
                 }.build()
             }
+            ElevateHttpCallHooks.set(this, null)
         }.onFailure { Log.w(TAG, "stage=REMOVE_FAILED error=${it.javaClass.simpleName}") }
     }
 }

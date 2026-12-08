@@ -262,8 +262,11 @@ internal class ElevateMdbRatings(
         )
         val movie = response?.type in setOf(TvType.Movie, TvType.AnimeMovie) ||
             (response == null && page.url.contains("/meta/movie/"))
+        val providedTmdb = ElevateMediaIdentity.seasonMappings(page.syncData, found)
+            .values.mapNotNull { it.tmdb }.distinct().singleOrNull()
         return when {
             found.tmdb != null -> Key("tmdb", found.tmdb, movie)
+            providedTmdb != null -> Key("tmdb", providedTmdb, movie)
             found.imdb != null -> Key("imdb", found.imdb, movie)
             else -> null
         }

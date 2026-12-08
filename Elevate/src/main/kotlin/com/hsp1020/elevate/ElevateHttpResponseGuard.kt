@@ -3,7 +3,7 @@ package com.hsp1020.elevate
 import android.app.Application
 import android.util.Log
 import com.lagradost.cloudstream3.app
-import okhttp3.EventListener
+import okhttp3.Call
 import okhttp3.Interceptor
 import okhttp3.Request
 import okhttp3.Response
@@ -44,7 +44,6 @@ internal class ElevateHttpResponseGuard(@Suppress("UNUSED_PARAMETER") applicatio
     }
 
     @Volatile private var active = false
-    @Volatile private var priorFactory: EventListener.Factory? = null
     private val originMap = Collections.synchronizedMap(WeakHashMap<Request, Origin>())
     private companion object {
         private fun frameFlags(name: String, method: String, previous: Int): Int {
@@ -122,13 +121,12 @@ internal class ElevateHttpResponseGuard(@Suppress("UNUSED_PARAMETER") applicatio
         return modern
     }
 
-    private val originFactory = EventListener.Factory { call ->
+    private fun recordOrigin(call: Call) {
         val request = call.request()
         if (active && (request.method == "GET" || request.method == "POST")) {
             val flags = classifyCaller()
             if (flags and 3 != 0) originMap[request] = originCache[flags]
         }
-        priorFactory?.create(call) ?: EventListener.NONE
     }
 
     // cfGet uses a mutex keyed by URL for its CloudflareKiller retries. Initial
@@ -260,15 +258,7 @@ internal class ElevateHttpResponseGuard(@Suppress("UNUSED_PARAMETER") applicatio
 
     fun start() {
         active = true
-        val client = app.baseClient
-        val hasGuard = client.interceptors.any { it === guard }
-        val hasFactory = client.eventListenerFactory === originFactory
-        if (hasGuard && hasFactory) return
-        if (!hasFactory) priorFactory = client.eventListenerFactory
-        app.baseClient = client.newBuilder().apply {
-            if (!hasGuard) addInterceptor(guard)
-            if (!hasFactory) eventListenerFactory(originFactory)
-        }.build()
+        ElevateHttpCallHooks.set(this, ::recordOrigin, guard)
     }
 
     fun stop() {
@@ -276,14 +266,11 @@ internal class ElevateHttpResponseGuard(@Suppress("UNUSED_PARAMETER") applicatio
         synchronized(cfLock) { cfState.clear() }
         originMap.clear()
         val client = app.baseClient
-        if (client.interceptors.none { it === guard } &&
-            client.eventListenerFactory !== originFactory) return
-        app.baseClient = client.newBuilder().apply {
-            interceptors().removeAll { it === guard }
-            if (client.eventListenerFactory === originFactory) {
-                val original = priorFactory
-                if (original != null) eventListenerFactory(original)
-            }
-        }.build()
+        if (client.interceptors.any { it === guard }) {
+            app.baseClient = client.newBuilder().apply {
+                interceptors().removeAll { it === guard }
+            }.build()
+        }
+        ElevateHttpCallHooks.set(this, null)
     }
 }

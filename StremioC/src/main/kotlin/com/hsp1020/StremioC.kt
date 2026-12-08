@@ -6504,6 +6504,16 @@ open class StremioC(
                 ) {
                     posterUrl = finalPoster; backgroundPosterUrl = finalBackground; score = Score.from10(finalRatingValue); year = finalYear
                     this.showStatus = finalShowStatus
+                    // Optional, immutable season mapping metadata. No consumer dependency.
+                    // Only publish actual mapping results with a matching parent identity.
+                    val mappings = animeEpisodeSeasons.filter { (season, mapping) ->
+                        season > 0 && (
+                            cleanImdbId?.takeIf { IMDB_ID_REGEX.matches(it) } == mapping.imdbId &&
+                                mapping.imdbId != null ||
+                            cleanTmdbId?.toIntOrNull() == mapping.tmdbId && mapping.tmdbId != null
+                        )
+                    }
+                    if (mappings.isNotEmpty()) syncData["metadata_season_mappings"] = mappings.toJson()
                     sourceStatuses?.takeIf { it.length() > 0 }?.let {
                         syncData["metadata_episode_source_status"] = it.toString()
                     }

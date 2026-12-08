@@ -248,6 +248,10 @@ internal class ElevateActorHook(
         if (nativeAnime || ids.anilist != null || ids.mal != null || ids.kitsu != null) {
             seasonAnilist?.let { anilist(it) }?.let { return it }
         }
+        val supplied = ElevateMediaIdentity.seasonMapping(page.syncData, ids, selectedSeason)
+            ?.takeIf { it.anilist != null || it.mal != null }
+        if (!movie && nativeAnime && supplied?.anilist != null)
+            anilist(supplied.anilist)?.let { return it }
         val simklMapping = if (!nativeAnime)
             ElevateMediaIdentity.simklMapping(
                 ElevateMediaIdentity.Ids(imdb = ids.imdb, tmdb = ids.tmdb, simkl = ids.simkl), movie)
@@ -258,7 +262,7 @@ internal class ElevateActorHook(
             val imdb = ids.imdb ?: ids.tmdb?.let {
                 ElevateIdResolver.imdbForTmdb(it, false)
             }
-            imdb?.let { ElevateAnimeIdResolver.resolveImdbSeason(it, selectedSeason) }
+            supplied ?: imdb?.let { ElevateAnimeIdResolver.resolveImdbSeason(it, selectedSeason) }
                 ?.takeIf { mapped -> ElevateWatchHistoryRules.verifiedSeason(
                     selectedSeason, listOf(mapped.imdbSeason, mapped.tvdbSeason,
                         mapped.traktSeason, mapped.tmdbSeason), multiSeason) }
@@ -285,7 +289,7 @@ internal class ElevateActorHook(
                 firstIds.imdbEpisode ?: first.episode ?: 0,
                 firstIds.original?.takeIf {
                     it.matches(Regex("(?:kitsu|mal|anilist):[0-9]+"))
-                }, "ACTOR")
+                }, "ACTOR", supplied)
             val resolvedCast = verified?.mapping?.anilist?.let { anilist(it) }
                 ?: verified?.mapping?.mal?.let { animeMapped("mal", it) }
             if (resolvedCast != null) return resolvedCast
@@ -294,7 +298,7 @@ internal class ElevateActorHook(
             if (movie) return simklMapping?.anilist?.let { anilist(it) }
                 ?: simklMapping?.mal?.let { animeMapped("mal", it) }
             val imdb = ids.imdb ?: simklMapping?.imdb
-            val mapped = aioMapping ?: if (imdb != null && selectedSeason != null)
+            val mapped = aioMapping ?: supplied ?: if (imdb != null && selectedSeason != null)
                 ElevateAnimeIdResolver.resolveImdbSeason(imdb, selectedSeason)
                     ?.takeIf { candidate -> ElevateWatchHistoryRules.verifiedSeason(
                         selectedSeason, listOf(candidate.imdbSeason, candidate.tvdbSeason,

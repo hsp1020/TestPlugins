@@ -47,12 +47,24 @@ internal class ElevateNativeSyncScope private constructor(
         }
     }
 
-    fun readRepo(repo: SyncRepo): SyncRepo =
-        installed.firstOrNull { it.idPrefix == repo.idPrefix } ?: repo
+    // Keep exact-ID reuse but never apply the native delegation rule to Elevate.
+    fun managed(prefixes: Set<String>) {
+        readers.forEach { (prefix, reader) ->
+            reader.managedAccount = if (prefix in prefixes)
+                original.firstOrNull { it.idPrefix == prefix }?.authUser()?.id else null
+        }
+    }
 
-    fun invalidate() = readers.values.forEach { it.invalidate() }
+    suspend fun statusForElevate(repo: SyncRepo, id: String): Result<SyncAPI.AbstractSyncStatus?> =
+        readers[repo.idPrefix]?.statusForElevate(repo, id) ?: repo.status(id)
+
+    fun invalidate(prefix: String? = null) {
+        if (prefix == null) readers.values.forEach { it.invalidate() }
+        else readers[prefix]?.invalidate(statusOnly = true)
+    }
 
     fun restore(refresh: Boolean = false) {
+        managed(emptySet())
         invalidate()
         val restored = runCatching {
             val field = reposField ?: return
@@ -90,10 +102,11 @@ internal class ElevateNativeSyncScope private constructor(
         @Volatile private var lastMeta: MetaRead? = null
         @Volatile private var last: Read? = null
         private var epoch = 0
-        fun invalidate() = synchronized(this) {
+        @Volatile var managedAccount: Int? = null
+        fun invalidate(statusOnly: Boolean = false) = synchronized(this) {
             epoch++
             last = null
-            lastMeta = null
+            if (!statusOnly) lastMeta = null
         }
 
         private fun copyStatus(value: AbstractSyncStatus): AbstractSyncStatus? = when (value) {
@@ -106,24 +119,43 @@ internal class ElevateNativeSyncScope private constructor(
             else -> null
         }
 
+        private suspend fun readStatus(
+            account: Int, id: String, native: Boolean, fetch: suspend () -> AbstractSyncStatus?
+        ): AbstractSyncStatus? = gate.withLock {
+            if (native && managedAccount == account) {
+                ElevateAniListAudit.event("NATIVE_STATUS_DELEGATED", "provider=$idPrefix")
+                return@withLock null
+            }
+            last?.takeIf { it.account == account && it.id == id &&
+                SystemClock.elapsedRealtime() - it.at < 8_000L }?.let {
+                copyStatus(it.value)?.let { value ->
+                    ElevateAniListAudit.event("NATIVE_STATUS_REUSE", "provider=$idPrefix")
+                    return@withLock value
+                }
+            }
+            val startEpoch = synchronized(this) { epoch }
+            val value = fetch()
+            val snapshot = value?.let(::copyStatus)
+            synchronized(this) {
+                if (snapshot != null && epoch == startEpoch)
+                    last = Read(account, id, SystemClock.elapsedRealtime(), snapshot)
+            }
+            value
+        }
+
         override suspend fun status(auth: AuthData?, id: String): AbstractSyncStatus? {
             val account = auth?.user?.id ?: return source.status(auth, id)
-            return gate.withLock {
-                last?.takeIf { it.account == account && it.id == id &&
-                    SystemClock.elapsedRealtime() - it.at < 8_000L }?.let {
-                    copyStatus(it.value)?.let { value ->
-                        ElevateAniListAudit.event("NATIVE_STATUS_REUSE", "provider=$idPrefix")
-                        return@withLock value
-                    }
-                }
-                val startEpoch = synchronized(this) { epoch }
-                val value = source.status(auth, id)
-                val snapshot = value?.let(::copyStatus)
-                synchronized(this) {
-                    if (snapshot != null && epoch == startEpoch)
-                        last = Read(account, id, SystemClock.elapsedRealtime(), snapshot)
-                }
-                value
+            if (managedAccount == account) {
+                ElevateAniListAudit.event("NATIVE_STATUS_DELEGATED", "provider=$idPrefix")
+                return null
+            }
+            return readStatus(account, id, native = true) { source.status(auth, id) }
+        }
+
+        suspend fun statusForElevate(repo: SyncRepo, id: String): Result<AbstractSyncStatus?> {
+            val account = repo.authUser()?.id ?: return repo.status(id)
+            return runCatching {
+                readStatus(account, id, native = false) { repo.status(id).getOrThrow() }
             }
         }
 
@@ -143,8 +175,8 @@ internal class ElevateNativeSyncScope private constructor(
             value
         }
         override suspend fun updateStatus(auth: AuthData?, id: String, newStatus: AbstractSyncStatus): Boolean {
-            invalidate()
-            return try { source.updateStatus(auth, id, newStatus) } finally { invalidate() }
+            invalidate(statusOnly = true)
+            return try { source.updateStatus(auth, id, newStatus) } finally { invalidate(statusOnly = true) }
         }
         override suspend fun refreshToken(token: AuthToken) = source.refreshToken(token)
         override suspend fun library(auth: AuthData?) = source.library(auth)
