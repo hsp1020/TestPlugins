@@ -111,7 +111,6 @@ internal object ElevateAnimeIdResolver {
             val response = app.get(url, timeout = 5L)
             return response.code to response.text
         }
-        ElevateAniListAudit.transport(url, if (owner) "MISS" else "JOIN")
         if (!owner) {
             val shared = flight.await()
             // Failed or malformed shared responses retain the independent host request.
@@ -237,22 +236,16 @@ internal object ElevateAnimeIdResolver {
         val key = "$baseKey|${requiredIds.sorted().joinToString(",")}"
         val now = System.currentTimeMillis()
         if (episode <= 0) return null
-        val caller = if (feature == "UNKNOWN") ElevateAniListAudit.owner() else "ELEVATE_$feature"
         val flight = synchronized(verifiedCache) {
             verifiedCache[baseKey]?.takeIf { now - it.first < 3_600_000L }
                 ?.second?.takeIf { it.mapping.hasIds(requiredIds) }?.let {
-                    ElevateAniListAudit.mapping("VERIFIED", baseKey, "HIT", caller)
                     return it
                 }
             verifiedCache[key]?.takeIf { now - it.first < if (it.second == null) 120_000L else 3_600_000L }
                 ?.let {
-                    ElevateAniListAudit.mapping("VERIFIED", key, "HIT", caller)
                     return it.second
                 }
-            verifiedFlights[key]?.also {
-                ElevateAniListAudit.mapping("VERIFIED", key, "JOIN", caller)
-            } ?: scope.async(ElevateAniListAudit.context(caller), start = CoroutineStart.LAZY) {
-                ElevateAniListAudit.mapping("VERIFIED", key, "MISS", caller)
+            verifiedFlights[key] ?: scope.async(start = CoroutineStart.LAZY) {
                 val source = original?.let { Regex("^(kitsu|mal|anilist):([0-9]+)$").matchEntire(it) }
                 // A supplied season mapping only replaces identity discovery. The
                 // original ID / Kitsu episode confirmation is still mandatory.
@@ -522,16 +515,11 @@ internal object ElevateAnimeIdResolver {
     private suspend fun kitsuRoot(key: String): JSONObject? {
         val imdb = key.matches(Regex("tt[0-9]+"))
         if (!imdb && key.toLongOrNull()?.let { it > 0 } != true) return null
-        val caller = ElevateAniListAudit.owner()
         val flight = synchronized(kitsuCache) {
             kitsuCache[key]?.takeIf { System.currentTimeMillis() - it.at in 0 until it.ttl }?.let {
-                ElevateAniListAudit.mapping("KITSU", key, "HIT", caller)
                 return it.root
             }
-            kitsuFlights[key]?.also {
-                ElevateAniListAudit.mapping("KITSU", key, "JOIN", caller)
-            } ?: scope.async(ElevateAniListAudit.context(caller), start = CoroutineStart.LAZY) {
-                ElevateAniListAudit.mapping("KITSU", key, "MISS", caller)
+            kitsuFlights[key] ?: scope.async(start = CoroutineStart.LAZY) {
                 ElevateMetadataDiskCache.read("kitsu", key)?.let { disk ->
                     runCatching { compactKitsu(JSONObject(disk.body), imdb) }.getOrNull()?.let { root ->
                         val body = root.toString()
@@ -540,7 +528,6 @@ internal object ElevateAnimeIdResolver {
                         synchronized(kitsuCache) {
                             kitsuCache[key] = KitsuEntry(root, disk.at, disk.ttlMs)
                         }
-                        ElevateAniListAudit.mapping("KITSU", key, "DISK_HIT", caller)
                         return@async root
                     }
                 }
@@ -649,13 +636,11 @@ internal object ElevateAnimeIdResolver {
             (episode?.let { ":episode=$it" } ?: "")
         val key = queryKey + (if (allowTrackerOnly) ":watch-history" else "") +
             (if (allowSplitSeasons) ":episode-mapping" else "")
-        val caller = ElevateAniListAudit.owner()
         val now = System.currentTimeMillis()
         synchronized(cache) {
             cache[key]?.takeIf {
                  now - it.first in 0 until (if (it.second == null) MISSING_TTL else POSITIVE_TTL)
             }?.let {
-                ElevateAniListAudit.mapping("ANIME", key, "HIT", caller)
                 return it.second
             }
         }
@@ -666,13 +651,9 @@ internal object ElevateAnimeIdResolver {
                     (if (it.second == null) MISSING_TTL else POSITIVE_TTL)
             }?.let {
 
-                ElevateAniListAudit.mapping("ANIME", key, "HIT", caller)
                 return it.second
             }
-            flights[key]?.also {
-                ElevateAniListAudit.mapping("ANIME", key, "JOIN", caller)
-            } ?: scope.async(ElevateAniListAudit.context(caller), start = CoroutineStart.LAZY) {
-                ElevateAniListAudit.mapping("ANIME", key, "MISS", caller)
+            flights[key] ?: scope.async(start = CoroutineStart.LAZY) {
                 val raw = synchronized(rawMappings) {
                     rawMappings[queryKey]?.takeIf { System.currentTimeMillis() - it.at in 0 until POSITIVE_TTL }
                 }
@@ -681,15 +662,11 @@ internal object ElevateAnimeIdResolver {
                 // source responses use a single query key.
                 val disk = shared?.takeUnless { it.body == "null" && key != queryKey }
                     ?: if (key != queryKey) ElevateMetadataDiskCache.read("anime_mapping", key) else shared
-                if (key != queryKey && disk != null && disk === shared)
-                    ElevateAniListAudit.mapping("ANIME", key, "DISK_POLICY_REUSE", caller)
                 if (disk?.body == "null") {
-                    ElevateAniListAudit.mapping("ANIME", key, "DISK_NEGATIVE", caller)
                     synchronized(cache) { cache[key] = disk.at to null }
                     return@async null
                 }
                 val diskRoot = disk?.let { runCatching { JSONObject(it.body) }.getOrNull() }
-                if (diskRoot != null) ElevateAniListAudit.mapping("ANIME", key, "DISK_CANDIDATE", caller)
                 var noMapping = false
                 var acceptedBody: String? = null
                 var acceptedAt = 0L

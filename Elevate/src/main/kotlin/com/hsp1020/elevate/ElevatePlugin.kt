@@ -143,7 +143,6 @@ class ElevatePlugin : Plugin() {
             stopAll()
             app = application
             ElevateJavaAllocationProfile.initialize(application)
-            ElevateAniListAudit.start()
             playbackTrace = ElevatePlaybackTrace(application).also { it.start() }
             try {
                 val preferences = application.getSharedPreferences(ElevateFeaturePrefs.FILE, Context.MODE_PRIVATE)
@@ -239,7 +238,6 @@ class ElevatePlugin : Plugin() {
         val application = app ?: run {
             return
         }
-        ElevateAniListAudit.settings(application)
         if (enabled(ElevateFeature.BLOCK_DONATION_POPUPS)) {
             if (donationPopupBlocker == null) {
                 donationPopupBlocker = DonationPopupBlocker(application).also { it.start() }
@@ -536,7 +534,6 @@ class ElevatePlugin : Plugin() {
             pipSubtitles?.stop()
             pipSubtitles = null
         }
-        ElevateAniListAudit.ensureInstalled()
     }
 
     private fun stopAll() {
@@ -621,7 +618,6 @@ class ElevatePlugin : Plugin() {
         subtitleSourceObserver?.stop()
         subtitleSourceObserver = null
         nativePanelEnabled = false
-        ElevateAniListAudit.stop()
         ElevateJavaAllocationProfile.shutdown()
         app = null
     }

@@ -118,9 +118,6 @@ internal class ElevateAutoWatchedHook(private val application: Application) :
         private var openingEpisodeId: Int? = null
         private var openingInstance = -1
         private var openingPercentage = 100L
-        private var auditInstance = -1
-        private var auditProgress = false
-        private var auditReached = false
 
         fun resetWatch() {
             instance = -1
@@ -168,19 +165,6 @@ internal class ElevateAutoWatchedHook(private val application: Application) :
                 else ElevateWatchProgressRules.expectedDurationMs(generator?.response, episode)
             } else null
             val approved = ElevateWatchProgressRules.approvedRuntime(duration, expected)
-            if (!detached && supported && duration > 0L && position >= 0L &&
-                (auditInstance != state.instance || auditProgress != progressSyncEnabled)) {
-                auditInstance = state.instance
-                auditProgress = progressSyncEnabled
-                auditReached = false
-                ElevateAniListAudit.event("PLAYER_GUARD", "instance=${state.instance} season=${episode?.season ?: file?.season} episode=${episode?.episode ?: file?.episode} progress=$progressSyncEnabled approved=$approved")
-            }
-            if (!detached && supported && duration > 0L && position >= 0L && !auditReached &&
-                position.toDouble() / duration >= 0.80) {
-                auditReached = true
-                ElevateAniListAudit.event("PLAYER_80", "instance=${state.instance} season=${episode?.season ?: file?.season} episode=${episode?.episode ?: file?.episode} progress=$progressSyncEnabled approved=$approved nativeEpisodeWriteBlocked=${progressSyncEnabled && (!approved || episode != null)}")
-            }
-
             // Only Progress Sync owns native progress protection. The native
             // callback writes position, watched state and resume data together.
             // Do not feed it a rejected stream, even temporarily.

@@ -103,18 +103,13 @@ internal class ElevateActorHook(
         val flight = synchronized(anilistCache) {
             anilistCache[id]?.takeIf { now - it.at in 0 until 43_200_000L }
                 ?.let {
-                    ElevateAniListAudit.cache("cast", id, "HIT")
                     return it.result
                 }
-            anilistFlights[id]?.also {
-                ElevateAniListAudit.cache("cast", id, "JOIN")
-            } ?: io.async(start = CoroutineStart.LAZY) {
-                ElevateAniListAudit.cache("cast", id, "MISS")
+            anilistFlights[id] ?: io.async(start = CoroutineStart.LAZY) {
                 val rows = try {
                     id.toIntOrNull()?.let { ElevateAniListActors.cast(it) }.orEmpty()
                 } catch (cancelled: CancellationException) { throw cancelled }
                   catch (_: ElevateAniListActors.RateLimited) {
-                    ElevateAniListAudit.cache("cast", id, "LIMITED")
                     return@async synchronized(anilistCache) { anilistCache[id]?.result }
                   }
                   catch (_: Exception) { emptyList() }
@@ -125,9 +120,8 @@ internal class ElevateActorHook(
                         CastResult(it.map { row -> row.first }, it.map { row -> row.second })
                     }
                 } else {
-                    ElevateAniListAudit.cache("cast", id, "CORE_FALLBACK")
                     val cast = try {
-                        ElevateAniListAudit.owned("ELEVATE_ACTOR_FALLBACK") { AccountManager.aniListApi.load(null, id)?.actors }
+                        AccountManager.aniListApi.load(null, id)?.actors
                     }
                     catch (cancelled: CancellationException) { throw cancelled }
                     catch (_: Exception) { null }

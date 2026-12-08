@@ -667,9 +667,6 @@ internal class ElevateMetadataSwap(
     private fun nativePage(model: ResultViewModel2, page: ResultData) {
         @Suppress("UNCHECKED_CAST")
         val live = pageField?.get(model) as? MutableLiveData<Resource<ResultData>?> ?: return
-        ElevateAniListAudit.historyTrace {
-            "step=SWAP_PAGE_SUCCESS vm=${System.identityHashCode(model)} page=${page.url.hashCode()} seasons=${model.seasonSelections.value?.map { it.second }} index=${model.selectedSeasonIndex.value}"
-        }
         live.value = Resource.Success(page)
     }
 
@@ -1049,11 +1046,6 @@ internal class ElevateMetadataSwap(
         }
 
         private fun publishSwap(page: ResultData) {
-            val before = original?.syncData.orEmpty()
-            val changed = page.syncData.keys.filter {
-                it.matches(Regex("[A-Za-z_]{1,64}")) && before[it] != page.syncData[it]
-            }.sorted()
-            ElevateAniListAudit.event("SWAP_PUBLISH", "page=${page.url.hashCode()} changedKeys=${changed.joinToString(",")} anilist=${page.syncData["anilist"]?.toLongOrNull()}")
             val source = metadata?.overview?.takeIf(String::isNotBlank)
             val response = nativeResponse
             metadata?.let { putPresentation(model, page, response, it.presentationData()) }
@@ -1163,9 +1155,6 @@ internal class ElevateMetadataSwap(
             val live = pageField?.get(model) as? MutableLiveData<Resource<ResultData>?> ?: return
             val loading = Resource.Loading(page.url)
             pendingPage = loading
-            ElevateAniListAudit.historyTrace {
-                "step=SWAP_PAGE_LOADING vm=${System.identityHashCode(model)} page=${page.url.hashCode()} seasons=${model.seasonSelections.value?.map { it.second }} index=${model.selectedSeasonIndex.value}"
-            }
             live.value = loading
         }
 
@@ -1290,9 +1279,6 @@ internal class ElevateMetadataSwap(
         }
 
         fun start() {
-            ElevateAniListAudit.historyTrace {
-                "step=SWAP_OBSERVER_REGISTER vm=${System.identityHashCode(model)} fragment=${System.identityHashCode(fragment)} lifecycle=${fragment.viewLifecycleOwner.lifecycle.currentState}"
-            }
             model.page.observe(fragment.viewLifecycleOwner, observer)
             model.episodes.observe(fragment.viewLifecycleOwner, episodeObserver)
             model.trailers.observe(fragment.viewLifecycleOwner, trailerObserver)

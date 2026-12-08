@@ -48,11 +48,9 @@ internal class ElevateNativeSyncScope private constructor(
             }.toTypedArray()
             field.set(model, installed)
             check(field.get(model) === installed)
-            ElevateAniListAudit.event("NATIVE_SYNC_SCOPE", "mode=${if (player) "player" else "detail"} action=install")
             ElevateNativeSyncScope(model, original, installed, readers, player, history, progress, initial)
                 .also { if (player) it.observeInitialStatus() }
         }.getOrElse {
-            ElevateAniListAudit.event("NATIVE_SYNC_SCOPE", "mode=${if (player) "player" else "detail"} action=failed")
             null
         }
     }
@@ -67,8 +65,6 @@ internal class ElevateNativeSyncScope private constructor(
                 (value is Resource.Success || value is Resource.Failure)) {
                 initialPending = false
                 applyPlayerPolicy()
-                ElevateAniListAudit.event("NATIVE_PLAYER_INITIAL_DONE",
-                    "history=$history progress=$progress")
             }
         }
         initialObserver = observer
@@ -123,7 +119,6 @@ internal class ElevateNativeSyncScope private constructor(
             field.get(model) === original
         }.getOrDefault(false)
         if (restored) {
-            ElevateAniListAudit.event("NATIVE_SYNC_SCOPE", "action=restore")
             if (refresh) {
                 model.updateUserData()
                 model.updateSynced()
@@ -175,7 +170,6 @@ internal class ElevateNativeSyncScope private constructor(
             last?.takeIf { it.account == account && it.id == id &&
                 SystemClock.elapsedRealtime() - it.at < 8_000L }?.let {
                 copyStatus(it.value)?.let { value ->
-                    ElevateAniListAudit.event("NATIVE_STATUS_REUSE", "provider=$idPrefix")
                     return@withLock value
                 }
             }
@@ -191,7 +185,6 @@ internal class ElevateNativeSyncScope private constructor(
 
         override suspend fun status(auth: AuthData?, id: String): AbstractSyncStatus? {
             if (managed) {
-                ElevateAniListAudit.event("NATIVE_STATUS_DELEGATED", "provider=$idPrefix")
                 return null
             }
             return source.status(auth, id)
@@ -208,7 +201,6 @@ internal class ElevateNativeSyncScope private constructor(
             val account = auth?.user?.id
             lastMeta?.takeIf { it.account == account && it.id == id &&
                 SystemClock.elapsedRealtime() - it.at < 8_000L }?.let {
-                ElevateAniListAudit.event("NATIVE_META_REUSE", "provider=$idPrefix")
                 return@withLock it.value.copy()
             }
             val startEpoch = synchronized(this) { epoch }
