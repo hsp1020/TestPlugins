@@ -228,7 +228,7 @@ internal class ElevateEnhancedRatings(
                 val scores = try {
                     MetaTrace.timed("RATINGS_EPISODES", response.url.hashCode().toString()) { ElevateEpisodeRatings.fetch(inputs,
                         resolution.ids.copy(imdb = resolution.ids.imdb ?: resolution.resolvedImdb), resolution.localTitle,
-                        resolution.mappings, resolution.anime) }
+                        resolution.mappings, resolution.anime, resolution.sourceExactSeasons) }
                 } catch (e: CancellationException) { throw e }
                 catch (e: Exception) {
                     emptyMap()

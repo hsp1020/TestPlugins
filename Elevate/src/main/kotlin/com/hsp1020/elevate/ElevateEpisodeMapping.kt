@@ -189,10 +189,9 @@ internal object ElevateEpisodeMapping {
             val started = MetaTrace.now()
             MetaTrace.log("SEASON_PLAN", "key=${plan.imdb} origin=$origin event=START seasons=${plan.seasons} provided=${plan.provided.keys} skipped=${plan.skipped}")
             fun supplied(season: Int) = plan.provided[season]?.takeIf {
-                it.imdb == plan.imdb && (it.tmdbSeason != null || it.tmdbRanges.isNotEmpty() ||
-                    season in plan.exactSeasons && it.tmdb != null && it.matchesSeason(season))
+                it.imdb == plan.imdb && (it.tmdbSeason != null || it.tmdbRanges.isNotEmpty())
             }
-            val firstSeason = plan.seasons.firstOrNull { it !in plan.skipped }
+            val firstSeason = plan.seasons.firstOrNull { it !in plan.skipped && it !in plan.exactSeasons }
             val first = firstSeason?.let { season ->
                 supplied(season)
                     ?.also { MetaTrace.log("SEASON_PLAN", "key=${plan.imdb} origin=$origin season=$season route=PROVIDED_FIRST") }
@@ -202,7 +201,10 @@ internal object ElevateEpisodeMapping {
                 async {
                     val seasonStarted = MetaTrace.now()
                     var route = "PROVIDED"
-                    val value = supplied(season)
+                    val value = if (season in plan.exactSeasons) {
+                        route = "SOURCE_TARGETS"
+                        plan.provided[season]?.takeIf { it.imdb == plan.imdb }
+                    } else supplied(season)
                         ?: if (season == firstSeason) first.also { route = "FIRST" } else first?.takeIf { item ->
                         val absolute = plan.numbers[season].orEmpty()
                             .mapNotNull { plan.absolutes[season to it] }
@@ -405,7 +407,8 @@ internal object ElevateEpisodeMapping {
         val verifiedAddon: Map<Pair<Int, Int>, EpisodeMeta>, val matches: Map<Pair<Int, Int>, Match>,
         val ids: ElevateMediaIdentity.Ids, val localTitle: String?,
         val mappings: List<ElevateAnimeIdResolver.Mapping>, val anime: Boolean,
-        val nativeAnime: Boolean, val specialSeason: Int?, val resolvedImdb: String?) {
+        val nativeAnime: Boolean, val specialSeason: Int?, val resolvedImdb: String?,
+        val sourceExactSeasons: Set<Int> = emptySet()) {
         fun references(base: List<ResultEpisode>): List<Reference> = base.mapNotNull { ep ->
             val season = ep.seasonIndex?.takeIf { it == ep.season }
                 ?: 1.takeIf { nativeAnime && localTitle != null && ep.season in listOf(null, 1) }
@@ -541,13 +544,21 @@ internal object ElevateEpisodeMapping {
         }
         // Reuse only confirmed, one-to-one source targets for the same TMDB work.
         val suppliedTargets = sourceTmdbTargets(syncData, detailId, specialSeason, sourceStatuses)
-        val exactSeasons = exactSourceSeasons(numbersBySeason, suppliedTargets)
+        // AIO video matching still needs its own provider identity. Do not skip it.
+        val exactSeasons = if (source.source == "TMDB" && !titleScoped)
+            exactSourceSeasons(numbersBySeason, suppliedTargets).filterTo(mutableSetOf()) { season ->
+                directMapping?.takeIf { it.matchesSeason(season) }?.tmdb
+                    ?.let { it == sourceTmdbId } != false
+            } else emptySet()
         val sourceSeasonData by lazy {
             syncData["metadata_tmdb_episode_data"]?.let { raw ->
                 runCatching { JSONObject(raw) }.getOrNull()
             }?.takeIf { it.optString("id") == sourceTmdbId }
         }
         suspend fun seasonData(id: String, season: Int, locale: String, requestOrigin: String): JSONObject? {
+            if (id != sourceTmdbId || !syncData.containsKey("metadata_tmdb_episode_data"))
+                return ElevateTmdbMetadata.season(id, season, locale, requestOrigin)
+            ElevateTmdbMetadata.cachedSeason(id, season, locale)?.let { return it }
             val payload = sourceSeasonData?.takeIf {
                 id == sourceTmdbId && it.optString("locale").equals(locale, true)
             }?.optJSONObject("seasons")?.optJSONObject(season.toString())
@@ -559,7 +570,6 @@ internal object ElevateEpisodeMapping {
                     rows.optJSONObject(i)?.optInt("episode_number", -1)?.takeIf { it > 0 }
                 }
                 if (numbers.size == rows.length() && numbers.distinct().size == rows.length()) {
-                    ElevateTmdbMetadata.cachedSeason(id, season, locale)?.let { return it }
                     MetaTrace.log("TMDB_SEASON_CACHE", "id=$id season=$season locale=$locale origin=$requestOrigin state=SOURCE_DATA")
                     return payload
                 }
@@ -612,7 +622,7 @@ internal object ElevateEpisodeMapping {
             else if (imdb != null && regularSeasons.isNotEmpty()) {
             val plan = SeasonMappingPlan(imdb, regularSeasons, numbersBySeason,
                 absoluteByEpisode.toMap(), skipSeasons,
-                ElevateMediaIdentity.seasonMappings(syncData, ids, allowRangeReuse = true), exactSeasons)
+                ElevateMediaIdentity.seasonMappings(syncData, ids), exactSeasons)
             val prefetched = seasonPrefetch?.takeIf { it.first == plan }?.second
             MetaTrace.log("EPISODE_MAPPING", "key=$traceKey origin=$origin step=SEASON_PLAN route=${if (prefetched != null) "PREFETCH" else "NEW"} prefetchExists=${seasonPrefetch != null} provided=${plan.provided.keys} seasons=$regularSeasons")
             if (prefetched != null) prefetched.await() else initialMappings(plan, origin)
@@ -636,6 +646,10 @@ internal object ElevateEpisodeMapping {
             regularSeasons.map { season ->
                 async(Dispatchers.IO) {
                     val initial = initialSeasonMappings[season]
+                    if (season in exactSeasons) {
+                        MetaTrace.log("SEASON_VERIFY", "key=$traceKey origin=$origin season=$season route=SOURCE_TARGETS")
+                        return@async season to initial
+                    }
                     val absolutes = numbersBySeason[season].orEmpty()
                         .mapNotNull { absoluteByEpisode[season to it] }
                     val rangeVerified = initial != null && absolutes.isNotEmpty() &&
@@ -731,6 +745,10 @@ internal object ElevateEpisodeMapping {
                 candidates
             } else emptyMap()
             val requests = seasons.flatMap { sourceSeason ->
+                if (sourceSeason in exactSeasons && sourceTmdbId != null) {
+                    return@flatMap suppliedTargets.filterKeys { it.first == sourceSeason }.values
+                        .map { it.first }.distinct().map { Triple(sourceSeason, it, sourceTmdbId) }
+                }
                 val isSpecial = sourceSeason == specialSeason
                 val direct = directMapping?.takeIf {
                     titleScoped && sourceSeason == 1 || !titleScoped && it.matchesSeason(sourceSeason)
@@ -950,6 +968,13 @@ internal object ElevateEpisodeMapping {
             }
             val used = mutableSetOf<Triple<String, Int, Int>>()
             val reserved = previous?.matches?.values?.map { it.target }?.toSet().orEmpty()
+            val sourceOwners = if (sourceTmdbId == null) emptyMap() else
+                suppliedTargets.filterKeys { it.first in exactSeasons }.entries.associate {
+                    Triple(sourceTmdbId, it.value.first, it.value.second) to it.key
+                }
+            fun free(key: Pair<Int, Int>, target: Triple<String, Int, Int>) =
+                target !in used && target !in reserved &&
+                    (sourceOwners[target]?.let { it == key } != false)
             var imdbKitsuLoaded = false
             var imdbKitsu = emptyMap<Pair<Int, Int>, Int>()
             val titleKitsu = mutableMapOf<String, Map<Int, Int>>()
@@ -962,7 +987,7 @@ internal object ElevateEpisodeMapping {
                     titleScoped && appSeason == 1 || !titleScoped && it.matchesSeason(appSeason)
                 } ?: seasonMappings[appSeason]
                 val kitsuId = mapping?.kitsu ?: ids.kitsu
-                val targetId = if (isSpecial) detailId else
+                val targetId = if (isSpecial || appSeason in exactSeasons) detailId else
                     mapping?.tmdb?.takeIf {
                         mapping.tmdbSeason != null || mapping.tmdbRanges.isNotEmpty()
                     } ?: detailId
@@ -1036,17 +1061,16 @@ internal object ElevateEpisodeMapping {
                         aioData != null && !dateRejected &&
                             (range != null || priorEnd == null ||
                                 dateDiff != null && dateDiff <= 1L) &&
-                            Triple(targetId, it.first, it.second) !in used &&
-                            Triple(targetId, it.first, it.second) !in reserved
+                            free(key, Triple(targetId, it.first, it.second))
                     }
-                    val suppliedKey = if (aioKey != null || targetId != sourceTmdbId) null else
+                    val suppliedKey = if (targetId != sourceTmdbId ||
+                        aioKey != null && appSeason !in exactSeasons) null else
                         suppliedTargets[key]?.takeIf { target ->
                             val data = targets[target.first]?.get(target.second)
                             val day = dayOf(data?.date)
                             data != null &&
                                 (originalDay == null || day == null || kotlin.math.abs(originalDay - day) < 30L) &&
-                                Triple(targetId, target.first, target.second) !in used &&
-                                Triple(targetId, target.first, target.second) !in reserved
+                                free(key, Triple(targetId, target.first, target.second))
                         }
                     var kitsuAbsolute: Int? = null
                     var kitsuKey: Pair<Int, Int>? = null
@@ -1078,8 +1102,7 @@ internal object ElevateEpisodeMapping {
                             val verifiedAbsolute = n > number &&
                                 (explicitAbsolutes[key] == n || imdbAbsolute == n ||
                                     mapping?.tmdbFromEpisode?.let { it + number - sourceFromEpisode == n } == true)
-                            Triple(targetId, candidate.first, candidate.second) !in used &&
-                                Triple(targetId, candidate.first, candidate.second) !in reserved &&
+                            free(key, Triple(targetId, candidate.first, candidate.second)) &&
                                 (candidate.first == 0) == isSpecial &&
                                 !(dateRejected && candidate == aioTarget) &&
                                 (originalDay != null && targetDay != null &&
@@ -1096,9 +1119,9 @@ internal object ElevateEpisodeMapping {
                         }.distinct()
                     } else emptyList()
                     val airDateKey = airDateCandidates.singleOrNull()
-                        ?.takeUnless { Triple(targetId, it.first, it.second) in used ||
-                            Triple(targetId, it.first, it.second) in reserved }
-                    val mapped = aioKey ?: suppliedKey ?: kitsuKey ?: airDateKey
+                        ?.takeIf { free(key, Triple(targetId, it.first, it.second)) }
+                    val mapped = (if (appSeason in exactSeasons) suppliedKey ?: aioKey
+                        else aioKey ?: suppliedKey) ?: kitsuKey ?: airDateKey
                     if (mapped != null) {
                         val data = targets[mapped.first]?.get(mapped.second)
                         if (data != null) {
@@ -1146,7 +1169,7 @@ internal object ElevateEpisodeMapping {
                         if (mappedEpisode !in 1L..Int.MAX_VALUE.toLong()) continue
                         val part = exact.tmdb to exact.tmdbSeason
                         val target = Triple(part.first, part.second, mappedEpisode.toInt())
-                        if (target in used || target in reserved) continue
+                        if (!free(appSeason to number, target)) continue
                         var episodes = additionalSeasons[part]
                         if (episodes == null) {
                             val response = withTimeoutOrNull(10_000L) {
@@ -1198,6 +1221,6 @@ internal object ElevateEpisodeMapping {
         } else null
         MetaTrace.log("EPISODE_MAPPING", "key=$traceKey origin=$origin event=END seasons=$seasons mappings=${mappings.size} matches=${targetsByEpisode.size} tmdb=${tmdbEpisodes.size} addon=${verifiedAddon.size} ms=${MetaTrace.now() - mappingStarted}")
         Resolution(tmdbEpisodes, verifiedAddon, targetsByEpisode, ids, localTitle, mappings,
-            anime, nativeAnime, specialSeason, imdb)
+            anime, nativeAnime, specialSeason, imdb, exactSeasons + previous?.sourceExactSeasons.orEmpty())
     }
 }

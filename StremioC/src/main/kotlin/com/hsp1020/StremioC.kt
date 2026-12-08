@@ -337,66 +337,56 @@ private object MetadataDiskCache {
     }
 
     private fun pruneQuota(dir: File) {
-        var retried = false
-        while (true) {
-            val started = MetaTrace.now()
-            var count = 0
-            var success = false
-            try {
-                val cleanTemps = synchronized(lock) {
-                    if (cleanedOldTemps) false else { cleanedOldTemps = true; true }
-                }
-                if (cleanTemps) {
-                    val cutoff = System.currentTimeMillis() - 10L * 60 * 1000
-                    dir.listFiles()?.filter { it.isFile && it.name.endsWith(".tmp") &&
-                        it.lastModified() < cutoff }?.forEach { it.delete() }
-                }
-                data class Snapshot(val file: File, val bytes: Long, val touched: Long)
-                val files = dir.listFiles() ?: throw java.io.IOException("Cache directory listing failed")
-                val entries = files.filter { it.isFile && it.name.endsWith(".gz") }
-                    .map { Snapshot(it, it.length(), it.lastModified()) }
-                count = entries.size
-                var total = entries.sumOf { it.bytes }
-                val removed = HashSet<File>()
-                fun evict(entry: Snapshot) {
-                    val deleted = synchronized(lock) {
-                        entry.file !in changedDuringQuota && entry.file.lastModified() == entry.touched &&
-                            entry.file.length() == entry.bytes && entry.file.delete()
-                    }
-                    if (deleted) { removed.add(entry.file); total -= entry.bytes }
-                }
-                for ((kind, group) in entries.groupBy { it.file.name.substringBeforeLast('_') }) {
-                    val limit = entryLimits[kind] ?: continue
-                    if (group.size > limit) group.sortedByDescending { it.touched }.drop(limit).forEach(::evict)
-                }
-                if (total > MAX_BYTES) {
-                    for (entry in entries.sortedBy { it.touched }) {
-                        if (total <= MAX_BYTES) break
-                        if (entry.file !in removed) evict(entry)
-                    }
-                }
-                success = total <= MAX_BYTES && entries.groupBy { it.file.name.substringBeforeLast('_') }
-                    .all { (kind, group) -> group.count { it.file !in removed } <= (entryLimits[kind] ?: Int.MAX_VALUE) }
-            } catch (_: Exception) {
-                // Cache maintenance is best effort; a subsequent write retries.
+        val started = MetaTrace.now()
+        var count = 0
+        var success = false
+        try {
+            val cleanTemps = synchronized(lock) {
+                if (cleanedOldTemps) false else { cleanedOldTemps = true; true }
             }
-            val repeat = synchronized(lock) {
-                // A concurrent rename/invalidation changes the snapshot's actual quota.
-                val changed = changedDuringQuota.isNotEmpty()
-                quotaChecked = success && !changed
-                MetaTrace.log("DISK_QUOTA", "files=$count ms=${MetaTrace.now() - started} success=$quotaChecked changed=$changed")
-                lastQuotaCheckAtMs = android.os.SystemClock.elapsedRealtime()
-                changedDuringQuota.clear()
-                if (!retried && (changed || !success && writesSinceQuotaCheck > 0)) {
-                    writesSinceQuotaCheck = 0
-                    true
-                } else {
-                    quotaRunning = false
-                    false
+            if (cleanTemps) {
+                val cutoff = System.currentTimeMillis() - 10L * 60 * 1000
+                dir.listFiles()?.filter { it.isFile && it.name.endsWith(".tmp") &&
+                    it.lastModified() < cutoff }?.forEach { it.delete() }
+            }
+            data class Snapshot(val file: File, val bytes: Long, val touched: Long)
+            val files = dir.listFiles() ?: throw java.io.IOException("Cache directory listing failed")
+            val entries = files.filter { it.isFile && it.name.endsWith(".gz") }
+                .map { Snapshot(it, it.length(), it.lastModified()) }
+            count = entries.size
+            var total = entries.sumOf { it.bytes }
+            val removed = HashSet<File>()
+            fun evict(entry: Snapshot) {
+                val deleted = synchronized(lock) {
+                    entry.file !in changedDuringQuota && entry.file.lastModified() == entry.touched &&
+                        entry.file.length() == entry.bytes && entry.file.delete()
+                }
+                if (deleted) { removed.add(entry.file); total -= entry.bytes }
+            }
+            for ((kind, group) in entries.groupBy { it.file.name.substringBeforeLast('_') }) {
+                val limit = entryLimits[kind] ?: continue
+                if (group.size > limit) group.sortedByDescending { it.touched }.drop(limit).forEach(::evict)
+            }
+            if (total > MAX_BYTES) {
+                for (entry in entries.sortedBy { it.touched }) {
+                    if (total <= MAX_BYTES) break
+                    if (entry.file !in removed) evict(entry)
                 }
             }
-            if (!repeat) return
-            retried = true
+            success = total <= MAX_BYTES && entries.groupBy { it.file.name.substringBeforeLast('_') }
+                .all { (kind, group) -> group.count { it.file !in removed } <= (entryLimits[kind] ?: Int.MAX_VALUE) }
+        } catch (_: Exception) {
+            // Cache maintenance is best effort; a subsequent write retries.
+        }
+        synchronized(lock) {
+            val changed = changedDuringQuota.isNotEmpty()
+            // An attempted pass is throttled even if a concurrent write changed its snapshot.
+            // Keep writes accumulated during the pass for the next normal quota trigger.
+            quotaChecked = true
+            lastQuotaCheckAtMs = android.os.SystemClock.elapsedRealtime()
+            changedDuringQuota.clear()
+            quotaRunning = false
+            MetaTrace.log("DISK_QUOTA", "files=$count ms=${MetaTrace.now() - started} success=${success && !changed} snapshotWithinQuota=$success changed=$changed")
         }
     }
 }
@@ -6477,9 +6467,9 @@ open class StremioC(
                             }
                         }
                     }
-                    results.also {
-                        MetaTrace.log("SEASON_PLAN", "key=$batchKey event=END matched=${it.size} ms=${MetaTrace.now() - seasonBatch}")
-                    }
+                    results
+                }.also {
+                    MetaTrace.log("SEASON_PLAN", "key=$batchKey event=END matched=${it.size} ms=${MetaTrace.now() - seasonBatch}")
                 }
             } else emptyMap()
             // Missing range/season mapping already requires Kitsu, irrespective of TMDB season responses.

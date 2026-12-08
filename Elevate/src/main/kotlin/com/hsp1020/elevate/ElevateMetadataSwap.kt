@@ -735,11 +735,11 @@ internal class ElevateMetadataSwap(
             val sourceTargets = ElevateEpisodeMapping.sourceTmdbTargets(page.syncData, ids.tmdb, special, statuses)
             val exactSeasons = ElevateEpisodeMapping.exactSourceSeasons(numbers, sourceTargets)
             val skipped = unavailableSeasons(seasons, numbers, sourceFallbackSkips(page.syncData))
-            if (regular.all { it in skipped }) return
+            if (regular.all { it in skipped || it in exactSeasons }) return
             val absolutes = statuses.mapNotNull { (key, value) -> value.absolute?.let { key to it } }.toMap().toMutableMap()
             fillAbsoluteNumbers(numbers, absolutes)
             val plan = SeasonMappingPlan(imdb, regular, numbers, absolutes.toMap(), skipped,
-                ElevateMediaIdentity.seasonMappings(page.syncData, ids, allowRangeReuse = true), exactSeasons)
+                ElevateMediaIdentity.seasonMappings(page.syncData, ids), exactSeasons)
             seasonPrefetch = plan to scope.async(Dispatchers.IO) {
                 initialMappings(plan, "SWAP_PREFETCH")
             }
@@ -1046,11 +1046,24 @@ internal class ElevateMetadataSwap(
                 // mapping is independent of work-level metadata. The resolver's
                 // existing flight/cache joins the later episode mapping request.
                 val unavailable = if (provider == "TMDB") sourceFallbackSkips(page.syncData) else emptySet()
-                val firstNativeSeason = (response as? TvSeriesLoadResponse)?.episodes
-                    ?.mapNotNull { ep -> ep.season?.takeIf { it > 0 && (ep.episode ?: 0) > 0 &&
-                        (it to (ep.episode ?: 0)) !in unavailable } }
-
-                    ?.minOrNull()
+                val nativeNumbers = (response as? TvSeriesLoadResponse)?.episodes.orEmpty()
+                    .mapNotNull { ep ->
+                        val season = ep.season ?: return@mapNotNull null
+                        val number = ep.episode?.takeIf { it > 0 } ?: return@mapNotNull null
+                        season to number
+                    }.groupBy({ it.first }, { it.second })
+                val exactNativeSeasons = if (provider == "TMDB") {
+                    val statuses = ElevateEpisodeMapping.sourceEpisodeStatuses(page.syncData)
+                    val special = if (0 in nativeNumbers) 0 else
+                        (response as? TvSeriesLoadResponse)?.seasonNames?.singleOrNull()?.season
+                            ?.takeIf { page.syncData["metadata_swap_allowed"] == "true" }
+                    ElevateEpisodeMapping.exactSourceSeasons(nativeNumbers,
+                        ElevateEpisodeMapping.sourceTmdbTargets(page.syncData, ids.tmdb, special, statuses))
+                } else emptySet()
+                val firstNativeSeason = nativeNumbers.keys.filter { season ->
+                    season > 0 && season !in exactNativeSeasons &&
+                        nativeNumbers[season].orEmpty().any { (season to it) !in unavailable }
+                }.minOrNull()
                 if (seasonPrefetch == null && !movie && (provider == "TMDB" || policy != "true") &&
                     firstNativeSeason != null && ids.imdb != null &&
                     titleScopedAnimeId(ids.original) == null &&

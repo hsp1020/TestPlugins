@@ -246,7 +246,15 @@ internal object ElevateTmdbMetadata {
         val entry = ElevateMetadataDiskCache.read("tmdb_season", key)
         MetaTrace.log("TMDB_SEASON_CACHE_ONLY", "key=$key state=${if (entry == null) "MISS" else "DISK"}")
         if (entry == null) return null
-        return runCatching { JSONObject(entry.body) }.getOrNull()
+        val json = runCatching { JSONObject(entry.body) }.getOrNull() ?: return null
+        synchronized(seasonCache) {
+            seasonCache[key]?.takeIf {
+                System.currentTimeMillis() - it.first in 0 until SEASON_TTL && it.first >= entry.at
+            }?.let { return it.second }
+            seasonCache[key] = entry.at to json
+            if (seasonCache.size > 128) seasonCache.remove(seasonCache.keys.first())
+        }
+        return json
     }
 
     /** Shared season response, cached by title, season and locale. */
