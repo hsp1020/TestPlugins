@@ -45,6 +45,7 @@ import java.util.UUID
 internal class ElevateWatchProgressReporter(private val application: Application) : Application.ActivityLifecycleCallbacks {
     private val prefs = application.getSharedPreferences(ElevateFeaturePrefs.FILE, Context.MODE_PRIVATE)
     private var host: FragmentActivity? = null
+    private val registeredManagers = mutableSetOf<FragmentManager>()
     private val nativeScopes = mutableMapOf<Fragment, ElevateNativeSyncScope>()
     private var historyEnabled = false
     private var progressEnabled = false
@@ -490,8 +491,12 @@ internal class ElevateWatchProgressReporter(private val application: Application
         }
         override fun onFragmentViewCreated(
             fm: FragmentManager, f: Fragment, v: android.view.View, savedInstanceState: Bundle?
-        ) = watch(f)
-        override fun onFragmentResumed(fm: FragmentManager, f: Fragment) = watch(f)
+        ) {
+            if (f.activity === host) watch(f)
+        }
+        override fun onFragmentResumed(fm: FragmentManager, f: Fragment) {
+            if (f.activity === host) watch(f)
+        }
         override fun onFragmentViewDestroyed(fm: FragmentManager, f: Fragment) {
             detach(f)
             nativeScopes[f]?.resetPlayerView()
@@ -510,7 +515,14 @@ internal class ElevateWatchProgressReporter(private val application: Application
                 (candidate.isAdded && containsPlayer(candidate.childFragmentManager))
         }
 
+    private fun register(activity: FragmentActivity) {
+        val manager = activity.supportFragmentManager
+        if (registeredManagers.add(manager))
+            manager.registerFragmentLifecycleCallbacks(fragments, true)
+    }
+
     private fun use(activity: FragmentActivity) {
+        register(activity)
         // The visible online GeneratorPlayer may stay in MainActivity while an
         // auxiliary DownloadedPlayerActivity is resumed (e.g. PiP navigation).
         // Do not detach its observer for an Activity without that fragment.
@@ -520,11 +532,8 @@ internal class ElevateWatchProgressReporter(private val application: Application
             return
         }
         if (host !== activity) {
-            host?.supportFragmentManager?.unregisterFragmentLifecycleCallbacks(fragments)
             detach()
-            restoreNativeScopes()
             host = activity
-            activity.supportFragmentManager.registerFragmentLifecycleCallbacks(fragments, true)
         }
         fun scan(manager: FragmentManager) {
             manager.fragments.forEach { child ->
@@ -538,23 +547,36 @@ internal class ElevateWatchProgressReporter(private val application: Application
         scan(activity.supportFragmentManager)
     }
 
+    private fun isPlayerHost(activity: Activity): Boolean =
+        activity is com.lagradost.cloudstream3.MainActivity ||
+            activity is com.lagradost.cloudstream3.ui.player.DownloadedPlayerActivity
+
+    override fun onActivityPreCreated(activity: Activity, savedInstanceState: Bundle?) {
+        // Register the native guard before onCreate can create/bind GeneratorPlayer.
+        // Do not switch the active reporter until Resume (including PiP transitions).
+        if (activity is FragmentActivity && isPlayerHost(activity)) register(activity)
+    }
+
+    override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) {
+        // Also register on older Android versions without onActivityPreCreated.
+        if (activity is FragmentActivity && isPlayerHost(activity)) register(activity)
+    }
+
     override fun onActivityResumed(activity: Activity) {
-        if (activity is FragmentActivity &&
-            (activity is com.lagradost.cloudstream3.MainActivity ||
-                activity is com.lagradost.cloudstream3.ui.player.DownloadedPlayerActivity)) {
-            use(activity)
-        }
+        if (activity is FragmentActivity && isPlayerHost(activity)) use(activity)
     }
 
     override fun onActivityDestroyed(activity: Activity) {
+        if (activity is FragmentActivity) {
+            val manager = activity.supportFragmentManager
+            if (registeredManagers.remove(manager))
+                manager.unregisterFragmentLifecycleCallbacks(fragments)
+        }
         if (activity === host) {
-            host?.supportFragmentManager?.unregisterFragmentLifecycleCallbacks(fragments)
             detach()
-            restoreNativeScopes()
             host = null
         }
     }
-    override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) = Unit
     override fun onActivityStarted(activity: Activity) = Unit
     override fun onActivityPaused(activity: Activity) = Unit
     override fun onActivityStopped(activity: Activity) = Unit
@@ -608,7 +630,8 @@ internal class ElevateWatchProgressReporter(private val application: Application
     }
 
     fun stop() {
-        host?.supportFragmentManager?.unregisterFragmentLifecycleCallbacks(fragments)
+        registeredManagers.forEach { it.unregisterFragmentLifecycleCallbacks(fragments) }
+        registeredManagers.clear()
         host = null
         application.unregisterActivityLifecycleCallbacks(this)
         detach()

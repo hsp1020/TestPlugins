@@ -1263,7 +1263,7 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
             val vm = ViewModelProvider(fragment)[ResultViewModel2::class.java]
             syncModel = if (fragment is com.lagradost.cloudstream3.ui.result.ResultFragmentPhone)
                 ViewModelProvider(fragment)[SyncViewModel::class.java] else null
-            val owner = fragment.viewLifecycleOwner
+            val owner = fragment.viewLifecycleOwner.isolatedElevateOwner()
             observe(vm.page, owner) { value ->
                 when(value) {
                     is Resource.Success -> {
