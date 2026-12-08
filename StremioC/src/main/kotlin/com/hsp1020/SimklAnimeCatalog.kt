@@ -220,15 +220,17 @@ internal object SimklAnimeCatalog {
 
     /** Compare only the original namespace; shared series IDs cannot address individual cours. */
     fun sequence(detail: Detail, source: EntryId, sourceType: String,
-        existing: Set<Pair<String, String>>): List<Title>? {
+        existing: Set<Pair<String, String>>, splitRootRelation: String? = null): List<Title>? {
         audit("RELATION compare source=${source.kind}:${source.value} type=$sourceType current=${detail.title.ids[source.kind]} currentType=${detail.title.mediaType} links=$existing")
-        if (existing.isEmpty() || detail.title.ids[source.kind] != source.value ||
-            detail.title.mediaType != sourceType) {
+        if (existing.isEmpty() || detail.title.mediaType != sourceType ||
+            (detail.title.ids[source.kind] != source.value && splitRootRelation == null)) {
             audit("RELATION source mismatch")
             return null
         }
         val current = detail.title
-        val candidates = detail.relations.mapNotNull { row ->
+        val relations = if (splitRootRelation != null)
+            detail.relations + current.copy(relation = splitRootRelation) else detail.relations
+        val candidates = relations.mapNotNull { row ->
             val value = row.ids[source.kind] ?: return@mapNotNull null
             if (row.mediaType == sourceType && value == source.value) return@mapNotNull null
             if (row.name.isBlank() || row.type !in setOf("tv", "movie", "ova", "ona", "special", "music video"))

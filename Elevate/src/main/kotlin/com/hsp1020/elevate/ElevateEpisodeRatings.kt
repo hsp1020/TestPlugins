@@ -152,8 +152,54 @@ internal class ElevateEpisodeRatings(private val fragment: Fragment, private val
                     completed.putAll(fallback)
                     audit("RATING fallback direct=${direct.size} mapped=${fallback.size} rated=${fallback.values.count { it != null }} total=${completed.size}")
                 }
+                if (completed.size < lookups.size && ids.imdb != null) {
+                    val pending = lookups.filter { it.key?.startsWith("kitsu:") == true &&
+                        it.input.data !in completed }
+                    if (pending.isNotEmpty()) {
+                        val bridge = splitRatings(pending, ids.imdb)
+                        completed.putAll(bridge)
+                        audit("RATING split requested=${pending.size} matched=${bridge.size} rated=${bridge.values.count { it != null }}")
+                    }
+                }
                 completed
             } ?: completed
+        }
+
+        // Presentation-only reverse lookup for a local Kitsu title not listed by Simkl.
+        // Keep the Kitsu identity and only read the proven Simkl episode's rating.
+        private suspend fun splitRatings(pending: List<Lookup>, imdb: String): Map<String, Double?> {
+            val reverse = ElevateAnimeIdResolver.kitsuImdbIdentities(imdb).entries
+                .groupBy({ it.value }, { it.key })
+            val groups = pending.mapNotNull { item ->
+                val kitsu = item.key?.removePrefix("kitsu:") ?: return@mapNotNull null
+                val coord = reverse[kitsu to item.number]?.distinct()?.singleOrNull() ?: return@mapNotNull null
+                Triple(item, coord.first, coord.second)
+            }.groupBy { it.first.key to it.second }
+            val result = mutableMapOf<String, Double?>()
+            for ((key, items) in groups) {
+                val first = items.minOf { it.third }
+                val mapping = ElevateAnimeIdResolver.resolveImdbCatalogEpisode(imdb, key.second, first)
+                    ?: continue
+                val simkl = mapping.simkl ?: continue
+                val parent = mapping.tvdb ?: continue
+                val tvdbSeason = mapping.tvdbSeason ?: continue
+                val imdbStart = mapping.imdbFromEpisode ?: continue
+                val tvdbStart = mapping.tvdbFromEpisode ?: continue
+                val title = SimklAnimeCatalog.detail(simkl)?.title?.takeIf {
+                    it.ids["imdb"] == imdb && it.ids["tvdb"] == parent
+                } ?: continue
+                val rows = SimklAnimeCatalog.rows(title.id)?.groupBy { it.season to it.episode }
+                    ?: continue
+                for ((item, season, episode) in items) {
+                    if (season != mapping.imdbSeason || episode < imdbStart) continue
+                    val number = tvdbStart.toLong() + episode - imdbStart
+                    if (number !in 1L..Int.MAX_VALUE.toLong()) continue
+                    val row = rows[tvdbSeason to number.toInt()]?.singleOrNull() ?: continue
+                    result[item.input.data] = row.rating
+                    audit("RATING split key=${item.key} local=${item.number} imdb=$imdb:S${season}E$episode tvdb=$parent:S${tvdbSeason}E$number simkl=$simkl local=${row.local} rated=${row.rating != null}")
+                }
+            }
+            return result
         }
 
         private data class Coordinate(val tvdb: String, val imdb: String, val season: Int, val episode: Int)

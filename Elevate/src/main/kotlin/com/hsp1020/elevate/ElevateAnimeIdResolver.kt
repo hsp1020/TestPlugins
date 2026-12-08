@@ -169,6 +169,30 @@ internal object ElevateAnimeIdResolver {
         }?.second
     }
 
+    /** Catalog bridge only: keep caller's tracker identity separate from the returned catalog. */
+    suspend fun resolveImdbCatalogEpisode(imdb: String, season: Int, episode: Int): Mapping? {
+        if (!imdb.matches(Regex("tt[0-9]+")) || season <= 0 || episode <= 0) return null
+        fun coordinate(mapping: Mapping): Pair<Int, Int>? {
+            if (mapping.imdb != imdb || mapping.imdbSeason != season ||
+                mapping.tvdbAbsoluteOrder != false || mapping.tvdbRanges.isNotEmpty()) return null
+            val start = mapping.imdbFromEpisode ?: return null
+            val tvdbStart = mapping.tvdbFromEpisode ?: return null
+            val tvdbSeason = mapping.tvdbSeason ?: return null
+            if (episode < start) return null
+            val number = tvdbStart.toLong() + episode - start
+            return if (number in 1L..Int.MAX_VALUE.toLong()) tvdbSeason to number.toInt() else null
+        }
+        val exact = resolveByField("imdbId", imdb, season, allowTrackerOnly = true, episode = episode)
+        if (exact?.simkl != null && coordinate(exact) != null) return exact
+        val anchor = exact?.takeIf { coordinate(it) != null } ?: resolveImdbSeason(imdb, season)
+            ?: return null
+        val parent = anchor.tvdb ?: return null
+        val target = coordinate(anchor) ?: return null
+        return resolveTvdbEpisode(parent, target.first, target.second)?.takeIf {
+            it.simkl != null && coordinate(it) == target
+        }
+    }
+
     /** Resolve a specific TVDB episode without confusing split anime cours. */
     suspend fun resolveTvdbEpisode(rawId: String, season: Int, episode: Int): Mapping? {
         val id = rawId.toLongOrNull()?.takeIf { it > 0 }?.toString() ?: return null

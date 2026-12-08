@@ -5256,6 +5256,67 @@ open class StremioC(
                 return value == source.value ||
                     (source.kind == "imdb" && mapping.alternateImdbId == source.value)
             }
+            // The IMDb-form Kitsu catalog can prove a local title is part of a
+            // Simkl consolidated title without substituting its tracker ID.
+            suspend fun splitDetail(): Pair<SimklAnimeCatalog.Detail, String>? {
+                if (source.kind != "kitsu" || sourceType != "series" ||
+                    imdb == null || !IMDB_ID_REGEX.matches(imdb)) return null
+                val identities = provider.fetchKitsuImdbEpisodes(imdb)
+                val sourceRows = identities.filter { (coord, row) ->
+                    coord.first > 0 && row.kitsuId == source.value && (row.local ?: 0) > 0
+                }
+                val first = sourceRows.filterValues { it.local == 1 }.keys.singleOrNull() ?: return null
+                fun coord(mapping: AnimeSeasonMapping, key: Pair<Int, Int>): Pair<Int, Int>? {
+                    if (mapping.imdbId != imdb || mapping.imdbSeason != key.first ||
+                        mapping.tvdbAbsoluteOrder != false || mapping.tvdbRanges.isNotEmpty()) return null
+                    val from = mapping.alternateImdbFromEpisode ?: return null
+                    val start = mapping.tvdbFromEpisode ?: return null
+                    val season = mapping.tvdbSeason ?: return null
+                    if (key.second < from) return null
+                    val episode = start.toLong() + key.second - from
+                    return if (episode in 1L..Int.MAX_VALUE.toLong()) season to episode.toInt() else null
+                }
+                val request = LoadData(id = imdb, imdbId = imdb, imdbSeason = first.first,
+                    imdbEpisode = first.second, isAnime = true)
+                val exact = provider.fetchAnimeSeasonMapping(request)
+                val mapping = if (exact?.simklId != null && coord(exact, first) != null) exact else {
+                    val anchor = exact?.takeIf { coord(it, first) != null }
+                        ?: provider.fetchAnimeSeasonMapping(request.copy(imdbEpisode = null))
+                        ?: return null
+                    val parent = anchor.tvdbId ?: return null
+                    val target = coord(anchor, first) ?: return null
+                    provider.fetchAnimeSeasonMapping(request.copy(imdbSeason = target.first,
+                        imdbEpisode = target.second), tvdbLookupId = parent)?.takeIf {
+                        it.simklId != null && coord(it, first) == target
+                    } ?: return null
+                }
+                val parent = mapping.tvdbId?.toString() ?: return null
+                val detail = SimklAnimeCatalog.detail(mapping.simklId?.toString()) ?: return null
+                val root = detail.title
+                if (root.ids["tvdb"] != parent || root.ids["imdb"] != imdb ||
+                    root.mediaType != sourceType) return null
+                val rootKitsu = root.ids["kitsu"]?.takeIf { it != source.value } ?: return null
+                val rootRows = identities.filter { (key, row) ->
+                    key.first > 0 && row.kitsuId == rootKitsu && (row.local ?: 0) > 0
+                }
+                if (rootRows.isEmpty()) return null
+                val catalog = SimklAnimeCatalog.rows(root.id)?.groupBy { it.season to it.episode } ?: return null
+                fun verified(keys: Set<Pair<Int, Int>>): Boolean = keys.all { key ->
+                    val target = coord(mapping, key)
+                    target != null && catalog[target.first to target.second]?.size == 1
+                }
+                if (!verified(sourceRows.keys) || !verified(rootRows.keys)) return null
+                val cmp = compareBy<Pair<Int, Int>> { it.first }.thenBy { it.second }
+                val relation = when {
+                    cmp.compare(rootRows.keys.maxWithOrNull(cmp)!!, sourceRows.keys.minWithOrNull(cmp)!!) < 0 -> "prequel"
+                    cmp.compare(rootRows.keys.minWithOrNull(cmp)!!, sourceRows.keys.maxWithOrNull(cmp)!!) > 0 -> "sequel"
+                    else -> return null
+                }
+                android.util.Log.d("StremioSimklAudit",
+                    "RELATION split source=${source.value} imdb=$imdb coord=$first simkl=${root.id} rootKitsu=$rootKitsu relation=$relation")
+                return detail to relation
+            }
+
             val known = seeds.firstOrNull { it.simklId != null && matches(it) }
             val seedId = if (source.kind == "simkl") source.value else {
                 val mapped = known ?: animeId?.let {
@@ -5269,27 +5330,26 @@ open class StremioC(
                     provider.fetchAnimeSeasonMapping(LoadData(id = source.format(source.value, sourceType),
                         isAnime = true), relationLookup = source)?.takeIf { matches(it) }
                 } else seeds.firstOrNull { it.simklId != null }
-                mapped?.simklId?.toString() ?: run {
-                    android.util.Log.d("StremioSimklAudit", "RELATION missing Simkl seed")
-                    return current
-                }
+                mapped?.simklId?.toString()
             }
             android.util.Log.d("StremioSimklAudit", "RELATION seed=$seedId source=${source.kind}:${source.value}")
-            val seedDetail = SimklAnimeCatalog.detail(seedId) ?: run {
-                android.util.Log.d("StremioSimklAudit", "RELATION detail failed seed=$seedId")
-                return current
-            }
-            val detail = if (seedDetail.title.ids[source.kind] == source.value &&
+            val seedDetail = seedId?.let { SimklAnimeCatalog.detail(it) }
+            val exactDetail = if (seedDetail == null) {
+                android.util.Log.d("StremioSimklAudit", "RELATION missing Simkl seed or detail seed=$seedId")
+                null
+            } else if (seedDetail.title.ids[source.kind] == source.value &&
                 seedDetail.title.mediaType == sourceType) seedDetail else {
                 val corrected = seedDetail.relations.filter {
                     it.ids[source.kind] == source.value && it.mediaType == sourceType
                 }.singleOrNull()
                 android.util.Log.d("StremioSimklAudit",
                     "RELATION reanchor old=$seedId corrected=${corrected?.id} source=${source.kind}:${source.value}")
-                if (corrected == null) return current
-                SimklAnimeCatalog.detail(corrected.id) ?: return current
+                corrected?.let { SimklAnimeCatalog.detail(it.id) }
             }
-            val rows = SimklAnimeCatalog.sequence(detail, source, sourceType, existing) ?: return current
+            val split = if (exactDetail == null) splitDetail() else null
+            val detail = exactDetail ?: split?.first ?: return current
+            val rows = SimklAnimeCatalog.sequence(detail, source, sourceType, existing, split?.second)
+                ?: return current
             val parent = detail.title.ids["tvdb"]
             // Only title-local IDs are sufficient to reuse a season mapping for a split cour.
             fun trackerIds(mapping: AnimeSeasonMapping): Map<String, String> = listOfNotNull(
