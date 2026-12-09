@@ -396,24 +396,33 @@ internal class ElevateEpisodeRatings(private val fragment: Fragment, private val
             for ((tmdb, items) in groups) {
                 val imdb = ids.imdb.takeIf { ids.tmdb == null || ids.tmdb == tmdb }
                 val known = ids.simkl.takeIf { ids.tmdb == tmdb }
-                val simkl = SimklCatalog.tvId(tmdb, imdb, known) ?: continue
-                val rows = SimklCatalog.rows(simkl, tv = true).orEmpty()
-                    .filter { it.season != null && it.episode != null }
-                    .groupBy { it.season to it.episode }
-                for (input in items) {
-                    val target = input.target ?: continue
-                    val row = rows[target.second to target.third]?.singleOrNull() ?: continue
-                    // Dates catch obvious differences in provider season ordering.
-                    val expected = input.date?.take(10)
-                    val actual = row.date?.take(10)
-                    if (expected != null && actual != null) {
-                        val days = runCatching {
-                            kotlin.math.abs(format.parse(expected)!!.time - format.parse(actual)!!.time) / 86_400_000L
-                        }.getOrNull()
-                        if (days != null && days >= 30) continue
+                val checked = mutableMapOf<String, Map<String, Double?>>()
+                suspend fun match(simkl: String): Map<String, Double?> {
+                    checked[simkl]?.let { return it }
+                    val rows = SimklCatalog.rows(simkl, tv = true).orEmpty()
+                        .filter { it.season != null && it.episode != null }
+                        .groupBy { it.season to it.episode }
+                    val matched = mutableMapOf<String, Double?>()
+                    for (input in items) {
+                        val target = input.target ?: continue
+                        val row = rows[target.second to target.third]?.singleOrNull() ?: continue
+                        // Dates catch obvious differences in provider season ordering.
+                        val expected = input.date?.take(10)
+                        val actual = row.date?.take(10)
+                        if (expected != null && actual != null) {
+                            val days = runCatching {
+                                kotlin.math.abs(format.parse(expected)!!.time - format.parse(actual)!!.time) / 86_400_000L
+                            }.getOrNull()
+                            if (days != null && days >= 30) continue
+                        }
+                        matched[input.data] = row.rating
                     }
-                    result[input.data] = row.rating
+                    MetaTrace.log("RATINGS_TV_MATCH", "tmdb=$tmdb simkl=$simkl requested=${items.size} matched=${matched.size} rated=${matched.values.count { it != null }}")
+                    checked[simkl] = matched
+                    return matched
                 }
+                val simkl = SimklCatalog.tvId(tmdb, imdb, known) { match(it).isNotEmpty() } ?: continue
+                result.putAll(match(simkl))
             }
             return result
         }

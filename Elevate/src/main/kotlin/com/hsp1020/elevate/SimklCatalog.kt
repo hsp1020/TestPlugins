@@ -138,16 +138,22 @@ internal object SimklCatalog {
     }
 
     /** Public TV redirect: no user token or application key is required. */
-    suspend fun tvId(tmdb: String?, imdb: String?, known: String?): String? {
+    suspend fun tvId(tmdb: String?, imdb: String?, known: String?,
+        matches: suspend (String) -> Boolean): String? {
         val tmdbId = positive(tmdb)
+        // A TMDB redirect alone can select a different SIMKL record for the same work.
         val imdbId = imdb?.takeIf { it.matches(Regex("tt[0-9]+")) }
+            ?: tmdbId?.let { ElevateIdResolver.imdbForTmdb(it, false, "EPISODE_RATINGS") }
         if (tmdbId == null && imdbId == null) return null
-        return tvIdentities.get("$tmdbId:$imdbId") {
-            suspend fun verify(id: String?, expectedImdb: String? = imdbId): String? =
-                detail(id, tv = true)?.title?.takeIf {
+        val cacheKey = "$tmdbId:$imdbId"
+        suspend fun resolve(): String? {
+            suspend fun verify(id: String?): String? {
+                val title = detail(id, tv = true)?.title?.takeIf {
                     (tmdbId == null || it.ids["tmdb"] == tmdbId) &&
-                        (expectedImdb == null || it.ids["imdb"] == expectedImdb)
-                }?.id
+                        (imdbId == null || it.ids["imdb"] == imdbId)
+                } ?: return null
+                return if (matches(title.id)) title.id else null
+            }
             suspend fun redirect(kind: String, value: String): String? =
                 try {
                     withTimeoutOrNull(5_000L) {
@@ -165,16 +171,22 @@ internal object SimklCatalog {
                     }
                 } catch (e: CancellationException) { throw e }
                 catch (_: Exception) { null }
-            verify(known)?.let { return@get it }
+            verify(known)?.let { return it }
             if (tmdbId != null) {
-                verify(redirect("tmdb", tmdbId))?.let { return@get it }
+                verify(redirect("tmdb", tmdbId))?.let { return it }
             }
-            // Resolve a missing IMDb ID only after the primary TV identity lookup failed.
-            val fallbackImdb = imdbId ?: tmdbId?.let {
-                ElevateIdResolver.imdbForTmdb(it, false, "EPISODE_RATINGS")
-            }
-            fallbackImdb?.let { verify(redirect("imdb", it), it) }
+            return imdbId?.let { verify(redirect("imdb", it)) }
         }
+        // Cache identities only when the current episode lookup has a matching row.
+        val selected = tvIdentities.get(cacheKey) { resolve() } ?: return null
+        if (matches(selected)) return selected
+        // A cached/shared identity must also cover this caller's requested episodes.
+        synchronized(tvIdentities.values) {
+            if (tvIdentities.values[cacheKey]?.second == selected)
+                tvIdentities.values.remove(cacheKey)
+        }
+        val retried = tvIdentities.get(cacheKey) { resolve() } ?: return null
+        return if (matches(retried)) retried else null
     }
 
     /** Rating-only batch index; the shared playback/history resolver stays unchanged. */
