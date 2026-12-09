@@ -221,11 +221,8 @@ internal class ElevateEnhancedRatings(
                     (model.page.value as? Resource.Success<ResultData>)?.value?.url == response.url &&
                     runCatching { responseField?.get(model) === response }.getOrDefault(false) &&
                     prefs.getBoolean(ElevateFeature.ENHANCED_RATINGS.name, false)
-                withContext(Dispatchers.Main.immediate) {
-                    if (stillCurrent()) presentation.show(emptyMap(), tmdbScores)
-                }
-                if (inputs.isEmpty()) { return@launch }
-                val scores = try {
+                // Publish both completed provider results together, including empty/failed results.
+                val scores = if (inputs.isEmpty()) emptyMap() else try {
                     MetaTrace.timed("RATINGS_EPISODES", response.url.hashCode().toString()) { ElevateEpisodeRatings.fetch(inputs,
                         resolution.ids.copy(imdb = resolution.ids.imdb ?: resolution.resolvedImdb), resolution.localTitle,
                         resolution.mappings, resolution.anime, resolution.sourceExactSeasons,

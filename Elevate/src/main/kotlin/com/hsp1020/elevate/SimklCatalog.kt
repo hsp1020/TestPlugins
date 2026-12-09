@@ -82,7 +82,7 @@ internal object SimklCatalog {
     }.getOrNull()
 
     private suspend fun body(path: String): String? {
-        val key = if (path.startsWith("tv/")) null else clientId()
+        val key = clientId()
         return try {
             withTimeoutOrNull(6_000L) {
                 gate.withPermit {
@@ -143,14 +143,13 @@ internal object SimklCatalog {
         val imdbId = imdb?.takeIf { it.matches(Regex("tt[0-9]+")) }
         if (tmdbId == null && imdbId == null) return null
         return tvIdentities.get("$tmdbId:$imdbId") {
-            suspend fun verify(id: String?): String? = detail(id, tv = true)?.title?.takeIf {
-                (tmdbId == null || it.ids["tmdb"] == tmdbId) &&
-                    (imdbId == null || it.ids["imdb"] == imdbId)
-            }?.id
-            verify(known)?.let { return@get it }
-            val queries = listOfNotNull(tmdbId?.let { "tmdb" to it }, imdbId?.let { "imdb" to it })
-            for ((kind, value) in queries) {
-                val id = try {
+            suspend fun verify(id: String?, expectedImdb: String? = imdbId): String? =
+                detail(id, tv = true)?.title?.takeIf {
+                    (tmdbId == null || it.ids["tmdb"] == tmdbId) &&
+                        (expectedImdb == null || it.ids["imdb"] == expectedImdb)
+                }?.id
+            suspend fun redirect(kind: String, value: String): String? =
+                try {
                     withTimeoutOrNull(5_000L) {
                         gate.withPermit {
                             val response = app.get("https://api.simkl.com/redirect",
@@ -166,9 +165,15 @@ internal object SimklCatalog {
                     }
                 } catch (e: CancellationException) { throw e }
                 catch (_: Exception) { null }
-                verify(id)?.let { return@get it }
+            verify(known)?.let { return@get it }
+            if (tmdbId != null) {
+                verify(redirect("tmdb", tmdbId))?.let { return@get it }
             }
-            null
+            // Resolve a missing IMDb ID only after the primary TV identity lookup failed.
+            val fallbackImdb = imdbId ?: tmdbId?.let {
+                ElevateIdResolver.imdbForTmdb(it, false, "EPISODE_RATINGS")
+            }
+            fallbackImdb?.let { verify(redirect("imdb", it), it) }
         }
     }
 
