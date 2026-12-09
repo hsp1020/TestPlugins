@@ -28,7 +28,7 @@ internal object SimklCatalog {
     private class Cache<T>(private val limit: Int, private val weight: (T) -> Int) {
         val values = LinkedHashMap<String, Pair<Long, T>>(32, .75f, true)
         val flights = mutableMapOf<String, Deferred<T?>>()
-        suspend fun get(key: String, load: suspend () -> T?): T? {
+        suspend fun get(key: String, retain: Boolean = true, load: suspend () -> T?): T? {
             val task = synchronized(values) {
                 values[key]?.takeIf { System.currentTimeMillis() - it.first in 0 until TTL }
                     ?.let { return it.second }
@@ -36,7 +36,7 @@ internal object SimklCatalog {
                     ?: scope.async(start = CoroutineStart.LAZY) {
 
                     val value = load()
-                    if (value != null) synchronized(values) {
+                    if (retain && value != null) synchronized(values) {
                         values[key] = System.currentTimeMillis() to value
                         while (values.size > 32 || values.values.sumOf { weight(it.second) } > limit)
                             values.remove(values.keys.first())
@@ -141,41 +141,72 @@ internal object SimklCatalog {
     suspend fun tvId(tmdb: String?, imdb: String?, known: String?,
         matches: suspend (String) -> Boolean): String? {
         val tmdbId = positive(tmdb)
-        // A TMDB redirect alone can select a different SIMKL record for the same work.
-        val imdbId = imdb?.takeIf { it.matches(Regex("tt[0-9]+")) }
-            ?: tmdbId?.let { ElevateIdResolver.imdbForTmdb(it, false, "EPISODE_RATINGS") }
-        if (tmdbId == null && imdbId == null) return null
+        val suppliedImdb = imdb?.takeIf { it.matches(Regex("tt[0-9]+")) }
+        if (tmdbId == null && suppliedImdb == null) return null
+        suspend fun redirect(kind: String, value: String): String? =
+            try {
+                withTimeoutOrNull(5_000L) {
+                    gate.withPermit {
+                        val response = app.get("https://api.simkl.com/redirect",
+                            params = mapOf("to" to "simkl", kind to value, "type" to "show"),
+                            allowRedirects = false, timeout = 4L)
+                        val uri = (response.headers["Location"] ?: response.headers["location"])
+                            ?.let(android.net.Uri::parse)
+                        if (response.code in 300..399 &&
+                            uri != null && uri.host in setOf("simkl.com", "www.simkl.com") &&
+                            uri.pathSegments.firstOrNull() == "tv")
+                            positive(uri.pathSegments.getOrNull(1)) else null
+                    }
+                }
+            } catch (e: CancellationException) { throw e }
+            catch (_: Exception) { null }
+
+        // Share the redirect/detail flight without storing an unverified identity.
+        suspend fun tmdbTitle(): Title? = tmdbId?.let { id ->
+            details.get("tv-redirect/$id", retain = false) {
+                detail(redirect("tmdb", id), tv = true)
+            }?.title
+        }
+
+        // Keep the existing resolver/cache; overlap only a pending ID lookup
+        // with the first SIMKL candidate. No episode lookup before cross-validation.
+        val (imdbId, prefetched) = coroutineScope {
+            val lookup = if (suppliedImdb == null && tmdbId != null)
+                async(start = CoroutineStart.UNDISPATCHED) {
+                    ElevateIdResolver.imdbForTmdb(tmdbId, false, "EPISODE_RATINGS")
+                } else null
+            // The other provider may already have cached (or be resolving) this work.
+            // In that case resolve the exact key first instead of starting another redirect.
+            val pending = lookup != null && !lookup.isCompleted
+            val reusable = pending && synchronized(tvIdentities.values) {
+                tvIdentities.values.any { (key, entry) ->
+                    key.startsWith("$tmdbId:") && System.currentTimeMillis() - entry.first in 0 until TTL
+                } || tvIdentities.flights.keys.any { it.startsWith("$tmdbId:") }
+            }
+            val primary = if (pending && !reusable)
+                async {
+                    if (known != null) detail(known, tv = true)?.title else tmdbTitle()
+                } else null
+            (suppliedImdb ?: lookup?.await()) to primary
+        }
         val cacheKey = "$tmdbId:$imdbId"
         suspend fun resolve(): String? {
-            suspend fun verify(id: String?): String? {
-                val title = detail(id, tv = true)?.title?.takeIf {
+            suspend fun verify(title: Title?): String? {
+                val candidate = title?.takeIf {
                     (tmdbId == null || it.ids["tmdb"] == tmdbId) &&
                         (imdbId == null || it.ids["imdb"] == imdbId)
                 } ?: return null
-                return if (matches(title.id)) title.id else null
+                return if (matches(candidate.id)) candidate.id else null
             }
-            suspend fun redirect(kind: String, value: String): String? =
-                try {
-                    withTimeoutOrNull(5_000L) {
-                        gate.withPermit {
-                            val response = app.get("https://api.simkl.com/redirect",
-                                params = mapOf("to" to "simkl", kind to value, "type" to "show"),
-                                allowRedirects = false, timeout = 4L)
-                            val uri = (response.headers["Location"] ?: response.headers["location"])
-                                ?.let(android.net.Uri::parse)
-                            if (response.code in 300..399 &&
-                                uri != null && uri.host in setOf("simkl.com", "www.simkl.com") &&
-                                uri.pathSegments.firstOrNull() == "tv")
-                                positive(uri.pathSegments.getOrNull(1)) else null
-                        }
-                    }
-                } catch (e: CancellationException) { throw e }
-                catch (_: Exception) { null }
-            verify(known)?.let { return it }
+            if (known != null) {
+                verify(if (prefetched != null) prefetched.await()
+                    else detail(known, tv = true)?.title)?.let { return it }
+            }
             if (tmdbId != null) {
-                verify(redirect("tmdb", tmdbId))?.let { return it }
+                verify(if (known == null && prefetched != null) prefetched.await()
+                    else tmdbTitle())?.let { return it }
             }
-            return imdbId?.let { verify(redirect("imdb", it)) }
+            return imdbId?.let { verify(detail(redirect("imdb", it), tv = true)?.title) }
         }
         // Cache identities only when the current episode lookup has a matching row.
         val selected = tvIdentities.get(cacheKey) { resolve() } ?: return null
