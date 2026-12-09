@@ -348,8 +348,10 @@ internal class ElevateEnhancedRatings(
             val rows = MetaTrace.timed("PMDB_JSON", "$id:$page") { JSONObject(response.text).optJSONArray("items") } ?: return emptyList()
             for (i in 0 until rows.length()) {
                 val row = rows.optJSONObject(i) ?: continue
-                val source = sources[row.optString("label").trim().uppercase(Locale.ROOT)] ?: continue
+                val label = row.optString("label").trim().uppercase(Locale.ROOT)
+                val source = sources[label] ?: continue
                 val raw = row.optDouble("score")
+                MetaTrace.log("PMDB_RAW", "tmdb=$id type=$kind page=$page row=$i label=$label score=$raw updated=${row.optString("updated")}")
                 if (!raw.isFinite() || raw !in 0.0..100.0 || raw == 0.0 && !source.zeroAllowed) continue
                 val score = round(raw * 10.0) / 10.0
                 val vote = votes.getOrPut(source) { mutableMapOf() }.getOrPut(score) { Vote() }
@@ -366,7 +368,7 @@ internal class ElevateEnhancedRatings(
                 else -> source.symbol
             }
             symbol + " " + String.format(Locale.US, "%.1f", score)
-        }
+        }.also { MetaTrace.log("PMDB_SELECTED", "key=$key values=$it") }
     }
     private suspend fun get(request: Key): List<String> {
         val key = if (request.provider == "tmdb") request else {
@@ -377,10 +379,13 @@ internal class ElevateEnhancedRatings(
         }
         val now = System.currentTimeMillis()
         synchronized(cache) { cache[key]?.takeIf { it.until > now }?.let {
+            MetaTrace.log("PMDB_CACHE", "request=$request key=$key state=HIT values=${it.values}")
             return it.values
         } }
         val flight = synchronized(inflight) {
-            inflight[key] ?: io.async(start = CoroutineStart.LAZY) {
+            inflight[key]?.also { MetaTrace.log("PMDB_CACHE", "request=$request key=$key state=JOIN") }
+                ?: io.async(start = CoroutineStart.LAZY) {
+                MetaTrace.log("PMDB_CACHE", "request=$request key=$key state=MISS")
                 val result = try {
                     MetaTrace.timed("PMDB_QUERY", key.id) { withTimeoutOrNull(32_000L) { semaphore.withPermit { query(key) } } }
                         ?: emptyList()
@@ -390,6 +395,7 @@ internal class ElevateEnhancedRatings(
                     cache[key] = Cached(System.currentTimeMillis() +
                         if (result.isEmpty()) 120_000L else 12 * 60 * 60 * 1000L, result)
                 }
+                MetaTrace.log("PMDB_CACHE", "key=$key state=WRITE values=$result")
                 result
             }.also { started ->
                 inflight[key] = started
@@ -476,9 +482,10 @@ internal class ElevateEnhancedRatings(
         var values: List<String>? = null
         var generation = 0
         private var popupBound = false
+        private var lastRatingTrace: String? = null
         private val nativeRating = root.findViewById<TextView>(com.lagradost.cloudstream3.R.id.result_meta_rating)
         private var ratingHidden = false
-        private val ratingRefresh = Runnable { syncNativeRating() }
+        private val ratingRefresh = Runnable { syncNativeRating(); traceRatingRender() }
         private val ratingWatcher = object : TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
@@ -502,6 +509,21 @@ internal class ElevateEnhancedRatings(
                     else -> View.VISIBLE
                 }
                 ratingHidden = false
+            }
+        }
+        private fun traceRatingRender() {
+            val key = current ?: return
+            val found = values ?: return
+            val text = view.text
+            val line = if (text?.startsWith('\u2063') == true)
+                text.toString().substringBefore('\n').removePrefix("\u2063") else "<no PMDB prefix>"
+            val spans = (text as? Spanned)?.let {
+                it.getSpans(0, it.length, RatingSpan::class.java).size
+            } ?: 0
+            val trace = "key=$key screen=${System.identityHashCode(fragment)} generation=$generation expected=$found shown=$line spans=$spans native=${nativeRating?.text} nativeVisibility=${nativeRating?.visibility}"
+            if (trace != lastRatingTrace) {
+                lastRatingTrace = trace
+                MetaTrace.log("PMDB_RENDER", trace)
             }
         }
         override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
@@ -592,6 +614,7 @@ internal class ElevateEnhancedRatings(
             }
             if (!values.isNullOrEmpty()) bindTvPopup()
             syncNativeRating()
+            traceRatingRender()
             if (!values.isNullOrEmpty()) {
                 nativeRating?.removeCallbacks(ratingRefresh)
                 nativeRating?.post(ratingRefresh)
