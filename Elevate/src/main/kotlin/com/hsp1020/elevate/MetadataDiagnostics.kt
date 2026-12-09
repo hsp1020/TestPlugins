@@ -120,37 +120,20 @@ internal class MetadataDiagnostics(private val application: Application) :
                     path.contains("/sync/") -> "sync"
                     else -> "other"
                 }
-                // Detailed request data is restricted to the public PMDB ratings endpoint.
-                NetworkTiming("host=${url.host} route=$route key=${url.toString().hashCode()} source=$source httpMethod=${call.request().method}",
-                    url.host == "api.publicmetadb.com" && path == "/api/collections/ratings/records")
+                // Never emit full URLs, query parameters, headers or response data.
+                NetworkTiming("host=${url.host} route=$route key=${url.toString().hashCode()} source=$source httpMethod=${call.request().method}")
             }
         }
     }
-    private class NetworkTiming(private val identity: String, private val pmdb: Boolean) : EventListener() {
-        private fun pmdbEndpoint(url: HttpUrl) = url.host == "api.publicmetadb.com" &&
-            url.encodedPath == "/api/collections/ratings/records"
-
-        private fun pmdbUrl(url: HttpUrl): String {
-            val allowed = setOf("page", "perPage", "skipTotal", "fields", "filter", "sort")
-            return if (pmdbEndpoint(url) && url.username.isEmpty() && url.password.isEmpty() &&
-                url.queryParameterNames.all { it in allowed }) url.toString()
-            else "<redacted>"
-        }
-        private fun pmdbHeader(request: Request, name: String) =
-            request.header(name)?.take(240) ?: "-"
-        private fun pmdbHeader(response: Response, name: String) =
-            response.header(name)?.take(240) ?: "-"
+    private class NetworkTiming(private val identity: String) : EventListener() {
         private val id = MetaTrace.next()
         private var started = MetaTrace.now()
         private fun event(stage: String, extra: String = "") =
             MetaTrace.log("HTTP", "id=$id $identity event=$stage ms=${MetaTrace.now() - started} $extra")
         override fun callStart(call: Call) { started = MetaTrace.now(); event("START") }
         override fun dnsStart(call: Call, domainName: String) = event("DNS_START")
-        override fun dnsEnd(call: Call, domainName: String, inetAddressList: List<InetAddress>) {
+        override fun dnsEnd(call: Call, domainName: String, inetAddressList: List<InetAddress>) =
             event("DNS_END", "addresses=${inetAddressList.size}")
-            if (pmdb && domainName == "api.publicmetadb.com")
-                MetaTrace.log("PMDB_DNS", "http=$id host=$domainName addresses=${inetAddressList.map { it.hostAddress }}")
-        }
         override fun connectStart(call: Call, inetSocketAddress: InetSocketAddress, proxy: Proxy) = event("CONNECT_START")
         override fun secureConnectStart(call: Call) = event("TLS_START")
         override fun secureConnectEnd(call: Call, handshake: Handshake?) = event("TLS_END")
@@ -158,27 +141,11 @@ internal class MetadataDiagnostics(private val application: Application) :
             event("CONNECT_END", "protocol=$protocol")
         override fun connectFailed(call: Call, inetSocketAddress: InetSocketAddress, proxy: Proxy, protocol: Protocol?, ioe: IOException) =
             event("CONNECT_FAIL", "error=${ioe.javaClass.simpleName}")
-        override fun connectionAcquired(call: Call, connection: Connection) {
-            event("CONNECTION_ACQUIRED")
-            if (pmdb) {
-                val route = connection.route()
-                MetaTrace.log("PMDB_CONNECTION", "http=$id peer=${route.socketAddress.address?.hostAddress} port=${route.socketAddress.port} proxy=${route.proxy.type()} protocol=${connection.protocol()}")
-            }
-        }
+        override fun connectionAcquired(call: Call, connection: Connection) = event("CONNECTION_ACQUIRED")
         override fun requestHeadersStart(call: Call) = event("REQUEST_HEADERS")
-        override fun requestHeadersEnd(call: Call, request: Request) {
-            if (pmdb && pmdbEndpoint(request.url)) {
-                MetaTrace.log("PMDB_REQUEST", "http=$id url=${pmdbUrl(request.url)} ua=${pmdbHeader(request, "User-Agent")} origin=${pmdbHeader(request, "Origin")} auth=${request.header("Authorization") != null} cookie=${request.header("Cookie") != null} proxyAuth=${request.header("Proxy-Authorization") != null} referer=${request.header("Referer") != null} cacheControl=${pmdbHeader(request, "Cache-Control")} encoding=${pmdbHeader(request, "Accept-Encoding")} etagPresent=${request.header("If-None-Match") != null}")
-            }
-        }
         override fun requestBodyEnd(call: Call, byteCount: Long) = event("REQUEST_BODY_END", "bytes=$byteCount")
         override fun responseHeadersStart(call: Call) = event("RESPONSE_HEADERS_START")
-        override fun responseHeadersEnd(call: Call, response: Response) {
-            event("RESPONSE_HEADERS_END", "code=${response.code} cache=${response.cacheResponse != null}")
-            if (pmdb && pmdbEndpoint(response.request.url)) {
-                MetaTrace.log("PMDB_RESPONSE", "http=$id code=${response.code} url=${pmdbUrl(response.request.url)} ray=${pmdbHeader(response, "CF-Ray")} cfCache=${pmdbHeader(response, "CF-Cache-Status")} age=${pmdbHeader(response, "Age")} vary=${pmdbHeader(response, "Vary")} date=${pmdbHeader(response, "Date")} cacheControl=${pmdbHeader(response, "Cache-Control")} encoding=${pmdbHeader(response, "Content-Encoding")} server=${pmdbHeader(response, "Server")} etagPresent=${response.header("ETag") != null}")
-            }
-        }
+        override fun responseHeadersEnd(call: Call, response: Response) = event("RESPONSE_HEADERS_END", "code=${response.code} cache=${response.cacheResponse != null}")
         override fun responseBodyStart(call: Call) = event("BODY_START")
         override fun responseBodyEnd(call: Call, byteCount: Long) = event("BODY_END", "bytes=$byteCount")
         override fun callEnd(call: Call) = event("END")
