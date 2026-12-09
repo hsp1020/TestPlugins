@@ -463,19 +463,8 @@ open class StremioC(
 
     private suspend fun simklLibraryMetaUrl(url: String, base: String): String? {
         val simklId = libraryItemId(url, "simkl.com", "tv", "movies", "anime") ?: return null
-        val auth = AccountManager.syncApis.firstOrNull { it.idPrefix == "simkl" }
-            ?.authData() ?: return null
-
-        val headers = SimklApi.getHeaders(auth.token) + ("User-Agent" to "StremioC/1.0")
-        val params = mapOf(
-            "client_id" to (headers["simkl-api-key"] ?: return null),
-            "app-name" to "stremioc",
-            "app-version" to "1.0"
-        )
-
-        val cached = run {
-            getKey<JsonNode>(SimklApi.SIMKL_CACHED_LIST, auth.user.id.toString())
-        }
+        val cached = AccountManager.syncApis.firstOrNull { it.idPrefix == "simkl" }
+            ?.authData()?.let { getKey<JsonNode>(SimklApi.SIMKL_CACHED_LIST, it.user.id.toString()) }
         for ((section, type) in listOf("movies" to "movie", "shows" to "series", "anime" to "series")) {
             val item = cached?.get(section)?.firstOrNull {
                 val content = if (section == "movies") it.get("movie") else it.get("show")
@@ -489,57 +478,28 @@ open class StremioC(
 
             val animeType = item.get("anime_type").textOrNull()
                 ?: item.get("show")?.get("anime_type").textOrNull()
-            val detail = if (animeType == null) runSuspendCatching {
-                run {
-                    parseJson<JsonNode>(customSession.get(
-                        "https://api.simkl.com/anime/$simklId",
-                        params = params,
-                        headers = headers,
-                        timeout = 15L
-                    ).text)
-                }
-            }.getOrNull()?.takeIf {
-                it.get("ids")?.get("simkl")?.asText() == simklId
-            } else null
+            val detail = if (animeType == null)
+                runSuspendCatching { publicSimklDetail("anime", simklId) }.getOrNull() else null
             val resolvedType = when ((animeType ?: detail?.get("anime_type").textOrNull())?.lowercase()) {
                 "movie" -> "movie"
                 "tv", "ova", "ona", "special", "music video" -> "series"
-                else -> return null
+                else -> continue
             }
-            return simklMetaUrl(base, resolvedType, ids)
-                ?: simklMetaUrl(base, resolvedType, detail?.get("ids"))
+            (simklMetaUrl(base, resolvedType, ids)
+                ?: simklMetaUrl(base, resolvedType, detail?.get("ids")))?.let { return it }
         }
 
-        val matches = runSuspendCatching {
-            run {
-                parseJson<JsonNode>(customSession.get(
-                    "https://api.simkl.com/search/id",
-                    params = params + ("simkl" to simklId),
-                    headers = headers,
-                    timeout = 15L
-                ).text)
-            }
-        }.getOrNull()
-        val match = matches?.takeIf { it.isArray }?.firstOrNull {
-            it.get("ids")?.get("simkl")?.asText() == simklId
-        } ?: return null
-        val endpoint = when (match.get("type").textOrNull()?.lowercase()) {
-            "movie" -> "movies"
-            "tv" -> "tv"
-            "anime" -> "anime"
-            else -> return null
+        // CloudStream can use /tv/ for anime; validate the actual public detail.
+        val hint = android.net.Uri.parse(url).pathSegments.firstOrNull()
+        val routes = when (hint) {
+            "movies" -> listOf("movies", "anime")
+            "anime" -> listOf("anime", "tv", "movies")
+            else -> listOf("tv", "anime", "movies")
         }
-        val detail = runSuspendCatching {
-            run {
-                parseJson<JsonNode>(customSession.get(
-                    "https://api.simkl.com/$endpoint/$simklId",
-                    params = params,
-                    headers = headers,
-                    timeout = 15L
-                ).text)
-            }
-        }.getOrNull() ?: return null
-        if (detail.get("ids")?.get("simkl")?.asText() != simklId) return null
+        val resolved = routes.firstNotNullOfOrNull { route ->
+            runSuspendCatching { publicSimklDetail(route, simklId) }.getOrNull()?.let { route to it }
+        } ?: return null
+        val (endpoint, detail) = resolved
         val type = if (endpoint == "anime") {
             when (detail.get("anime_type").textOrNull()?.lowercase()) {
                 "movie" -> "movie"
@@ -773,11 +733,10 @@ open class StremioC(
         }
 
 
-        // Recommendations do not depend on the user's watchlist, but reuse the logged-in
-        // Simkl identity and CloudStream's own Simkl client credentials.
+        // Public recommendations are independent of the user's account.
         private data class SimklSuggestion(
             val type: String, val id: String, val tmdbId: Int?, val name: String,
-            val poster: String?, val rank: Int
+            val poster: String?, val rank: Int, val keys: Set<String>
         )
         // Null means a failed request, distinct from a successful empty recommendation list.
         private data class SimklSuggestionCache(val entries: List<SimklSuggestion>?, val at: Long)
@@ -787,7 +746,6 @@ open class StremioC(
         // A separate supervisor prevents the parent detail load from joining background requests.
         private val simklSuggestionScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         private val simklSuggestionSemaphore = Semaphore(3)
-        private const val SIMKL_RECOMMENDATION_WAIT_MS = 150L
         internal data class RecommendationUpdate(
             val url: String, val entry: String?, val cards: List<SearchResponse>
         )
@@ -823,12 +781,33 @@ open class StremioC(
         private const val SIMKL_RECOMMENDATION_TTL_MS = 24L * 60 * 60 * 1000
         private const val SIMKL_RECOMMENDATION_EMPTY_TTL_MS = 15L * 60 * 1000
         private const val SIMKL_RECOMMENDATION_ERROR_TTL_MS = 30_000L
-        private const val SIMKL_TITLE_INDEX_TTL_MS = 2L * 60 * 1000
-        private data class SimklTitleIndex(
-            val userId: String, val at: Long, val byExternalId: Map<String, Pair<String, String>>
-        )
-        @Volatile private var simklTitleIndex: SimklTitleIndex? = null
-        private val simklTitleIndexLock = Any()
+        private suspend fun publicSimklDetail(route: String, id: String): JsonNode? {
+            val response = customSession.get("https://api.simkl.com/$route/$id", timeout = 5L)
+            if (response.code == 404) return null
+            if (response.code != 200) error("SIMKL_HTTP_${response.code}")
+            val detail = parseJson<JsonNode>(response.text)
+            val kind = detail.get("type").textOrNull()
+            val valid = when (route) {
+                "movies" -> kind in setOf("movie", "movies")
+                "tv" -> kind in setOf("show", "tv")
+                "anime" -> kind == "anime"
+                else -> false
+            }
+            return detail.takeIf { valid && it.get("ids")?.get("simkl")?.asText() == id }
+        }
+
+        private fun recommendationKeysMatch(left: Set<String>, right: Set<String>): Boolean {
+            fun local(keys: Set<String>) = keys.filter { it.substringBefore(':') in
+                setOf("mal", "kitsu", "anilist") && ':' in it }
+            val a = local(left)
+            val b = local(right)
+            // A consolidated SIMKL ID can also cover distinct local anime cours.
+            if (a.isNotEmpty() && b.isNotEmpty()) return a.any { it in b }
+            val sa = left.filter { it.startsWith("simkl:") }
+            val sb = right.filter { it.startsWith("simkl:") }
+            if (sa.isNotEmpty() && sb.isNotEmpty()) return sa.any { it in sb }
+            return left.any { it in right }
+        }
 
         private fun simklSuggestionsFromDetail(text: String): List<SimklSuggestion> {
             val detail = parseJson<JsonNode>(text)
@@ -847,7 +826,10 @@ open class StremioC(
                 val movie = originalType == "movie" || originalType == "movies" ||
                     (isAnime && row.get("anime_type")?.asText()?.equals("movie", true) == true)
                 val type = if (movie) "movie" else "series"
+                val anilist = ids.get("anilist")?.asInt(0)?.takeIf { it > 0 }
                 val id = if (isAnime && mal != null) "mal:$mal"
+                    else if (isAnime && kitsu != null) "kitsu:$kitsu"
+                    else if (isAnime && anilist != null) "anilist:$anilist"
                     else tmdb?.let { "tmdb:$it" }
                         ?: imdb ?: mal?.let { "mal:$it" }
                         ?: kitsu?.let { "kitsu:$it" } ?: return@mapIndexedNotNull null
@@ -857,231 +839,96 @@ open class StremioC(
                 val art = row.get("poster")?.asText()?.trim()
                     ?.takeIf { it.matches(Regex("[A-Za-z0-9_/-]{1,160}")) }
                     ?.let { "https://wsrv.nl/?url=https://simkl.in/posters/" + it + "_m.webp" }
-                SimklSuggestion(type, id, tmdb, title, art, index)
-            }.distinctBy { it.type to (it.tmdbId?.let { id -> "tmdb:$id" } ?: it.id) }
-        }
-
-        private fun cachedSimklTitle(
-            userId: String, type: String, tmdbId: String?, imdbId: String?, malId: Int?
-        ): Pair<String, String>? {
-                val now = System.currentTimeMillis()
-            var index = simklTitleIndex?.takeIf {
-                it.userId == userId && now >= it.at && now - it.at < SIMKL_TITLE_INDEX_TTL_MS
-            }
-            if (index == null) {
-                index = synchronized(simklTitleIndexLock) {
-                    val recent = simklTitleIndex?.takeIf {
-                        it.userId == userId && now >= it.at && now - it.at < SIMKL_TITLE_INDEX_TTL_MS
-                    }
-                    recent ?: run {
-                        val list = getKey<JsonNode>(SimklApi.SIMKL_CACHED_LIST, userId)
-                        val ids = HashMap<String, Pair<String, String>>()
-                        for ((section, segment) in listOf("anime" to "anime", "shows" to "tv", "movies" to "movies")) {
-                            val rows = list?.get(section)?.takeIf { it.isArray } ?: continue
-                            for (record in rows) {
-                                val item = record.get(if (section == "movies") "movie" else "show") ?: record
-                                val itemIds = item.get("ids") ?: continue
-                                val simklId = itemIds.get("simkl")?.asText()
-                                    ?.takeIf { it.toLongOrNull()?.let { n -> n > 0L } == true } ?: continue
-                                val target = segment to simklId
-                                itemIds.get("imdb")?.asText()?.takeIf { IMDB_ID_REGEX.matches(it) }
-                                    ?.let { ids.putIfAbsent("imdb:$it", target) }
-                                itemIds.get("tmdb")?.asText()?.toIntOrNull()?.takeIf { it > 0 }
-                                    ?.let {
-                                        val media = if (section == "movies") "movie" else "series"
-                                        ids.putIfAbsent("tmdb:$media:$it", target)
-                                    }
-                                if (section == "anime") {
-                                    itemIds.get("mal")?.asInt(0)?.takeIf { it > 0 }
-                                        ?.let { ids.putIfAbsent("mal:$it", target) }
-                                }
-                            }
-                        }
-                        SimklTitleIndex(userId, System.currentTimeMillis(), ids).also {
-                            simklTitleIndex = it
+                val keys = buildSet {
+                    add(id)
+                    imdb?.let(::add)
+                    for (kind in listOf("tmdb", "mal", "kitsu", "anilist", "simkl", "tvdb")) {
+                        ids.get(kind)?.asText()?.toLongOrNull()?.takeIf { it > 0 }?.let {
+                            add("$kind:$it")
                         }
                     }
                 }
+                SimklSuggestion(type, id, tmdb, title, art, index, keys)
             }
-            val entries = index!!.byExternalId
-            val hit = malId?.let { entries["mal:$it"] }
-                ?: imdbId?.let { entries["imdb:$it"] }
-                ?: tmdbId?.let { entries["tmdb:$type:$it"] }
-            
-            return hit
         }
 
         private suspend fun loadSimklSuggestions(
-            userId: String, type: String, tmdbId: String?, imdbId: String?, malId: Int?,
-            headers: Map<String, String>, clientId: String, key: String
-        ): List<SimklSuggestion>? {
-            return simklSuggestionSemaphore.withPermit {
-            
+            type: String, tmdbId: String?, imdbId: String?, malId: Int?,
+            seed: Pair<String, String>?, key: String
+        ): List<SimklSuggestion>? = simklSuggestionSemaphore.withPermit {
             val disk = MetadataDiskCache.read("simkl_recs", key)
-            
             if (disk != null && System.currentTimeMillis() >= disk.second &&
                 System.currentTimeMillis() - disk.second < SIMKL_RECOMMENDATION_TTL_MS) {
                 val cached = runCatching { simklSuggestionsFromDetail(disk.first) }.getOrNull()
-                if (!cached.isNullOrEmpty()) {
-                    
-                    return@withPermit cached
-                }
+                if (!cached.isNullOrEmpty()) return@withPermit cached
             }
-            val found = cachedSimklTitle(userId, type, tmdbId, imdbId, malId)
-            val target = found ?: run {
-                // Search-by-ID returns a thin result: ids.simkl is reliable, but
-                // ids.imdb / ids.tmdb may be missing even for an exact ID match.
-                val lookups = mutableListOf<Pair<String, String>>()
-                malId?.takeIf { it > 0 }?.let { lookups += "mal" to it.toString() }
-                imdbId?.takeIf { IMDB_ID_REGEX.matches(it) }?.let { lookups += "imdb" to it }
-                tmdbId?.toIntOrNull()?.takeIf { it > 0 }?.let { lookups += "tmdb" to it.toString() }
-                val paramsBase = mapOf(
-                    "client_id" to clientId,
-                    "app-name" to "stremioc",
-                    "app-version" to "1.0"
+
+            fun compatible(route: String, detail: JsonNode): Boolean =
+                (route == "movies" || (route == "anime" &&
+                    detail.get("anime_type")?.asText()?.equals("movie", true) == true)) == (type == "movie")
+
+            var failed = false
+            suspend fun detail(route: String, id: String): JsonNode? = try {
+                publicSimklDetail(route, id)?.takeIf { compatible(route, it) }
+            } catch (e: CancellationException) { throw e }
+              catch (_: Exception) { failed = true; null }
+
+            var selected = seed?.let { detail(it.first, it.second) }
+            if (selected == null) {
+                val lookups = listOfNotNull(
+                    malId?.takeIf { it > 0 }?.let { "mal" to it.toString() },
+                    imdbId?.takeIf { IMDB_ID_REGEX.matches(it) }?.let { "imdb" to it },
+                    tmdbId?.toIntOrNull()?.takeIf { it > 0 }?.let { "tmdb" to it.toString() }
                 )
-                val requestHeaders = headers + ("User-Agent" to "StremioC/1.0")
-                var lookupFailed = false
-                var resolved: Pair<String, String>? = null
-                for ((lookupKey, lookupValue) in lookups.distinct()) {
-                    val params = paramsBase + (lookupKey to lookupValue) +
-                        (if (lookupKey == "tmdb") mapOf("type" to
-                            (if (type == "movie") "movie" else "show")) else emptyMap())
-                    val response = try {
-                        customSession.get(
-                            "https://api.simkl.com/search/id",
-                            params = params, headers = requestHeaders, timeout = 4L
-                        )
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (e: Exception) {
-                        lookupFailed = true
-                        continue
-                    }
-
-                    if (response.code !in 200..299) {
-                        lookupFailed = true
-                        // Invalid credentials and rate limits will affect every ID;
-                        // avoid consuming extra requests in these cases.
-                        if (response.code in listOf(401, 403, 412, 429)) break
-                        continue
-                    }
-                    val parsed = try {
-                        parseJson<JsonNode>(response.text)
-                    } catch (e: Exception) {
-                        lookupFailed = true
-                        continue
-                    }
-
-                    if (!parsed.isArray) {
-                        lookupFailed = true
-                        continue
-                    }
-                    val rows = parsed.toList()
-                    data class Candidate(
-                        val segment: String, val simklId: String,
-                        val typeScore: Int, val idMatches: Boolean
-                    )
-                    val candidates = rows.mapNotNull { row ->
-                        val ids = row.get("ids")
-                        val simklId = ids?.get("simkl")?.asText()?.trim()
-                            ?.takeIf { it.toLongOrNull()?.let { n -> n > 0L } == true }
-                            ?: return@mapNotNull null
-                        val rawType = row.get("type")?.asText()?.lowercase()
-                        val animeType = row.get("anime_type")?.asText()?.lowercase()
-                        val segment = when (rawType) {
-                            "anime" -> "anime"
-                            "movie", "movies" -> "movies"
-                            "tv", "show", "shows" -> "tv"
-                            else -> return@mapNotNull null
-                        }
-                        val score = when {
-                            type == "movie" && segment == "movies" -> 3
-                            type == "movie" && segment == "anime" && animeType == "movie" -> 2
-                            type != "movie" && segment == "tv" -> 3
-                            type != "movie" && segment == "anime" && animeType != "movie" -> 2
-                            else -> 0
-                        }
-                        if (score == 0) return@mapNotNull null
-                        Candidate(
-                            segment, simklId,
-                            if (lookupKey == "mal" && segment == "anime") 4 else score,
-                            ids?.get(lookupKey)?.asText() == lookupValue
-                        )
-                    }
-                    val selected = candidates.sortedWith(
-                        compareByDescending<Candidate> { it.typeScore }
-                            .thenByDescending { it.idMatches }
-                    ).firstOrNull()
-                    if (selected != null) {
-                        resolved = selected.segment to selected.simklId
-                        break
-                    }
-                    
-                }
-                if (resolved == null) {
-                    return@withPermit if (lookupFailed) null else emptyList()
-                }
-                
-                resolved
-            }
-            val response = try {
-                customSession.get(
-                    "https://api.simkl.com/" + target.first + "/" + target.second,
-                    params = mapOf("client_id" to clientId, "extended" to "full",
-                        "app-name" to "stremioc", "app-version" to "1.0"),
-                    headers = headers + ("User-Agent" to "StremioC/1.0"), timeout = 5L
-                )
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                return@withPermit null
-            }
-
-            if (response.code !in 200..299 || response.text.isBlank()) {
-                return@withPermit null
-            }
-            val result = simklSuggestionsFromDetail(response.text)
-            
-            
-            // Persistence must never delay the recommendation returned to the detail page.
-            // The same supervisor keeps this write alive beyond the 1-second UI wait.
-            if (result.isNotEmpty()) {
-                val persistBody = response.text
-                simklSuggestionScope.launch {
+                for ((field, value) in lookups) {
                     try {
-                        MetadataDiskCache.write("simkl_recs", key, persistBody)
-                        
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (e: Exception) {
-                        
-                    }
+                        val params = mapOf("to" to "simkl", field to value) +
+                            if (field == "mal") emptyMap() else mapOf("type" to
+                                if (type == "movie") "movie" else "show")
+                        val response = customSession.get("https://api.simkl.com/redirect",
+                            params = params, timeout = 4L, allowRedirects = false)
+                        val uri = (response.headers["Location"] ?: response.headers["location"])
+                            ?.let(android.net.Uri::parse)
+                        if (response.code !in 300..399 || uri?.host?.lowercase() !in
+                            setOf("simkl.com", "www.simkl.com")) {
+                            failed = true
+                            if (response.code in setOf(401, 403, 429)) break
+                            continue
+                        }
+                        val path = uri?.pathSegments.orEmpty()
+                        val route = path.getOrNull(0) ?: continue
+                        if (route !in (if (type == "movie") setOf("movies", "anime") else setOf("tv", "anime")))
+                            continue
+                        val id = path.getOrNull(1)?.toLongOrNull()?.takeIf { it > 0 }?.toString() ?: continue
+                        val candidate = detail(route, id) ?: continue
+                        // Never substitute an explicitly different external ID.
+                        val claim = candidate.get("ids")?.get(field).textOrNull()
+                        if (claim != null && claim != value) continue
+                        selected = candidate
+                        break
+                    } catch (e: CancellationException) { throw e }
+                      catch (_: Exception) { failed = true }
                 }
+            }
+            val body = selected?.toString() ?: return@withPermit if (failed) null else emptyList()
+            val result = simklSuggestionsFromDetail(body)
+            if (result.isNotEmpty()) simklSuggestionScope.launch {
+                try { MetadataDiskCache.write("simkl_recs", key, body) }
+                catch (e: CancellationException) { throw e }
+                catch (_: Exception) {}
             }
             result
-            }
         }
 
         private fun requestSimklSuggestions(
-            type: String, tmdbId: String?, imdbId: String?, malId: Int?
+            type: String, tmdbId: String?, imdbId: String?, malId: Int?,
+            seed: Pair<String, String>? = null
         ): Deferred<List<SimklSuggestion>>? {
-            if (tmdbId?.toIntOrNull()?.let { it > 0 } != true &&
+            if (seed == null && tmdbId?.toIntOrNull()?.let { it > 0 } != true &&
                 imdbId?.let { IMDB_ID_REGEX.matches(it) } != true &&
                 malId?.let { it > 0 } != true) return null
-            val auth = AccountManager.syncApis.firstOrNull { it.idPrefix == "simkl" }
-                ?.authData()
-            if (auth == null) {
-                
-                return null
-            }
-            val headers = SimklApi.getHeaders(auth.token)
-            val clientId = headers["simkl-api-key"]?.takeIf(String::isNotBlank)
-            if (clientId == null) {
-                
-                return null
-            }
-            val key = listOf(type, tmdbId.orEmpty(), imdbId.orEmpty(), malId?.toString().orEmpty()).joinToString("|")
+            val key = listOf(type, tmdbId.orEmpty(), imdbId.orEmpty(), malId?.toString().orEmpty())
+                .joinToString("|") + (seed?.let { "|${it.first}:${it.second}" } ?: "")
             val cached = simklSuggestionCache[key]
             val now = System.currentTimeMillis()
             if (cached != null && now >= cached.at &&
@@ -1092,12 +939,11 @@ open class StremioC(
                 }) {
                 return CompletableDeferred(cached.entries.orEmpty())
             }
-            val userId = auth.user.id.toString()
             val task = synchronized(simklSuggestionLock) {
                 simklSuggestionFlights[key] ?: simklSuggestionScope.async(start = CoroutineStart.LAZY) {
                     val result = try {
                         withTimeoutOrNull(6500L) {
-                            loadSimklSuggestions(userId, type, tmdbId, imdbId, malId, headers, clientId, key)
+                            loadSimklSuggestions(type, tmdbId, imdbId, malId, seed, key)
                         }
                     } catch (e: CancellationException) {
                         throw e
@@ -5105,13 +4951,14 @@ open class StremioC(
     )
     private data class RelationSuggestion(val type: String, val id: String, val name: String, val url: String, val kind: String, val poster: String? = null, val keys: Set<String> = setOf(id), val resolveName: Boolean = false)
 
-    // Preserve scoring inputs across the 150ms initial wait and asynchronous refresh.
+    // Preserve scoring inputs across initial and asynchronous refreshes.
     private data class RecommendationCandidate(
         val type: String, val id: String, val tmdbId: Int?, var name: String,
         var poster: String?, var fallbackPoster: String? = null,
         var collectionDate: String? = null, var collectionIndex: Int? = null,
         var tmdbRank: Int? = null, var simklRank: Int? = null,
-        var sameOrigin: Boolean = false
+        var sameOrigin: Boolean = false,
+        var keys: Set<String> = setOf(id)
     ) {
         fun score(): Double =
             (if (simklRank != null) 2.0 else 0.0) +
@@ -5485,26 +5332,29 @@ open class StremioC(
         private fun mergeRecommendations(
             provider: StremioC, relations: List<RelationSuggestion>,
             original: List<RecommendationCandidate>?, simklRows: List<SimklSuggestion>,
-            currentTmdbId: String?
+            currentIdentity: Pair<String, Set<String>>
         ): List<SearchResponse> {
 
             // One ranking path for initial and asynchronous results: merge before scoring.
-            val candidates = linkedMapOf<String, RecommendationCandidate>()
-            original.orEmpty().forEach { rec ->
-                val key = rec.type + ":" + (rec.tmdbId?.let { "tmdb:$it" } ?: rec.id)
-                candidates[key] = rec.copy()
-            }
+            val candidates = original.orEmpty().map { it.copy() }.toMutableList()
             simklRows.forEach { rec ->
-                if (currentTmdbId != null && rec.tmdbId?.toString() == currentTmdbId)
-                    return@forEach
-                val key = rec.type + ":" + (rec.tmdbId?.let { "tmdb:$it" } ?: rec.id)
-                val card = candidates.getOrPut(key) {
-                    RecommendationCandidate(rec.type, rec.id, rec.tmdbId, rec.name, rec.poster)
+                if (currentIdentity.first == rec.type &&
+                    recommendationKeysMatch(currentIdentity.second, rec.keys)) return@forEach
+                val matches = candidates.filter { it.type == rec.type &&
+                    recommendationKeysMatch(it.keys, rec.keys) }
+                val exact = matches.filter { candidate -> candidate.id == rec.id ||
+                    candidate.keys.any { it in rec.keys &&
+                        it.substringBefore(':') in setOf("mal", "kitsu", "anilist") } }
+                val card = exact.singleOrNull() ?: matches.singleOrNull() ?: RecommendationCandidate(
+                    rec.type, rec.id, rec.tmdbId, rec.name, rec.poster, keys = rec.keys
+                ).also(candidates::add)
+                card.keys = card.keys + rec.keys
+                if (card.simklRank == null || rec.rank < card.simklRank!!) {
+                    card.simklRank = rec.rank
+                    card.fallbackPoster = rec.poster
                 }
-                card.simklRank = rec.rank
-                card.fallbackPoster = rec.poster
             }
-            val ranked = candidates.values.sortedWith(
+            val ranked = candidates.sortedWith(
                 compareByDescending<RecommendationCandidate> { it.collectionIndex != null }
                     .thenBy { it.collectionDate ?: "" }
                     .thenByDescending { it.score() }
@@ -5514,12 +5364,11 @@ open class StremioC(
             )
             val cards = ArrayList<SearchResponse>(50)
             val seen = HashSet<String>()
-            val aliases = HashSet<String>()
+            val relationKeys = ArrayList<Pair<String, Set<String>>>()
             for (relation in relations) {
                 val art = StremioC.cachedRelationMetadata(relation.url)
-                relation.keys.forEach { aliases.add(relation.type + ":" + it) }
-                art?.mal?.let { aliases.add(relation.type + ":mal:$it") }
-                art?.kitsu?.let { aliases.add(relation.type + ":kitsu:$it") }
+                relationKeys += relation.type to (relation.keys + listOfNotNull(
+                    art?.mal?.let { "mal:$it" }, art?.kitsu?.let { "kitsu:$it" }))
                 if (!seen.add(relation.type + ":" + relation.id)) {
                     continue
                 }
@@ -5528,26 +5377,17 @@ open class StremioC(
                     if (relation.type == "movie") TvType.AnimeMovie else TvType.Anime
                 ) { posterUrl = art?.poster ?: relation.poster ?: TRANSPARENT_PIXEL }
             }
-            fun add(card: SearchResponse, id: String, type: String) {
-                if (type + ":" + id in aliases) {
-                    return
-                }
-                if (!seen.add(type + ":" + id)) {
-                    return
-                }
-                cards += card
-            }
-            ranked.take(50).forEach { rec ->
-                val canonical = rec.tmdbId?.let { "tmdb:$it" } ?: rec.id
-                if (rec.type + ":" + rec.id in aliases || rec.type + ":" + canonical in aliases) {
-                    return@forEach
-                }
+            var count = 0
+            for (rec in ranked) {
+                if (count >= 50) break
+                if (relationKeys.any { it.first == rec.type &&
+                        recommendationKeysMatch(it.second, rec.keys) }) continue
+                if (!seen.add(rec.type + ":" + rec.id)) continue
                 val data = LoadData(id = rec.id, type = rec.type, addonUrl = provider.mainUrl)
-                val card = provider.newMovieSearchResponse(rec.name, data.toJson(),
+                cards += provider.newMovieSearchResponse(rec.name, data.toJson(),
                     if (rec.type == "movie") TvType.Movie else TvType.TvSeries
                 ) { posterUrl = rec.poster ?: rec.fallbackPoster ?: TRANSPARENT_PIXEL }
-                add(card, canonical, rec.type)
-                seen.add(rec.type + ":" + rec.id)
+                count++
             }
             return cards
         }
@@ -5555,7 +5395,7 @@ open class StremioC(
         private fun scheduleRecommendationRefresh(
             provider: StremioC, url: String, relations: List<RelationSuggestion>,
             original: List<RecommendationCandidate>?, simklJob: Deferred<List<SimklSuggestion>>?,
-            currentTmdbId: String?, entry: String?,
+            currentIdentity: Pair<String, Set<String>>, entry: String?,
             expanded: Deferred<List<RelationSuggestion>>? = null
         ) {
             if (expanded != null) {
@@ -5567,8 +5407,8 @@ open class StremioC(
                         catch (e: CancellationException) { throw e } catch (_: Exception) { emptyList() }
                         else emptyList()
                     StremioC.publishRecommendations(url, entry,
-                        mergeRecommendations(provider, selected, original, initial, currentTmdbId))
-                    scheduleRecommendationRefresh(provider, url, selected, original, simklJob, currentTmdbId, entry)
+                        mergeRecommendations(provider, selected, original, initial, currentIdentity))
+                    scheduleRecommendationRefresh(provider, url, selected, original, simklJob, currentIdentity, entry)
                 }
                 return
             }
@@ -5578,7 +5418,7 @@ open class StremioC(
                 } catch (e: Exception) {
                     emptyList()
                 }
-                val cards = mergeRecommendations(provider, relations, original, rows, currentTmdbId)
+                val cards = mergeRecommendations(provider, relations, original, rows, currentIdentity)
                 StremioC.publishRecommendations(url, entry, cards)
             }
             // Simkl-only cards use their entry namespace’s metadata, even when a poster is already present.
@@ -5596,7 +5436,7 @@ open class StremioC(
                             emptyList()
                         }
                     } else emptyList()
-                    val cards = mergeRecommendations(provider, relations, original, rows, currentTmdbId)
+                    val cards = mergeRecommendations(provider, relations, original, rows, currentIdentity)
                     StremioC.publishRecommendations(url, entry, cards)
                 }
             }
@@ -5611,8 +5451,6 @@ open class StremioC(
             provider: StremioC, tmdbMediaType: String, tmdbIdStr: String, isMovie: Boolean, finalImdbId: String?,
             stremioType: String?, targetVideos: List<Video>?, preFetchedDetail: TmdbDetailResponse? = null,
             preFetchedCollection: Deferred<List<TmdbMedia>>? = null,
-            recommendationMalId: Int? = null,
-            earlySimklJob: Deferred<List<SimklSuggestion>>? = null,
             addonLogoPreferred: Boolean = false,
             animeEpisodeSeasons: Map<Int, AnimeSeasonMapping> = emptyMap(),
             requestKitsuSeason: Boolean = false
@@ -5654,13 +5492,6 @@ open class StremioC(
                 
                 return FetchedTmdbData(null, null, null, emptyList(), null, null, null, null, null, emptyMap(), emptyList(), null, null, null)
             }
-
-            val simklJob = earlySimklJob ?: StremioC.requestSimklSuggestions(
-                if (tmdbMediaType == "movie") "movie" else "series", tmdbIdStr,
-                finalImdbId?.takeIf { StremioC.IMDB_ID_REGEX.matches(it) }
-                    ?: detailRes.external_ids?.imdb_id,
-                recommendationMalId
-            )
 
             val episodeTmdbMeta = ConcurrentHashMap<String, TmdbEpisode>()
             val episodeTmdbStamps = ConcurrentHashMap<Int, Long>()
@@ -5806,17 +5637,6 @@ open class StremioC(
                 detailRes.recommendations?.results.orEmpty().forEachIndexed { idx, media ->
                     addTmdb(media, null, idx)
                 }
-                val awaitedSimklRows = MetaTrace.timed("STREMIO_SIMKL_RECOMMEND_WAIT", tmdbIdStr) { withTimeoutOrNull(StremioC.SIMKL_RECOMMENDATION_WAIT_MS) {
-                    try {
-                        simklJob?.await() ?: emptyList()
-                    } catch (e: CancellationException) {
-                        if (!currentCoroutineContext().isActive) throw e
-                        emptyList()
-                    } catch (_: Exception) {
-                        emptyList()
-                    }
-                } }
-                val simklRows = awaitedSimklRows.orEmpty()
                 fetchedRecommendations = candidates.values.toList()
                 
             }
@@ -6237,11 +6057,24 @@ open class StremioC(
             val recommendationMalId = fetchedMalId ?: detailedEntry.malIdExt?.toIntOrNull()
                 ?: originalAnimeId?.takeIf { it.startsWith("mal:") }
                     ?.substringAfter(':')?.toIntOrNull()
-            val simklJob = if (!nonstandardType) StremioC.requestSimklSuggestions(
-                if (tmdbType == "movie") "movie" else "series",
-                tmdbIdStr, finalImdbId?.takeIf { StremioC.IMDB_ID_REGEX.matches(it) },
-                recommendationMalId
-            ) else null
+            val sourceTracker = SimklAnimeCatalog.entryId(originalAnimeId ?: requestedEntryId)
+            val recommendationSeed = listOfNotNull(requestedMapping, extraAnimeMapping).firstOrNull {
+                (it.simklId ?: 0) > 0 && when (sourceTracker?.kind) {
+                    "mal" -> it.malId?.toString() == sourceTracker?.value
+                    "kitsu" -> it.kitsuId == sourceTracker?.value
+                    "anilist" -> it.aniListId?.toString() == sourceTracker?.value
+                    else -> false
+                }
+            }?.simklId?.let { "anime" to it.toString() }
+            var resolvedSimklJob: Deferred<List<SimklSuggestion>>? = null
+            fun startRecommendations() {
+                if (resolvedSimklJob != null || tmdbType !in setOf("movie", "tv")) return
+                resolvedSimklJob = StremioC.requestSimklSuggestions(
+                    if (tmdbType == "movie") "movie" else "series",
+                    tmdbIdStr, finalImdbId?.takeIf { StremioC.IMDB_ID_REGEX.matches(it) },
+                    recommendationMalId, recommendationSeed)
+            }
+            if (!nonstandardType) startRecommendations()
             val relationEntryId = requestedEntryId ?: this@CatalogEntry.id
             val relationEntryType = canonicalDetailType(requestedEntryType ?: this@CatalogEntry.type)
                 ?.takeIf { it == "movie" || it == "series" }
@@ -6377,12 +6210,7 @@ open class StremioC(
             val earlyGenreIds = classificationDetail?.genres.orEmpty().mapNotNull { it.id }
             if (useImdbSyncMapping && detailSyncMapping == null && 16 in earlyGenreIds)
                 detailSyncMapping = startImdbMapping()
-            val resolvedSimklJob = simklJob ?: if (eligibleNonstandardId &&
-                (tmdbType == "movie" || tmdbType == "tv")) StremioC.requestSimklSuggestions(
-                if (tmdbType == "movie") "movie" else "series",
-                tmdbIdStr, finalImdbId?.takeIf { StremioC.IMDB_ID_REGEX.matches(it) },
-                recommendationMalId
-            ) else null
+            if (!nonstandardType || eligibleNonstandardId) startRecommendations()
 
             val castTmdbId = tmdbIdStr?.takeIf { it.toIntOrNull()?.let { id -> id > 0 } == true }
             val castTmdbType = tmdbType?.takeIf { it == "movie" || it == "tv" }
@@ -6498,7 +6326,6 @@ open class StremioC(
                         fetchTmdbDetails(provider, refinedMediaType, tmdbIdStr!!,
                             refinedMediaType == "movie", finalImdbId, finalType, finalVideos,
                             safePrefetchedDetail, if (safePrefetchedDetail != null) preFetchedCollection else null,
-                            recommendationMalId, resolvedSimklJob,
                             addonLogoPreferred = !eligibleNonstandardId &&
                                 (addonLogo != null || fallbackAddonLogo != null),
                             animeEpisodeSeasons = animeEpisodeSeasons,
@@ -6641,13 +6468,25 @@ open class StremioC(
             }
             val cleanTmdbId = tmdbIdStr?.substringBefore(":")
             val tmdbRecommendations = tmdbData?.fetchedRecommendations
-            val readySimklRows = if (resolvedSimklJob?.isCompleted == true) {
-                try { resolvedSimklJob.await() } catch (e: CancellationException) {
+            val recommendationJob = resolvedSimklJob
+            val readySimklRows = if (recommendationJob?.isCompleted == true) {
+                try { recommendationJob.await() } catch (e: CancellationException) {
                     throw e
                 } catch (_: Exception) { emptyList() }
             } else emptyList()
             val relationSource = SimklAnimeCatalog.entryId(relationEntryId)
             val recommendationEntry = relationEntryId?.let { "$relationEntryType:$it" }
+            val currentIdentity = (when (tmdbType) {
+                "movie" -> "movie"
+                "tv" -> "series"
+                else -> relationEntryType
+            }) to buildSet<String> {
+                cleanTmdbId?.let { add("tmdb:$it") }
+                cleanImdbId?.let(::add)
+                relationSource?.let { add(if (it.kind == "imdb") it.value else "${it.kind}:${it.value}") }
+                recommendationMalId?.let { add("mal:$it") }
+                recommendationSeed?.let { add("simkl:${it.second}") }
+            }
             val relationSeeds = (listOfNotNull(requestedMapping, extraAnimeMapping, imdbSyncMapping) +
                 animeEpisodeSeasons.toSortedMap().values).distinctBy { it.simklId }
             val relationAnimeId = originalAnimeId ?: fetchedKitsuId?.let { "kitsu:$it" }
@@ -6664,7 +6503,7 @@ open class StremioC(
                     } ?: relations
                 } else null
             val recommendationsForPage = MetaTrace.timed("STREMIO_RECOMMEND_MERGE", imdbId.hashCode().toString()) { mergeRecommendations(
-                provider, relations, tmdbRecommendations, readySimklRows, tmdbIdStr
+                provider, relations, tmdbRecommendations, readySimklRows, currentIdentity
             ) }
 
             resolvedIdHolder?.let {
@@ -6880,7 +6719,7 @@ open class StremioC(
                     finalLogo?.let { this.logoUrl = it }
 
                 } }
-                scheduleRecommendationRefresh(provider, metaUrl, relations, tmdbRecommendations, resolvedSimklJob, tmdbIdStr, recommendationEntry, expandedRelations)
+                scheduleRecommendationRefresh(provider, metaUrl, relations, tmdbRecommendations, recommendationJob, currentIdentity, recommendationEntry, expandedRelations)
                 return@coroutineScope run { response.apply { attachMappedIds() } }
 
             } else {
@@ -7012,7 +6851,7 @@ open class StremioC(
                     finalLogo?.let { this.logoUrl = it }
 
                 } }
-                scheduleRecommendationRefresh(provider, metaUrl, relations, tmdbRecommendations, resolvedSimklJob, tmdbIdStr, recommendationEntry, expandedRelations)
+                scheduleRecommendationRefresh(provider, metaUrl, relations, tmdbRecommendations, recommendationJob, currentIdentity, recommendationEntry, expandedRelations)
                 return@coroutineScope run { response.apply { attachMappedIds() } }
             }
         }

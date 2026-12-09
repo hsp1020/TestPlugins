@@ -2,8 +2,6 @@ package com.hsp1020.elevate
 
 import android.net.Uri
 import com.lagradost.cloudstream3.app
-import com.lagradost.cloudstream3.syncproviders.AccountManager
-import com.lagradost.cloudstream3.syncproviders.providers.SimklApi
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -64,21 +62,51 @@ internal object ElevateIdResolver {
         }.getOrNull()?.takeIf(String::isNotBlank)
     }
 
-    private fun simklClientId(): String? = runCatching {
-        SimklApi::class.java.getDeclaredField("CLIENT_ID")
-            .apply { isAccessible = true }.get(null) as? String
-    }.getOrNull()?.takeIf(String::isNotBlank)
+    private suspend fun publicSimklMapping(id: String, segment: String, movie: Boolean,
+        strictMovie: Boolean = true): Mapping? {
+        val response = app.get("https://api.simkl.com/$segment/$id", timeout = 7L)
+        if (response.code != 200) return null
+        val detail = JSONObject(response.text)
+        val ids = detail.optJSONObject("ids") ?: return null
+        val kind = detail.optString("type")
+        val valid = when (segment) {
+            "movies" -> kind in setOf("movie", "movies")
+            "tv" -> kind in setOf("show", "tv")
+            "anime" -> kind == "anime"
+            else -> false
+        }
+        val actualMovie = segment == "movies" ||
+            (segment == "anime" && detail.optString("anime_type").equals("movie", true))
+        if (!valid || ids.optString("simkl") != id || (strictMovie && actualMovie != movie)) return null
+        fun numeric(field: String): String? = ids.optString(field)
+            .toLongOrNull()?.takeIf { it > 0L }?.toString()
+        return Mapping(ids.optString("imdb").takeIf(imdbPattern::matches), numeric("tmdb"),
+            if (segment == "anime") numeric("mal") else null,
+            if (segment == "anime") numeric("anilist") else null,
+            if (segment == "anime") numeric("kitsu") else null, actualMovie, segment)
+            .takeIf { it.imdb != null || it.tmdb != null || it.mal != null ||
+                it.anilist != null || it.kitsu != null || segment == "anime" }
+    }
 
-
+    private suspend fun publicSimklRedirect(field: String, value: String, movie: Boolean): Pair<String, String>? {
+        val response = app.get("https://api.simkl.com/redirect",
+            params = mapOf("to" to "simkl", field to value, "type" to if (movie) "movie" else "show"),
+            timeout = 4L, allowRedirects = false)
+        val uri = (response.headers["Location"] ?: response.headers["location"])?.let(Uri::parse)
+        if (response.code !in 300..399 || uri?.host?.lowercase() !in setOf("simkl.com", "www.simkl.com"))
+            return null
+        val path = uri?.pathSegments ?: return null
+        val segment = path.getOrNull(0) ?: return null
+        if (segment !in (if (movie) setOf("movies", "anime") else setOf("tv", "anime"))) return null
+        val id = path.getOrNull(1)?.toLongOrNull()?.takeIf { it > 0L }?.toString() ?: return null
+        return id to segment
+    }
 
     /** Resolve a TMDB credit ID through Simkl's exact-ID redirect. */
     suspend fun simklForTmdb(tmdbId: Int, movie: Boolean): Pair<String, String>? {
         if (tmdbId <= 0) return null
-        val auth = AccountManager.syncApis.firstOrNull { it.idPrefix == "simkl" }?.authData()
-        val clientId = simklClientId() ?: auth?.let { SimklApi.getHeaders(it.token)["simkl-api-key"] }
-            ?: return null
         val type = if (movie) "movie" else "tv"
-        val key = "${auth?.token?.hashCode() ?: 0}:${clientId.hashCode()}:$type:$tmdbId"
+        val key = "$type:$tmdbId"
         val label = "tmdb=$tmdbId type=$type"
         val flight = synchronized(redirectCache) {
             val now = System.currentTimeMillis()
@@ -99,11 +127,8 @@ internal object ElevateIdResolver {
                         val response = app.get("https://api.simkl.com/redirect",
                             params = mapOf(
                                 "to" to "simkl", "tmdb" to tmdbId.toString(),
-                                "type" to type, "client_id" to clientId,
-                                "app-name" to "elevate", "app-version" to "1.0"
+                                "type" to if (movie) "movie" else "show"
                             ),
-                            headers = (auth?.let { SimklApi.getHeaders(it.token) } ?: emptyMap()) +
-                                ("User-Agent" to "Elevate/1.0"),
                             timeout = 8L, allowRedirects = false)
                         http = response.code
                         val location = response.headers["Location"] ?: response.headers["location"]
@@ -123,13 +148,18 @@ internal object ElevateIdResolver {
                         }
                         val path = destination.pathSegments
                         val segment = path.getOrNull(0) ?: return@withTimeoutOrNull null
-                        if (if (movie) segment != "movies" else segment !in setOf("tv", "anime")) {
+                        if (segment !in (if (movie) setOf("movies", "anime") else setOf("tv", "anime"))) {
                             reason = "UNEXPECTED_SEGMENT"
                             return@withTimeoutOrNull null
                         }
                         reason = "INVALID_ID"
                         val id = path.getOrNull(1)?.toLongOrNull()
                             ?.takeIf { it > 0L }?.toString() ?: return@withTimeoutOrNull null
+                        if (segment == "anime" && movie &&
+                            publicSimklMapping(id, segment, movie)?.tmdb != tmdbId.toString()) {
+                            reason = "UNVERIFIED_ANIME_MOVIE"
+                            return@withTimeoutOrNull null
+                        }
                         reason = "MATCH"
                         id to segment
                     }
@@ -167,25 +197,17 @@ internal object ElevateIdResolver {
 
     suspend fun simkl(rawId: String, movie: Boolean, route: String? = null): Mapping? {
         val id = rawId.toLongOrNull()?.takeIf { it > 0L }?.toString() ?: return null
-        val auth = AccountManager.syncApis.firstOrNull { it.idPrefix == "simkl" }
-            ?.authData()
-        val clientId = simklClientId()
-            ?: auth?.let { SimklApi.getHeaders(it.token)["simkl-api-key"] }
-            ?: return null
-        val headers = auth?.let { SimklApi.getHeaders(it.token) }
-            ?: mapOf("simkl-api-key" to clientId)
         val segment = when (route) {
             "movie", "movies" -> "movies"
             "tv", "series", "show", "shows" -> "tv"
             "anime" -> "anime"
             else -> null
         }
-        val accountKey = auth?.token?.hashCode() ?: 0
-        val key = "$accountKey:$id:$movie:${segment ?: "lookup"}"
+        val key = "$id:$movie:${segment ?: "lookup"}"
         val now = System.currentTimeMillis()
         val flight = synchronized(simklCache) {
             if (segment == null) {
-                val accountPrefix = "$accountKey:$id:$movie:"
+                val accountPrefix = "$id:$movie:"
                 val known = listOf("movies", "tv", "anime").mapNotNull { type ->
                     simklCache[accountPrefix + type]?.takeIf {
                         
@@ -201,53 +223,13 @@ internal object ElevateIdResolver {
                 val found = try {
                     simklLimiter.withPermit {
                     withTimeoutOrNull(16_000L) {
-                        val params = mapOf("client_id" to clientId)
-                        val resolvedSegment = segment ?: run {
-                            val response = app.get("https://api.simkl.com/search/id",
-                                params = params + ("simkl" to id), headers = headers, timeout = 7L)
-                            if (response.code !in 200..299) return@withTimeoutOrNull null
-                            val result = JSONArray(response.text)
-                            val match = (0 until result.length())
-                                .mapNotNull(result::optJSONObject).firstOrNull {
-                                    it.optJSONObject("ids")?.optString("simkl") == id &&
-                                        when (it.optString("type")) {
-                                            "movie" -> movie
-                                            "tv" -> !movie
-                                            "anime" -> true
-                                            else -> false
-                                        }
-                                } ?: return@withTimeoutOrNull null
-                            when (match.optString("type")) {
-                                "movie" -> "movies"
-                                "tv" -> "tv"
-                                "anime" -> "anime"
-                                else -> return@withTimeoutOrNull null
-                            }
+                        // A known route needs one request. Unknown IDs are checked against
+                        // the media-compatible public endpoints, including anime films.
+                        val routes = segment?.let { listOf(it) } ?:
+                            if (movie) listOf("movies", "anime") else listOf("tv", "anime")
+                        routes.firstNotNullOfOrNull { candidate ->
+                            publicSimklMapping(id, candidate, movie, strictMovie = segment != "anime")
                         }
-                        val response = app.get("https://api.simkl.com/" +
-                            resolvedSegment + "/" + id, params = params, headers = headers, timeout = 7L)
-                        if (response.code !in 200..299) return@withTimeoutOrNull null
-                        val detail = JSONObject(response.text)
-                        val ids = detail.optJSONObject("ids") ?: return@withTimeoutOrNull null
-                        val actualMovie = when (resolvedSegment) {
-                            "movies" -> true
-                            "tv" -> false
-                            else -> detail.optString("anime_type").equals("movie", true)
-                        }
-                        if (ids.optString("simkl") != id ||
-                            (actualMovie != movie && segment != "anime"))
-                            return@withTimeoutOrNull null
-                        fun numeric(field: String): String? = ids.optString(field)
-                            .toLongOrNull()?.takeIf { it > 0L }?.toString()
-                        Mapping(
-                            ids.optString("imdb").takeIf(imdbPattern::matches),
-                            numeric("tmdb"), if (resolvedSegment == "anime") numeric("mal") else null,
-                            if (resolvedSegment == "anime") numeric("anilist") else null,
-                            if (resolvedSegment == "anime") numeric("kitsu") else null,
-                            actualMovie, resolvedSegment
-                        ).takeIf { it.imdb != null || it.tmdb != null ||
-                            it.mal != null || it.anilist != null || it.kitsu != null ||
-                            it.segment == "anime" }
                     }
                     }
                 } catch (cancelled: CancellationException) {
@@ -256,7 +238,7 @@ internal object ElevateIdResolver {
                 if (found != null) synchronized(simklCache) {
                     val entry: Cached<Mapping?> = Cached(System.currentTimeMillis(), found)
                     simklCache[key] = entry
-                    simklCache["$accountKey:$id:$movie:${found.segment}"] = entry
+                    simklCache["$id:$movie:${found.segment}"] = entry
                     if (simklCache.size > 96) simklCache.remove(simklCache.keys.first())
                 }
                 // Only unambiguous movie/TV identifiers can seed TMDB-to-IMDb.
@@ -407,8 +389,6 @@ internal object ElevateIdResolver {
     /** Public Simkl ID lookup, independent of the user's Simkl login state. */
     suspend fun tmdbForImdb(rawImdb: String, movie: Boolean): String? {
         val imdb = rawImdb.takeIf(imdbPattern::matches) ?: return null
-        val auth = AccountManager.syncApis.firstOrNull { it.idPrefix == "simkl" }?.authData()
-        val clientId = simklClientId() ?: auth?.let { SimklApi.getHeaders(it.token)["simkl-api-key"] }
         val apiKey = tmdbApiKey()
         val key = "${if (movie) "movie" else "tv"}:$imdb"
         val now = System.currentTimeMillis()
@@ -427,7 +407,6 @@ internal object ElevateIdResolver {
                         return@async value
                     }
                 }
-                if (clientId == null && apiKey == null) return@async null
                 // A confirmed TMDB miss does not suppress the independent Simkl fallback.
                 val missKey = "$key:tmdb-missing"
                 val ramMissing = synchronized(imdbCache) {
@@ -478,25 +457,11 @@ internal object ElevateIdResolver {
                     MetaTrace.log("ID_CACHE", "kind=tmdb_find key=$key state=NO_MAPPING_WRITE")
                 }
                 val result = direct ?: try {
-                    if (clientId == null) null else simklLimiter.withPermit {
+                    simklLimiter.withPermit {
                         withTimeoutOrNull(10_000L) {
-                            val response = app.get("https://api.simkl.com/search/id",
-                                params = mapOf("client_id" to clientId, "imdb" to imdb),
-                                headers = auth?.let { SimklApi.getHeaders(it.token) }
-                                    ?: mapOf("simkl-api-key" to clientId), timeout = 8L)
-                            if (response.code !in 200..299) return@withTimeoutOrNull null
-                            val rows = JSONArray(response.text)
-                            (0 until rows.length()).mapNotNull(rows::optJSONObject)
-                                .firstNotNullOfOrNull { entry ->
-                                    val ids = entry.optJSONObject("ids") ?: return@firstNotNullOfOrNull null
-                                    if (ids.optString("imdb") != imdb) return@firstNotNullOfOrNull null
-                                    val kind = entry.optString("type")
-                                    if (kind == "movie" && !movie || kind == "tv" && movie ||
-                                        kind !in setOf("movie", "tv", "anime"))
-                                        return@firstNotNullOfOrNull null
-                                    ids.optString("tmdb").toLongOrNull()
-                                        ?.takeIf { it > 0L }?.toString()
-                                }
+                            val target = publicSimklRedirect("imdb", imdb, movie) ?: return@withTimeoutOrNull null
+                            publicSimklMapping(target.first, target.second, movie)
+                                ?.takeIf { it.imdb == imdb }?.tmdb
                         }
                     }
                 } catch (cancelled: CancellationException) { throw cancelled }
