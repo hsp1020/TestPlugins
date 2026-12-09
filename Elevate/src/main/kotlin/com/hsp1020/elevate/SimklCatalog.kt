@@ -31,11 +31,16 @@ internal object SimklCatalog {
         suspend fun get(key: String, retain: Boolean = true, load: suspend () -> T?): T? {
             val task = synchronized(values) {
                 values[key]?.takeIf { System.currentTimeMillis() - it.first in 0 until TTL }
-                    ?.let { return it.second }
-                flights[key]
+                    ?.let {
+                        MetaTrace.log("ER_SIMKL_CACHE", "key=$key state=HIT")
+                        return it.second
+                    }
+                flights[key]?.also { MetaTrace.log("ER_SIMKL_CACHE", "key=$key state=JOIN") }
                     ?: scope.async(start = CoroutineStart.LAZY) {
+                    MetaTrace.log("ER_SIMKL_CACHE", "key=$key state=MISS")
 
                     val value = load()
+                    MetaTrace.log("ER_SIMKL_CACHE", "key=$key state=RESULT present=${value != null} retain=$retain")
                     if (retain && value != null) synchronized(values) {
                         values[key] = System.currentTimeMillis() to value
                         while (values.size > 32 || values.values.sumOf { weight(it.second) } > limit)
@@ -89,12 +94,17 @@ internal object SimklCatalog {
                     val response = app.get("https://api.simkl.com/$path",
                         params = key?.let { mapOf("client_id" to it) } ?: emptyMap(),
                         headers = key?.let { mapOf("simkl-api-key" to it) } ?: emptyMap(), timeout = 5L)
+                    MetaTrace.log("ER_SIMKL_HTTP", "path=$path code=${response.code} clientIdPresent=${key != null}")
                     if (response.code == 200) response.text.takeIf { it.length <= 2 * 1024 * 1024 }
+                        .also { if (it == null) MetaTrace.log("ER_SIMKL_HTTP", "path=$path reason=SIZE_LIMIT") }
                     else null
                 }
-            }
+            }.also { if (it == null) MetaTrace.log("ER_SIMKL_HTTP", "path=$path result=EMPTY_OR_TIMEOUT") }
         } catch (e: CancellationException) { throw e }
-        catch (_: Exception) { null }
+        catch (e: Exception) {
+            MetaTrace.log("ER_SIMKL_HTTP", "path=$path error=${e.javaClass.simpleName}")
+            null
+        }
     }
 
     suspend fun detail(id: String?, tv: Boolean = false): Detail? {
@@ -102,8 +112,13 @@ internal object SimklCatalog {
         val route = if (tv) "tv" else "anime"
         return details.get("$route/$key") {
             val raw = body("$route/$key") ?: return@get null
-            val root = runCatching { JSONObject(raw) }.getOrNull() ?: return@get null
-            val current = title(root)?.takeIf {
+            val root = runCatching { JSONObject(raw) }.getOrNull() ?: run {
+                MetaTrace.log("ER_SIMKL_DETAIL", "route=$route id=$key reason=INVALID_JSON")
+                return@get null
+            }
+            val parsed = title(root)
+            MetaTrace.log("ER_SIMKL_DETAIL", "route=$route id=$key actualType=${root.text("type")} parsed=$parsed relations=${root.optJSONArray("relations")?.length()}")
+            val current = parsed?.takeIf {
                 it.id == key && root.text("type") == (if (tv) "show" else "anime")
             }
                 ?: return@get null
@@ -119,10 +134,18 @@ internal object SimklCatalog {
         val route = if (tv) "tv" else "anime"
         return episodes.get("$route/$key") {
             val raw = body("$route/episodes/$key") ?: return@get null
-            val array = runCatching { JSONArray(raw) }.getOrNull() ?: return@get null
+            val array = runCatching { JSONArray(raw) }.getOrNull() ?: run {
+                MetaTrace.log("ER_SIMKL_ROWS", "route=$route id=$key reason=INVALID_JSON")
+                return@get null
+            }
+            MetaTrace.log("ER_SIMKL_ROWS", "route=$route id=$key raw=${array.length()}")
             if (array.length() > 5000) return@get null
             (0 until array.length()).mapNotNull { i ->
                 val ep = array.optJSONObject(i) ?: return@mapNotNull null
+                if (i < 24) {
+                    val rawRating = ep.optJSONObject("ratings")?.optJSONObject("imdb")
+                    MetaTrace.log("ER_SIMKL_ROW", "route=$route id=$key row=$i type=${ep.text("type")} season=${ep.optString("season")} episode=${ep.optString("episode")} simklId=${ep.optJSONObject("ids")?.optString("simkl_id")} tvdb=${ep.optJSONObject("tvdb")?.optString("season")}:${ep.optJSONObject("tvdb")?.optString("episode")} imdb=${rawRating?.optString("rating")} date=${ep.text("date")}")
+                }
                 if (ep.text("type") != "episode") return@mapNotNull null
                 val local = ep.optInt("episode").takeIf { it > 0 } ?: return@mapNotNull null
                 val rowId = positive(ep.optJSONObject("ids")?.text("simkl_id")) ?: return@mapNotNull null
@@ -133,6 +156,8 @@ internal object SimklCatalog {
                     else tvdb?.optInt("season", -1)?.takeIf { it >= 0 }
                 val number = if (tv) local else tvdb?.optInt("episode")?.takeIf { it > 0 }
                 Row(rowId, local, season, number, rating, ep.text("date"))
+            }.also { parsed ->
+                MetaTrace.log("ER_SIMKL_ROWS", "route=$route id=$key raw=${array.length()} accepted=${parsed.size} rated=${parsed.count { it.rating != null }} tvdbCoords=${parsed.count { it.season != null && it.episode != null }}")
             }
         }
     }
@@ -227,6 +252,7 @@ internal object SimklCatalog {
         val candidates = (listOf(detail.title) + detail.relations).filter {
             it.ids["tvdb"] == tvdb && it.ids["imdb"] == imdb && it.type != "movie"
         }.distinctBy { it.id }
+        MetaTrace.log("ER_SIMKL_INDEX", "seed=${detail.title.id} tvdb=$tvdb imdb=$imdb wanted=${wanted.size} candidates=${candidates.map { it.id }}")
         if (candidates.size > 24) return@coroutineScope emptyMap()
         val hits = mutableMapOf<Pair<Int, Int>, Hit>()
         val ambiguous = mutableSetOf<Pair<Int, Int>>()
@@ -248,6 +274,7 @@ internal object SimklCatalog {
             }
         }
         // Do not assert uniqueness across an unavailable catalog.
+        MetaTrace.log("ER_SIMKL_INDEX", "seed=${detail.title.id} matches=${hits.size} ambiguous=${ambiguous.size} missing=$missing")
         if (missing == 0) hits else emptyMap()
     }
 

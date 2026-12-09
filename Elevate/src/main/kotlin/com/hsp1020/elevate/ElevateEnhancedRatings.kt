@@ -230,13 +230,15 @@ internal class ElevateEnhancedRatings(
                         syncData["metadata_kitsu_imdb_episodes"]) }
                 } catch (e: CancellationException) { throw e }
                 catch (e: Exception) {
+                    MetaTrace.log("ER_ERROR", "key=${response.url.hashCode()} error=${e.javaClass.simpleName} at=${e.stackTrace.firstOrNull()}")
                     emptyMap()
                 }
                 withContext(Dispatchers.Main.immediate) {
                     if (stillCurrent()) {
                         presentation.show(scores, tmdbScores)
                         MetaTrace.log("RATINGS_UI", "key=${response.url.hashCode()} imdb=${scores.size} tmdb=${tmdbScores.size}")
-                    }
+                        MetaTrace.log("ER_UI", "key=${response.url.hashCode()} requested=${inputs.size} matched=${scores.size} rated=${scores.values.count { it != null }} tmdb=${tmdbScores.size}")
+                    } else MetaTrace.log("ER_UI", "key=${response.url.hashCode()} result=STALE_GENERATION")
                 }
             }
         }
