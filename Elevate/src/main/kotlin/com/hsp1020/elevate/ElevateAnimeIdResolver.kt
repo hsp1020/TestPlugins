@@ -479,8 +479,20 @@ internal object ElevateAnimeIdResolver {
         }
 
     /** Exact source coordinates, for presentation-only episode metadata. */
-    suspend fun kitsuApiImdbIdentities(imdb: String): Map<Pair<Int, Int>, Pair<String, Int>> {
-        val videos = kitsuApiRoot(imdb)?.optJSONObject("meta")?.optJSONArray("videos")
+    suspend fun kitsuApiImdbIdentities(imdb: String): Map<Pair<Int, Int>, Pair<String, Int>> =
+        imdbIdentities(kitsuApiRoot(imdb))
+
+    /** Optional page data; never treat it as an independently fetched API cache entry. */
+    fun sourceKitsuImdbIdentities(raw: String?): Pair<String, Map<Pair<Int, Int>, Pair<String, Int>>>? {
+        val root = raw?.let { runCatching { JSONObject(it) }.getOrNull() } ?: return null
+        val imdb = root.optString("imdb").takeIf { it.matches(Regex("tt[0-9]+")) } ?: return null
+        val at = root.optLong("at", -1)
+        if (at <= 0 || System.currentTimeMillis() - at !in 0 until POSITIVE_TTL) return null
+        return imdbIdentities(root).takeIf { it.isNotEmpty() }?.let { imdb to it }
+    }
+
+    private fun imdbIdentities(root: JSONObject?): Map<Pair<Int, Int>, Pair<String, Int>> {
+        val videos = root?.optJSONObject("meta")?.optJSONArray("videos")
         return (0 until (videos?.length() ?: 0)).mapNotNull { index ->
             val row = videos?.optJSONObject(index) ?: return@mapNotNull null
             val season = row.optInt("season", -1)

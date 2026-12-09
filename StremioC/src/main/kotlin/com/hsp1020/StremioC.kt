@@ -6983,6 +6983,22 @@ open class StremioC(
                     sourceStatuses?.takeIf { it.length() > 0 }?.let {
                         syncData["metadata_episode_source_status"] = it.toString()
                     }
+                    // Optional provider-neutral coordinates from the existing Kitsu snapshot.
+                    finalImdbId?.let { imdb ->
+                        kitsuApiImdbEpisodeCache[imdb]?.takeIf { it.first === kitsuImdb }?.let { (_, at) ->
+                            val rows = kitsuImdb.mapNotNull { (se, row) ->
+                                val kitsu = row.kitsuId ?: return@mapNotNull null
+                                val local = row.local ?: return@mapNotNull null
+                                if (se.first <= 0) return@mapNotNull null
+                                mapOf("season" to se.first, "episode" to se.second,
+                                    "kitsu_id" to kitsu, "kitsuEpisode" to local)
+                            }
+                            if (rows.isNotEmpty())
+                                syncData["metadata_kitsu_imdb_episodes"] = mapOf(
+                                    "imdb" to imdb, "at" to at,
+                                    "meta" to mapOf("videos" to rows)).toJson()
+                        }
+                    }
                     if (specialsSeason != null) {
                         val seasonLabel = CloudStreamApp.context
                             ?.getString(com.lagradost.cloudstream3.R.string.season)
