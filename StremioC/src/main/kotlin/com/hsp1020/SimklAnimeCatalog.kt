@@ -1,6 +1,8 @@
 package com.hsp1020
 
 import com.lagradost.cloudstream3.app
+import com.lagradost.cloudstream3.syncproviders.AccountManager
+import com.lagradost.cloudstream3.syncproviders.providers.SimklApi
 import kotlinx.coroutines.*
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
@@ -107,11 +109,25 @@ internal object SimklAnimeCatalog {
             row.text("first_aired"))
     }
 
+    internal fun clientId(): String? = runCatching {
+        SimklApi::class.java.getDeclaredField("CLIENT_ID").apply { isAccessible = true }
+            .get(null) as? String
+    }.getOrNull()?.takeIf(String::isNotBlank) ?: runCatching {
+        Class.forName("com.lagradost.cloudstream3.BuildConfig")
+            .getField("SIMKL_CLIENT_ID").get(null) as? String
+    }.getOrNull()?.takeIf(String::isNotBlank) ?: runCatching {
+        AccountManager.syncApis.firstOrNull { it.idPrefix == "simkl" }?.authData()
+            ?.let { SimklApi.getHeaders(it.token)["simkl-api-key"] }
+    }.getOrNull()?.takeIf(String::isNotBlank)
+
     private suspend fun body(path: String): String? {
+        val key = clientId()
         return try {
             withTimeoutOrNull(6_000L) {
                 gate.withPermit {
-                    val response = app.get("https://api.simkl.com/$path", timeout = 5L)
+                    val response = app.get("https://api.simkl.com/$path",
+                        params = key?.let { mapOf("client_id" to it) } ?: emptyMap(),
+                        headers = key?.let { mapOf("simkl-api-key" to it) } ?: emptyMap(), timeout = 5L)
                     if (response.code == 200) response.text.takeIf { it.length <= 2 * 1024 * 1024 }
                     else null
                 }

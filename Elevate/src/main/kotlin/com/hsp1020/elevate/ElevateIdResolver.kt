@@ -64,7 +64,10 @@ internal object ElevateIdResolver {
 
     private suspend fun publicSimklMapping(id: String, segment: String, movie: Boolean,
         strictMovie: Boolean = true): Mapping? {
-        val response = app.get("https://api.simkl.com/$segment/$id", timeout = 7L)
+        val key = SimklCatalog.clientId()
+        val response = app.get("https://api.simkl.com/$segment/$id",
+            params = key?.let { mapOf("client_id" to it) } ?: emptyMap(),
+            headers = key?.let { mapOf("simkl-api-key" to it) } ?: emptyMap(), timeout = 7L)
         if (response.code != 200) return null
         val detail = JSONObject(response.text)
         val ids = detail.optJSONObject("ids") ?: return null

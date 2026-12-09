@@ -782,7 +782,10 @@ open class StremioC(
         private const val SIMKL_RECOMMENDATION_EMPTY_TTL_MS = 15L * 60 * 1000
         private const val SIMKL_RECOMMENDATION_ERROR_TTL_MS = 30_000L
         private suspend fun publicSimklDetail(route: String, id: String): JsonNode? {
-            val response = customSession.get("https://api.simkl.com/$route/$id", timeout = 5L)
+            val key = SimklAnimeCatalog.clientId()
+            val response = customSession.get("https://api.simkl.com/$route/$id",
+                params = key?.let { mapOf("client_id" to it) } ?: emptyMap(),
+                headers = key?.let { mapOf("simkl-api-key" to it) } ?: emptyMap(), timeout = 5L)
             if (response.code == 404) return null
             if (response.code != 200) error("SIMKL_HTTP_${response.code}")
             val detail = parseJson<JsonNode>(response.text)
