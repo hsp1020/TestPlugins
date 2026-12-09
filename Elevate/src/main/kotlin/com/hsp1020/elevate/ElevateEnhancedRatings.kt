@@ -325,10 +325,39 @@ internal class ElevateEnhancedRatings(
     private data class Vote(var count: Int = 0, var updated: String = "")
     @Volatile private var pausedUntil = 0L
 
+    // Diagnostic only: preserve the original query URL and inspect conflicting records separately.
+    private fun traceConflictingRecords(id: Long, kind: String, page: Int) {
+        io.launch {
+            try {
+                withTimeoutOrNull(12_000L) {
+                    semaphore.withPermit {
+                        if (System.currentTimeMillis() < pausedUntil) return@withPermit
+                        val response = app.get("https://api.publicmetadb.com/api/collections/ratings/records",
+                            params = mapOf("page" to page.toString(), "perPage" to "500", "skipTotal" to "1",
+                                "fields" to "id,user,tmdb_id,media_type,label,score,updated",
+                                "filter" to "tmdb_id=$id && media_type=\"$kind\" && label!~\"overall\""),
+                            timeout = 10L)
+                        MetaTrace.log("PMDB_RECORDS", "tmdb=$id type=$kind page=$page status=${response.code}")
+                        if (response.code !in 200..299) return@withPermit
+                        val rows = JSONObject(response.text).optJSONArray("items") ?: return@withPermit
+                        for (i in 0 until minOf(rows.length(), 500)) {
+                            val row = rows.optJSONObject(i) ?: continue
+                            MetaTrace.log("PMDB_RECORD", "requested=$id page=$page row=$i id=${row.optString("id")} user=${row.optString("user")} tmdb=${row.optString("tmdb_id")} type=${row.optString("media_type")} label=${row.optString("label")} score=${row.optString("score")} updated=${row.optString("updated")}")
+                        }
+                    }
+                } ?: MetaTrace.log("PMDB_RECORDS", "tmdb=$id page=$page state=TIMEOUT")
+            } catch (e: CancellationException) { throw e }
+            catch (e: Exception) {
+                MetaTrace.log("PMDB_RECORDS", "tmdb=$id page=$page error=${e.javaClass.simpleName}")
+            }
+        }
+    }
+
     private suspend fun query(key: Key): List<String> {
         val kind = if (key.movie) "movie" else "tv"
         val id = key.id.toLongOrNull()?.takeIf { it > 0 } ?: return emptyList()
         val votes = mutableMapOf<RatingSource, MutableMap<Double, Vote>>()
+        var tracedConflict = false
         for (page in 1..20) {
             if (System.currentTimeMillis() < pausedUntil) { return emptyList() }
             val response = app.get("https://api.publicmetadb.com/api/collections/ratings/records",
@@ -357,6 +386,10 @@ internal class ElevateEnhancedRatings(
                 val vote = votes.getOrPut(source) { mutableMapOf() }.getOrPut(score) { Vote() }
                 vote.count++
                 vote.updated = maxOf(vote.updated, row.optString("updated"))
+            }
+            if (!tracedConflict && votes.values.any { it.size > 1 }) {
+                tracedConflict = true
+                traceConflictingRecords(id, kind, page)
             }
             if (rows.length() < 500) break
         }
