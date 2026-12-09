@@ -38,6 +38,22 @@ internal class ElevateEpisodeRatings(private val fragment: Fragment, private val
             else -> null
         }
 
+        // A missing external ID is not a mismatch. Only bridge through an exact
+        // source mapping and another matching anime-local ID, never a shared series ID alone.
+        private fun matchesCatalogTitle(title: SimklCatalog.Title, kind: String, id: String,
+            mapped: ElevateAnimeIdResolver.Mapping?): Boolean {
+            title.ids[kind]?.let { return it == id }
+            if (mapped == null || mappingKey(mapped, kind) != id || mapped.simkl != title.id)
+                return false
+            val anime = listOf("kitsu" to mapped.kitsu, "mal" to mapped.mal, "anilist" to mapped.anilist)
+            val claims = anime + listOf("imdb" to mapped.imdb, "tmdb" to mapped.tmdb, "tvdb" to mapped.tvdb)
+            return anime.any { (field, expected) -> expected != null && title.ids[field] == expected } &&
+                claims.none { (field, expected) ->
+                    val actual = title.ids[field]
+                    expected != null && actual != null && expected != actual
+                }
+        }
+
         private fun lookup(input: Input, ids: ElevateMediaIdentity.Ids, titleId: String?): Lookup? {
             if (input.season <= 0 || input.number <= 0) return null
             val json = runCatching { JSONObject(input.data) }.getOrNull()
@@ -160,10 +176,12 @@ internal class ElevateEpisodeRatings(private val fragment: Fragment, private val
                                 val title = relation ?: mapped?.takeIf { mappingKey(it, kind) == id }
                                     ?.simkl?.let { SimklCatalog.detail(it)?.title }
                                 MetaTrace.log("ER_GROUP", "key=$key requested=${requested.size} relation=$relation mapping=$mapped title=$title")
-                                if (title == null || key !in title.keys) {
+                                if (title == null || !matchesCatalogTitle(title, kind, id, mapped)) {
                                     MetaTrace.log("ER_GROUP_REJECT", "key=$key reason=${if (title == null) "NO_TITLE" else "TITLE_ID_MISMATCH"}")
                                     return@withPermit emptyList<Pair<String, SimklCatalog.Hit>>()
                                 }
+                                if (title.ids[kind] == null)
+                                    MetaTrace.log("ER_GROUP_ID", "key=$key simkl=${title.id} result=CROSS_VERIFIED")
                                 val catalogRows = SimklCatalog.rows(title.id)
                                 val rows = catalogRows.orEmpty()
                                     .groupBy { it.local }.mapNotNull { (n, matches) ->
