@@ -537,13 +537,34 @@ internal object ElevateEpisodeMapping {
                 season to number
             }.groupBy({ it.first }, { it.second })
         else nativeSeasonNumbers(mappingBase)
-        val titleScoped = anime && titleId != null && seasons.filter { it > 0 } == listOf(1)
+        // Native anime providers often expose tracker IDs in syncData
+        // instead of a Stremio-style original ID or JSON episode payload.
+        val nativeLocalTitle = if (
+            nativeAnime && seasons.none { it > 1 } && ids.original?.startsWith("tt") != true &&
+            directMapping != null
+        ) animeLookup?.let { (kind, id) ->
+            val mappedId = when (kind) {
+                "kitsu" -> directMapping.kitsu
+                "mal" -> directMapping.mal
+                "anilist" -> directMapping.anilist
+                else -> null
+            }
+            if (mappedId == id) "$kind:$id" else null
+        } else null
         val sourceStatuses = if (completeAio) emptyMap() else sourceEpisodeStatuses(syncData)
         val sourceTmdbId = syncData["metadata_tmdb_id"]?.takeIf {
             syncData["metadata_tmdb_type"] == "tv" && it == detailId
         }
         // Reuse only confirmed, one-to-one source targets for the same TMDB work.
         val suppliedTargets = sourceTmdbTargets(syncData, detailId, specialSeason, sourceStatuses)
+        // Reuse verified native title identity only for a title-local season, not
+        // source-owned episode targets or a rebuilt AIO series.
+        val nativeTitleScoped = !completeAio && ids.original == null &&
+            !syncData.containsKey("metadata_swap_allowed") &&
+            suppliedTargets.isEmpty() && nativeLocalTitle != null &&
+            detailId != null && directMapping?.tmdb == detailId
+        val titleScoped = anime && (titleId != null || nativeTitleScoped) &&
+            seasons.filter { it > 0 } == listOf(1)
         // AIO video matching still needs its own provider identity. Do not skip it.
         val exactSeasons = if (source.source == "TMDB" && !titleScoped)
             exactSourceSeasons(numbersBySeason, suppliedTargets).filterTo(mutableSetOf()) { season ->
@@ -1205,20 +1226,7 @@ internal object ElevateEpisodeMapping {
         }
         val mappings = (listOfNotNull(directMapping) +
             seasonMappings.values.filterNotNull() + previous?.mappings.orEmpty()).distinct()
-        // Native anime providers often expose tracker IDs in syncData
-        // instead of a Stremio-style original ID or JSON episode payload.
-        val localTitle = titleId?.takeIf { titleScoped } ?: if (
-            nativeAnime && seasons.none { it > 1 } && ids.original?.startsWith("tt") != true &&
-            directMapping != null
-        ) animeLookup?.let { (kind, id) ->
-            val mappedId = when (kind) {
-                "kitsu" -> directMapping.kitsu
-                "mal" -> directMapping.mal
-                "anilist" -> directMapping.anilist
-                else -> null
-            }
-            if (mappedId == id) "$kind:$id" else null
-        } else null
+        val localTitle = titleId?.takeIf { titleScoped } ?: nativeLocalTitle
         MetaTrace.log("EPISODE_MAPPING", "key=$traceKey origin=$origin event=END seasons=$seasons mappings=${mappings.size} matches=${targetsByEpisode.size} tmdb=${tmdbEpisodes.size} addon=${verifiedAddon.size} ms=${MetaTrace.now() - mappingStarted}")
         Resolution(tmdbEpisodes, verifiedAddon, targetsByEpisode, ids, localTitle, mappings,
             anime, nativeAnime, specialSeason, imdb, exactSeasons + previous?.sourceExactSeasons.orEmpty())
