@@ -645,17 +645,7 @@ internal object ElevateAnimeIdResolver {
                                 MetaTrace.timed("KITSU_HTTP", key) { app.get("https://anime-kitsu.strem.fun/meta/series/$source.json", timeout = 8L) }
                             }
                         }
-                        if (imdb) MetaTrace.log("ER_KITSU_HTTP", "key=$key code=${response.code} event=RESPONSE")
-                        val original = JSONObject(response.text)
-                        if (imdb) {
-                            val videos = original.optJSONObject("meta")?.optJSONArray("videos")
-                            MetaTrace.log("ER_KITSU_HTTP", "key=$key code=${response.code} notFound=${original.optString("err") == "not found"} rawRows=${videos?.length()}")
-                            for (i in 0 until minOf(videos?.length() ?: 0, 24)) {
-                                val v = videos?.optJSONObject(i) ?: continue
-                                MetaTrace.log("ER_KITSU_ROW", "key=$key row=$i season=${v.optString("season")} episode=${v.optString("episode")} number=${v.optString("number")} kitsu=${v.optString("kitsu_id")} local=${v.optString("kitsuEpisode")} absolute=${v.optString("absoluteEpisode")}")
-                            }
-                        }
-                        val root = compactKitsuApiResponse(original, imdb)
+                        val root = compactKitsuApiResponse(JSONObject(response.text), imdb)
                         val body = root.toString()
                         val missing = response.code in setOf(200, 404) && root.optString("err") == "not found"
                         if (response.code != 200 && !missing) {
@@ -693,8 +683,7 @@ internal object ElevateAnimeIdResolver {
                         root
                     }
                 } catch (e: CancellationException) { throw e }
-                  catch (e: Exception) {
-                      if (imdb) MetaTrace.log("ER_KITSU_HTTP", "key=$key error=${e.javaClass.simpleName}")
+                  catch (_: Exception) {
                       null
                   }
             }.also { task ->

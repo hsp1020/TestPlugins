@@ -101,26 +101,11 @@ internal class ElevateEpisodeRatings(private val fragment: Fragment, private val
             withTimeoutOrNull(12_000L) {
                 if (!anime) return@withTimeoutOrNull fetchTv(inputs, ids)
                 val lookups = inputs.mapNotNull { lookup(it, ids, titleId) }
-                MetaTrace.log("ER_INPUT", "imdb=${ids.imdb} tmdb=${ids.tmdb} simkl=${ids.simkl} title=$titleId inputs=${inputs.size} lookups=${lookups.size} sourceExact=$sourceExactSeasons sourceKitsu=${sourceKitsuData != null}")
-                mappings.forEach { MetaTrace.log("ER_MAPPING", "source=initial mapping=$it") }
-                val tracedLookups = lookups.associateBy { it.input }
-                inputs.chunked(20).forEach { batch ->
-                    MetaTrace.log("ER_LOOKUP", "rows=${batch.map { input -> val item = tracedLookups[input]; "${input.season}:${input.number} target=${input.target} -> ${item?.key ?: item?.imdb}:${item?.season}:${item?.number}" }}")
-                }
-                inputs.filter { it !in tracedLookups }.forEach { input ->
-                    val json = runCatching { JSONObject(input.data) }.getOrNull()
-                    val id = json?.optString("id").orEmpty()
-                    MetaTrace.log("ER_LOOKUP_REJECT", "season=${input.season} episode=${input.number} idKind=${when { localId.matches(id) -> "LOCAL"; imdbEpisode.matches(id) -> "IMDB_EPISODE"; imdbId.matches(id) -> "IMDB"; id.startsWith("tmdb:") -> "TMDB"; else -> "OTHER" }} json=${json != null} rawSeason=${json?.optInt("season", -1)} imdbSeason=${json?.optInt("imdbSeason", -1)} imdbEpisode=${json?.optInt("imdbEpisode", -1)} hasImdbId=${json?.optString("imdbId")?.matches(imdbId)}")
-                }
                 val imdbs = lookups.mapNotNull { it.imdb }.distinct()
-                if (imdbs.size > 8) {
-                    MetaTrace.log("ER_ABORT", "reason=IMDB_LIMIT count=${imdbs.size}")
-                    return@withTimeoutOrNull emptyMap()
-                }
+                if (imdbs.size > 8) return@withTimeoutOrNull emptyMap()
                 val seedJob = (mappings.firstOrNull { it.simkl != null }?.simkl ?: ids.simkl)
                     ?.let { id -> async { SimklCatalog.detail(id) } }
                 val supplied = ElevateAnimeIdResolver.sourceKitsuImdbIdentities(sourceKitsuData)
-                MetaTrace.log("ER_SEED", "requested=${mappings.firstOrNull { it.simkl != null }?.simkl ?: ids.simkl} suppliedImdb=${supplied?.first} suppliedRows=${supplied?.second?.size ?: 0}")
                 val exact = imdbs.map { imdb ->
                     async {
                         val source = supplied?.takeIf { it.first == imdb }?.second
@@ -130,10 +115,6 @@ internal class ElevateEpisodeRatings(private val fragment: Fragment, private val
                             MetaTrace.log("KITSU_CACHE", "key=$imdb state=SOURCE_DATA origin=EPISODE_RATINGS")
                             source
                         } else ElevateAnimeIdResolver.kitsuApiImdbIdentities(imdb)
-                        MetaTrace.log("ER_KITSU", "imdb=$imdb rows=${identities.size} source=${source != null && identities === source}")
-                        lookups.filter { it.imdb == imdb }.chunked(20).forEach { batch ->
-                            MetaTrace.log("ER_KITSU_MAP", "imdb=$imdb rows=${batch.map { "${it.season}:${it.number}=${identities[(it.season ?: 0) to it.number]}" }}")
-                        }
                         imdb to identities
                     }
                 }.awaitAll().toMap()
@@ -151,15 +132,12 @@ internal class ElevateEpisodeRatings(private val fragment: Fragment, private val
                     }
                 }.groupBy { it.first }.mapNotNull { (_, rows) -> rows.distinct().singleOrNull() }
                 val groups = local.groupBy { it.second }
-                MetaTrace.log("ER_LOCAL", "lookups=${lookups.size} local=${local.size} groups=${groups.keys}")
                 if (groups.size > 48) {
-                    MetaTrace.log("ER_ABORT", "reason=GROUP_LIMIT count=${groups.size}")
                     seedJob?.cancel()
                     return@withTimeoutOrNull emptyMap()
                 }
 
                 val seed = seedJob?.await()
-                MetaTrace.log("ER_SEED_RESULT", "title=${seed?.title} relations=${seed?.relations?.size ?: 0}")
                 suspend fun fetchGroups(requestedGroups: Map<String, List<Triple<String, String, Int>>>,
                     candidates: List<ElevateAnimeIdResolver.Mapping>, catalog: SimklCatalog.Detail?): Map<String, SimklCatalog.Hit> {
                     val titles = (listOfNotNull(catalog?.title) + catalog?.relations.orEmpty())
@@ -175,24 +153,15 @@ internal class ElevateEpisodeRatings(private val fragment: Fragment, private val
                                         ?: ElevateAnimeIdResolver.resolve(kind, id)
                                 val title = relation ?: mapped?.takeIf { mappingKey(it, kind) == id }
                                     ?.simkl?.let { SimklCatalog.detail(it)?.title }
-                                MetaTrace.log("ER_GROUP", "key=$key requested=${requested.size} relation=$relation mapping=$mapped title=$title")
                                 if (title == null || !matchesCatalogTitle(title, kind, id, mapped)) {
-                                    MetaTrace.log("ER_GROUP_REJECT", "key=$key reason=${if (title == null) "NO_TITLE" else "TITLE_ID_MISMATCH"}")
                                     return@withPermit emptyList<Pair<String, SimklCatalog.Hit>>()
                                 }
-                                if (title.ids[kind] == null)
-                                    MetaTrace.log("ER_GROUP_ID", "key=$key simkl=${title.id} result=CROSS_VERIFIED")
-                                val catalogRows = SimklCatalog.rows(title.id)
-                                val rows = catalogRows.orEmpty()
+                                val rows = SimklCatalog.rows(title.id).orEmpty()
                                     .groupBy { it.local }.mapNotNull { (n, matches) ->
                                         matches.singleOrNull()?.let { n to it }
                                     }.toMap()
                                 val result = requested.mapNotNull { (data, _, n) ->
                                     rows[n]?.let { data to SimklCatalog.Hit(title, it) }
-                                }
-                                MetaTrace.log("ER_GROUP_ROWS", "key=$key simkl=${title.id} apiRows=${catalogRows?.size} unique=${rows.size} matched=${result.size} rated=${result.count { it.second.row.rating != null }}")
-                                requested.chunked(20).forEach { batch ->
-                                    MetaTrace.log("ER_GROUP_MATCH", "key=$key rows=${batch.map { (_, _, n) -> "$n:${rows[n]?.id}:${rows[n]?.rating}" }}")
                                 }
                                 result
                             }
@@ -201,11 +170,9 @@ internal class ElevateEpisodeRatings(private val fragment: Fragment, private val
                 }
                 var direct = fetchGroups(groups, mappings, seed)
                 direct.forEach { (data, hit) -> completed[data] = hit.row.rating }
-                MetaTrace.log("ER_STAGE", "route=DIRECT matched=${completed.size} rated=${completed.values.count { it != null }}")
                 var ratingMappings = mappings
                 if (seed != null && completed.size < lookups.size)
                     completed.putAll(franchiseRatings(lookups, direct, seed, mappings))
-                MetaTrace.log("ER_STAGE", "route=FRANCHISE seed=${seed != null} matched=${completed.size} rated=${completed.values.count { it != null }}")
                 if (completed.size < lookups.size && sourceExactSeasons.isNotEmpty()) {
                     // TMDB coordinates alone do not establish SIMKL/Kitsu identity.
                     // Only pending IMDb coordinates from source-complete seasons need this lookup.
@@ -214,7 +181,6 @@ internal class ElevateEpisodeRatings(private val fragment: Fragment, private val
                     }.mapNotNull { item ->
                         imdbCoordinate(item)
                     }.groupBy { it.first to it.second }
-                    MetaTrace.log("ER_FALLBACK", "pending=${pendingSeasons.mapValues { it.value.size }}")
                     val fallbackGate = Semaphore(5)
                     val extra = pendingSeasons.map { (key, rows) ->
                         async {
@@ -222,17 +188,11 @@ internal class ElevateEpisodeRatings(private val fragment: Fragment, private val
                                 val (imdb, season) = key
                                 if (mappings.any { it.imdb == imdb && it.imdbSeason == season &&
                                         it.simkl != null && it.tvdb != null && it.tvdbFromEpisode != null &&
-                                        it.imdbFromEpisode != null }) {
-                                    MetaTrace.log("ER_FALLBACK_MAP", "imdb=$imdb season=$season result=EXISTING_ANCHOR")
-                                    return@withPermit null
-                                }
-                                val raw = ElevateAnimeIdResolver.resolveImdbSeason(imdb, season, "EPISODE_RATINGS")
-                                val mapped = raw?.takeIf { it.imdb == imdb && it.imdbSeason == season && it.simkl != null }
-                                MetaTrace.log("ER_FALLBACK_MAP", "imdb=$imdb season=$season raw=$raw accepted=${mapped != null}")
+                                        it.imdbFromEpisode != null }) return@withPermit null
+                                val mapped = ElevateAnimeIdResolver.resolveImdbSeason(imdb, season, "EPISODE_RATINGS")
+                                    ?.takeIf { it.imdb == imdb && it.imdbSeason == season && it.simkl != null }
                                 mapped ?: ElevateAnimeIdResolver.verifiedEpisode(imdb, season,
-                                    rows.minOf { it.third }, feature = "EPISODE_RATINGS")?.mapping.also {
-                                        MetaTrace.log("ER_FALLBACK_MAP", "imdb=$imdb season=$season verified=$it")
-                                    }
+                                    rows.minOf { it.third }, feature = "EPISODE_RATINGS")?.mapping
                             }
                         }
                     }.awaitAll().filterNotNull()
@@ -252,7 +212,6 @@ internal class ElevateEpisodeRatings(private val fragment: Fragment, private val
                             val kitsu = hit.mapping.kitsu ?: return@mapNotNull null
                             Triple(item.input.data, "kitsu:$kitsu", hit.localEpisode)
                         }.groupBy { it.second }
-                        MetaTrace.log("ER_RECOVERED", "seed=${ratingSeed?.title} groups=${recoveredGroups.mapValues { it.value.size }} extra=$extra")
                         if (recoveredGroups.isNotEmpty()) {
                             val recovered = fetchGroups(recoveredGroups, ratingMappings, ratingSeed)
                             direct = direct + recovered
@@ -264,20 +223,17 @@ internal class ElevateEpisodeRatings(private val fragment: Fragment, private val
                         }
                     }
                 }
-                MetaTrace.log("ER_STAGE", "route=SEASON_FALLBACK matched=${completed.size} rated=${completed.values.count { it != null }}")
                 if (completed.size < lookups.size && ids.imdb != null) {
                     val pending = lookups.filter { it.key?.substringBefore(':') in ElevateMediaIdentity.animePrefixes &&
                         it.input.data !in completed }
-                    MetaTrace.log("ER_SPLIT", "imdb=${ids.imdb} pending=${pending.size}")
                     if (pending.isNotEmpty()) {
                         val bridge = splitRatings(pending, ids.imdb, ratingMappings,
                             exact[ids.imdb] ?: supplied?.takeIf { it.first == ids.imdb }?.second)
                         completed.putAll(bridge)
                     }
                 }
-                MetaTrace.log("ER_STAGE", "route=FINAL matched=${completed.size} rated=${completed.values.count { it != null }}")
                 completed
-            } ?: completed.also { MetaTrace.log("ER_ABORT", "reason=TIMEOUT matched=${it.size} rated=${it.values.count { score -> score != null }}") }
+            } ?: completed
         }
 
         // Presentation-only reverse lookup for a local anime title not listed by Simkl.
@@ -310,30 +266,26 @@ internal class ElevateEpisodeRatings(private val fragment: Fragment, private val
                 val coord = reverse[kitsu to item.number]?.distinct()?.singleOrNull() ?: return@mapNotNull null
                 Triple(item, coord.first, coord.second)
             }.groupBy { it.first.key to it.second }
-            MetaTrace.log("ER_SPLIT_GROUPS", "imdb=$imdb sources=$sourceIds reverse=${reverse.size} groups=${groups.mapValues { it.value.size }}")
             val result = mutableMapOf<String, Double?>()
             for ((key, items) in groups) {
                 val first = items.minOf { it.third }
                 val mapping = ElevateAnimeIdResolver.resolveImdbCatalogEpisode(imdb, key.second, first)
-                    .also { MetaTrace.log("ER_SPLIT_MAP", "imdb=$imdb key=$key first=$first mapping=$it") } ?: continue
+                    ?: continue
                 val simkl = mapping.simkl ?: continue
                 val parent = mapping.tvdb ?: continue
                 val tvdbSeason = mapping.tvdbSeason ?: continue
                 val imdbStart = mapping.imdbFromEpisode ?: continue
                 val tvdbStart = mapping.tvdbFromEpisode ?: continue
-                val title = SimklCatalog.detail(simkl)?.title
-                    .also { MetaTrace.log("ER_SPLIT_TITLE", "simkl=$simkl expectedImdb=$imdb expectedTvdb=$parent title=$it") }
-                    ?.takeIf { it.ids["imdb"] == imdb && it.ids["tvdb"] == parent } ?: continue
+                val title = SimklCatalog.detail(simkl)?.title?.takeIf {
+                    it.ids["imdb"] == imdb && it.ids["tvdb"] == parent
+                } ?: continue
                 val rows = SimklCatalog.rows(title.id)?.groupBy { it.season to it.episode }
-                    .also { MetaTrace.log("ER_SPLIT_ROWS", "simkl=${title.id} groups=${it?.size} requested=${items.size}") } ?: continue
+                    ?: continue
                 for ((item, season, episode) in items) {
                     if (season != mapping.imdbSeason || episode < imdbStart) continue
                     val number = tvdbStart.toLong() + episode - imdbStart
                     if (number !in 1L..Int.MAX_VALUE.toLong()) continue
-                    val candidates = rows[tvdbSeason to number.toInt()]
-                    val row = candidates?.singleOrNull()
-                    MetaTrace.log("ER_SPLIT_MATCH", "simkl=${title.id} imdb=$imdb source=$season:$episode target=$tvdbSeason:$number candidates=${candidates?.size ?: 0} rating=${row?.rating}")
-                    if (row == null) continue
+                    val row = rows[tvdbSeason to number.toInt()]?.singleOrNull() ?: continue
                     result[item.input.data] = row.rating
                 }
             }
@@ -419,11 +371,8 @@ internal class ElevateEpisodeRatings(private val fragment: Fragment, private val
                 }.distinct().singleOrNull()
             }
             val pending = lookups.filter { it.input.data !in direct }.mapNotNull { item ->
-                val target = coordinate(item)
-                MetaTrace.log("ER_FRANCHISE_COORD", "source=${imdbCoordinate(item)} local=${item.key}:${item.number} target=$target")
-                target?.let { item.input.data to it }
+                coordinate(item)?.let { item.input.data to it }
             }.groupBy { it.second.tvdb to it.second.imdb }
-            MetaTrace.log("ER_FRANCHISE", "seed=${seed.title.id} anchors=$anchors groups=${pending.mapValues { it.value.size }}")
             val result = mutableMapOf<String, Double?>()
             val dates = lookups.associate { it.input.data to it.input.date }
             val format = java.text.SimpleDateFormat("yyyy-MM-dd", Locale.ROOT).apply {
@@ -440,16 +389,12 @@ internal class ElevateEpisodeRatings(private val fragment: Fragment, private val
             for ((parent, items) in pending) {
                 val wanted = items.map { it.second.season to it.second.episode }.toSet()
                 val index = SimklCatalog.ratingIndex(seed, parent.first, parent.second, wanted)
-                MetaTrace.log("ER_FRANCHISE_INDEX", "parent=$parent wanted=$wanted matched=${index.keys} rated=${index.values.count { it.row.rating != null }}")
                 for ((data, key) in items) {
                     val hit = index[key.season to key.episode] ?: continue
                     val expected = day(dates[data])
                     val actual = day(hit.row.date)
                     if (expected != null && actual != null &&
-                        kotlin.math.abs(expected - actual) >= 30L) {
-                        MetaTrace.log("ER_FRANCHISE_REJECT", "target=$key expected=${dates[data]} actual=${hit.row.date} reason=DATE")
-                        continue
-                    }
+                        kotlin.math.abs(expected - actual) >= 30L) continue
                     result[data] = hit.row.rating
                 }
             }
