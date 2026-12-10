@@ -3,8 +3,6 @@ package com.hsp1020.elevate
 import android.app.Activity
 import android.os.Build
 import android.util.Log
-import com.lagradost.cloudstream3.ui.player.PlayerView
-import com.lagradost.cloudstream3.ui.player.AbstractPlayerFragment
 import androidx.cardview.widget.CardView
 import androidx.appcompat.widget.AppCompatSpinner
 import androidx.appcompat.content.res.AppCompatResources
@@ -1105,9 +1103,7 @@ internal class NativeEpisodeOverlayHook(
             if (episodeButton?.visibility != target) episodeButton?.visibility = target
         }
 
-        private var host: PlayerView? = null
-        private var callbacks: PlayerView.Callbacks? = null
-        private var guardedCallbacks: PlayerView.Callbacks? = null
+        private val callbackHook = ElevatePlayerCallbacks()
 
         private val cardListener = object : RecyclerView.OnChildAttachStateChangeListener {
             override fun onChildViewAttachedToWindow(view: View) {
@@ -1133,44 +1129,36 @@ internal class NativeEpisodeOverlayHook(
         }
 
         private fun guardAutoHide() {
-            // The native timer dispatches via PlayerView.Callbacks; intercept only its
-            // auto-hide event while the native episodes panel is visible.
-            val target = runCatching {
-                AbstractPlayerFragment::class.java.getDeclaredField("playerHostView")
-                    .apply { isAccessible = true }.get(fragment) as? PlayerView
-            }.getOrNull() ?: return
-            if (target === host && target.callbacks === guardedCallbacks) return
-            val original = target.callbacks ?: return
-            val guard = object : PlayerView.Callbacks by original {
-                override fun onAutoHideUI() {
-                    if (overlay?.isShown != true) original.onAutoHideUI()
-                }
-
-                override fun onTracksInfoChanged() {
-                    original.onTracksInfoChanged()
-                    playerPanel?.onTracksChanged()
-                }
-
-                override fun playerUpdated(player: Any?) {
-                    original.playerUpdated(player)
-                    resizeControls?.onVideoChanged()
-                }
-
-                override fun playerDimensionsLoaded(width: Int, height: Int) {
-                    original.playerDimensionsLoaded(width, height)
-                    resizeControls?.onVideoChanged()
-                }
-
-                override fun nextMirror() {
-                    original.nextMirror()
-                    playerPanel?.onMirrorChanged()
+            val target = ElevatePlayerCallbacks.hostOf(fragment) ?: return
+            callbackHook.bind(target) { original, method, args ->
+                when (method.name) {
+                    "onAutoHideUI" -> {
+                        if (overlay?.isShown != true) original.onAutoHideUI()
+                        null
+                    }
+                    "onTracksInfoChanged" -> {
+                        original.onTracksInfoChanged()
+                        playerPanel?.onTracksChanged()
+                        null
+                    }
+                    "playerUpdated" -> {
+                        original.playerUpdated(args?.get(0))
+                        resizeControls?.onVideoChanged()
+                        null
+                    }
+                    "playerDimensionsLoaded" -> {
+                        original.playerDimensionsLoaded(args!![0] as Int, args[1] as Int)
+                        resizeControls?.onVideoChanged()
+                        null
+                    }
+                    "nextMirror" -> {
+                        original.nextMirror()
+                        playerPanel?.onMirrorChanged()
+                        null
+                    }
+                    else -> ElevatePlayerCallbacks.forward(original, method, args)
                 }
             }
-            if (host?.callbacks === guardedCallbacks) host?.callbacks = callbacks
-            host = target
-            callbacks = original
-            guardedCallbacks = guard
-            target.callbacks = guard
         }
 
         // Only the native overlay toggle's Pause is avoided. The player object is
@@ -1311,10 +1299,7 @@ internal class NativeEpisodeOverlayHook(
             if (tree.isAlive) tree.removeOnGlobalLayoutListener(overlayLayout)
             main.removeCallbacks(overlayCheck)
             overlayCheckQueued = false
-            if (host?.callbacks === guardedCallbacks) host?.callbacks = callbacks
-            host = null
-            callbacks = null
-            guardedCallbacks = null
+            callbackHook.detach()
             list?.removeOnChildAttachStateChangeListener(cardListener)
             originalCardColors.toMap().forEach { (card, color) ->
                 card.setCardBackgroundColor(color)

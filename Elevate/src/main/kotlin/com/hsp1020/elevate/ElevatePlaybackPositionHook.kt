@@ -18,7 +18,6 @@ import com.lagradost.cloudstream3.CommonActivity
 import com.lagradost.cloudstream3.MainActivity
 import com.lagradost.cloudstream3.isAnimeOp
 import com.lagradost.cloudstream3.isEpisodeBased
-import com.lagradost.cloudstream3.ui.player.AbstractPlayerFragment
 import com.lagradost.cloudstream3.ui.player.ExtractorUri
 import com.lagradost.cloudstream3.ui.player.GeneratorPlayer
 import com.lagradost.cloudstream3.ui.player.PlayerGeneratorViewModel
@@ -36,11 +35,6 @@ internal class ElevatePlaybackPositionHook(private val application: Application)
     private var openingSkipEnabled = false
     private val owners = LinkedHashSet<FragmentActivity>()
     private val sessions = LinkedHashMap<GeneratorPlayer, Session>()
-    private val hostField = runCatching {
-        AbstractPlayerFragment::class.java.getDeclaredField("playerHostView").apply {
-            isAccessible = true
-        }
-    }.getOrNull()
 
     private val fragments = object : FragmentManager.FragmentLifecycleCallbacks() {
         override fun onFragmentViewCreated(
@@ -92,17 +86,33 @@ internal class ElevatePlaybackPositionHook(private val application: Application)
     }
 
     private fun bind(fragment: Fragment) {
-        if (fragment !is GeneratorPlayer || sessions.containsKey(fragment)) return
-        val host = runCatching { hostField?.get(fragment) as? PlayerView }.getOrNull() ?: return
-        val delegate = host.callbacks ?: return
-        sessions[fragment] = Session(fragment, host, delegate).also { host.callbacks = it }
+        if (fragment !is GeneratorPlayer) return
+        val host = ElevatePlayerCallbacks.hostOf(fragment) ?: return
+        if (host.callbacks == null) return
+        sessions.getOrPut(fragment) { Session(fragment) }.bind(host)
     }
 
     private inner class Session(
-        private val fragment: GeneratorPlayer,
-        private val host: PlayerView,
-        private val delegate: PlayerView.Callbacks
-    ) : PlayerView.Callbacks by delegate {
+        private val fragment: GeneratorPlayer
+    ) {
+        private val callbackHook = ElevatePlayerCallbacks()
+
+        fun bind(host: PlayerView) {
+            callbackHook.bind(host) { delegate, method, args ->
+                when (method.name) {
+                    "playerPositionChanged" -> {
+                        playerPositionChanged(delegate, args!![0] as Long, args[1] as Long)
+                        null
+                    }
+                    "playerStatusChanged" -> {
+                        playerStatusChanged(delegate)
+                        null
+                    }
+                    else -> ElevatePlayerCallbacks.forward(delegate, method, args)
+                }
+            }
+        }
+
         private val model = ViewModelProvider(fragment)[PlayerGeneratorViewModel::class.java]
         private var instance = -1
         private var id: Int? = null
@@ -152,7 +162,7 @@ internal class ElevatePlaybackPositionHook(private val application: Application)
             }
         }
 
-        override fun playerPositionChanged(position: Long, duration: Long) {
+        private fun playerPositionChanged(delegate: PlayerView.Callbacks, position: Long, duration: Long) {
             val state = model.state
             val generator = state.generatorState
             val episode = generator?.meta as? ResultEpisode
@@ -239,7 +249,7 @@ internal class ElevatePlaybackPositionHook(private val application: Application)
             }
         }
 
-        override fun playerStatusChanged() {
+        private fun playerStatusChanged(delegate: PlayerView.Callbacks) {
             delegate.playerStatusChanged()
             if (!detached && autoMarkEnabled && !fragment.player.getIsPlaying()) finish()
         }
@@ -277,7 +287,7 @@ internal class ElevatePlaybackPositionHook(private val application: Application)
         fun detach() {
             finish()
             detached = true
-            if (host.callbacks === this) host.callbacks = delegate
+            callbackHook.detach()
         }
     }
 

@@ -15,6 +15,7 @@ import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.ViewGroup
 import android.widget.FrameLayout
+import android.widget.TextView
 import androidx.constraintlayout.widget.ConstraintLayout
 import androidx.fragment.app.Fragment
 import androidx.fragment.app.FragmentActivity
@@ -77,6 +78,7 @@ internal class ElevateSkipController(private val application: Application) :
     private var fragment: GeneratorPlayer? = null
     private var model: PlayerGeneratorViewModel? = null
     private var skipButtonTimer: ElevateSkipButtonTimer? = null
+    private val skipCallbacks = ElevatePlayerCallbacks()
     private var mediaPlayer: Media3Player? = null
     private var observedRoot: View? = null
     // Mirror the audio selector's cheap late-player attachment fallback.
@@ -314,7 +316,7 @@ internal class ElevateSkipController(private val application: Application) :
         settings.unregisterOnSharedPreferenceChangeListener(preferenceListener)
         application.unregisterActivityLifecycleCallbacks(this)
         activity?.supportFragmentManager?.unregisterFragmentLifecycleCallbacks(fragmentCallbacks)
-        detach()
+        detach(restoreTimers = true)
         activity = null
         scope.cancel()
     }
@@ -332,6 +334,17 @@ internal class ElevateSkipController(private val application: Application) :
             }
         }
         scan(next.supportFragmentManager)
+    }
+
+    private fun guardNativeTimers(host: GeneratorPlayer) {
+        if (!NativeSkipTimers.available) return
+        val target = ElevatePlayerCallbacks.hostOf(host) ?: return
+        val installed = skipCallbacks.bind(target) { delegate, method, args ->
+            val result = ElevatePlayerCallbacks.forward(delegate, method, args)
+            if (method.name == "onTimestamp") NativeSkipTimers.cancel(host)
+            result
+        }
+        if (installed) NativeSkipTimers.cancel(host, restoreLabel = true)
     }
 
     /**
@@ -383,6 +396,7 @@ internal class ElevateSkipController(private val application: Application) :
         placeNativeSkipButton()
         val vm = ViewModelProvider(candidate)[PlayerGeneratorViewModel::class.java]
         model = vm
+        guardNativeTimers(candidate)
         suppressCoreSkip()
         armSkipGuard()
         skipButtonTimer = ElevateSkipButtonTimer(candidate, vm,
@@ -414,7 +428,8 @@ internal class ElevateSkipController(private val application: Application) :
         retryPlayerAttach()
     }
 
-    private fun detach() {
+    private fun detach(restoreTimers: Boolean = false) {
+        skipCallbacks.detach()
         main.removeCallbacks(skipGuardTick)
         main.removeCallbacks(restorePlayerStamps)
         guardChecksRemaining = 0
@@ -441,6 +456,13 @@ internal class ElevateSkipController(private val application: Application) :
         restoreNativeSkipButton()
         restoreNative()
         fragment?.hasRequestedStamps = false
+        if (restoreTimers) {
+            val host = fragment
+            val vm = model
+            if (host != null && vm != null && host.isAdded && host.view != null) {
+                NativeSkipTimers.restore(host, vm.state.stamps)
+            }
+        }
         model = null
         fragment = null
         activeKey = null
@@ -476,6 +498,7 @@ internal class ElevateSkipController(private val application: Application) :
     private fun refresh() {
         val vm = model ?: return
         val f = fragment ?: return
+        guardNativeTimers(f)
         suppressCoreSkip()
         placeNativeSkipButton()
         val nextPlayer = f.playerView?.player
@@ -816,6 +839,47 @@ internal object ElevateSkipPreferences {
         "AUTO_SKIP_MOVIE_CREDITS")
 }
 
+/** Cancel the new core timers without touching the native button or preferences. */
+private object NativeSkipTimers {
+    private fun method(name: String) = runCatching {
+        GeneratorPlayer::class.java.getDeclaredMethod(name).apply { isAccessible = true }
+    }.getOrNull()
+
+    private val cancelAuto by lazy { method("cancelAutoSkipCountdown") }
+    private val cancelHide by lazy { method("cancelHideSkipButton") }
+    private val shownField by lazy {
+        runCatching {
+            GeneratorPlayer::class.java.getDeclaredField("shownTimestamp").apply { isAccessible = true }
+        }.getOrNull()
+    }
+    val available: Boolean get() = cancelAuto != null || cancelHide != null
+
+    private fun shown(host: GeneratorPlayer): VideoSkipStamp? =
+        runCatching { shownField?.get(host) as? VideoSkipStamp }.getOrNull()
+
+    fun cancel(host: GeneratorPlayer, restoreLabel: Boolean = false) {
+        if (!available) return
+        runCatching { cancelAuto?.invoke(host) }
+        runCatching { cancelHide?.invoke(host) }
+        if (restoreLabel) {
+            // Taking ownership mid-countdown must not leave a countdown label.
+            val stamp = shown(host) ?: return
+            val button = host.playerView?.findViewById<TextView>(R.id.skip_chapter_button) ?: return
+            button.text = stamp.uiText.asString(button.context)
+        }
+    }
+
+    fun restore(host: GeneratorPlayer, stamps: List<VideoSkipStamp>) {
+        if (!available) return
+        val stamp = shown(host) ?: return
+        val position = host.playerView?.player?.currentPosition
+        host.onTimestamp(null)
+        if (position != null && stamp in stamps &&
+            position >= stamp.timestamp.startMs && position < stamp.timestamp.endMs &&
+            !stamp.source.startsWith("Elevate/")) host.onTimestamp(stamp)
+    }
+}
+
 /**
  * Nuvio-style timeout indicator on the existing CloudStream skip button.
  *
@@ -934,6 +998,7 @@ internal class ElevateSkipButtonTimer(
         // CloudStream's timestampShowState can remain true even after a stale
         // hide-animation onEnd makes the view GONE. Normalize that state first.
         fragment.onTimestamp(stamp)
+        NativeSkipTimers.cancel(fragment)
         // Cancel the core's independent 6-second delayed hide; Elevate's
         // countdown is authoritative for this active interval.
         fragment.skipIndex++
