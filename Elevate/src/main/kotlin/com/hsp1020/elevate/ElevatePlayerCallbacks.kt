@@ -9,7 +9,8 @@ import java.lang.reflect.Proxy
 
 /** Main-thread, per-feature binding; forward unknown runtime callbacks unchanged. */
 internal class ElevatePlayerCallbacks {
-    private var host: PlayerView? = null
+    var host: PlayerView? = null
+        private set
     private var node: Node? = null
 
     fun bind(target: PlayerView, intercept: (PlayerView.Callbacks, Method, Array<out Any?>?) -> Any?): Boolean {

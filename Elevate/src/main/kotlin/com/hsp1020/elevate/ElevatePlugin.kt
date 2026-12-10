@@ -1057,7 +1057,7 @@ internal class NativeEpisodeOverlayHook(
         private val speedControls = if (playerPanelEnabled)
             ElevatePlaybackSpeedControl(fragment, root) else null
         private val resizeControls = if (playerPanelEnabled)
-            ElevatePlayerResizeControl(fragment, root) { host } else null
+            ElevatePlayerResizeControl(fragment, root) { callbackHook.host } else null
         private val playerPanel: ElevatePlayerPanel? =
             if (playerPanelEnabled && overlay != null) ElevatePlayerPanel(
                 fragment, root, overlay, title, list, { selector }, { openWithoutPause() },
