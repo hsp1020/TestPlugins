@@ -82,6 +82,7 @@ class ElevatePlugin : Plugin() {
     private var watchHistoryHook: ElevateWatchHistoryHook? = null
     private var enhancedRatings: ElevateEnhancedRatings? = null
     private var downloadPickerPresentation: DownloadPickerPresentationHook? = null
+    private var subMakerDownloadHook: ElevateSubMakerDownloadHook? = null
     private var episodeProgress: EpisodeProgressHook? = null
     private var homeRecyclerGuard: HomeRecyclerCacheGuard? = null
     private var liveHomeAutoplay: LiveHomeAutoplayHook? = null
@@ -313,16 +314,26 @@ class ElevatePlugin : Plugin() {
             if (externalQueueBridge == null) {
                 externalQueueBridge = ExternalQueueBridge(application).also { it.start() }
             }
+        } else {
+            externalQueueBridge?.stop()
+            externalQueueBridge = null
+            externalDownloaderLifecycle?.stop()
+            externalDownloaderLifecycle = null
+        }
+        if (enabled(ElevateFeature.EXTERNAL_DOWNLOADS) || ElevateSubMaker.searchEnabled(application) ||
+            ElevateSubMaker.translationEnabled(application)) {
             if (downloadPickerPresentation == null) {
                 downloadPickerPresentation = DownloadPickerPresentationHook(application).also { it.start() }
             }
         } else {
             downloadPickerPresentation?.stop()
             downloadPickerPresentation = null
-            externalQueueBridge?.stop()
-            externalQueueBridge = null
-            externalDownloaderLifecycle?.stop()
-            externalDownloaderLifecycle = null
+        }
+        if (ElevateSubMaker.searchEnabled(application)) {
+            if (subMakerDownloadHook == null) subMakerDownloadHook = ElevateSubMakerDownloadHook(application).also { it.start() }
+        } else {
+            subMakerDownloadHook?.stop()
+            subMakerDownloadHook = null
         }
         if (enabled(ElevateFeature.PIP_LIBRARY_BROWSE)) {
             if (pipLibrary == null) pipLibrary = PipLibraryNavigation(application)
@@ -570,6 +581,8 @@ class ElevatePlugin : Plugin() {
         pipLibrary = null
         downloadPickerPresentation?.stop()
         downloadPickerPresentation = null
+        subMakerDownloadHook?.stop()
+        subMakerDownloadHook = null
         externalQueueBridge?.stop()
         externalQueueBridge = null
         watchHistoryHook?.stop()

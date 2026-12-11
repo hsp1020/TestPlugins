@@ -337,9 +337,21 @@ internal object ExternalDownloads {
         val headers: Map<String, String>
     )
 
+    internal fun safeSubtitlePart(raw: String, maxBytes: Int) = safePart(raw, maxBytes)
+    internal fun existingSubtitleStem(id: Int, videoName: String) = subtitleStemFromVideo(id, videoName)
+    internal fun subtitleStorageStem(context: Context, id: Int, title: String, season: Int?, episode: Int?): String {
+        val existing = pending(context).firstOrNull { it.id == id }?.expectedFile
+        return existing?.let { subtitleStemFromVideo(id, it) } ?: episodeStem(id, title, season, episode)
+    }
+
     private fun subtitleTransfer(stem: String, subtitle: SubtitleData, label: String): Transfer {
         val url = subtitle.getFixedUrl()
-        val extension = if (url.contains(".srt", ignoreCase = true)) "srt" else "vtt"
+        val extension = if (subtitle.nameSuffix == "SubMaker" || subtitle.nameSuffix.endsWith("— SubMaker")) {
+            val path = android.net.Uri.parse(url).path.orEmpty()
+            path.substringAfterLast('.', "").lowercase(java.util.Locale.ROOT)
+                .takeIf { it in setOf("srt", "vtt", "ass", "ssa", "sub", "ttml", "xml") }
+                ?: if (subtitle.mimeType == "text/vtt") "vtt" else if (subtitle.mimeType == "text/x-ssa") "ass" else "srt"
+        } else if (url.contains(".srt", ignoreCase = true)) "srt" else "vtt"
         val available = (255 - stem.toByteArray(Charsets.UTF_8).size -
             extension.toByteArray(Charsets.UTF_8).size - 2).coerceAtLeast(1)
         val suffix = safePart(label, available)

@@ -136,7 +136,7 @@ internal class ExternalQueueBridge(private val app: Application) : Application.A
 
     private suspend fun prepare(
         queued: DownloadObjects.DownloadQueueWrapper
-    ): Pair<ExtractorLink, List<SubtitleData>>? {
+    ): Pair<ExtractorLink, List<SubtitleData>>? = coroutineScope {
         val item = queued.downloadItem
         val saved = queued.resumePackage?.item
         val episode = item?.episode ?: saved?.ep?.let { info ->
@@ -154,9 +154,13 @@ internal class ExternalQueueBridge(private val app: Application) : Application.A
                 parentId = info.parentId
             )
         } ?: run {
-            return null
+            return@coroutineScope null
         }
 
+        val subMaker = if (item != null && ElevateSubMakerDownloads.autoEnabled(app)) async(Dispatchers.IO) {
+            ElevateSubMakerDownloads.ordinaryForAuto(
+                ElevateSubMakerDownloads.collect(app, episode, resultUrl = item.resultUrl))
+        } else null
         val collectedSubs = java.util.Collections.synchronizedSet(LinkedHashSet<SubtitleData>())
         item?.subs?.let(collectedSubs::addAll)
         val links = when {
@@ -193,8 +197,9 @@ internal class ExternalQueueBridge(private val app: Application) : Application.A
             }
         }.orEmpty()
         if (links.isEmpty()) {
+            subMaker?.cancel()
             ExternalDownloads.toast(app, "No downloadable source found")
-            return null
+            return@coroutineScope null
         }
 
         // A manually chosen download mirror is supplied as exactly one link.
@@ -206,7 +211,9 @@ internal class ExternalQueueBridge(private val app: Application) : Application.A
             if (profile == null) links.first()
             else links.maxBy { QualityDataHelper.getLinkPriority(profile.id, it) }
         }
-        return selected to synchronized(collectedSubs) { collectedSubs.toList() }
+        val extra = subMaker?.await().orEmpty()
+        val native = synchronized(collectedSubs) { collectedSubs.toList() }
+        selected to (native + extra).distinctBy { it.url }
     }
 
     fun stop() {
