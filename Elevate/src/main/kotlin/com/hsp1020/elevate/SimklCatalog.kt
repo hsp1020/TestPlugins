@@ -91,6 +91,7 @@ internal object SimklCatalog {
                     val response = app.get("https://api.simkl.com/$path",
                         params = key?.let { mapOf("client_id" to it) } ?: emptyMap(),
                         headers = key?.let { mapOf("simkl-api-key" to it) } ?: emptyMap(), timeout = 5L)
+                    MetaTrace.log("ER_DIAG", "step=SIMKL_HTTP path=$path code=${response.code}")
                     if (response.code == 200) response.text.takeIf { it.length <= 2 * 1024 * 1024 }
                     else null
                 }
@@ -137,6 +138,7 @@ internal object SimklCatalog {
             var historyCompatible = true
             val rows = (0 until array.length()).mapNotNull { i ->
                 val ep = array.optJSONObject(i) ?: return@mapNotNull null
+                MetaTrace.log("ER_DIAG", "step=SIMKL_RAW route=$route simkl=$key row=$i type=${ep.opt("type")} local=${ep.opt("episode")} season=${ep.opt("season")} uid=${ep.optJSONObject("ids")?.opt("simkl_id")} tvdb=${ep.optJSONObject("tvdb")} imdbRating=${ep.optJSONObject("ratings")?.optJSONObject("imdb")?.opt("rating")} date=${ep.opt("date")}")
                 val local = ep.optInt("episode").takeIf { it > 0 } ?: return@mapNotNull null
                 if (ep.text("type") != "episode") {
                     if (ep.text("type") != "special") historyCompatible = false
@@ -155,6 +157,7 @@ internal object SimklCatalog {
                 val number = if (tv) local else tvdb?.optInt("episode")?.takeIf { it > 0 }
                 Row(rowId, local, season, number, rating, ep.text("date"))
             }
+            MetaTrace.log("ER_DIAG", "step=SIMKL_INDEX route=$route simkl=$key raw=${array.length()} kept=${rows.size} rated=${rows.count { it.rating != null }} historyCompatible=$historyCompatible")
             CatalogRows(rows, historyCompatible)
         }
     }
