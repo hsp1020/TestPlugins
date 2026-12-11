@@ -1535,6 +1535,65 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
             return sourceEpisodeKeys[sn]
         }
 
+        // A verified episode can establish a TVDB axis even when the original
+        // page IMDb and the nested IMDb title use different season numbering.
+        private fun historyTvdbStart(m: ElevateAnimeIdResolver.Mapping?, imdb: String, sn: Int): Boolean =
+            m != null && m.imdb == imdb && m.tvdb != null &&
+                m.tvdbSeason == sn && m.tvdbAbsoluteOrder == false &&
+                (m.tvdbFromEpisode ?: 1) == 1 && m.tvdbRanges.isEmpty()
+
+        private fun historyBoundary(m: ElevateAnimeIdResolver.Mapping?, imdb: String, sn: Int,
+            start: Int, tvdbSeed: ElevateAnimeIdResolver.Mapping?): Boolean {
+            if (m == null) return false
+            if (tvdbSeed != null) {
+                if (m.tvdb == tvdbSeed.tvdb && m.tvdbSeason == sn &&
+                    m.tvdbAbsoluteOrder == false && m.tvdbRanges.isEmpty() &&
+                    (m.tvdbFromEpisode ?: 1) == start) return true
+                // A genuine conflicting TVDB coordinate cannot be hidden by IMDb.
+                if (m.tvdb != null && m.tvdb != tvdbSeed.tvdb ||
+                    m.tvdbSeason != null && m.tvdbSeason != sn ||
+                    m.tvdbAbsoluteOrder == true ||
+                    m.tvdbRanges.isNotEmpty() ||
+                    m.tvdbFromEpisode != null && m.tvdbFromEpisode != start) return false
+            }
+            // Preserve exact IMDb-only entries (e.g. separately mapped specials).
+            return m.episodeImdb == imdb && m.imdbSeason == sn && m.imdbFromEpisode == start
+        }
+
+        private suspend fun historyBoundaryLookup(imdb: String, sn: Int, episode: Int,
+            tvdbSeed: ElevateAnimeIdResolver.Mapping?, boundaryOnly: Boolean = true): ElevateAnimeIdResolver.Mapping? {
+            val directImdb = tvdbSeed == null ||
+                (tvdbSeed.episodeImdb == imdb && tvdbSeed.imdbSeason == sn &&
+                    tvdbSeed.imdbFromEpisode == 1)
+            if (directImdb) {
+                ElevateAnimeIdResolver.resolveTrackingImdbEpisode(imdb, sn, episode)?.let { m ->
+                    val start = m.imdbFromEpisode ?: 1
+                    if ((!boundaryOnly || start == episode) &&
+                        historyBoundary(m, imdb, sn, start, tvdbSeed)) return m
+                }
+            }
+            val tmdb = tvdbSeed?.tmdb
+            val tmdbSeason = tvdbSeed?.tmdbSeason
+            // First-part alignment establishes the offset; validate the returned
+            // TVDB parent/season too, not just HTTP 200 or the requested TMDB ID.
+            if (tvdbSeed != null && tmdb != null && tmdbSeason != null && tvdbSeed.tmdbRanges.isEmpty() &&
+                (tvdbSeed.tmdbFromEpisode ?: 1) == 1) {
+                ElevateAnimeIdResolver.resolveTrackingTmdbEpisode(tmdb, tmdbSeason, episode)?.let { m ->
+                    val start = m.tvdbFromEpisode ?: 1
+                    if (m.tvdb == tvdbSeed.tvdb && m.tvdbSeason == sn &&
+                        m.tvdbAbsoluteOrder == false && m.tvdbRanges.isEmpty() &&
+                        (m.tmdbFromEpisode ?: 1) == start && start <= episode &&
+                        (!boundaryOnly || start == episode)) return m
+                }
+            }
+            val tvdb = tvdbSeed?.tvdb ?: return null
+            return ElevateAnimeIdResolver.resolveTvdbEpisode(tvdb, sn, episode, "HISTORY_SPLIT")
+                ?.takeIf {
+                    val start = it.tvdbFromEpisode ?: 1
+                    (!boundaryOnly || start == episode) && historyBoundary(it, imdb, sn, start, tvdbSeed)
+                }
+        }
+
         private fun isSpecialSeason(season: Int): Boolean =
             resultModel.seasonSelections.value?.any { choice ->
                 choice.second == season &&
@@ -1930,16 +1989,45 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
                     provided.imdbFromEpisode == 1 &&
                     sourceMappings.none { (other, m) -> other != sn &&
                         m.episodeImdb == splitImdb && m.imdbSeason == sn }
-                val sourceTarget = sourceKeys.takeIf { exactSource && it.isNotEmpty() }.orEmpty()
+                val firstVerified = splitImdb?.let {
+                    ElevateAnimeIdResolver.cachedVerifiedEpisode(it, sn, 1)
+                }
+                // Reuse the already verified TVDB episode, not the untrusted
+                // reverse lookup that may return a different title's season.
+                val verifiedTvdbSeed = firstVerified?.takeIf {
+                    it.localEpisode == 1 && it.via in setOf("SIMKL_TVDB", "AIO_TVDB") &&
+                        splitImdb != null && historyTvdbStart(it.mapping, splitImdb, sn)
+                }?.mapping
+                val tvdbSeed = verifiedTvdbSeed ?: selectedMapping?.takeIf {
+                    splitImdb != null && historyTvdbStart(it, splitImdb, sn) &&
+                        expectedTvdbEpisodes(sn, it) == sourceKeys && sourceKeys.isNotEmpty()
+                }
+                val splitSeed = tvdbSeed ?: selectedMapping
+                // When source-map keys were rejected due to a numbering mismatch,
+                // independently verified E1 plus matching source/display coverage
+                // establishes the selected full-season range.
+                val tvdbTarget = tvdbSeed != null && sourceKeys.isNotEmpty() &&
+                    (expectedTvdbEpisodes(sn, tvdbSeed) == sourceKeys ||
+                        verifiedTvdbSeed != null && sourceKeys == displayKeys)
+                val sourceTarget = sourceKeys.takeIf { (exactSource || tvdbTarget) && it.isNotEmpty() }.orEmpty()
                 val splitTarget = if (sourceTarget.isNotEmpty()) sourceTarget else
                     displayKeys.takeIf { keys -> splitImdb != null && keys.isNotEmpty() &&
                         keys.size == keys.maxOrNull() && keys.minOrNull() == 1 }.orEmpty()
                 MetaTrace.log("HISTORY_SPLIT", "key=$traceKey event=TARGET eligible=${splitImdb != null} " +
                     "nativeStandalone=$nativeStandalone display=${displayKeys.size} source=${sourceKeys.size} " +
-                    "sourceVerified=$exactSource target=${splitTarget.size} " +
+                    "sourceVerified=${exactSource || tvdbTarget} tvdbAxis=${tvdbSeed?.tvdb}:${tvdbSeed?.tvdbSeason} " +
+                    "tmdbAxis=${tvdbSeed?.tmdb}:${tvdbSeed?.tmdbSeason} target=${splitTarget.size} " +
                     "rawHints=${rawPartHints.mapValues { it.value.values.distinct().size }} " +
                     "partHints=${partHints.mapValues { it.value.values.distinct().size }}")
                 val ids = initialTrackerIds.toMutableMap().apply {
+                    if (verifiedTvdbSeed != null && tvdbTarget) {
+                        mapOf("mal" to verifiedTvdbSeed.mal, "anilist" to verifiedTvdbSeed.anilist,
+                            "kitsu" to verifiedTvdbSeed.kitsu).forEach { (prefix, id) ->
+                            if (prefix in requiredAnime && id != null && (prefix to id) !in foreignParts)
+                                put(prefix, id)
+                        }
+                        verifiedTvdbSeed.simkl?.let { put("simkl", JSONObject().put("Simkl", it).toString()) }
+                    }
                     if (splitTarget.isNotEmpty()) for ((prefix, hints) in partHints) {
                         if (prefix in requiredAnime && hints[1] != null &&
                             (prefix to hints.getValue(1)) !in foreignParts)
@@ -1952,10 +2040,9 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
                 if (splitImdb != null && splitTarget.isNotEmpty() && missingAnime.isNotEmpty()) {
                     val recovered = try { withContext(Dispatchers.IO) {
                         fun anchored(m: ElevateAnimeIdResolver.Mapping?) =
-                            m != null && m.episodeImdb == splitImdb && m.imdbSeason == sn &&
-                                m.imdbFromEpisode == 1
-                        val first = selectedMapping?.takeIf { anchored(it) }
-                            ?: ElevateAnimeIdResolver.resolveTrackingImdbEpisode(splitImdb, sn, 1)
+                            historyBoundary(m, splitImdb, sn, 1, tvdbSeed)
+                        val first = splitSeed?.takeIf { anchored(it) }
+                            ?: historyBoundaryLookup(splitImdb, sn, 1, tvdbSeed)
                                 ?.takeIf { anchored(it) }
                         if (first == null) emptyMap<String, String>() else {
                             val result = linkedMapOf<String, String>()
@@ -1994,13 +2081,18 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
                     if (!valid(gen, sn)) return@launch
                     for ((prefix, id) in recovered) if ((prefix to id) !in foreignParts) ids.putIfAbsent(prefix, id)
                 }
-                val splitSeed = selectedMapping
-                val sameTvdbCoordinates = splitTarget.isNotEmpty() && splitImdb != null &&
-                    splitSeed != null && splitSeed.episodeImdb == splitImdb &&
-                    splitSeed.imdbSeason == sn && splitSeed.imdbFromEpisode == 1 &&
-                    splitSeed.tvdbSeason == sn && splitSeed.tvdbAbsoluteOrder == false &&
-                    (splitSeed.tvdbFromEpisode ?: 1) == 1 && splitSeed.tvdbRanges.isEmpty() &&
-                    expectedTvdbEpisodes(sn, splitSeed) == splitTarget
+                val sameTvdbCoordinates = tvdbTarget && splitTarget.isNotEmpty() &&
+                    sourceTarget == splitTarget
+                // Keep the existing SIMKL algorithm; supply the verified range
+                // it previously lost when sourceMappings[displaySeason] was absent.
+                if (sameTvdbCoordinates && tvdbSeed != null && seasonAwareAnime) {
+                    mappedSeason = SeasonTrackerIds(
+                        tvdbSeed.mal?.toIntOrNull(), tvdbSeed.anilist?.toIntOrNull(),
+                        tvdbSeed.kitsu?.toIntOrNull(), tvdbSeed.simkl?.toIntOrNull(),
+                        tvdbSeed.tvdb?.toIntOrNull(), tvdbSeed.tvdbSeason, tvdbSeed.tmdbSeason,
+                        localSimkl = mappedSeason?.localSimkl == true,
+                        expectedTvdbEpisodes = splitTarget)
+                }
                 MetaTrace.log("HISTORY_IDS", "key=$traceKey step=READY mode=$mode providers=${ids.keys} mapped=${mappedSeason != null} ms=${MetaTrace.now() - historyStarted}")
                 val matched = AccountManager.syncApis.filter { ids.containsKey(it.idPrefix) }
                     .filter { it.authUser() != null }
@@ -2127,7 +2219,7 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
                             MetaTrace.log("HISTORY_SPLIT", "key=$traceKey provider=${repo.idPrefix} event=START id=$id firstTotal=$total target=${splitTarget.size} confirmed=$confirmedSplit coverageRequired=$coverageRequired")
                             val split = try {
                                 readSplitParts(repo, splitImdb, sn, splitTarget.size, id, fields, total, origin,
-                                    splitSeed, partHints[repo.idPrefix].orEmpty(),
+                                    splitSeed, tvdbSeed, partHints[repo.idPrefix].orEmpty(),
                                     foreignParts.filter { it.first == repo.idPrefix }.mapTo(hashSetOf()) { it.second },
                                     { sharedSimklSlots.await() }, { confirmedSplit = true })
                             } catch (e: CancellationException) { throw e }
@@ -2547,7 +2639,7 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
         private suspend fun readSplitParts(repo: com.lagradost.cloudstream3.syncproviders.SyncRepo,
             imdb: String, sn: Int, expected: Int, firstId: String, firstDraft: Draft?,
             firstTotal: Int?, firstOrigin: String, seed: ElevateAnimeIdResolver.Mapping?,
-            hints: Map<Int, String>, foreignIds: Set<String>,
+            tvdbSeed: ElevateAnimeIdResolver.Mapping?, hints: Map<Int, String>, foreignIds: Set<String>,
             simklSlots: suspend () -> List<AnimeSlot>?, onSplitEvidence: () -> Unit): List<SplitPart>? {
             val prefix = repo.idPrefix
             fun fail(reason: String, boundary: Int, id: String? = null): List<SplitPart>? {
@@ -2561,8 +2653,7 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
                 else -> null
             }
             fun anchored(m: ElevateAnimeIdResolver.Mapping?, start: Int): Boolean =
-                m != null && m.episodeImdb == imdb && m.imdbSeason == sn &&
-                    m.imdbFromEpisode == start
+                historyBoundary(m, imdb, sn, start, tvdbSeed)
             val parts = mutableListOf<SplitPart>()
             val seen = mutableSetOf<String>()
             val loaded = mutableMapOf<String, SplitPart>()
@@ -2633,7 +2724,15 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
                     }
                 }
                 if (part == null) {
-                    if (mapping == null) mapping = ElevateAnimeIdResolver.resolveTrackingImdbEpisode(imdb, sn, start)
+                    if (mapping == null) mapping = historyBoundaryLookup(imdb, sn, start, tvdbSeed)
+                        ?.takeIf { anchored(it, start) }
+                    if (mapping == null) {
+                        val verified = ElevateAnimeIdResolver.verifiedEpisode(imdb, sn, start,
+                            feature = "HISTORY_SPLIT", provided = seed, requiredIds = setOf(prefix))
+                        // The local episode in VerifiedEpisode is Kitsu/SIMKL based.
+                        // Never use it as this provider's own episode number.
+                        mapping = verified?.mapping?.takeIf { anchored(it, start) }
+                    }
                     var id = sourceId(mapping)
                     val kitsu = mapping?.kitsu
                     if (id == null && kitsu != null && prefix != "kitsu") {
@@ -2694,7 +2793,7 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
                     // Complex range records require endpoint confirmation rather than a blind jump.
                     if (candidate.count > 1 && (own.tvdbRanges.isNotEmpty() || own.tmdbRanges.isNotEmpty())) {
                         val end = start + candidate.count - 1
-                        val last = ElevateAnimeIdResolver.resolveTrackingImdbEpisode(imdb, sn, end)
+                        val last = historyBoundaryLookup(imdb, sn, end, tvdbSeed, boundaryOnly = false)
                         val lastId = sourceId(last) ?: last?.kitsu?.let {
                             ElevateAnimeIdResolver.kitsuTrackingIds(it)[prefix]
                         }

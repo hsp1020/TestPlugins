@@ -175,6 +175,17 @@ internal object ElevateAnimeIdResolver {
         }
     }
 
+    /** History-only TMDB lookup. The caller proves the display-to-TMDB axis first. */
+    suspend fun resolveTrackingTmdbEpisode(rawId: String, season: Int, episode: Int): Mapping? {
+        val id = rawId.toLongOrNull()?.takeIf { it > 0 }?.toString() ?: return null
+        if (season <= 0 || episode <= 0) return null
+        return resolveByField("themoviedbId", id, season, allowTrackerOnly = true,
+            trace = "HISTORY_SPLIT", episode = episode)?.takeIf {
+            it.tmdb == id && it.tmdbSeason == season &&
+                (it.tmdbFromEpisode ?: 1) <= episode
+        }
+    }
+
     // Native Kitsu crosswalks are separate from the Stremio Kitsu metadata API.
     // Retain only small ID sets and share the existing limiter / same-request flights.
     private val kitsuCrosswalk = object : LinkedHashMap<String, Pair<Long, Map<String, Set<String>>>>(32, .75f, true) {
