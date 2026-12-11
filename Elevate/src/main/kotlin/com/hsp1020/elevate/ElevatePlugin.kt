@@ -297,7 +297,7 @@ class ElevatePlugin : Plugin() {
             enhancedRatings = null
         }
         if (enabled(ElevateFeature.AUDIO_TRACKS) || enabled(ElevateFeature.SKIP) ||
-            progressSyncEnabled || autoMarkEnabled || ElevateSubMaker.searchEnabled(application)) {
+            progressSyncEnabled || autoMarkEnabled) {
             if (downloadMetadataCapture == null) {
                 downloadMetadataCapture = ElevateDownloadMetadataCapture(application)
                     .also { it.start() }
@@ -313,20 +313,16 @@ class ElevatePlugin : Plugin() {
             if (externalQueueBridge == null) {
                 externalQueueBridge = ExternalQueueBridge(application).also { it.start() }
             }
-        } else {
-            externalQueueBridge?.stop()
-            externalQueueBridge = null
-            externalDownloaderLifecycle?.stop()
-            externalDownloaderLifecycle = null
-        }
-        if (enabled(ElevateFeature.EXTERNAL_DOWNLOADS) || ElevateSubMaker.searchEnabled(application) ||
-            ElevateSubMaker.translationEnabled(application)) {
             if (downloadPickerPresentation == null) {
                 downloadPickerPresentation = DownloadPickerPresentationHook(application).also { it.start() }
             }
         } else {
             downloadPickerPresentation?.stop()
             downloadPickerPresentation = null
+            externalQueueBridge?.stop()
+            externalQueueBridge = null
+            externalDownloaderLifecycle?.stop()
+            externalDownloaderLifecycle = null
         }
         if (enabled(ElevateFeature.PIP_LIBRARY_BROWSE)) {
             if (pipLibrary == null) pipLibrary = PipLibraryNavigation(application)

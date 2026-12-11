@@ -2,22 +2,6 @@ package com.hsp1020.elevate
 
 import android.app.Activity
 import android.app.Application
-import android.content.Context
-import com.lagradost.cloudstream3.LoadResponse
-import com.lagradost.cloudstream3.ui.player.SubtitleData
-import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.Deferred
-import kotlinx.coroutines.async
-import com.lagradost.cloudstream3.isMovieType
-import com.lagradost.cloudstream3.LoadResponse.Companion.isMovie
-import com.lagradost.cloudstream3.utils.downloader.DownloadUtils
-import com.lagradost.cloudstream3.utils.downloader.VideoDownloadManager
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.cancel
-import kotlinx.coroutines.launch
 import android.os.Bundle
 import androidx.fragment.app.Fragment
 import androidx.fragment.app.FragmentActivity
@@ -52,14 +36,9 @@ internal class DownloadPickerPresentationHook(private val app: Application) :
     private var host: FragmentActivity? = null
     private data class Binding(
         val model: ResultViewModel2,
-        val popup: Observer<SelectPopup?>,
-        val cancel: () -> Unit
+        val popup: Observer<SelectPopup?>
     )
     private val observers = HashMap<Fragment, Binding>()
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
-    private val responseField = runCatching {
-        ResultViewModel2::class.java.getDeclaredField("currentResponse").apply { isAccessible = true }
-    }.getOrNull()
     private fun capturedResult(callback: Any, depth: Int = 7): LinkLoadingResult? {
         if (callback is LinkLoadingResult) return callback
         if (depth == 0 || callback !is Function<*>) return null
@@ -154,18 +133,46 @@ internal class DownloadPickerPresentationHook(private val app: Application) :
         val title = popup.getTitle(ctx)
         return when (title) {
             ctx.getString(R.string.episode_action_download_subtitle) -> {
-                // If native callback metadata cannot be recovered, keep its indexes.
-                val options = popup.options.mapIndexedNotNull { index, label ->
-                    val raw = label.asString(ctx)
-                    if (!SubtitleLanguageNormalizer.isSelectableLabel(raw)) null
-                    else {
-                        val fixed = ExternalDownloads.displayName(raw)
-                        (if (raw == fixed) label else txt(fixed)) to index
+                val subs = capturedResult(popup.callback)?.subs
+                    ?.takeIf { it.size == popup.options.size }
+                val episode = capturedEpisode(popup.callback)
+                    ?: (model.movie.value as? Resource.Success)?.value?.second
+                    ?: (model.episodes.value as? Resource.Success)?.value?.singleOrNull()
+                if (subs == null || episode == null) {
+                    val options = popup.options.mapIndexedNotNull { index, label ->
+                        val raw = label.asString(ctx)
+                        if (!SubtitleLanguageNormalizer.isSelectableLabel(raw)) null
+                        else {
+                            val fixed = ExternalDownloads.displayName(raw)
+                            (if (raw == fixed) label else txt(fixed)) to index
+                        }
+                    }
+                    if (options.size == popup.options.size &&
+                        options.indices.all { options[it].first == popup.options[it] }) null
+                    else SelectPopup.SelectArray(popup.text, options, popup.callback)
+                } else {
+                    val options = ExternalDownloads.subtitleChoices(ctx, subs)
+                    SelectPopup.SelectArray(
+                        popup.text, options.map { txt(it.title) to it.originalIndex }
+                    ) { originalIndex ->
+                        if (originalIndex == null) {
+                            popup.callback(null)
+                        } else {
+                            val subtitle = subs.getOrNull(originalIndex)
+                            val label = options.firstOrNull { it.originalIndex == originalIndex }?.title
+                            if (subtitle == null || label == null) {
+                                popup.callback(originalIndex)
+                            } else {
+                                val title = (model.page.value as? Resource.Success)?.value?.title
+                                    ?: episode.headerName
+                                if (!ExternalDownloads.handoffManualSubtitle(
+                                        ctx, episode, title, subtitle, label
+                                    )) ExternalDownloads.toast(ctx, "Cannot open external downloader")
+                                popup.callback(null)
+                            }
+                        }
                     }
                 }
-                if (options.size == popup.options.size &&
-                    options.indices.all { options[it].first == popup.options[it] }) null
-                else SelectPopup.SelectArray(popup.text, options, popup.callback)
             }
             ctx.getString(R.string.episode_action_download_mirror) -> {
                 val profile = QualityDataHelper.getProfiles().firstOrNull {
@@ -205,171 +212,34 @@ internal class DownloadPickerPresentationHook(private val app: Application) :
 
     private fun watch(fragment: Fragment) {
         if (fragment !is ResultFragmentPhone && fragment !is ResultFragmentTv) return
-        if (observers.containsKey(fragment)) return
+        if (observers.containsKey(fragment)) {
+            return
+        }
         val model = ViewModelProvider(fragment)[ResultViewModel2::class.java]
         var replacement: SelectPopup? = null
-        var prefetch: Triple<ResultEpisode, String?, Deferred<List<SubtitleData>>>? = null
-        var pending: Job? = null
-        fun cancel() {
-            prefetch?.third?.cancel()
-            prefetch = null
-            pending?.cancel()
-            pending = null
-        }
-        fun episode(popup: SelectPopup): ResultEpisode? =
-            capturedEpisode(when (popup) {
-                is SelectPopup.SelectText -> popup.callback
-                is SelectPopup.SelectArray -> popup.callback
-            }) ?: (model.movie.value as? Resource.Success)?.value?.second
-                ?: (model.episodes.value as? Resource.Success)?.value?.singleOrNull()
-        fun page() = runCatching { responseField?.get(model) as? LoadResponse }.getOrNull()
-        fun manifest(context: Context) = context.getSharedPreferences(ElevateFeaturePrefs.FILE, Context.MODE_PRIVATE)
-            .getString(ElevateFeaturePrefs.SUBMAKER_URL, null)
         val observer = Observer<SelectPopup?> { popup ->
-            if (popup == null || popup === replacement) return@Observer
-            pending?.cancel()
-            pending = null
-            val ctx = fragment.context ?: return@Observer
-            val mutable = model.selectPopup as? MutableLiveData<SelectPopup?> ?: return@Observer
-            val external = ElevateFeaturePrefs.enabled(ctx, ElevateFeature.EXTERNAL_DOWNLOADS)
-            val search = ElevateSubMaker.searchEnabled(ctx)
-            val translate = ElevateSubMaker.translationEnabled(ctx)
-            val downloadLabel = ctx.getString(R.string.episode_action_download_subtitle)
-            if (popup is SelectPopup.SelectArray) {
-                cancel()
-                // Start the same search when the native episode action is chosen,
-                // in parallel with the host's own source collection.
-                val action = popup.options.firstOrNull { it.first.asString(ctx) == downloadLabel }?.second
-                val ep = if (search && action != null) episode(popup) else null
-                if (ep != null) {
-                    val response = page()
-                    var handled = false
-                    lateinit var revised: SelectPopup.SelectArray
-                    revised = popup.copy(callback = callback@{ selected ->
-                        if (handled || mutable.value !== revised) return@callback
-                        handled = true
-                        if (selected == action && ElevateSubMaker.searchEnabled(ctx)) {
-                            prefetch = Triple(ep, manifest(ctx), scope.async(Dispatchers.IO) {
-                                ElevateSubMakerDownloads.collect(ctx.applicationContext, ep, response, response?.url)
-                            })
-                        }
-                        popup.callback(selected)
-                    })
-                    replacement = revised
-                    mutable.value = revised
-                }
+            if (popup !is SelectPopup.SelectText || popup === replacement) return@Observer
+            val revised = runCatching { updatedPopup(fragment, model, popup) }
+                .getOrNull() ?: return@Observer
+            val mutable = model.selectPopup as? MutableLiveData<SelectPopup?>
+            if (mutable == null) {
                 return@Observer
             }
-            if (popup !is SelectPopup.SelectText) return@Observer
-            if ((search || translate || external) && popup.getTitle(ctx) == downloadLabel) {
-                val native = capturedResult(popup.callback)?.subs?.takeIf { it.size == popup.options.size }
-                val ep = episode(popup)
-                if (native != null && ep != null) {
-                    val response = page()
-                    val title = if (external) (model.page.value as? Resource.Success)?.value?.title
-                        ?: response?.name ?: ep.headerName else response?.name ?: ep.headerName
-                    val type = response?.type ?: ep.tvType
-                    val appContext = ctx.applicationContext
-                    val configured = manifest(appContext)
-                    fun sameConfig() = manifest(appContext) == configured &&
-                        (ElevateSubMaker.searchEnabled(appContext) || ElevateSubMaker.translationEnabled(appContext))
-                    val flight = prefetch?.takeIf { it.first.apiName == ep.apiName && it.first.id == ep.id &&
-                        it.second == configured && search }?.third
-                    if (flight == null) prefetch?.third?.cancel()
-                    prefetch = null
-                    // The native popup observer receives the final merged list only.
-                    // No intermediate list of provider-only subtitles is published.
-                    if (search) mutable.value = null
-                    pending = scope.launch {
-                        val extra = try {
-                            if (search) flight?.await()
-                                ?: ElevateSubMakerDownloads.collect(appContext, ep, response, response?.url)
-                            else emptyList()
-                        } finally {
-                            flight?.cancel()
-                        }
-                        if (!fragment.isAdded || fragment.view == null ||
-                            (search && mutable.value != null) || (!search && mutable.value !== popup) ||
-                            page()?.url != response?.url) return@launch
-                        val seen = native.mapTo(HashSet<String>()) { it.url }
-                        val rows = native + (if (sameConfig()) extra.takeIf { ElevateSubMaker.searchEnabled(appContext) }.orEmpty() +
-                            ElevateSubMaker.translatedSubtitles(appContext, ep) else emptyList()).filter { seen.add(it.url) }
-                        val options = if (external) ExternalDownloads.subtitleChoices(ctx, rows)
-                            .map { txt(it.title) to it.originalIndex }
-                        else rows.mapIndexed { index, sub -> (popup.options.getOrNull(index) ?: txt(sub.name)) to index }
-                        var handled = false
-                        lateinit var revised: SelectPopup.SelectArray
-                        revised = SelectPopup.SelectArray(popup.text, options) select@{ index ->
-                            if (handled || mutable.value !== revised) return@select
-                            handled = true
-                            val sub = index?.let(rows::getOrNull)
-                            if (sub == null || index == null) {
-                                popup.callback(null)
-                                return@select
-                            }
-                            if (index >= native.size && (!sameConfig() || if (ElevateSubMaker.isLocalResult(appContext, sub))
-                                    !ElevateSubMaker.translationEnabled(appContext) else !ElevateSubMaker.searchEnabled(appContext))) {
-                                popup.callback(null)
-                                return@select
-                            }
-                            val generated = sameConfig() && ElevateSubMaker.canSaveTranslation(appContext, sub)
-                            val nativeFormat = sub.url.contains(".srt") && sub.mimeType == "application/x-subrip" ||
-                                sub.url.substringBefore('?').endsWith(".vtt", true) && sub.mimeType == "text/vtt"
-                            if (!generated) {
-                                if (external) {
-                                    if (!ExternalDownloads.handoffManualSubtitle(ctx, ep, title, sub,
-                                            options.firstOrNull { it.second == index }?.first?.asString(ctx) ?: sub.name))
-                                        ExternalDownloads.toast(ctx, "Cannot open external downloader")
-                                    popup.callback(null)
-                                } else if (index < native.size) popup.callback(index)
-                                else if (nativeFormat) {
-                                    popup.callback(null)
-                                    DownloadUtils.downloadSubtitle(ctx, sub, VideoDownloadManager.getDownloadEpisodeMetadata(
-                                        ep, title, ep.apiName, response?.posterUrl, response?.isMovie() ?: type.isMovieType(), type))
-                                }
-                                // Native supports SRT/VTT by URL; other new rows fall through to the shared stream writer.
-                                if (external || index < native.size || nativeFormat) return@select
-                            }
-                            popup.callback(null)
-                            if (!sameConfig()) return@select
-                            ExternalDownloads.toast(appContext, "Preparing subtitle download")
-                            scope.launch {
-                                try {
-                                    val file = ElevateSubMakerDownloads.save(appContext, sub, ep.id, title, type,
-                                        ep.name, ep.season, ep.episode, ::sameConfig)
-                                    ExternalDownloads.toast(appContext, "Subtitle saved: $file")
-                                } catch (e: CancellationException) { throw e }
-                                catch (_: Exception) { ExternalDownloads.toast(appContext, "Subtitle download failed") }
-                            }
-                        }
-                        replacement = revised
-                        mutable.value = revised
-                    }
-                    return@Observer
-                }
-            }
-            cancel()
-            if (!external) return@Observer
-            val revised = runCatching { updatedPopup(fragment, model, popup) }.getOrNull() ?: return@Observer
             replacement = revised
             mutable.value = revised
         }
-        observers[fragment] = Binding(model, observer, ::cancel)
+        observers[fragment] = Binding(model, observer)
         model.selectPopup.observeForever(observer)
     }
 
     private fun release(fragment: Fragment) {
         observers.remove(fragment)?.let { binding ->
-            binding.cancel()
             binding.model.selectPopup.removeObserver(binding.popup)
         }
     }
 
     private val callbacks = object : FragmentManager.FragmentLifecycleCallbacks() {
         override fun onFragmentCreated(fm: FragmentManager, f: Fragment, saved: Bundle?) = watch(f)
-        override fun onFragmentViewDestroyed(fm: FragmentManager, f: Fragment) {
-            observers[f]?.cancel?.invoke()
-        }
         override fun onFragmentDestroyed(fm: FragmentManager, f: Fragment) = release(f)
     }
 
@@ -394,7 +264,6 @@ internal class DownloadPickerPresentationHook(private val app: Application) :
     }
 
     fun stop() {
-        scope.cancel()
         app.unregisterActivityLifecycleCallbacks(this)
         host?.supportFragmentManager?.unregisterFragmentLifecycleCallbacks(callbacks)
         observers.keys.toList().forEach(::release)
