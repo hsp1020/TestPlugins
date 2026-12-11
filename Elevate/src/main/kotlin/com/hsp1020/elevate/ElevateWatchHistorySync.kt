@@ -862,7 +862,7 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
         private suspend fun simklAnimeRead(
             repo: com.lagradost.cloudstream3.syncproviders.SyncRepo,
             mapped: SeasonTrackerIds,
-            onMapped: (List<AnimeSlot>) -> Unit = {}
+            onMapped: (List<AnimeSlot>?) -> Unit = {}
         ): AnimeSnapshot? {
             val auth = repo.authToken()
             val headers = SimklApi.getHeaders(auth ?: return null)
@@ -1098,7 +1098,9 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
             if(sorted.isEmpty() || keys.distinct().size != keys.size){
                 return null
             }
-            if (!expected.isNullOrEmpty() && keys.toSet() == expected) onMapped(sorted)
+            // Complete the public-catalog handoff even for incomplete coverage,
+            // before any authenticated watch-state or rating request.
+            onMapped(sorted.takeIf { !expected.isNullOrEmpty() && keys.toSet() == expected })
             val grid=simklAnimeWatched(repo,validated) ?: return null
             val targetKeys=sorted.mapTo(linkedSetOf()) { it.key }
             val unifiedStatus=grid.statuses.values.distinct().singleOrNull()
@@ -1256,6 +1258,7 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
         private var seasonEpisodeProof = emptyMap<Int, Set<String>>()
         private var seasonPartIds = emptyMap<Int, Map<String, Map<Int, String>>>()
         private var displayEpisodeKeys = emptyMap<Int, Set<Int>>()
+        private var sourceEpisodeKeys = emptyMap<Int, Set<Int>>()
         private var sourceMappings = emptyMap<Int, ElevateAnimeIdResolver.Mapping>()
         private var responseSeasons: Set<Int> = emptySet()
         private var seasonNumbers: List<Int> = emptyList()
@@ -1267,7 +1270,8 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
             val sync: Map<String, String>, val identity: ElevateMediaIdentity.Ids,
             val episodeIds: Map<String, String>, val accounts: Map<String, String>,
             val sourceMapping: ElevateAnimeIdResolver.Mapping?,
-            val partIds: Map<String, Map<Int, String>>, val displayKeys: Set<Int>
+            val partIds: Map<String, Map<Int, String>>, val displayKeys: Set<Int>,
+            val sourceKeys: Set<Int>
         )
         private var resolvedSeasonInputs: SeasonInput? = null
         private var startedFor: String? = null
@@ -1475,6 +1479,26 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
             }
             seasonEpisodeProof = proof
             displayEpisodeKeys = display.mapValues { it.value.toSet() }
+            // The source list is published before the swap finishes and is independent
+            // of the reflection-derived LoadResponse episode list.
+            val sourceStatus = page.syncData["metadata_episode_source_status"]
+            if (sourceStatus != rawSyncs["metadata_episode_source_status"]) {
+                sourceEpisodeKeys = sourceStatus?.let { raw ->
+                    runCatching {
+                        val rows = JSONArray(raw)
+                        (0 until rows.length()).mapNotNull { rows.optJSONObject(it) }
+                            .groupBy { it.optInt("s", -1) }
+                            .mapNotNull { (season, entries) ->
+                                val numbers = entries.map { it.optInt("e", -1) }
+                                if (season > 0 && numbers.isNotEmpty() &&
+                                    numbers.distinct().size == numbers.size &&
+                                    numbers.sorted() == (1..numbers.size).toList())
+                                    season to numbers.toSet()
+                                else null
+                            }.toMap()
+                    }.getOrNull()
+                }.orEmpty()
+            }
             seasonPartIds = parts.mapValues { (_, providers) -> providers.mapValues { (_, episodes) ->
                 episodes.mapNotNull { (episode, ids) -> ids.singleOrNull()?.let { episode to it } }.toMap()
             } }
@@ -1508,14 +1532,7 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
                 mapping.tvdbSeason != sn || provided.tvdbSeason != sn ||
                 sourceMappings.any { (other, value) -> other != sn &&
                     value.tvdb == provided.tvdb && value.tvdbSeason == sn }) return null
-            val raw = rawSyncs["metadata_episode_source_status"] ?: return null
-            val rows = runCatching { JSONArray(raw) }.getOrNull() ?: return null
-            val keys = (0 until rows.length()).mapNotNull { rows.optJSONObject(it) }
-                .filter { it.optInt("s", -1) == sn }
-                .map { it.optInt("e", -1) }
-            if (keys.isEmpty() || keys.distinct().size != keys.size ||
-                keys.sorted() != (1..keys.size).toList()) return null
-            return keys.toSet()
+            return sourceEpisodeKeys[sn]
         }
 
         private fun isSpecialSeason(season: Int): Boolean =
@@ -1544,7 +1561,8 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
                 episodeBased, animePage, speculativeAnimeIds, isSpecialSeason(chosen),
                 rawSyncs.filterKeys { it in allowed }, mediaIds,
                 seasonEpisodeIds[chosen].orEmpty(), accounts, sourceMappings[chosen],
-                seasonPartIds[chosen].orEmpty(), displayEpisodeKeys[chosen].orEmpty())
+                seasonPartIds[chosen].orEmpty(), displayEpisodeKeys[chosen].orEmpty(),
+                sourceEpisodeKeys[chosen].orEmpty())
             if (inputs == resolvedSeasonInputs) {
                 return
             }
@@ -1572,12 +1590,17 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
             val speculative = speculativeAnimeIds
             val nativeStandalone = ElevateWatchHistoryRules.originalSeasonId(initialIds.original, true).isNotEmpty() &&
                 maxOf(seasonNumbers.size, responseSeasons.size) <= 1
-            val partHints = if (speculative) emptyMap() else seasonPartIds[sn].orEmpty()
+            val rawPartHints = if (speculative) emptyMap() else seasonPartIds[sn].orEmpty()
+            // A season representative tracker ID may be copied into every episode
+            // payload (including later cours). A uniform ID is only a seed, not
+            // episode-level evidence for the entire season.
+            val partHints = rawPartHints.filterValues { it.values.distinct().size > 1 }
             val foreignParts = if (speculative) emptySet() else seasonPartIds.filterKeys { it != sn }.values
                 .flatMap { byProvider -> byProvider.flatMap { (prefix, ids) ->
                     ids.values.map { prefix to it }
                 } }.toSet()
             val displayKeys = displayEpisodeKeys[sn].orEmpty()
+            val sourceKeys = sourceEpisodeKeys[sn].orEmpty()
             val splitHint = !nativeStandalone && partHints.values.any { it.values.distinct().size > 1 }
             val multi = maxOf(seasonNumbers.size, responseSeasons.size) > 1 || splitHint
             val probeResponse = runCatching { responseField?.get(resultModel) as? LoadResponse }.getOrNull()
@@ -1900,8 +1923,22 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
                 val splitImdb = (effectiveIds.imdb ?: IMDb.find(url)?.value)?.takeIf {
                     isAnime && !movie && sn > 0 && !nativeStandalone && !isSpecialSeason(sn)
                 }
-                val splitTarget = displayKeys.takeIf { keys -> splitImdb != null && keys.isNotEmpty() &&
-                    keys.size == keys.maxOrNull() && keys.minOrNull() == 1 }.orEmpty()
+                // A validated source season provides the same expected coverage that
+                // SIMKL already uses; don't depend solely on transient display keys.
+                val exactSource = splitImdb != null && provided != null &&
+                    provided.episodeImdb == splitImdb && provided.imdbSeason == sn &&
+                    provided.imdbFromEpisode == 1 &&
+                    sourceMappings.none { (other, m) -> other != sn &&
+                        m.episodeImdb == splitImdb && m.imdbSeason == sn }
+                val sourceTarget = sourceKeys.takeIf { exactSource && it.isNotEmpty() }.orEmpty()
+                val splitTarget = if (sourceTarget.isNotEmpty()) sourceTarget else
+                    displayKeys.takeIf { keys -> splitImdb != null && keys.isNotEmpty() &&
+                        keys.size == keys.maxOrNull() && keys.minOrNull() == 1 }.orEmpty()
+                MetaTrace.log("HISTORY_SPLIT", "key=$traceKey event=TARGET eligible=${splitImdb != null} " +
+                    "nativeStandalone=$nativeStandalone display=${displayKeys.size} source=${sourceKeys.size} " +
+                    "sourceVerified=$exactSource target=${splitTarget.size} " +
+                    "rawHints=${rawPartHints.mapValues { it.value.values.distinct().size }} " +
+                    "partHints=${partHints.mapValues { it.value.values.distinct().size }}")
                 val ids = initialTrackerIds.toMutableMap().apply {
                     if (splitTarget.isNotEmpty()) for ((prefix, hints) in partHints) {
                         if (prefix in requiredAnime && hints[1] != null &&
@@ -1958,10 +1995,11 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
                     for ((prefix, id) in recovered) if ((prefix to id) !in foreignParts) ids.putIfAbsent(prefix, id)
                 }
                 val splitSeed = selectedMapping
-                val sameTvdbCoordinates = splitImdb != null && splitSeed != null && splitSeed.episodeImdb == splitImdb &&
+                val sameTvdbCoordinates = splitTarget.isNotEmpty() && splitImdb != null &&
+                    splitSeed != null && splitSeed.episodeImdb == splitImdb &&
                     splitSeed.imdbSeason == sn && splitSeed.imdbFromEpisode == 1 &&
                     splitSeed.tvdbSeason == sn && splitSeed.tvdbAbsoluteOrder == false &&
-                    (splitSeed.tvdbFromEpisode ?: 1) == 1 &&
+                    (splitSeed.tvdbFromEpisode ?: 1) == 1 && splitSeed.tvdbRanges.isEmpty() &&
                     expectedTvdbEpisodes(sn, splitSeed) == splitTarget
                 MetaTrace.log("HISTORY_IDS", "key=$traceKey step=READY mode=$mode providers=${ids.keys} mapped=${mappedSeason != null} ms=${MetaTrace.now() - historyStarted}")
                 val matched = AccountManager.syncApis.filter { ids.containsKey(it.idPrefix) }
@@ -1990,7 +2028,11 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
                 val ratingLoaded = java.util.concurrent.ConcurrentHashMap<String, Boolean>()
                 val splitReplies = java.util.concurrent.ConcurrentHashMap<String, List<SplitPart>>()
                 val splitFailed = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
-                val sharedSimklSlots = java.util.concurrent.atomic.AtomicReference<List<AnimeSlot>?>(null)
+                // Signal the catalog stage independently of authenticated watched/score reads.
+                // No SIMKL account or incompatible coordinate system means no dependency.
+                val sharedSimklSlots = CompletableDeferred<List<AnimeSlot>?>()
+                if (!sameTvdbCoordinates || matched.none { it.idPrefix == "simkl" })
+                    sharedSimklSlots.complete(null)
                 val simklMappingReplies = java.util.concurrent.ConcurrentHashMap<String, SeasonTrackerIds>()
                 val repliesStarted = MetaTrace.now()
                 val replies = matched.map { repo ->
@@ -2018,12 +2060,21 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
                                 expectedTvdbEpisodes = splitTarget)
                         } else null
                         val animeMapping = if (seasonAwareAnime) mappedSeason else singleSimklMapping
-                        val animeExact = if (repo.idPrefix == "simkl" && animeMapping != null) {
-                            MetaTrace.timed("HISTORY_SIMKL_ANIME", "$id:$sn") {
-                                simklAnimeRead(repo, animeMapping) { slots ->
-                                    if (sameTvdbCoordinates) sharedSimklSlots.set(slots)
-                                }
-                            }?.takeIf { seasonAwareAnime || (!it.mappingIncomplete && it.mapped.size == splitTarget.size) }
+                        val animeExact = if (repo.idPrefix == "simkl") {
+                            try {
+                                if (animeMapping != null) {
+                                    MetaTrace.timed("HISTORY_SIMKL_ANIME", "$id:$sn") {
+                                        simklAnimeRead(repo, animeMapping) { slots ->
+                                            if (sameTvdbCoordinates) {
+                                                sharedSimklSlots.complete(slots)
+                                                MetaTrace.log("HISTORY_SPLIT", "key=$traceKey event=SIMKL_READY count=${slots?.size ?: 0}")
+                                            }
+                                        }
+                                    }?.takeIf { seasonAwareAnime || (!it.mappingIncomplete && it.mapped.size == splitTarget.size) }
+                                } else null
+                            } finally {
+                                sharedSimklSlots.complete(null)
+                            }
                         } else null
                         if (repo.idPrefix == "simkl" && animeExact != null && animeMapping != null) {
                             simklAnimeReplies["simkl"] = animeExact
@@ -2069,13 +2120,24 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
                             (partHints[repo.idPrefix]?.values?.distinct()?.size?.let { it > 1 } == true ||
                                 total?.let { it < splitTarget.size } == true)) {
                             var confirmedSplit = partHints[repo.idPrefix]?.values?.distinct()?.size?.let { it > 1 } == true
+                            // A verified source/count conflict requires coverage validation,
+                            // but by itself does not prove that the provider splits a title.
+                            val coverageRequired = sourceTarget.isNotEmpty() &&
+                                total?.let { it < sourceTarget.size } == true
+                            MetaTrace.log("HISTORY_SPLIT", "key=$traceKey provider=${repo.idPrefix} event=START id=$id firstTotal=$total target=${splitTarget.size} confirmed=$confirmedSplit coverageRequired=$coverageRequired")
                             val split = try {
                                 readSplitParts(repo, splitImdb, sn, splitTarget.size, id, fields, total, origin,
                                     splitSeed, partHints[repo.idPrefix].orEmpty(),
                                     foreignParts.filter { it.first == repo.idPrefix }.mapTo(hashSetOf()) { it.second },
-                                    { sharedSimklSlots.get() }, { confirmedSplit = true })
+                                    { sharedSimklSlots.await() }, { confirmedSplit = true })
                             } catch (e: CancellationException) { throw e }
-                              catch (_: Exception) { null }
+                              catch (e: Exception) {
+                                  MetaTrace.log("HISTORY_SPLIT", "key=$traceKey provider=${repo.idPrefix} event=EXCEPTION type=${e.javaClass.simpleName}")
+                                  null
+                              }
+                            MetaTrace.log("HISTORY_SPLIT", "key=$traceKey provider=${repo.idPrefix} event=END " +
+                                "result=${if (split != null) "COMPLETE" else if (confirmedSplit || coverageRequired) "UNVERIFIED" else "SINGLE_FALLBACK"} " +
+                                "parts=${split?.map { "${it.id}:${it.start}+${it.count}" }}")
                             if (split != null) {
                                 if (split.size > 1 || split.single().id != id) {
                                     splitReplies[repo.idPrefix] = split
@@ -2087,12 +2149,15 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
                                     "kitsu" -> "kitsu-episodeCount"
                                     else -> "provider-status"
                                 }
-                            } else if (confirmedSplit) {
+                            } else if (confirmedSplit || coverageRequired) {
                                 splitFailed.add(repo.idPrefix)
                                 resultFields = null
                                 total = null
                                 origin = "split-unverified"
                             }
+                        } else if (repo.idPrefix in requiredAnime) {
+                            MetaTrace.log("HISTORY_SPLIT", "key=$traceKey provider=${repo.idPrefix} event=SKIP " +
+                                "eligible=${splitImdb != null} target=${splitTarget.size} firstTotal=$total")
                         }
                         MetaTrace.log("HISTORY_PROVIDER", "key=$traceKey provider=${repo.idPrefix} event=END totalSource=$origin count=$total success=${resultFields != null} ms=${MetaTrace.now() - providerStarted}")
                         Triple(repo.idPrefix, resultFields, Pair(total, origin))
@@ -2483,8 +2548,12 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
             imdb: String, sn: Int, expected: Int, firstId: String, firstDraft: Draft?,
             firstTotal: Int?, firstOrigin: String, seed: ElevateAnimeIdResolver.Mapping?,
             hints: Map<Int, String>, foreignIds: Set<String>,
-            simklSlots: () -> List<AnimeSlot>?, onSplitEvidence: () -> Unit): List<SplitPart>? {
+            simklSlots: suspend () -> List<AnimeSlot>?, onSplitEvidence: () -> Unit): List<SplitPart>? {
             val prefix = repo.idPrefix
+            fun fail(reason: String, boundary: Int, id: String? = null): List<SplitPart>? {
+                MetaTrace.log("HISTORY_SPLIT", "imdb=$imdb season=$sn provider=$prefix event=REJECT boundary=$boundary id=$id reason=$reason")
+                return null
+            }
             fun sourceId(mapping: ElevateAnimeIdResolver.Mapping?) = when (prefix) {
                 "mal" -> mapping?.mal
                 "anilist" -> mapping?.anilist
@@ -2532,6 +2601,7 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
                 var part: SplitPart? = null
                 // The page already proved each of these explicit IDs against IMDb S/E.
                 val hint = hints[start]
+                MetaTrace.log("HISTORY_SPLIT", "imdb=$imdb season=$sn provider=$prefix event=BOUNDARY start=$start seed=${sourceId(mapping)} hint=$hint")
                 if (mapping == null && hint != null) {
                     if (start > 1 && hint !in seen) onSplitEvidence()
                     val candidate = load(hint, start)
@@ -2540,7 +2610,8 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
                     else mapping = ElevateAnimeIdResolver.resolveTrackingSource(prefix, hint)
                         ?.takeIf { anchored(it, start) && sourceId(it) == hint }
                 }
-                // No waiting for SIMKL: reuse only a fully verified shared season already available.
+                // Only an unresolved boundary may await the matching public SIMKL
+                // catalog. The first title and provider status reads run in parallel.
                 if (part == null && mapping == null) {
                     val slots = simklSlots()
                     val hit = slots?.singleOrNull { it.tvdbEpisode == start && it.native == 1 }
@@ -2584,7 +2655,7 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
                                 ElevateAnimeIdResolver.resolveTrackingSource(prefix, candidate)
                                     ?.takeIf { anchored(it, start) && sourceId(it) == candidate }
                             } }.awaitAll().filterNotNull() }
-                            if (matches.size > 1) return null
+                            if (matches.size > 1) return fail("AMBIGUOUS_KITSU_CROSSWALK", start)
                             matches.singleOrNull()?.let { mapping = it; id = sourceId(it) }
                         }
                     }
@@ -2606,7 +2677,7 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
                                 ElevateAnimeIdResolver.resolveTrackingSource(prefix, candidate)
                                     ?.takeIf { anchored(it, start) && sourceId(it) == candidate }
                             } }.awaitAll().filterNotNull() }
-                            if (matches.size > 1) return null
+                            if (matches.size > 1) return fail("AMBIGUOUS_SIMKL_RELATIONS", start)
                             if (matches.size == 1) {
                                 mapping = matches.single()
                                 id = sourceId(mapping)
@@ -2614,11 +2685,12 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
                             }
                         }
                     }
-                    val localId = id ?: return null
-                    val own = mapping?.takeIf { anchored(it, start) } ?: return null
+                    val localId = id ?: return fail("ID_MISSING", start)
+                    val own = mapping?.takeIf { anchored(it, start) }
+                        ?: return fail("COORDINATE_MISMATCH", start, localId)
                     if (start > 1 && localId !in seen) onSplitEvidence()
-                    val candidate = load(localId, start) ?: return null
-                    if (!validPart(candidate)) return null
+                    val candidate = load(localId, start) ?: return fail("STATUS_OR_COUNT_UNAVAILABLE", start, localId)
+                    if (!validPart(candidate)) return fail("RANGE_OR_ID_CONFLICT", start, localId)
                     // Complex range records require endpoint confirmation rather than a blind jump.
                     if (candidate.count > 1 && (own.tvdbRanges.isNotEmpty() || own.tmdbRanges.isNotEmpty())) {
                         val end = start + candidate.count - 1
@@ -2626,18 +2698,20 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
                         val lastId = sourceId(last) ?: last?.kitsu?.let {
                             ElevateAnimeIdResolver.kitsuTrackingIds(it)[prefix]
                         }
-                        if (lastId != localId) return null
+                        if (lastId != localId) return fail("ENDPOINT_MISMATCH", start, localId)
                     }
                     part = candidate
                 }
-                val verifiedPart = part ?: return null
-                if (!validPart(verifiedPart)) return null
+                val verifiedPart = part ?: return fail("PART_UNAVAILABLE", start)
+                if (!validPart(verifiedPart)) return fail("RANGE_OR_ID_CONFLICT", start, verifiedPart.id)
                 if (start > 1) onSplitEvidence()
                 seen.add(verifiedPart.id)
                 parts += verifiedPart
+                MetaTrace.log("HISTORY_SPLIT", "imdb=$imdb season=$sn provider=$prefix event=PART id=${verifiedPart.id} start=$start count=${verifiedPart.count}")
                 start += verifiedPart.count
             }
-            return parts.takeIf { start == expected + 1 && it.isNotEmpty() }
+            return if (start == expected + 1 && parts.isNotEmpty()) parts
+                else fail("INCOMPLETE_COVERAGE", start)
         }
 
         /** Reuse the single-title write/readback logic and preserve untouched per-title fields. */
