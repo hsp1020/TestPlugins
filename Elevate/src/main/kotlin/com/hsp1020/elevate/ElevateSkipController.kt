@@ -1387,7 +1387,7 @@ internal object ElevateSkipRepository {
                 ElevateAnimeIdResolver.EpisodeMapping(m.mal, m.anilist,
                     verified.localEpisode, m.kitsu,
                     m.imdbSeason ?: m.tvdbSeason ?: m.tmdbSeason,
-                    m.imdb, m.tmdb, m.imdbSeason, m.tmdbSeason, m.tmdbFromEpisode)
+                    m.episodeImdb, m.tmdb, m.imdbSeason, m.tmdbSeason, m.tmdbFromEpisode)
             }
         } else when (i.original?.substringBefore(':')) {
             "kitsu" -> ElevateAnimeIdResolver.resolveEpisode(

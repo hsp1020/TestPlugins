@@ -29,8 +29,11 @@ internal object ElevateAnimeIdResolver {
         val tmdbRanges: List<TmdbRange> = emptyList(),
         val tvdbFromEpisode: Int? = null, val tvdbAbsoluteOrder: Boolean? = null,
         val tvdbRanges: List<TvdbRange> = emptyList(),
-        val imdbFromEpisode: Int? = null, val traktFromEpisode: Int? = null
+        val imdbFromEpisode: Int? = null, val traktFromEpisode: Int? = null,
+        val alternateImdbId: String? = null
     ) {
+        // IMDb S/E belongs to the nested IMDb object, not the merged catalog ID.
+        val episodeImdb: String? get() = alternateImdbId ?: imdb
         fun matchesSeason(season: Int): Boolean =
             ElevateWatchHistoryRules.consistentSeason(season,
                 listOf(imdbSeason, tvdbSeason, tmdbSeason, traktSeason))
@@ -41,7 +44,8 @@ internal object ElevateAnimeIdResolver {
         val anime = listOf(primary.kitsu to other.kitsu, primary.mal to other.mal,
             primary.anilist to other.anilist)
         val claims = anime + listOf(primary.imdb to other.imdb, primary.tmdb to other.tmdb,
-            primary.tvdb to other.tvdb, primary.simkl to other.simkl)
+            primary.tvdb to other.tvdb, primary.simkl to other.simkl,
+            primary.alternateImdbId to other.alternateImdbId)
         if (anime.none { (a, b) -> a != null && a == b } ||
             claims.any { (a, b) -> a != null && b != null && a != b }) return primary
         val seasons = listOf(primary.imdbSeason to other.imdbSeason,
@@ -55,7 +59,11 @@ internal object ElevateAnimeIdResolver {
             tvdb = primary.tvdb ?: other.tvdb, tvdbSeason = primary.tvdbSeason ?: other.tvdbSeason,
             tmdbSeason = primary.tmdbSeason ?: other.tmdbSeason,
             imdbSeason = primary.imdbSeason ?: other.imdbSeason,
-            traktSeason = primary.traktSeason ?: other.traktSeason)
+            traktSeason = primary.traktSeason ?: other.traktSeason,
+            alternateImdbId = primary.alternateImdbId ?: other.alternateImdbId,
+            imdbFromEpisode = if (primary.episodeImdb == (primary.alternateImdbId ?: other.alternateImdbId ?: primary.imdb ?: other.imdb))
+                primary.imdbFromEpisode ?: other.imdbFromEpisode.takeIf { other.episodeImdb == primary.episodeImdb }
+            else other.imdbFromEpisode)
     }
 
     private fun Mapping.hasIds(required: Set<String>): Boolean = required.all {
@@ -175,7 +183,7 @@ internal object ElevateAnimeIdResolver {
     suspend fun resolveImdbCatalogEpisode(imdb: String, season: Int, episode: Int): Mapping? {
         if (!imdb.matches(Regex("tt[0-9]+")) || season <= 0 || episode <= 0) return null
         fun coordinate(mapping: Mapping): Pair<Int, Int>? {
-            if (mapping.imdb != imdb || mapping.imdbSeason != season ||
+            if (mapping.episodeImdb != imdb || mapping.imdbSeason != season ||
                 mapping.tvdbAbsoluteOrder != false || mapping.tvdbRanges.isNotEmpty()) return null
             val start = mapping.imdbFromEpisode ?: return null
             val tvdbStart = mapping.tvdbFromEpisode ?: return null
@@ -248,7 +256,7 @@ internal object ElevateAnimeIdResolver {
         }
         val result = EpisodeMapping(mapped.mal, mapped.anilist, local, mapped.kitsu,
             mapped.imdbSeason ?: mapped.tvdbSeason ?: mapped.tmdbSeason,
-            mapped.imdb, mapped.tmdb, mapped.imdbSeason, mapped.tmdbSeason,
+            mapped.episodeImdb, mapped.tmdb, mapped.imdbSeason, mapped.tmdbSeason,
             mapped.tmdbFromEpisode)
 
         return result
@@ -319,7 +327,7 @@ internal object ElevateAnimeIdResolver {
                         } catch (cancelled: CancellationException) { throw cancelled }
                           catch (_: Exception) { null }
                         if (exact != null) {
-                            val candidate = supplied?.takeIf { it.kitsu == exact.first && it.imdb == imdb }
+                            val candidate = supplied?.takeIf { it.kitsu == exact.first && it.episodeImdb == imdb }
                             val m = if (candidate == null) resolve("kitsu", exact.first, feature)
                                 else if (candidate.hasIds(requiredIds)) candidate
                                 else supplementSeason(candidate, resolve("kitsu", exact.first, feature))
@@ -342,7 +350,7 @@ internal object ElevateAnimeIdResolver {
                                 supplementSeason(candidate, resolve("kitsu", candidate.kitsu, feature))
                             return VerifiedEpisode(result, local, "AIO_TVDB_RANGE")
                         }
-                        val candidate = supplied?.takeIf { it.imdb == imdb && it.matchesSeason(season) }
+                        val candidate = supplied?.takeIf { it.episodeImdb == imdb && it.matchesSeason(season) }
                         verifyRange(candidate)?.let { return@withTimeoutOrNull it }
                         val mapped = resolveByField("imdbId", imdb, season, trace = feature, allowSplitSeasons = true)
                         if (mapped != candidate) verifyRange(mapped)?.let { return@withTimeoutOrNull it }
@@ -913,7 +921,8 @@ internal object ElevateAnimeIdResolver {
                             },
                             tvdbRanges,
                             data.optJSONObject("imdb")?.optInt("fromEpisode")?.takeIf { it > 0 },
-                            data.optJSONObject("trakt")?.optInt("fromEpisode")?.takeIf { it > 0 }
+                            data.optJSONObject("trakt")?.optInt("fromEpisode")?.takeIf { it > 0 },
+                            data.optJSONObject("imdb")?.optString("id")?.takeIf { it.matches(Regex("tt[0-9]+")) }
                         )
                         MetaTrace.log("ANIME_HOST", "query=$queryKey host=$host result=MATCH tmdbSeason=${result?.tmdbSeason} ranges=${result?.tmdbRanges?.size ?: 0}")
                         acceptedAt = if (host == "DISK") disk?.at ?: System.currentTimeMillis() else System.currentTimeMillis()

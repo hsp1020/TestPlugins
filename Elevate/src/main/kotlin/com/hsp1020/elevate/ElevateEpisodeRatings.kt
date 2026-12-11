@@ -24,7 +24,8 @@ import kotlin.math.roundToInt
 /** Presentation only. The native episode score, identity and playback payload remain untouched. */
 internal class ElevateEpisodeRatings(private val fragment: Fragment, private val artwork: Resources?) {
     data class Input(val data: String, val season: Int, val number: Int,
-        val target: Triple<String, Int, Int>? = null, val date: String? = null)
+        val target: Triple<String, Int, Int>? = null, val date: String? = null,
+        val sourceDate: String? = null)
 
     companion object {
         private val localId = Regex("^(${ElevateMediaIdentity.animePrefixPattern}):([1-9][0-9]*)(?::([0-9]+))?(?::([1-9][0-9]*))?$")
@@ -224,35 +225,6 @@ internal class ElevateEpisodeRatings(private val fragment: Fragment, private val
                 result[input.data] = score
             }
 
-            val targets = inputs.filter { it.season > 0 && it.number > 0 &&
-                it.target?.let { target -> validTmdb(target.first) && target.second >= 0 && target.third > 0 } == true }
-                .groupBy { it.target!!.first }
-            // Publish each completed title before awaiting the others so a timeout
-            // cannot discard an already completed TMDB match.
-            val direct = targets.map { (tmdb, items) ->
-                async {
-                    val index = graphRows(tmdb)
-                    synchronized(indexes) {
-                        indexes[tmdb] = index
-                        for (input in items) {
-                            val target = input.target!!
-                            index?.tmdb?.get(target.second to target.third)?.let { accept(input, it) }
-                        }
-                    }
-                }
-            }
-            direct.awaitAll()
-            val unmapped = indexes.filterValues { index ->
-                index?.imdb?.values?.any { it.tmdb == null && validScore(it.rating) } == true ||
-                    index?.mal?.values?.any { it.tmdb == null } == true
-            }
-            val lookups = inputs.filter { input ->
-                val target = input.target
-                // A matched but unrated row goes straight to SIMKL.
-                input.data !in result && (target == null || unmapped[target.first]?.let { index ->
-                    (target.second to target.third) !in index.tmdb
-                } == true)
-            }.mapNotNull { lookup(it, ids, titleId) }
             val supplied = ElevateAnimeIdResolver.sourceKitsuImdbIdentities(sourceKitsuData)
             // Reuse exact local IDs, including already verified IMDb -> local
             // mappings. No resolver or MAL network request is needed here.
@@ -275,21 +247,73 @@ internal class ElevateEpisodeRatings(private val fragment: Fragment, private val
                 val verified = ElevateAnimeIdResolver.cachedVerifiedEpisode(coord.first, coord.second, coord.third)
                 val fromVerified = verified?.let { hit -> hit.mapping.mal?.let { it to hit.localEpisode } }
                 val fromSource = source?.let { (kitsu, local) ->
-                    val mal = (mappings.filter { it.kitsu == kitsu && (it.imdb == null || it.imdb == coord.first) }
+                    val mal = (mappings.filter { it.kitsu == kitsu && (it.episodeImdb == null || it.episodeImdb == coord.first) }
                         .mapNotNull { it.mal } + listOfNotNull(ids.mal?.takeIf { ids.kitsu == kitsu }))
                         .distinct().singleOrNull()
                     mal?.let { it to local }
                 }
                 return listOfNotNull(fromVerified, fromSource).distinct().singleOrNull()
             }
-            val malCoordinates = lookups.mapNotNull { item ->
+            val allLookups = inputs.mapNotNull { lookup(it, ids, titleId) }
+            val localClaims = allLookups.mapNotNull { item ->
                 malCoordinate(item)?.let { item to it }
+            }
+            val malCoordinates = localClaims.groupBy { it.second }.values.flatMap { claims ->
+                if (claims.map { it.first.input.season to it.first.input.number }.distinct().size == 1) claims
+                else emptyList()
             }.toMap()
-            val malGroups = malCoordinates.mapNotNull { (item, mal) ->
+            val malByData = malCoordinates.entries.associate { it.key.input.data to it.value }
+            fun malBelongsToTitle(mal: Pair<String, Int>, tmdb: String): Boolean {
+                val claims = (mappings.filter { it.mal == mal.first }.mapNotNull { it.tmdb } +
+                    listOfNotNull(ids.tmdb?.takeIf { ids.mal == mal.first })).distinct()
+                return claims.isEmpty() || tmdb in claims
+            }
+            val targets = inputs.filter { it.season > 0 && it.number > 0 &&
+                it.target?.let { target -> validTmdb(target.first) && target.second >= 0 && target.third > 0 } == true }
+                .groupBy { it.target!!.first }
+            // Publish each completed title before awaiting the others so a timeout
+            // cannot discard an already completed TMDB match.
+            val direct = targets.map { (tmdb, items) ->
+                async {
+                    val index = graphRows(tmdb)
+                    synchronized(indexes) {
+                        indexes[tmdb] = index
+                        for (input in items) {
+                            val target = input.target!!
+                            val row = index?.tmdb?.get(target.second to target.third)
+                            val mal = malByData[input.data]
+                            val local = mal?.takeIf { malBelongsToTitle(it, tmdb) }
+                                ?.let { index?.mal?.get(it) }
+                            // A proven local identity is independent of provider season layout.
+                            if (local != null) accept(input, local)
+                            else if (row != null && (mal == null || row.mal == null || row.mal == mal))
+                                accept(input, row)
+                        }
+                    }
+                }
+            }
+            direct.awaitAll()
+            val unmapped = indexes.filterValues { index ->
+                index?.imdb?.values?.any { it.tmdb == null && validScore(it.rating) } == true ||
+                    index?.mal?.values?.any { it.tmdb == null } == true
+            }
+            val lookups = allLookups.filter { item ->
+                val input = item.input
+                val target = input.target
+                input.data !in result && (target == null ||
+                    malCoordinates[item]?.let { malBelongsToTitle(it, target.first) &&
+                        indexes[target.first]?.mal?.containsKey(it) == true } == true ||
+                    unmapped[target.first]?.let { index ->
+                        (target.second to target.third) !in index.tmdb
+                    } == true)
+            }
+
+            val malGroups = lookups.mapNotNull { item ->
+                val mal = malCoordinates[item] ?: return@mapNotNull null
                 val target = item.input.target?.first
                 val tmdb = target ?: (mappings.filter { it.mal == mal.first }.mapNotNull { it.tmdb } +
                     listOfNotNull(ids.tmdb?.takeIf { ids.mal == mal.first })).distinct().singleOrNull()
-                tmdb?.takeIf(::validTmdb)?.let { it to item }
+                tmdb?.takeIf { validTmdb(it) && malBelongsToTitle(mal, it) }?.let { it to item }
             }.groupBy({ it.first }, { it.second })
             loadTitles(malGroups.keys)
             val malMatched = mutableSetOf<Lookup>()
@@ -298,10 +322,8 @@ internal class ElevateEpisodeRatings(private val fragment: Fragment, private val
                 for (item in items) {
                     val mal = malCoordinates[item] ?: continue
                     val row = index.mal[mal] ?: continue
-                    // A known local identity with no score, or a conflicting
-                    // explicit TMDB coordinate, must not pick another IMDb row.
+                    // Even an unrated exact MAL row must not pick another IMDb row.
                     malMatched.add(item)
-                    if (item.input.target != null && row.tmdb != null) continue
                     accept(item.input, row)
                 }
             }
@@ -325,7 +347,7 @@ internal class ElevateEpisodeRatings(private val fragment: Fragment, private val
                 val kind = key.substringBefore(':')
                 val id = key.substringAfter(':')
                 val candidates = mappings.filter { mappingKey(it, kind) == id }
-                    .mapNotNull { it.imdb }.distinct()
+                    .mapNotNull { it.episodeImdb }.distinct()
                 val imdb = if (candidates.isEmpty()) ids.imdb else candidates.singleOrNull()
                 if (imdb != null) pending.getOrPut(imdb) { mutableListOf() }.add(item)
             }
@@ -340,7 +362,7 @@ internal class ElevateEpisodeRatings(private val fragment: Fragment, private val
 
             fun title(item: Lookup, imdb: String): String? {
                 val key = item.key
-                val paired = mappings.filter { it.imdb == imdb }
+                val paired = mappings.filter { it.episodeImdb == imdb }
                 val exact = key?.let {
                     paired.filter { m -> mappingKey(m, it.substringBefore(':')) == it.substringAfter(':') }
                 }.orEmpty()
@@ -351,7 +373,7 @@ internal class ElevateEpisodeRatings(private val fragment: Fragment, private val
                 val chosen = if (target != null) {
                     if (target in candidates) target
                     else if (candidates.isEmpty() && ids.imdb == imdb &&
-                        mappings.none { it.tmdb == target && it.imdb != null && it.imdb != imdb }) target
+                        mappings.none { it.tmdb == target && it.episodeImdb != null && it.episodeImdb != imdb }) target
                     else null
                 } else candidates.singleOrNull()
                 return chosen?.takeIf { it.toLongOrNull()?.let { n -> n > 0 } == true }
@@ -362,7 +384,7 @@ internal class ElevateEpisodeRatings(private val fragment: Fragment, private val
             loadTitles(groups.keys)
             for ((tmdb, items) in groups) {
                 val index = indexes[tmdb] ?: continue
-                val parents = (mappings.filter { it.tmdb == tmdb }.mapNotNull { it.imdb } +
+                val parents = (mappings.filter { it.tmdb == tmdb }.flatMap { listOfNotNull(it.imdb, it.episodeImdb) } +
                     listOfNotNull(ids.imdb?.takeIf { ids.tmdb == tmdb })).toSet()
                 // A merged title can have several IMDb parents. Its synthetic
                 // season numbers cannot safely identify an original IMDb episode.
@@ -401,7 +423,21 @@ internal class ElevateEpisodeRatings(private val fragment: Fragment, private val
                 }
             } catch (e: CancellationException) { throw e }
             catch (_: Exception) { /* The existing provider remains available. */ }
-            if (inputs.all { validScore(primary[it.data]) }) return primary
+            // A source date strictly beyond the next UTC day is unambiguously
+            // future across time zones. Missing or contradictory dates retain the legacy lookup.
+            val format = java.text.SimpleDateFormat("yyyy-MM-dd", Locale.ROOT).apply {
+                isLenient = false
+                timeZone = java.util.TimeZone.getTimeZone("UTC")
+            }
+            val tomorrow = System.currentTimeMillis() / 86_400_000L + 1
+            fun day(raw: String?): Long? = raw?.take(10)?.takeIf {
+                it.matches(Regex("[0-9]{4}-[0-9]{2}-[0-9]{2}"))
+            }?.let { runCatching { format.parse(it)?.time?.div(86_400_000L) }.getOrNull() }
+            if (inputs.all { input ->
+                    validScore(primary[input.data]) ||
+                        (day(input.sourceDate)?.let { it > tomorrow } == true &&
+                            (input.date == null || day(input.date)?.let { it > tomorrow } == true))
+                }) return primary
             val fallback = try {
                 fetchSimkl(inputs, ids, titleId, mappings, anime, sourceExactSeasons, sourceKitsuData)
             } catch (e: CancellationException) { throw e }
@@ -503,11 +539,11 @@ internal class ElevateEpisodeRatings(private val fragment: Fragment, private val
                         async {
                             fallbackGate.withPermit {
                                 val (imdb, season) = key
-                                if (mappings.any { it.imdb == imdb && it.imdbSeason == season &&
+                                if (mappings.any { it.episodeImdb == imdb && it.imdbSeason == season &&
                                         it.simkl != null && it.tvdb != null && it.tvdbFromEpisode != null &&
                                         it.imdbFromEpisode != null }) return@withPermit null
                                 val mapped = ElevateAnimeIdResolver.resolveImdbSeason(imdb, season, "EPISODE_RATINGS")
-                                    ?.takeIf { it.imdb == imdb && it.imdbSeason == season && it.simkl != null }
+                                    ?.takeIf { it.episodeImdb == imdb && it.imdbSeason == season && it.simkl != null }
                                 mapped ?: ElevateAnimeIdResolver.verifiedEpisode(imdb, season,
                                     rows.minOf { it.third }, feature = "EPISODE_RATINGS")?.mapping
                             }
@@ -540,12 +576,18 @@ internal class ElevateEpisodeRatings(private val fragment: Fragment, private val
                         }
                     }
                 }
-                if (completed.size < lookups.size && ids.imdb != null) {
+                if (completed.size < lookups.size) {
                     val pending = lookups.filter { it.key?.substringBefore(':') in ElevateMediaIdentity.animePrefixes &&
-                        it.input.data !in completed }
-                    if (pending.isNotEmpty()) {
-                        val bridge = splitRatings(pending, ids.imdb, ratingMappings,
-                            exact[ids.imdb] ?: supplied?.takeIf { it.first == ids.imdb }?.second)
+                        it.input.data !in completed }.mapNotNull { item ->
+                        val key = item.key ?: return@mapNotNull null
+                        val parents = ratingMappings.filter { mappingKey(it, key.substringBefore(':')) == key.substringAfter(':') }
+                            .mapNotNull { it.episodeImdb }.distinct()
+                        val parent = if (parents.isEmpty()) ids.imdb else parents.singleOrNull()
+                        parent?.let { it to item }
+                    }.groupBy({ it.first }, { it.second })
+                    for ((parent, items) in pending) {
+                        val bridge = splitRatings(items, parent, ratingMappings,
+                            exact[parent] ?: supplied?.takeIf { it.first == parent }?.second)
                         completed.putAll(bridge)
                     }
                 }
@@ -564,7 +606,7 @@ internal class ElevateEpisodeRatings(private val fragment: Fragment, private val
                 if (kind !in ElevateMediaIdentity.animePrefixes) continue
                 sourceIds[key] = if (kind == "kitsu") id else {
                     fun matches(m: ElevateAnimeIdResolver.Mapping) =
-                        mappingKey(m, kind) == id && (m.imdb == null || m.imdb == imdb)
+                        mappingKey(m, kind) == id && (m.episodeImdb == null || m.episodeImdb == imdb)
                     mappings.filter(::matches).mapNotNull { it.kitsu }.distinct().singleOrNull()
                         ?: ElevateAnimeIdResolver.resolve(kind, id)?.takeIf(::matches)?.kitsu
                 }
@@ -601,7 +643,10 @@ internal class ElevateEpisodeRatings(private val fragment: Fragment, private val
                 val imdbStart = mapping.imdbFromEpisode ?: continue
                 val tvdbStart = mapping.tvdbFromEpisode ?: continue
                 val title = SimklCatalog.detail(simkl)?.title?.takeIf {
-                    it.ids["imdb"] == imdb && it.ids["tvdb"] == parent
+                    it.ids["tvdb"] == parent && (it.ids["imdb"] == imdb ||
+                        mapping.episodeImdb == imdb && key.first?.let { local ->
+                            matchesCatalogTitle(it, local.substringBefore(':'), local.substringAfter(':'), mapping)
+                        } == true)
                 } ?: continue
                 val rows = SimklCatalog.rows(title.id)?.groupBy { it.season to it.episode }
                     ?: continue
@@ -617,7 +662,7 @@ internal class ElevateEpisodeRatings(private val fragment: Fragment, private val
         }
 
         private data class Coordinate(val tvdb: String, val imdb: String, val season: Int, val episode: Int)
-        private data class Anchor(val tvdb: String, val season: Int, val offset: Int)
+        private data class Anchor(val tvdb: String, val season: Int, val offset: Int, val catalogImdb: String)
 
         private fun imdbCoordinate(item: Lookup, explicitOnly: Boolean = false): Triple<String, Int, Int>? {
             if (!explicitOnly && item.imdb != null && item.season != null)
@@ -653,7 +698,7 @@ internal class ElevateEpisodeRatings(private val fragment: Fragment, private val
                 val season = hit.row.season?.takeIf { it > 0 } ?: continue
                 val number = hit.row.episode ?: continue
                 anchors.getOrPut(source.first to source.second) { mutableSetOf() }
-                    .add(Anchor(tvdb, season, number - source.third))
+                    .add(Anchor(tvdb, season, number - source.third, source.first))
             }
             fun coordinate(item: Lookup): Coordinate? {
                 val source = imdbCoordinate(item)
@@ -661,18 +706,18 @@ internal class ElevateEpisodeRatings(private val fragment: Fragment, private val
                     val observed = anchors[source.first to source.second].orEmpty()
                     if (observed.size > 1) return null
                     val anchor = observed.singleOrNull() ?: mappings.mapNotNull { mapping ->
-                        if (mapping.imdb != source.first || mapping.imdbSeason != source.second ||
+                        if (mapping.episodeImdb != source.first || mapping.imdbSeason != source.second ||
                             mapping.tvdbAbsoluteOrder != false) return@mapNotNull null
                         val parent = mapping.tvdb ?: return@mapNotNull null
                         val season = mapping.tvdbSeason ?: return@mapNotNull null
                         val imdbStart = mapping.imdbFromEpisode ?: return@mapNotNull null
                         val tvdbStart = mapping.tvdbFromEpisode ?: return@mapNotNull null
-                        Anchor(parent, season, tvdbStart - imdbStart)
+                        Anchor(parent, season, tvdbStart - imdbStart, mapping.imdb ?: source.first)
                     }.distinct().singleOrNull()
                     if (anchor != null) {
                         val n = source.third.toLong() + anchor.offset
                         if (n in 1L..Int.MAX_VALUE.toLong())
-                            return Coordinate(anchor.tvdb, source.first, anchor.season, n.toInt())
+                            return Coordinate(anchor.tvdb, anchor.catalogImdb, anchor.season, n.toInt())
                     }
                 }
                 val key = item.key ?: return null

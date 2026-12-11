@@ -298,8 +298,7 @@ internal object ElevateEpisodeMapping {
         val byDay = videos.filter { dates[it.index] != null }
             .groupBy { dates[it.index]!! }
         val nativeDate = java.text.SimpleDateFormat("yyyy-MM-dd", Locale.ROOT)
-        val kitsuAbsolute = if (anime && imdb != null && byAbsolute.isNotEmpty())
-            ElevateAnimeIdResolver.kitsuApiImdbAbsolutes(imdb) else emptyMap()
+        val kitsuAbsolutes = mutableMapOf<String, Map<Pair<Int, Int>, Int>>()
         val used = mutableSetOf<Int>()
         val mappedEpisodes = LinkedHashMap<Pair<Int, Int>, EpisodeMeta>()
         val lastBySeason = mutableMapOf<Pair<String, Int>, Int>()
@@ -354,14 +353,19 @@ internal object ElevateEpisodeMapping {
             val offsetKey = mapping?.tmdbSeason?.let { mapping.tmdb.orEmpty() to it }
             val fromEpisode = mapping?.tmdbFromEpisode
                 ?: offsetKey?.let { lastBySeason[it]?.plus(1) } ?: 1
+            val episodeImdb = if (titleScoped) mapping?.episodeImdb ?: imdb else imdb
             val imdbSeason = if (titleScoped) mapping?.imdbSeason?.takeIf {
-                mapping.imdb == imdb
+                mapping.episodeImdb == episodeImdb
             } else season
             val imdbNumber = episode.episode +
                 (if (titleScoped) (mapping?.imdbFromEpisode ?: 1) - 1 else 0)
-            val absolute = sourceStatuses[key]?.absolute ?: imdbSeason?.let {
-                kitsuAbsolute[it to imdbNumber]
-            }?.takeIf { it != episode.episode || !titleScoped && season == 1 }
+            val absolute = sourceStatuses[key]?.absolute ?: if (anime && episodeImdb != null &&
+                imdbSeason != null && byAbsolute.isNotEmpty()) {
+                if (!kitsuAbsolutes.containsKey(episodeImdb))
+                    kitsuAbsolutes[episodeImdb] = ElevateAnimeIdResolver.kitsuApiImdbAbsolutes(episodeImdb)
+                kitsuAbsolutes[episodeImdb]?.get(imdbSeason to imdbNumber)
+                    ?.takeIf { it != episode.episode || !titleScoped && season == 1 }
+            } else null
             val range = absolute?.let { n -> mapping?.tmdbRanges?.singleOrNull {
                 n >= it.start && (it.end == null || n <= it.end)
             } }
@@ -996,8 +1000,7 @@ internal object ElevateEpisodeMapping {
             fun free(key: Pair<Int, Int>, target: Triple<String, Int, Int>) =
                 target !in used && target !in reserved &&
                     (sourceOwners[target]?.let { it == key } != false)
-            var imdbKitsuLoaded = false
-            var imdbKitsu = emptyMap<Pair<Int, Int>, Int>()
+            val imdbKitsu = mutableMapOf<String, Map<Pair<Int, Int>, Int>>()
             val titleKitsu = mutableMapOf<String, Map<Int, Int>>()
             for (appSeason in seasons.sorted()) {
                 if (appSeason in completeSourceSeasons) {
@@ -1026,7 +1029,7 @@ internal object ElevateEpisodeMapping {
                 val fromEpisode = mapping?.tmdbFromEpisode ?: priorEnd?.plus(1) ?: 1
                 val sourceFromEpisode = if (titleScoped) 1 else mapping?.run {
                     when {
-                        imdbSeason == appSeason && imdbFromEpisode != null -> imdbFromEpisode
+                        episodeImdb == imdb && imdbSeason == appSeason && imdbFromEpisode != null -> imdbFromEpisode
                         tvdbSeason == appSeason && tvdbFromEpisode != null -> tvdbFromEpisode
                         traktSeason == appSeason && traktFromEpisode != null -> traktFromEpisode
                         tmdbSeason == appSeason && tmdbFromEpisode != null -> tmdbFromEpisode
@@ -1096,15 +1099,17 @@ internal object ElevateEpisodeMapping {
                     var kitsuAbsolute: Int? = null
                     var kitsuKey: Pair<Int, Int>? = null
                     if (aioKey == null && suppliedKey == null && anime) {
-                        if (imdb != null && !imdbKitsuLoaded && key !in skipFallback) {
-                            imdbKitsu = ElevateAnimeIdResolver.kitsuApiImdbAbsolutes(imdb)
-                            imdbKitsuLoaded = true
-                        }
+                        val episodeImdb = if (titleScoped && !isSpecial) mapping?.episodeImdb ?: imdb else imdb
                         val imdbSeason = if (isSpecial) 0 else if (titleScoped)
-                            mapping?.imdbSeason?.takeIf { mapping.imdb == imdb } else appSeason
+                            mapping?.imdbSeason?.takeIf { mapping.episodeImdb == episodeImdb } else appSeason
                         val imdbNumber = number + (if (titleScoped && !isSpecial)
                             (mapping?.imdbFromEpisode ?: 1) - 1 else 0)
-                        val imdbAbsolute = imdbSeason?.let { imdbKitsu[it to imdbNumber] }
+                        val imdbAbsolute = if (explicitAbsolutes[key] == null &&
+                            episodeImdb != null && imdbSeason != null) {
+                            if (!imdbKitsu.containsKey(episodeImdb) && key !in skipFallback)
+                                imdbKitsu[episodeImdb] = ElevateAnimeIdResolver.kitsuApiImdbAbsolutes(episodeImdb)
+                            imdbKitsu[episodeImdb]?.get(imdbSeason to imdbNumber)
+                        } else null
                         kitsuAbsolute = explicitAbsolutes[key] ?: imdbAbsolute
                             ?: if (seasons.count { it > 0 } == 1 && kitsuId != null && !isSpecial) {
                                 if (!titleKitsu.containsKey(kitsuId) && key !in skipFallback)

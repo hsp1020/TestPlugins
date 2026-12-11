@@ -267,8 +267,8 @@ internal object ElevateMediaIdentity {
                     continue
                 }
                 val alternate = row.optString("alternateImdbId").takeIf(imdbPattern::matches)
-                val imdbFirst = n("alternateImdbFromEpisode").takeIf { alternate == null || alternate == imdb }
-                val first = listOf("imdb" to imdbFirst, "tvdb" to n("tvdbFromEpisode"),
+                val imdbFirst = n("alternateImdbFromEpisode")
+                val first = listOf("imdb" to imdbFirst.takeIf { alternate == null || alternate == imdb }, "tvdb" to n("tvdbFromEpisode"),
                     "trakt" to n("traktFromEpisode"), "tmdb" to n("tmdbFromEpisode"))
                     .firstOrNull { (prefix, _) -> n(prefix + "Season") == season }?.second
                 put(season, ElevateAnimeIdResolver.Mapping(
@@ -281,7 +281,7 @@ internal object ElevateMediaIdentity {
                     tvdbAbsoluteOrder = row.opt("tvdbAbsoluteOrder") as? Boolean,
                     tvdbRanges = tvdbRanges,
                     imdbFromEpisode = imdbFirst,
-                    traktFromEpisode = n("traktFromEpisode")))
+                    traktFromEpisode = n("traktFromEpisode"), alternateImdbId = alternate))
             }
         }
         parsedSeasonMappings = ParsedSeasonMappings(raw, identity.imdb, anchorTmdb, result)

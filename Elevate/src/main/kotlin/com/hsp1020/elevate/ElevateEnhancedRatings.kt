@@ -206,11 +206,17 @@ internal class ElevateEnhancedRatings(
                     return@launch
                 }
                 val (resolution, references) = resolved
+                val sourceStatuses = ElevateEpisodeMapping.sourceEpisodeStatuses(syncData)
+                val nativeDate = java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.ROOT)
+                val sourceDates = all.associate { ep ->
+                    ep.data to ep.airDate?.let { nativeDate.format(java.util.Date(it)) }
+                }
                 val inputs = references.mapNotNull { ref ->
                     if (ref.season <= 0 || ref.number <= 0 || ref.season == resolution.specialSeason)
                         return@mapNotNull null
                     val match = resolution.matches[ref.season to ref.number]
-                    ElevateEpisodeRatings.Input(ref.data, ref.season, ref.number, match?.target, match?.date)
+                    ElevateEpisodeRatings.Input(ref.data, ref.season, ref.number, match?.target, match?.date,
+                        sourceStatuses[ref.season to ref.number]?.date ?: sourceDates[ref.data])
                 }
                 val tmdbScores = references.mapNotNull { ref ->
                     val score = resolution.matches[ref.season to ref.number]?.score
