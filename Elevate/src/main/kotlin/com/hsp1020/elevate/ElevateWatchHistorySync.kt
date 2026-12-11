@@ -2644,7 +2644,8 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
             val same = parts.map { it.draft.status }.distinct().singleOrNull()
             val status = if (same == SyncWatchType.COMPLETED && watched != total) SyncWatchType.WATCHING
                 else same ?: if (watched == total) SyncWatchType.COMPLETED
-                    else if (watched > 0) SyncWatchType.WATCHING else SyncWatchType.NONE
+                    else if (watched > 0 || parts.any { it.draft.status == SyncWatchType.WATCHING })
+                        SyncWatchType.WATCHING else SyncWatchType.NONE
             val score = parts.map { it.draft.score }.distinctBy { it?.toInt(10) }.singleOrNull()
             return Draft(status, watched, score)
         }
@@ -2850,11 +2851,22 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
             val progress = ElevateWatchHistoryRules.splitProgress(parts.map { it.count },
                 parts.map { it.draft.watched }, if (draft.explicitNone) 0 else draft.watched)
                 ?: return false to false
+            val explicitWatching = draft.explicitStatus && draft.status == SyncWatchType.WATCHING
+            // Starting a season at zero episodes needs at most one current entry.
+            val zeroStartIndex = if (explicitWatching && draft.watched == 0)
+                parts.indexOfFirst { it.draft.status == SyncWatchType.WATCHING }.takeIf { it >= 0 } ?: 0
+                else -1
             val desired = parts.mapIndexed { index, part ->
                 val old = part.draft
                 val watched = progress[index]
                 val status = when {
                     draft.explicitNone -> SyncWatchType.NONE
+                    explicitWatching -> when {
+                        watched == part.count -> SyncWatchType.COMPLETED
+                        watched > 0 || watched != old.watched || index == zeroStartIndex -> SyncWatchType.WATCHING
+                        // Preserve untouched zero-progress entries, including NONE.
+                        else -> old.status
+                    }
                     draft.explicitStatus -> draft.status
                     watched != old.watched && watched == part.count -> SyncWatchType.COMPLETED
                     watched != old.watched && (old.status == SyncWatchType.COMPLETED ||
