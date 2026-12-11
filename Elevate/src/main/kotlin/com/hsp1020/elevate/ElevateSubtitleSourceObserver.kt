@@ -24,15 +24,13 @@ internal class ElevateSubtitleSourceObserver {
                 (kind.contains("json", true) || kind.isBlank())) {
                 runCatching {
                     val json = JSONObject(response.peekBody(length).string())
-                    val addon = request.url.toString()
-                        .substringBefore("/subtitles/").substringBefore("/stream/")
                     val listUrl = if (request.url.encodedPath.contains("/subtitles/"))
                         request.url.toString() else null
                     fun addTrack(item: JSONObject, pos: Int, lookup: String?) {
                         val url = item.optString("url")
                         if (!url.startsWith("http://", true) &&
                             !url.startsWith("https://", true)) return
-                        if (!ElevateSubMaker.isMakeUrl(url)) return
+                        val addon = ElevateSubMaker.makeAddonIdentity(url) ?: return
                         val headers = mutableMapOf<String, String>()
                         item.optJSONObject("headers")?.let { objectHeaders ->
                             objectHeaders.keys().forEach { key ->

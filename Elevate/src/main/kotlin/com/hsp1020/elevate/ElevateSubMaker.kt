@@ -67,20 +67,38 @@ internal object ElevateSubMaker {
     private class HttpFailure(val status: Int) : IOException("SubMaker HTTP " + status)
     private var clientBase: okhttp3.OkHttpClient? = null
     private var shortClient: okhttp3.OkHttpClient? = null
+    private var animeClient: okhttp3.OkHttpClient? = null
     private var longClient: okhttp3.OkHttpClient? = null
     @Synchronized
-    private fun client(long: Boolean): okhttp3.OkHttpClient {
+    private fun client(long: Boolean, animeSearch: Boolean): okhttp3.OkHttpClient {
         val base = app.baseClient
         if (clientBase !== base) {
             clientBase = base
             shortClient = null
+            animeClient = null
             longClient = null
         }
-        (if (long) longClient else shortClient)?.let { return it }
+        (when {
+            long -> longClient
+            animeSearch -> animeClient
+            else -> shortClient
+        })?.let { return it }
         return base.newBuilder().cache(null).followRedirects(false).followSslRedirects(false)
-            .readTimeout(if (long) 480L else 30L, TimeUnit.SECONDS)
-            .callTimeout(if (long) 600L else 45L, TimeUnit.SECONDS).build().also {
-                if (long) longClient = it else shortClient = it
+            .readTimeout(when {
+                long -> 480L
+                animeSearch -> 60L
+                else -> 30L
+            }, TimeUnit.SECONDS)
+            .callTimeout(when {
+                long -> 600L
+                animeSearch -> 75L
+                else -> 45L
+            }, TimeUnit.SECONDS).build().also {
+                when {
+                    long -> longClient = it
+                    animeSearch -> animeClient = it
+                    else -> shortClient = it
+                }
             }
     }
 
@@ -100,29 +118,59 @@ internal object ElevateSubMaker {
             prefs(context).getBoolean(key, false)
     fun searchEnabled(context: Context) = enabled(context, ElevateFeaturePrefs.SUBMAKER_SEARCH)
     fun translationEnabled(context: Context) = enabled(context, ElevateFeaturePrefs.SUBMAKER_TRANSLATION)
+    // Match SubMaker's optional cache-buster alias, not a particular release number.
+    private val versionSegment = Regex("""v[0-9]+(?:\.[0-9]+)*""")
+
     private fun config(context: Context): Config? {
         val url = prefs(context).getString(ElevateFeaturePrefs.SUBMAKER_URL, null)?.toHttpUrlOrNull() ?: return null
         val parts = url.pathSegments
-        if (url.username.isNotEmpty() || url.password.isNotEmpty() || parts.size < 3 ||
-            parts.last() != "manifest.json" || parts[parts.size - 3] != "addon" ||
-            parts[parts.size - 2].isBlank()) return null
-        val addon = url.newBuilder().query(null).fragment(null).removePathSegment(parts.lastIndex).build()
+        if (url.username.isNotEmpty() || url.password.isNotEmpty() ||
+            parts.size < 3 || parts.last() != "manifest.json") return null
+        val addonIndex = when {
+            parts[parts.size - 3] == "addon" -> parts.size - 3
+            parts.size >= 4 && parts[parts.size - 4] == "addon" &&
+                versionSegment.matches(parts[parts.size - 2]) -> parts.size - 4
+            else -> return null
+        }
+        val token = parts[addonIndex + 1].takeIf { it.isNotBlank() } ?: return null
+        // Use the supported unversioned transport for stable cache and provenance keys.
         val server = url.newBuilder().query(null).fragment(null)
-        repeat(3) { server.removePathSegment(parts.lastIndex - it) }
-        return Config(addon, server.build(), parts[parts.size - 2])
+        for (index in parts.lastIndex downTo addonIndex) server.removePathSegment(index)
+        val base = server.build()
+        val addon = base.newBuilder().addPathSegment("addon").addPathSegment(token)
+            .addPathSegment("").build()
+        return Config(addon, base, token)
     }
+
     private fun sameOrigin(a: HttpUrl, b: HttpUrl) =
         a.scheme == b.scheme && a.host == b.host && a.port == b.port
 
-    fun isMakeUrl(raw: String): Boolean {
-        val context = CloudStreamApp.context ?: return false
-        val cfg = config(context) ?: return false
-        val url = raw.toHttpUrlOrNull() ?: return false
-        val parts = url.pathSegments
+    private data class MakeRoute(val sourceId: String, val targetCode: String)
+    private fun makeRoute(cfg: Config, url: HttpUrl): MakeRoute? {
+        if (!sameOrigin(url, cfg.addon) || url.username.isNotEmpty() || url.password.isNotEmpty()) return null
         val prefix = cfg.addon.pathSegments.dropLast(1)
-        return sameOrigin(url, cfg.addon) && parts.size == prefix.size + 4 &&
-            parts.take(prefix.size) == prefix && parts[prefix.size + 1] == "translate"
+        val parts = url.pathSegments
+        if (parts.take(prefix.size) != prefix) return null
+        var offset = prefix.size
+        if (parts.getOrNull(offset)?.let(versionSegment::matches) == true) offset++
+        if (parts.size != offset + 3 || parts[offset] != "translate") return null
+        val source = parts[offset + 1].takeIf { it.isNotBlank() } ?: return null
+        val target = parts[offset + 2].replace(Regex("""\.(srt|vtt|sub|ass|ssa)$""", RegexOption.IGNORE_CASE), "")
+            .takeIf { it.isNotBlank() } ?: return null
+        return MakeRoute(source, target)
     }
+
+    // Both the passive observer and direct search use exactly the same addon identity.
+    // Version aliases and trailing slashes must not mark the same track as ambiguous.
+    fun makeAddonIdentity(raw: String): String? {
+        val context = CloudStreamApp.context ?: return null
+        val cfg = config(context) ?: return null
+        val url = raw.toHttpUrlOrNull() ?: return null
+        if (makeRoute(cfg, url) == null) return null
+        return cfg.addon.toString()
+    }
+
+    fun isMakeUrl(raw: String): Boolean = makeAddonIdentity(raw) != null
     private fun isLocalResult(context: Context, sub: SubtitleData): Boolean =
         sub.origin == SubtitleOrigin.DOWNLOADED_FILE &&
             runCatching { File(java.net.URI(sub.url)).parentFile?.canonicalFile ==
@@ -147,9 +195,9 @@ internal object ElevateSubMaker {
     }
 
     private suspend fun request(url: HttpUrl, body: JSONObject? = null, max: Int = MAX_BYTES,
-                                long: Boolean = false): Payload {
+                                long: Boolean = false, animeSearch: Boolean = false): Payload {
         // No provider-specific auth headers or cross-origin redirects.
-        val client = client(long)
+        val client = client(long, animeSearch)
         val builder = Request.Builder().url(url)
             .cacheControl(CacheControl.Builder().noCache().noStore().build())
         if (body != null) builder.post(body.toString().toRequestBody("application/json".toMediaType()))
@@ -158,7 +206,7 @@ internal object ElevateSubMaker {
             continuation.invokeOnCancellation { call.cancel() }
             call.enqueue(object : Callback {
                 override fun onFailure(call: Call, e: IOException) {
-                    if (continuation.isActive) continuation.resumeWithException(IOException("SubMaker request failed"))
+                    if (continuation.isActive) continuation.resumeWithException(e)
                 }
                 override fun onResponse(call: Call, response: Response) {
                     try {
@@ -338,9 +386,12 @@ internal object ElevateSubMaker {
         ?.let { SubtitleHelper.fromCodeToLangTagIETF(it)
             ?: SubtitleHelper.fromLanguageToTagIETF(it, halfMatch = true) }
 
-    private fun sourceLanguage(row: JSONObject, originals: Map<String, String>): String? {
-        val sourceId = row.optString("id").removePrefix("translate_").substringBeforeLast("_to_", "")
-        val tag = originals[sourceId] ?: languageTag(row.optString("sourceLanguage"))
+    private fun sourceLanguage(row: JSONObject, route: MakeRoute, originals: Map<String, String>): String? {
+        // The actual sourceFileId is part of the verified translate route. It
+        // matches the server's original subtitle id even when the label changes.
+        val derivedId = row.optString("id").removePrefix("translate_").substringBeforeLast("_to_", "")
+        val tag = originals[route.sourceId] ?: originals[derivedId]
+            ?: languageTag(row.optString("sourceLanguage"))
             ?: languageTag(row.optString("sourceLang"))
             ?: return null
         return SubtitleHelper.languages.firstOrNull { it.IETF_tag == tag }
@@ -352,9 +403,12 @@ internal object ElevateSubMaker {
         val url = cfg.addon.newBuilder().addPathSegment("subtitles")
             .addPathSegment(route.type).addPathSegment(route.id + ".json").build()
         val started = SystemClock.elapsedRealtime()
-        Log.i("SM_SEARCH_ROUTE", "trace=$trace type=${route.type} id=${route.id} via=${route.via}")
+        val animeSearch = route.type == "anime" ||
+            route.id.substringBefore(':').lowercase(Locale.ROOT) in ElevateMediaIdentity.animePrefixes
+        Log.i("SM_SEARCH_ROUTE", "trace=$trace type=${route.type} id=${route.id} via=${route.via} " +
+            "readTimeout=${if (animeSearch) 60 else 30} callTimeout=${if (animeSearch) 75 else 45}")
         try {
-            val response = request(url, max = 1024 * 1024)
+            val response = request(url, max = 1024 * 1024, animeSearch = animeSearch)
             val list = JSONObject(response.bytes.toString(Charsets.UTF_8)).optJSONArray("subtitles")
             val entries = (0 until (list?.length() ?: 0)).mapNotNull { list?.optJSONObject(it) }
             val originals = entries.mapNotNull { row ->
@@ -372,14 +426,21 @@ internal object ElevateSubMaker {
                 val code = languageTag(row.optString("lang_code").ifBlank { lang })
                 val headers = mutableMapOf<String, String>()
                 row.optJSONObject("headers")?.let { h -> h.keys().forEach { headers[it] = h.optString(it) } }
-                val make = isMakeUrl(parsed.toString())
-                val targetCode = if (make) parsed.pathSegments.last().substringBeforeLast('.') else null
-                val source = if (make) sourceLanguage(row, originals) else null
+                val translation = makeRoute(cfg, parsed)
+                val make = translation != null
+                val targetCode = translation?.targetCode
+                val source = translation?.let { sourceLanguage(row, it, originals) }
                 val baseName = if (make) {
                     if (lang.startsWith("Make ", true)) lang
                     else "Make " + (languageTag(targetCode)?.let(::name) ?: targetCode ?: lang)
                 } else code?.let(::name) ?: lang
-                val display = if (source != null) "$baseName ($source)" else baseName
+                val display = if (source != null && !baseName.endsWith(" ($source)", true))
+                    "$baseName ($source)" else baseName
+                if (make || lang.startsWith("Make ", true) || row.optString("id").startsWith("translate_")) {
+                    Log.i("SM_MAKE", "trace=$trace route=${route.type} row=$i recognized=$make " +
+                        "versioned=${make && parsed.pathSegments.dropLast(3).lastOrNull()?.let(versionSegment::matches) == true} " +
+                        "target=${languageTag(targetCode) ?: "unknown"} source=${source ?: "unknown"}")
+                }
                 val detail = row.optString("label").takeIf { it.isNotBlank() && it != "null" }
                     ?.substringAfter(" • ", row.optString("label")) ?: "SubMaker"
                 val subtitle = SubtitleData(display, "$detail — SubMaker", parsed.toString(),

@@ -3119,7 +3119,7 @@ open class StremioC(
                 return
             }
             runSuspendCatching {
-                val response = customSession.get(subtitleRequestUrl, timeout = if (animeIdRequest) 50L else 15L)
+                val response = customSession.get(subtitleRequestUrl, timeout = if (animeIdRequest) 60L else 15L)
                 val text = response.text
                 val res = if (text.isNotBlank()) parseJson<SubtitlesResponse>(text) else null
                 val addonSource = preferredName?.takeIf { it.isNotBlank() }
