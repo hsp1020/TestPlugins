@@ -11,10 +11,12 @@ import android.widget.TextView
 import androidx.fragment.app.Fragment
 import androidx.recyclerview.widget.RecyclerView
 import com.lagradost.cloudstream3.R
+import com.lagradost.cloudstream3.app
 import com.lagradost.cloudstream3.ui.result.EpisodeAdapter
 import kotlinx.coroutines.*
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
+import org.json.JSONArray
 import org.json.JSONObject
 import java.util.Locale
 import kotlin.math.roundToInt
@@ -92,11 +94,189 @@ internal class ElevateEpisodeRatings(private val fragment: Fragment, private val
             return Lookup(input, null, n, imdb, s)
         }
 
-        /** Resolve title-local rows once per distinct source title, never once per episode. */
+        private data class GraphRow(val rating: Double, val date: String?)
+        private data class GraphCache(val at: Long, val rows: Map<Pair<Int, Int>, GraphRow>)
+        private val graphScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        private val graphGate = Semaphore(3)
+        private val graphCache = LinkedHashMap<String, GraphCache>(32, .75f, true)
+        private val graphFlights = mutableMapOf<String, Deferred<Map<Pair<Int, Int>, GraphRow>?>>()
+
+        private fun validScore(score: Double?): Boolean =
+            score != null && score.isFinite() && score > 0 && score <= 10
+
+        private suspend fun graphRows(tmdb: String): Map<Pair<Int, Int>, GraphRow> {
+            val task = synchronized(graphCache) {
+                graphCache[tmdb]?.takeIf {
+                    System.currentTimeMillis() - it.at in 0 until 1_800_000L
+                }?.let { return it.rows }
+                graphCache.remove(tmdb)
+                graphFlights[tmdb] ?: graphScope.async(start = CoroutineStart.LAZY) {
+                    val rows = try {
+                        withTimeoutOrNull(2_000L) {
+                            graphGate.withPermit {
+                                val response = app.get("https://seriesgraph.com/api/shows/$tmdb/season-ratings",
+                                    timeout = 2L)
+                                if (response.code != 200 || response.text.length > 2 * 1024 * 1024)
+                                    return@withPermit null
+                                val seasons = JSONArray(response.text)
+                                val result = mutableMapOf<Pair<Int, Int>, GraphRow>()
+                                val seen = mutableSetOf<Pair<Int, Int>>()
+                                val duplicate = mutableSetOf<Pair<Int, Int>>()
+                                val imdbKeys = mutableMapOf<String, Pair<Int, Int>>()
+                                for (i in 0 until seasons.length()) {
+                                    val episodes = seasons.optJSONObject(i)?.optJSONArray("episodes") ?: continue
+                                    for (j in 0 until episodes.length()) {
+                                        val ep = episodes.optJSONObject(j) ?: continue
+                                        val season = ep.optInt("season_number", -1)
+                                        val number = ep.optInt("episode_number", -1)
+                                        if (season <= 0 || number <= 0) continue
+                                        val key = season to number
+                                        if (!seen.add(key)) duplicate.add(key)
+                                        val imdb = ep.optString("tconst")
+                                        if (!imdbId.matches(imdb)) continue
+                                        imdbKeys.put(imdb, key)?.let { previous ->
+                                            duplicate.add(previous)
+                                            duplicate.add(key)
+                                        }
+                                        val score = ep.optDouble("vote_average", Double.NaN)
+                                        if (validScore(score)) result[key] = GraphRow(score,
+                                            ep.optString("air_date").takeIf { it.isNotBlank() && it != "null" })
+                                    }
+                                }
+                                duplicate.forEach { result.remove(it) }
+                                result.takeIf { it.isNotEmpty() }
+                            }
+                        }
+                    } catch (e: CancellationException) { throw e }
+                    catch (_: Exception) { null }
+                    if (rows != null) synchronized(graphCache) {
+                        graphCache[tmdb] = GraphCache(System.currentTimeMillis(), rows)
+                        while (graphCache.size > 32 || graphCache.values.sumOf { it.rows.size } > 6000)
+                            graphCache.remove(graphCache.keys.first())
+                    }
+                    rows
+                }.also { pending ->
+                    graphFlights[tmdb] = pending
+                    pending.invokeOnCompletion {
+                        synchronized(graphCache) {
+                            if (graphFlights[tmdb] === pending) graphFlights.remove(tmdb)
+                        }
+                    }
+                }
+            }
+            task.start()
+            return task.await().orEmpty()
+        }
+
+        // SeriesGraph requests use TMDB title IDs, but its rows use IMDb coordinates.
+        // Never use a TMDB season/episode as an IMDb coordinate.
+        private suspend fun fetchGraph(inputs: List<Input>, ids: ElevateMediaIdentity.Ids,
+            titleId: String?, mappings: List<ElevateAnimeIdResolver.Mapping>,
+            sourceKitsuData: String?, result: MutableMap<String, Double?>) = coroutineScope {
+            val lookups = inputs.mapNotNull { lookup(it, ids, titleId) }
+            val coordinates = mutableMapOf<Lookup, Triple<String, Int, Int>>()
+            val pending = mutableMapOf<String, MutableList<Lookup>>()
+            for (item in lookups) {
+                val explicit = imdbCoordinate(item, explicitOnly = true)
+                if (explicit != null) {
+                    coordinates[item] = explicit
+                    continue
+                }
+                // A source explicitly addressed by IMDb uses its own episode ordering.
+                val origin = ids.original
+                if (item.key == null && item.imdb != null && origin == item.imdb &&
+                    !item.input.data.contains("tmdb:")) {
+                    imdbCoordinate(item)?.let { coordinates[item] = it }
+                    continue
+                }
+                val key = item.key ?: continue
+                val kind = key.substringBefore(':')
+                val id = key.substringAfter(':')
+                val candidates = mappings.filter { mappingKey(it, kind) == id }
+                    .mapNotNull { it.imdb }.distinct()
+                val imdb = if (candidates.isEmpty()) ids.imdb else candidates.singleOrNull()
+                if (imdb != null) pending.getOrPut(imdb) { mutableListOf() }.add(item)
+            }
+            val supplied = ElevateAnimeIdResolver.sourceKitsuImdbIdentities(sourceKitsuData)
+            // Reuse the same title-local reverse lookup as the SIMKL split bridge.
+            val reversed = pending.map { (imdb, items) ->
+                async {
+                    reverseImdb(items, imdb, mappings, supplied?.takeIf { it.first == imdb }?.second)
+                        .map { (item, season, episode) -> item to Triple(imdb, season, episode) }
+                }
+            }.awaitAll().flatten()
+            reversed.forEach { (item, coordinate) -> coordinates[item] = coordinate }
+
+            fun title(item: Lookup, imdb: String): String? {
+                val key = item.key
+                val paired = mappings.filter { it.imdb == imdb }
+                val exact = key?.let {
+                    paired.filter { m -> mappingKey(m, it.substringBefore(':')) == it.substringAfter(':') }
+                }.orEmpty()
+                val candidates = ((if (exact.isNotEmpty()) exact else paired).mapNotNull { it.tmdb } +
+                    listOfNotNull(ids.tmdb?.takeIf { ids.imdb == imdb })).distinct()
+                val target = item.input.target?.first
+                // The existing verified target can disambiguate a multi-title mapping.
+                val chosen = if (target != null) {
+                    if (target in candidates) target
+                    else if (candidates.isEmpty() && ids.imdb == imdb &&
+                        mappings.none { it.tmdb == target && it.imdb != null && it.imdb != imdb }) target
+                    else null
+                } else candidates.singleOrNull()
+                return chosen?.takeIf { it.toLongOrNull()?.let { n -> n > 0 } == true }
+            }
+            val groups = coordinates.mapNotNull { (item, coordinate) ->
+                title(item, coordinate.first)?.let { it to (item to coordinate) }
+            }.groupBy({ it.first }, { it.second })
+            groups.map { (tmdb, items) ->
+                async {
+                    val rows = graphRows(tmdb)
+                    val format = java.text.SimpleDateFormat("yyyy-MM-dd", Locale.ROOT).apply {
+                        isLenient = false
+                        timeZone = java.util.TimeZone.getTimeZone("UTC")
+                    }
+                    for ((item, coord) in items) {
+                        val row = rows[coord.second to coord.third] ?: continue
+                        val expected = item.input.date?.take(10)
+                        val actual = row.date?.take(10)
+                        if (expected != null && actual != null) {
+                            val days = runCatching {
+                                kotlin.math.abs(format.parse(expected)!!.time - format.parse(actual)!!.time) / 86_400_000L
+                            }.getOrNull()
+                            if (days != null && days >= 30) continue
+                        }
+                        synchronized(result) { result[item.input.data] = row.rating }
+                    }
+                }
+            }.awaitAll()
+            Unit
+        }
+
+        /** Prefer SeriesGraph; keep the full legacy request for any missing score. */
         suspend fun fetch(inputs: List<Input>, ids: ElevateMediaIdentity.Ids, titleId: String?,
             mappings: List<ElevateAnimeIdResolver.Mapping>, anime: Boolean,
             sourceExactSeasons: Set<Int> = emptySet(),
-            sourceKitsuData: String? = null): Map<String, Double?> = coroutineScope {
+            sourceKitsuData: String? = null): Map<String, Double?> {
+            val primary = mutableMapOf<String, Double?>()
+            try {
+                withTimeoutOrNull(2_000L) {
+                    fetchGraph(inputs, ids, titleId, mappings, sourceKitsuData, primary)
+                }
+            } catch (e: CancellationException) { throw e }
+            catch (_: Exception) { /* The existing provider remains available. */ }
+            if (inputs.all { validScore(primary[it.data]) }) return primary
+            val fallback = try {
+                fetchSimkl(inputs, ids, titleId, mappings, anime, sourceExactSeasons, sourceKitsuData)
+            } catch (e: CancellationException) { throw e }
+            catch (_: Exception) { emptyMap() }
+            return fallback + primary
+        }
+
+        /** Resolve title-local rows once per distinct source title, never once per episode. */
+        private suspend fun fetchSimkl(inputs: List<Input>, ids: ElevateMediaIdentity.Ids, titleId: String?,
+            mappings: List<ElevateAnimeIdResolver.Mapping>, anime: Boolean,
+            sourceExactSeasons: Set<Int>,
+            sourceKitsuData: String?): Map<String, Double?> = coroutineScope {
             val completed = mutableMapOf<String, Double?>()
             withTimeoutOrNull(12_000L) {
                 if (!anime) return@withTimeoutOrNull fetchTv(inputs, ids)
@@ -236,11 +416,10 @@ internal class ElevateEpisodeRatings(private val fragment: Fragment, private val
             } ?: completed
         }
 
-        // Presentation-only reverse lookup for a local anime title not listed by Simkl.
         // Preserve the source identity; use the Kitsu API's own ID only for its episode table.
-        private suspend fun splitRatings(pending: List<Lookup>, imdb: String,
+        private suspend fun reverseImdb(pending: List<Lookup>, imdb: String,
             mappings: List<ElevateAnimeIdResolver.Mapping>,
-            supplied: Map<Pair<Int, Int>, Pair<String, Int>>?): Map<String, Double?> {
+            supplied: Map<Pair<Int, Int>, Pair<String, Int>>?): List<Triple<Lookup, Int, Int>> {
             val sourceIds = mutableMapOf<String, String?>()
             for (key in pending.mapNotNull { it.key }.distinct()) {
                 val kind = key.substringBefore(':')
@@ -260,12 +439,20 @@ internal class ElevateEpisodeRatings(private val fragment: Fragment, private val
                 }) sourceReverse
                 else ElevateAnimeIdResolver.kitsuApiImdbIdentities(imdb).entries
                     .groupBy({ it.value }, { it.key })
-            val groups = pending.mapNotNull { item ->
+            return pending.mapNotNull { item ->
                 val key = item.key ?: return@mapNotNull null
                 val kitsu = sourceIds[key] ?: return@mapNotNull null
                 val coord = reverse[kitsu to item.number]?.distinct()?.singleOrNull() ?: return@mapNotNull null
                 Triple(item, coord.first, coord.second)
-            }.groupBy { it.first.key to it.second }
+            }
+        }
+
+        // Presentation-only reverse lookup for a local anime title not listed by Simkl.
+        private suspend fun splitRatings(pending: List<Lookup>, imdb: String,
+            mappings: List<ElevateAnimeIdResolver.Mapping>,
+            supplied: Map<Pair<Int, Int>, Pair<String, Int>>?): Map<String, Double?> {
+            val groups = reverseImdb(pending, imdb, mappings, supplied)
+                .groupBy { it.first.key to it.second }
             val result = mutableMapOf<String, Double?>()
             for ((key, items) in groups) {
                 val first = items.minOf { it.third }
@@ -295,17 +482,19 @@ internal class ElevateEpisodeRatings(private val fragment: Fragment, private val
         private data class Coordinate(val tvdb: String, val imdb: String, val season: Int, val episode: Int)
         private data class Anchor(val tvdb: String, val season: Int, val offset: Int)
 
-        private fun imdbCoordinate(item: Lookup): Triple<String, Int, Int>? {
-            if (item.imdb != null && item.season != null)
+        private fun imdbCoordinate(item: Lookup, explicitOnly: Boolean = false): Triple<String, Int, Int>? {
+            if (!explicitOnly && item.imdb != null && item.season != null)
                 return Triple(item.imdb, item.season, item.number)
-            val json = runCatching { JSONObject(item.input.data) }.getOrNull() ?: return null
-            val explicit = listOf(json.optString("id"), json.optString("streamImdbEpisodeId"))
+            val json = runCatching { JSONObject(item.input.data) }.getOrNull()
+            val explicit = listOfNotNull(json?.optString("id"), json?.optString("streamImdbEpisodeId"),
+                item.input.data.takeIf { explicitOnly })
                 .firstNotNullOfOrNull { imdbEpisode.matchEntire(it) }
             if (explicit != null) {
                 val season = explicit.groupValues[2].toIntOrNull()?.takeIf { it > 0 } ?: return null
                 val number = explicit.groupValues[3].toIntOrNull()?.takeIf { it > 0 } ?: return null
                 return Triple(explicit.groupValues[1], season, number)
             }
+            if (json == null) return null
             val imdb = json.optString("imdbId").takeIf(imdbId::matches) ?: return null
             val season = json.optInt("imdbSeason").takeIf { it > 0 } ?: return null
             val number = json.optInt("imdbEpisode").takeIf { it > 0 } ?: return null
