@@ -405,7 +405,7 @@ internal object ElevateSubMaker {
         }
     }
 
-    /** One explicit search per player instance. Responses are emitted as each route finishes;
+    /** One automatic search per player instance. Responses are emitted as each route finishes;
      * no completed-result cache, periodic polling or dependency on another plugin. */
     @Suppress("DEPRECATION_ERROR")
     suspend fun search(context: Context, vm: PlayerGeneratorViewModel, trace: Long,

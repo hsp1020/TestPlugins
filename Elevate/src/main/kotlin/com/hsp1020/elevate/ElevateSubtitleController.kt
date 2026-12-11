@@ -376,25 +376,6 @@ internal class ElevateSubtitleController(
                     if (ElevateSubMaker.translationEnabled(f.requireContext()) && sortPopup(popup)) {
                         installRefreshIcons(popup)
                     }
-                    if (ElevateSubMaker.searchEnabled(f.requireContext())) {
-                        val list = popup.findViewById<ListView>(R.id.sort_subtitles)
-                        if (list != null && list.findViewWithTag<View>("elevate_submaker_search") == null) {
-                            list.addFooterView(TextView(f.requireContext()).apply {
-                                tag = "elevate_submaker_search"
-                                text = "Search SubMaker subtitles"
-                                gravity = Gravity.CENTER_VERTICAL
-                                val density = resources.displayMetrics.density
-                                minHeight = (48 * density).toInt()
-                                setPadding((16 * density).toInt(), 0, (16 * density).toInt(), 0)
-                                isFocusable = true
-                                setOnClickListener {
-                                    // Native picker captures a fixed group/option snapshot.
-                                    // Close it as native import does; next opening reads live state.
-                                    openSearch(f) { popup.dismiss() }
-                                }
-                            }, null, false)
-                        }
-                    }
                     sortedDialog = popup
                 }
             }
@@ -424,10 +405,13 @@ internal class ElevateSubtitleController(
                 syncProviderObservers()
             }
             if (isStremio) bindPlayer()
+            startAutomaticSearch(candidate)
         }
         currentModel.loadingLinks.observe(candidate.viewLifecycleOwner.isolatedElevateOwner(), observer)
         removeStateObserver = { currentModel.loadingLinks.removeObserver(observer) }
         inspectDialogs()
+        // Also cover a player that was already loaded when the feature was enabled.
+        startAutomaticSearch(candidate)
     }
 
     private fun sortPopup(dialog: Dialog): Boolean {
@@ -501,29 +485,30 @@ internal class ElevateSubtitleController(
         button.contentDescription = "Translate subtitle"
     }
 
-    fun openSearch(target: GeneratorPlayer, onStart: () -> Unit = {}) {
+    private fun startAutomaticSearch(target: GeneratorPlayer) {
         val vm = model ?: return
         val context = target.context ?: return
         if (target !== fragment || !ElevateSubMaker.searchEnabled(context)) return
-        val instance = vm.state.instance
-        val videoId = vm.state.generatorState?.id
-        if (searchJob?.isActive == true && searchInstance == instance && searchVideoId == videoId) {
-            android.util.Log.i("SM_SEARCH_MERGE", "instance=$instance video=$videoId event=JOIN")
-            return
-        }
+        val root = target.view ?: return
+        val state = vm.state
+        val generatorState = state.generatorState ?: return
+        val manifest = context.getSharedPreferences(ElevateFeaturePrefs.FILE, Context.MODE_PRIVATE)
+            .getString(ElevateFeaturePrefs.SUBMAKER_URL, null)?.takeIf { it.isNotBlank() } ?: return
+        val instance = state.instance
+        val videoId = generatorState.id
+        // Loading and success both notify the same observer. A completed or empty
+        // search is also an attempt: never repeat it on player reload or panel access.
+        if (searchInstance == instance && searchVideoId == videoId) return
         cancelSearch()
         searchInstance = instance
         searchVideoId = videoId
         val trace = SystemClock.elapsedRealtime()
-        val root = target.view ?: return
-        val manifest = context.getSharedPreferences(ElevateFeaturePrefs.FILE, Context.MODE_PRIVATE)
-            .getString(ElevateFeaturePrefs.SUBMAKER_URL, null)
+        android.util.Log.i("SM_SEARCH_ROUTE", "trace=$trace instance=$instance video=$videoId event=AUTO_START")
         fun current(): Boolean = fragment === target && target.view === root &&
             vm.state.instance == instance && vm.state.generatorState?.id == videoId &&
             ElevateSubMaker.searchEnabled(context) &&
             context.getSharedPreferences(ElevateFeaturePrefs.FILE, Context.MODE_PRIVATE)
                 .getString(ElevateFeaturePrefs.SUBMAKER_URL, null) == manifest
-        onStart()
         searchJob = refreshScope.launch {
             var total = 0
             var received = 0
@@ -542,11 +527,12 @@ internal class ElevateSubtitleController(
                         // addAndSelectSubtitles: that path reloads and selects a track.
                         vm.modifyState {
                             if (this.instance != instance ||
-                                generatorState?.id != videoId) return@modifyState this
+                                this.generatorState?.id != videoId) return@modifyState this
                             val seen = subtitles.mapTo(HashSet<String>()) { it.url }
                             val fresh = rows.filter { sub ->
                                 when {
-                                    !SubtitleLanguageNormalizer.isSelectable(sub) -> { invalid++; false }
+                                    !SubtitleLanguageNormalizer.isSelectable(sub) ||
+                                        !vm.isValidSubtitle(sub) -> { invalid++; false }
                                     !seen.add(sub.url) -> { duplicate++; false }
                                     else -> true
                                 }
@@ -568,20 +554,14 @@ internal class ElevateSubtitleController(
                         }
                     }
                 }
-                if (current()) {
-                    val message = when {
-                        total > 0 -> "$total SubMaker subtitles added"
-                        received > 0 -> "SubMaker subtitles already available"
-                        else -> "No SubMaker subtitles found"
-                    }
-                    CommonActivity.showToast(target.activity, message, android.widget.Toast.LENGTH_SHORT)
-                }
+                if (current()) android.util.Log.i("SM_SEARCH_MERGE",
+                    "trace=$trace event=AUTO_COMPLETE received=$received added=$total")
             } catch (e: CancellationException) {
                 android.util.Log.i("SM_SEARCH_CANCEL", "trace=$trace instance=$instance video=$videoId added=$total")
                 throw e
-            } catch (_: Exception) {
-                if (current())
-                    CommonActivity.showToast(target.activity, "SubMaker subtitle search failed", android.widget.Toast.LENGTH_SHORT)
+            } catch (e: Exception) {
+                if (current()) android.util.Log.w("SM_SEARCH_HTTP",
+                    "trace=$trace event=AUTO_FAILED error=${e.javaClass.simpleName} added=$total")
             }
         }
     }
@@ -1309,7 +1289,6 @@ internal class ElevateSubtitleRefreshHook(
                         expectedUrl: String? = null, pendingSelection: Boolean = false) =
         controller.refreshSelected(automatic, button, expectedUrl, pendingSelection)
     fun applyTranslationIcon(button: ImageButton) = controller.applyTranslationIcon(button)
-    fun openSearch(target: GeneratorPlayer) = controller.openSearch(target)
     fun releasePanelRefreshButton(button: ImageButton) =
         controller.releasePanelRefreshButton(button)
     fun syncPanelRefreshButton(url: String, button: ImageButton) =

@@ -476,7 +476,7 @@ class ElevateSettingsFragment(private val host: FragmentActivity) {
                         })
                         for ((key, title, description) in listOf(
                             Triple(ElevateFeaturePrefs.SUBMAKER_SEARCH, "Subtitle Search",
-                                "Search for original and translated subtitles from SubMaker."),
+                                "Automatically load original and translated subtitles from SubMaker."),
                             Triple(ElevateFeaturePrefs.SUBMAKER_TRANSLATION, "Subtitle Translation",
                                 "Translate external text subtitles across providers and refresh ongoing translations.")
                         )) {
