@@ -17,6 +17,10 @@ import com.lagradost.cloudstream3.utils.DOWNLOAD_HEADER_CACHE
 import com.lagradost.cloudstream3.utils.SubtitleHelper
 import com.lagradost.cloudstream3.utils.downloader.DownloadObjects
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
+import android.os.SystemClock
+import android.util.Log
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -46,12 +50,7 @@ import kotlin.coroutines.resumeWithException
 internal object ElevateSubMaker {
     private const val MAX_BYTES = 4 * 1024 * 1024
     private const val FILE_LIMIT = 1024 * 1024
-    private const val CACHE_TTL = 120_000L
     private const val TRANSLATE_INTERVAL = 6_000L
-    private val searchCache = object : LinkedHashMap<String, Pair<Long, List<SubtitleData>>>(16, .75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Pair<Long, List<SubtitleData>>>?) = size > 24
-    }
-    private val searchGate = Mutex()
     private val translationGate = Mutex()
     private val lastFetch = object : LinkedHashMap<String, Long>(16, .75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Long>?) = size > 128
@@ -64,7 +63,7 @@ internal object ElevateSubMaker {
     }
     data class TranslationBody(val bytes: ByteArray, val complete: Boolean)
     data class Result(val subtitle: SubtitleData, val progressive: Boolean)
-    private data class Payload(val bytes: ByteArray, val disposition: String)
+    private data class Payload(val bytes: ByteArray, val disposition: String, val status: Int)
     private class HttpFailure(val status: Int) : IOException("SubMaker HTTP " + status)
     private var clientBase: okhttp3.OkHttpClient? = null
     private var shortClient: okhttp3.OkHttpClient? = null
@@ -179,7 +178,7 @@ internal object ElevateSubMaker {
                                 }
                                 out.toByteArray()
                             }
-                            Payload(bytes, it.header("Content-Disposition").orEmpty())
+                            Payload(bytes, it.header("Content-Disposition").orEmpty(), it.code)
                         }
                         if (continuation.isActive) continuation.resume(result)
                     } catch (e: Exception) {
@@ -333,10 +332,86 @@ internal object ElevateSubMaker {
         }
     }
 
+    private data class SearchRoute(val type: String, val id: String, val via: String)
+
+    private fun languageTag(raw: String?): String? = raw?.takeIf { it.isNotBlank() }
+        ?.let { SubtitleHelper.fromCodeToLangTagIETF(it)
+            ?: SubtitleHelper.fromLanguageToTagIETF(it, halfMatch = true) }
+
+    private fun sourceLanguage(row: JSONObject, originals: Map<String, String>): String? {
+        val sourceId = row.optString("id").removePrefix("translate_").substringBeforeLast("_to_", "")
+        val tag = originals[sourceId] ?: languageTag(row.optString("sourceLanguage"))
+            ?: languageTag(row.optString("sourceLang"))
+            ?: return null
+        return SubtitleHelper.languages.firstOrNull { it.IETF_tag == tag }
+            ?.ISO_639_3?.takeIf { it.isNotBlank() }?.uppercase(Locale.ROOT)
+            ?: tag.uppercase(Locale.ROOT)
+    }
+
+    private suspend fun searchRoute(cfg: Config, route: SearchRoute, trace: Long): List<SubtitleData> {
+        val url = cfg.addon.newBuilder().addPathSegment("subtitles")
+            .addPathSegment(route.type).addPathSegment(route.id + ".json").build()
+        val started = SystemClock.elapsedRealtime()
+        Log.i("SM_SEARCH_ROUTE", "trace=$trace type=${route.type} id=${route.id} via=${route.via}")
+        try {
+            val response = request(url, max = 1024 * 1024)
+            val list = JSONObject(response.bytes.toString(Charsets.UTF_8)).optJSONArray("subtitles")
+            val entries = (0 until (list?.length() ?: 0)).mapNotNull { list?.optJSONObject(it) }
+            val originals = entries.mapNotNull { row ->
+                val id = row.optString("id").takeIf { it.isNotBlank() && !it.startsWith("translate_") }
+                    ?: return@mapNotNull null
+                val tag = languageTag(row.optString("lang_code").ifBlank { row.optString("lang") })
+                    ?: return@mapNotNull null
+                id to tag
+            }.toMap()
+            val rows = entries.mapIndexedNotNull { i, row ->
+                val parsed = row.optString("url").toHttpUrlOrNull() ?: return@mapIndexedNotNull null
+                val lang = row.optString("lang").ifBlank { row.optString("lang_code") }
+                if (lang.isBlank() || lang.equals("und", true) || lang.equals("Unknown", true))
+                    return@mapIndexedNotNull null
+                val code = languageTag(row.optString("lang_code").ifBlank { lang })
+                val headers = mutableMapOf<String, String>()
+                row.optJSONObject("headers")?.let { h -> h.keys().forEach { headers[it] = h.optString(it) } }
+                val make = isMakeUrl(parsed.toString())
+                val targetCode = if (make) parsed.pathSegments.last().substringBeforeLast('.') else null
+                val source = if (make) sourceLanguage(row, originals) else null
+                val baseName = if (make) {
+                    if (lang.startsWith("Make ", true)) lang
+                    else "Make " + (languageTag(targetCode)?.let(::name) ?: targetCode ?: lang)
+                } else code?.let(::name) ?: lang
+                val display = if (source != null) "$baseName ($source)" else baseName
+                val detail = row.optString("label").takeIf { it.isNotBlank() && it != "null" }
+                    ?.substringAfter(" • ", row.optString("label")) ?: "SubMaker"
+                val subtitle = SubtitleData(display, "$detail — SubMaker", parsed.toString(),
+                    SubtitleOrigin.URL, parsed.encodedPath.toSubtitleMimeType(), headers,
+                    if (make) languageTag(targetCode) ?: targetCode else code ?: lang)
+                if (make) ElevateSubtitleRefreshRegistry.remember(
+                    subtitle.url, cfg.addon.toString(), row.optString("id").takeIf { it.isNotBlank() },
+                    lang, url.toString(), i, headers
+                )
+                subtitle
+            }.distinctBy { it.url }
+            val counts = rows.groupingBy { it.originalName }.eachCount()
+            Log.i("SM_SEARCH_HTTP", "trace=$trace type=${route.type} id=${route.id} status=${response.status} " +
+                "ms=${SystemClock.elapsedRealtime() - started} raw=${entries.size} rows=${rows.size} languages=$counts")
+            return rows
+        } catch (e: CancellationException) {
+            Log.i("SM_SEARCH_CANCEL", "trace=$trace id=${route.id} reason=cancelled")
+            throw e
+        } catch (e: Exception) {
+            Log.w("SM_SEARCH_HTTP", "trace=$trace id=${route.id} status=${(e as? HttpFailure)?.status ?: 0} " +
+                "ms=${SystemClock.elapsedRealtime() - started} error=${e.javaClass.simpleName}")
+            throw e
+        }
+    }
+
+    /** One explicit search per player instance. Responses are emitted as each route finishes;
+     * no completed-result cache, periodic polling or dependency on another plugin. */
     @Suppress("DEPRECATION_ERROR")
-    suspend fun search(context: Context, vm: PlayerGeneratorViewModel): List<SubtitleData> {
+    suspend fun search(context: Context, vm: PlayerGeneratorViewModel, trace: Long,
+                       onRows: suspend (List<SubtitleData>) -> Unit) {
         val state = vm.state.generatorState ?: error("Missing video metadata")
-        return withContext(Dispatchers.IO) {
+        withContext(Dispatchers.IO) {
             val cfg = config(context) ?: error("Invalid SubMaker manifest URL")
             val response = state.response
             val episode = state.meta as? ResultEpisode
@@ -345,10 +420,9 @@ internal object ElevateSubMaker {
             var movie = type?.isMovieType() == true
             var ids = ElevateMediaIdentity.collect(response, episode?.data, episodeFirst = true)
             if (offline?.parentId != null) {
-                val saved = withContext(Dispatchers.IO) {
-                    context.getKey<DownloadObjects.DownloadHeaderCached>(DOWNLOAD_HEADER_CACHE, offline.parentId.toString())
-                        ?.let { ElevateSkipRepository.identityDownloaded(it, offline, 0L) }
-                }
+                val saved = context.getKey<DownloadObjects.DownloadHeaderCached>(
+                    DOWNLOAD_HEADER_CACHE, offline.parentId.toString())
+                    ?.let { ElevateSkipRepository.identityDownloaded(it, offline, 0L) }
                 if (saved != null) {
                     movie = saved.movie
                     ids = ids.merge(ElevateMediaIdentity.Ids(imdb = saved.imdb, tmdb = saved.tmdb,
@@ -359,65 +433,78 @@ internal object ElevateSubMaker {
             val ep = episode?.episode ?: offline?.episode
             val season = episode?.season ?: offline?.season
             val direct = ids.original?.takeIf { it.substringBefore(':') in ElevateMediaIdentity.animePrefixes }
-            val id = if (movie) {
-                ids.imdb ?: ids.tmdb?.let { "tmdb:" + it } ?: direct
-            } else {
-                val number = ep?.takeIf { it > 0 } ?: error("Missing episode number")
-                when {
-                    ids.imdb != null && ids.imdbSeason != null && ids.imdbEpisode != null ->
-                        "${ids.imdb}:${ids.imdbSeason}:${ids.imdbEpisode}"
-                    direct != null -> {
-                        val mapped = ElevateAnimeIdResolver.verifiedEpisode(ids.imdb, season, number, direct, "SUBMAKER_SEARCH")
-                        val m = mapped?.mapping
-                        val verified = m?.kitsu?.let { "kitsu:" + it } ?: m?.mal?.let { "mal:" + it }
-                            ?: m?.anilist?.let { "anilist:" + it }
-                        if (verified != null && mapped != null) "$verified:${mapped.localEpisode}"
-                        else if (season == null || season == 1) "$direct:$number" else null
-                    }
-                    ids.imdb != null && season != null -> "${ids.imdb}:$season:$number"
-                    ids.tmdb != null && season != null && season > 0 -> "tmdb:${ids.tmdb}:$season:$number"
-                    else -> {
-                        val anime = ids.kitsu?.let { "kitsu:" + it } ?: ids.mal?.let { "mal:" + it }
-                            ?: ids.anilist?.let { "anilist:" + it }
-                        if (anime != null && (season == null || season == 1)) "$anime:$number" else null
-                    }
-                }
-            } ?: error("No verified subtitle ID")
-            val url = cfg.addon.newBuilder().addPathSegment("subtitles")
-                .addPathSegment(if (movie) "movie" else "series").addPathSegment(id + ".json").build()
-            val cacheKey = digest(url.toString())
-            searchGate.withLock {
-                synchronized(searchCache) { searchCache[cacheKey] }
-                    ?.takeIf { System.currentTimeMillis() - it.first < CACHE_TTL }
-                    ?.let { return@withLock it.second }
-                val list = JSONObject(request(url, max = 1024 * 1024).bytes.toString(Charsets.UTF_8))
-                    .optJSONArray("subtitles") ?: return@withLock emptyList()
-                val rows = (0 until list.length()).mapNotNull { i ->
-                    val row = list.optJSONObject(i) ?: return@mapNotNull null
-                    val raw = row.optString("url")
-                    val parsed = raw.toHttpUrlOrNull() ?: return@mapNotNull null
-                    val lang = row.optString("lang", row.optString("lang_code")).ifBlank { "und" }
-                    val label = row.optString("label").takeIf { it.isNotBlank() && it != "null" }
-                    val code = SubtitleHelper.fromCodeToLangTagIETF(lang)
-                        ?: SubtitleHelper.fromLanguageToTagIETF(lang, halfMatch = true)
-                    val headers = mutableMapOf<String, String>()
-                    row.optJSONObject("headers")?.let { h -> h.keys().forEach { headers[it] = h.optString(it) } }
-                    val make = isMakeUrl(parsed.toString())
-                    val targetCode = if (make) parsed.pathSegments.last().substringBeforeLast('.') else null
-                    val subtitle = SubtitleData(if (make) lang else code?.let(::name) ?: lang,
-                        label ?: "SubMaker", parsed.toString(), SubtitleOrigin.URL,
-                        parsed.encodedPath.toSubtitleMimeType(), headers, targetCode ?: code ?: lang)
-                    if (isMakeUrl(subtitle.url)) ElevateSubtitleRefreshRegistry.remember(
-                        subtitle.url, cfg.addon.toString(), row.optString("id").takeIf { it.isNotBlank() },
-                        lang, url.toString(), i, headers
-                    )
-                    subtitle
-                }.distinctBy { it.url }
-                if (rows.isNotEmpty()) synchronized(searchCache) {
-                    searchCache[cacheKey] = System.currentTimeMillis() to rows
-                }
-                rows
+            val anime = direct != null || ElevateMediaIdentity.anime(response, episode, ids)
+            val number = ep?.takeIf { it > 0 }
+            val explicitImdb = ids.imdb?.let { imdb ->
+                if (movie) imdb
+                else if (ids.imdbSeason != null && ids.imdbEpisode != null)
+                    "$imdb:${ids.imdbSeason}:${ids.imdbEpisode}"
+                else if (direct == null && season != null && number != null) "$imdb:$season:$number"
+                else null
             }
+            val tmdb = ids.tmdb?.let { id ->
+                if (movie) "tmdb:$id"
+                else if (direct == null && season != null && season > 0 && number != null)
+                    "tmdb:$id:$season:$number" else null
+            }
+            val requested = java.util.Collections.synchronizedSet(mutableSetOf<Pair<String, String>>())
+            val successful = java.util.concurrent.atomic.AtomicInteger()
+            val mediaType = if (movie) "movie" else "series"
+            coroutineScope {
+                suspend fun fetch(route: SearchRoute) {
+                    if (!requested.add(route.type to route.id)) return
+                    val rows = try {
+                        searchRoute(cfg, route, trace)
+                    } catch (e: CancellationException) { throw e }
+                    catch (_: Exception) { return }
+                    successful.incrementAndGet()
+                    if (rows.isNotEmpty()) onRows(rows)
+                }
+                val ordinary = explicitImdb ?: tmdb
+                if (ordinary != null) launch {
+                    fetch(SearchRoute(mediaType, ordinary, if (explicitImdb != null) "IMDB" else "TMDB"))
+                }
+                if (anime) launch {
+                    if (movie) {
+                        val animeId = ids.anilist?.let { "anilist:$it" } ?: direct
+                            ?: ids.kitsu?.let { "kitsu:$it" } ?: ids.mal?.let { "mal:$it" }
+                        if (animeId != null) fetch(SearchRoute("anime", animeId, "ANIME_MOVIE"))
+                        return@launch
+                    }
+                    if (number == null) return@launch
+                    val provided = ElevateMediaIdentity.seasonMapping(response?.syncData, ids, season)
+                    val mapped = ElevateAnimeIdResolver.verifiedEpisode(ids.imdb,
+                        if (direct != null) season else ids.imdbSeason ?: season,
+                        if (direct != null) number else ids.imdbEpisode ?: number,
+                        direct, "SUBMAKER_SEARCH", provided, setOf("anilist"))
+                    val m = mapped?.mapping
+                    // Keep the existing title-local fallback when there is no general
+                    // ID and the episode belongs to the first/only season.
+                    val nativeAnimeId = if (ordinary == null && (season == null || season == 1))
+                        ElevateEpisodeMapping.directAnimeLookup(ids)?.let { (kind, id) -> "$kind:$id" }
+                    else null
+                    val animeId = m?.anilist?.let { "anilist:$it" }
+                        ?: m?.kitsu?.let { "kitsu:$it" } ?: m?.mal?.let { "mal:$it" }
+                        ?: direct ?: nativeAnimeId
+                    val local = mapped?.localEpisode ?: number.takeIf { direct != null || nativeAnimeId != null }
+                    Log.i("SM_SEARCH_ROUTE", "trace=$trace via=${mapped?.via ?: "UNMAPPED"} " +
+                        "inputSeason=$season inputEpisode=$number animeId=$animeId local=$local")
+                    if (animeId != null && local != null) launch {
+                        fetch(SearchRoute("anime", "$animeId:$local", mapped?.via ?: "ORIGINAL_ID"))
+                    }
+                    // For a local anime episode, never pair the local number with a title-wide IMDb ID.
+                    // Only derive a general route when the mapper supplied its explicit offset.
+                    val mappedImdb = m?.episodeImdb
+                    val mappedSeason = m?.imdbSeason
+                    val offset = m?.imdbFromEpisode
+                    if (ordinary == null && mappedImdb != null && mappedSeason != null &&
+                        offset != null && offset > 0 && local != null) launch {
+                        fetch(SearchRoute("series", "$mappedImdb:$mappedSeason:${offset + local - 1}", "MAPPED_IMDB"))
+                    }
+                }
+            }
+            check(requested.isNotEmpty()) { "No verified subtitle ID" }
+            check(successful.get() > 0) { "All SubMaker searches failed" }
         }
     }
 }

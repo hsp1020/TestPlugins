@@ -128,8 +128,9 @@ internal class ElevateSubtitleController(
     }
     private var lastInstance = -1
     private var sortedDialog: Dialog? = null
-    private var searchDialog: Dialog? = null
     private var searchJob: Job? = null
+    private var searchInstance: Int? = null
+    private var searchVideoId: Int? = null
     private var pendingDialog: Dialog? = null
     private var isStremio = false
     private val refreshedOverlay = ElevateRefreshedSubtitleOverlay()
@@ -202,16 +203,21 @@ internal class ElevateSubtitleController(
         refreshJob = null
         activeRefreshUrl = null
         endAutoRefresh()
-        searchJob?.cancel()
-        searchJob = null
-        searchDialog?.dismiss()
-        searchDialog = null
+        if (searchInstance != model?.state?.instance ||
+            searchVideoId != model?.state?.generatorState?.id) cancelSearch()
         refreshedCues.clear()
         refreshedOverlay.detach()
         refreshedOffsetDialog = null
         iconSelectionUrl = null
         queuedRefresh = null
         appliedRefresh = null
+    }
+
+    private fun cancelSearch() {
+        searchJob?.cancel()
+        searchJob = null
+        searchInstance = null
+        searchVideoId = null
     }
 
     private fun bindPlayer() {
@@ -381,7 +387,11 @@ internal class ElevateSubtitleController(
                                 minHeight = (48 * density).toInt()
                                 setPadding((16 * density).toInt(), 0, (16 * density).toInt(), 0)
                                 isFocusable = true
-                                setOnClickListener { openSearch(f) { popup.dismiss() } }
+                                setOnClickListener {
+                                    // Native picker captures a fixed group/option snapshot.
+                                    // Close it as native import does; next opening reads live state.
+                                    openSearch(f) { popup.dismiss() }
+                                }
                             }, null, false)
                         }
                     }
@@ -491,38 +501,86 @@ internal class ElevateSubtitleController(
         button.contentDescription = "Translate subtitle"
     }
 
-    fun openSearch(target: GeneratorPlayer, beforeSelect: () -> Unit = {}) {
+    fun openSearch(target: GeneratorPlayer, onStart: () -> Unit = {}) {
         val vm = model ?: return
         val context = target.context ?: return
-        if (target !== fragment || !ElevateSubMaker.searchEnabled(context) || searchJob?.isActive == true) return
+        if (target !== fragment || !ElevateSubMaker.searchEnabled(context)) return
         val instance = vm.state.instance
         val videoId = vm.state.generatorState?.id
+        if (searchJob?.isActive == true && searchInstance == instance && searchVideoId == videoId) {
+            android.util.Log.i("SM_SEARCH_MERGE", "instance=$instance video=$videoId event=JOIN")
+            return
+        }
+        cancelSearch()
+        searchInstance = instance
+        searchVideoId = videoId
+        val trace = SystemClock.elapsedRealtime()
+        val root = target.view ?: return
+        val manifest = context.getSharedPreferences(ElevateFeaturePrefs.FILE, Context.MODE_PRIVATE)
+            .getString(ElevateFeaturePrefs.SUBMAKER_URL, null)
+        fun current(): Boolean = fragment === target && target.view === root &&
+            vm.state.instance == instance && vm.state.generatorState?.id == videoId &&
+            ElevateSubMaker.searchEnabled(context) &&
+            context.getSharedPreferences(ElevateFeaturePrefs.FILE, Context.MODE_PRIVATE)
+                .getString(ElevateFeaturePrefs.SUBMAKER_URL, null) == manifest
+        onStart()
         searchJob = refreshScope.launch {
+            var total = 0
+            var received = 0
             try {
-                val rows = ElevateSubMaker.search(context, vm)
-                if (fragment !== target || vm.state.instance != instance ||
-                    vm.state.generatorState?.id != videoId || !ElevateSubMaker.searchEnabled(context)) return@launch
-                if (rows.isEmpty()) {
-                    CommonActivity.showToast(target.activity, "No SubMaker subtitles found", android.widget.Toast.LENGTH_SHORT)
-                    return@launch
-                }
-                searchDialog?.dismiss()
-                searchDialog = AlertDialog.Builder(context)
-                    .setTitle("SubMaker subtitles")
-                    .setItems(rows.map { it.name }.toTypedArray()) { _, index ->
-                        if (fragment === target && vm.state.instance == instance &&
-                            vm.state.generatorState?.id == videoId && ElevateSubMaker.searchEnabled(context)) {
-                            val row = rows[index]
-                            beforeSelect()
-                            runCatching { selectImported(target, row) }.onFailure {
-                                CommonActivity.showToast(target.activity, "Unable to select subtitle", android.widget.Toast.LENGTH_SHORT)
+                ElevateSubMaker.search(context, vm, trace) { rows ->
+                    withContext(Dispatchers.Main.immediate) {
+                        if (!current()) throw CancellationException("Subtitle search context changed")
+                        val before = vm.state.subtitles.size
+                        val selected = target.player.getCurrentPreferredSubtitle()?.url
+                        val player = target.playerView?.player
+                        val playing = target.player.getIsPlaying()
+                        var added = 0
+                        var duplicate = 0
+                        var invalid = 0
+                        // Use the native state update once per response. Do not call
+                        // addAndSelectSubtitles: that path reloads and selects a track.
+                        vm.modifyState {
+                            if (this.instance != instance ||
+                                generatorState?.id != videoId) return@modifyState this
+                            val seen = subtitles.mapTo(HashSet<String>()) { it.url }
+                            val fresh = rows.filter { sub ->
+                                when {
+                                    !SubtitleLanguageNormalizer.isSelectable(sub) -> { invalid++; false }
+                                    !seen.add(sub.url) -> { duplicate++; false }
+                                    else -> true
+                                }
                             }
+                            added = fresh.size
+                            if (fresh.isEmpty()) this else add(fresh)
                         }
-                    }.setNegativeButton(android.R.string.cancel, null).show()
+                        received += rows.size
+                        total += added
+                        android.util.Log.i("SM_SEARCH_MERGE", "trace=$trace rows=${rows.size} added=$added " +
+                            "duplicate=$duplicate invalid=$invalid total=$total")
+                        val after = vm.state.subtitles.size
+                        root.post {
+                            if (current()) android.util.Log.i("SM_SEARCH_APPLY", "trace=$trace instance=$instance " +
+                                "before=$before after=$after added=$added actual=${vm.state.subtitles.size} " +
+                                "selectionSame=${selected == target.player.getCurrentPreferredSubtitle()?.url} " +
+                                "playerSame=${player === target.playerView?.player} " +
+                                "playingSame=${playing == target.player.getIsPlaying()}")
+                        }
+                    }
+                }
+                if (current()) {
+                    val message = when {
+                        total > 0 -> "$total SubMaker subtitles added"
+                        received > 0 -> "SubMaker subtitles already available"
+                        else -> "No SubMaker subtitles found"
+                    }
+                    CommonActivity.showToast(target.activity, message, android.widget.Toast.LENGTH_SHORT)
+                }
             } catch (e: CancellationException) {
+                android.util.Log.i("SM_SEARCH_CANCEL", "trace=$trace instance=$instance video=$videoId added=$total")
                 throw e
             } catch (_: Exception) {
-                if (fragment === target && vm.state.instance == instance)
+                if (current())
                     CommonActivity.showToast(target.activity, "SubMaker subtitle search failed", android.widget.Toast.LENGTH_SHORT)
             }
         }
@@ -1187,6 +1245,7 @@ internal class ElevateSubtitleController(
         observedPlayer?.removeListener(playerListener)
         observedPlayer = null
         selectedUrl = null
+        cancelSearch()
         clearRefreshState()
         fragment = null
         model = null

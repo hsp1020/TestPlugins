@@ -1575,10 +1575,19 @@ internal class ElevatePlayerPanel(
         val all = sortSubs(vm.state.subtitles)
             .filter { SubtitleLanguageNormalizer.isSelectable(it) }
         val ranks = SubtitleLanguageNormalizer.activeStremioRanks(vm)
+        val browsedGroup = if (browsingSubtitleGroup)
+            subtitleGroups.getOrNull(selectedGroup - 1)?.first else null
         subtitleGroups = all.groupBy(::subtitleDisplayName)
             .map { (name, subtitles) -> name to orderedOptions(subtitles, ranks) }
         if (pendingSubtitleInstance != vm.state.instance ||
             pendingSubtitleUrl == current?.url) pendingSubtitleUrl = null
+        if (browsingSubtitleGroup) {
+            // A late search result may insert a group before the one being browsed.
+            // Preserve its identity, not the previous numeric index.
+            val index = subtitleGroups.indexOfFirst { it.first == browsedGroup }
+            if (index >= 0) selectedGroup = index + 1
+            else browsingSubtitleGroup = false
+        }
         if (!browsingSubtitleGroup) {
             val chosen = visibleSubtitleUrl()
             selectedGroup = subtitleGroups.indexOfFirst { (_, subtitles) ->
