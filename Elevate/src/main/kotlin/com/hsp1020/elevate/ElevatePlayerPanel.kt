@@ -2,6 +2,7 @@ package com.hsp1020.elevate
 
 import android.graphics.Color
 import android.content.res.ColorStateList
+import android.content.res.Configuration
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.LayoutInflater
@@ -671,6 +672,10 @@ internal class ElevatePlayerPanel(
     private var tab = Tab.EPISODES
     private var explicitlySelectedTab = false
     private var filter: String? = null
+    private var filterGroups: List<String>? = null
+    private var filterConfiguration: Configuration? = null
+    private var renderedFilterSelection: String? = null
+    private val filterButtons = LinkedHashMap<String?, LinearLayout>()
     // Inflate the actual CloudStream subtitle_offset layout, preserving its TextViews,
     // buttons, cue adapter and localized resources. Only reflow its two containers
     // vertically to fit the narrow right-hand episode panel.
@@ -1160,7 +1165,7 @@ internal class ElevatePlayerPanel(
         seasonSelector()?.visibility = if (episode && !offlineEpisodeTab)
             View.VISIBLE else View.GONE
         sourceActions.visibility = if (tab == Tab.SOURCES) View.VISIBLE else View.GONE
-        groupScroll.visibility = if (tab == Tab.SOURCES) View.VISIBLE else View.GONE
+        if (tab != Tab.SOURCES) groupScroll.visibility = View.GONE
         subtitleActions.visibility = if (tab == Tab.SUBTITLES) View.VISIBLE else View.GONE
         subtitleTools.visibility = View.VISIBLE
         updateSyncHeader(false)
@@ -1261,6 +1266,90 @@ internal class ElevatePlayerPanel(
         return aggregate + " · " + child
     }
 
+    private fun renderSourceFilters(groups: List<String>) {
+        val configuration = ctx.resources.configuration
+        val rebuild = groups != filterGroups || configuration != filterConfiguration
+        // Capture the focused key before a visibility change or removal can clear focus.
+        val focused = if (rebuild && tvControls && overlay.isShown) {
+            filterButtons.entries.firstOrNull { it.value.hasFocus() }
+        } else null
+        val focusedKey = focused?.key
+        val restoreFocus = focused != null
+        val rowCount = if (groups.size >= 6) 2 else 1
+        val visibility = if (groups.size <= 1) View.GONE else View.VISIBLE
+        if (groupScroll.visibility != visibility) groupScroll.visibility = visibility
+        val height = dp(42 * rowCount)
+        if (groupScroll.layoutParams.height != height) {
+            groupScroll.layoutParams = groupScroll.layoutParams.apply { this.height = height }
+        }
+        if (!rebuild) {
+            if (renderedFilterSelection != filter) {
+                fun updateSelection(key: String?, selected: Boolean) {
+                    val item = filterButtons[key] ?: return
+                    (item.getChildAt(0) as TextView).setTextColor(
+                        if (selected) ColorStateList.valueOf(Color.WHITE) else standardTextColor
+                    )
+                    item.alpha = if (selected) 1f else .65f
+                }
+                updateSelection(renderedFilterSelection, false)
+                updateSelection(filter, true)
+                renderedFilterSelection = filter
+            }
+            return
+        }
+
+        filters.removeAllViews()
+        filterButtons.clear()
+        if (groups.size > 1) {
+            val filterRows = Array(rowCount) {
+                LinearLayout(ctx).apply { orientation = LinearLayout.HORIZONTAL }.also {
+                    filters.addView(it, LinearLayout.LayoutParams(-2, dp(42)))
+                }
+            }
+            val rowWidths = IntArray(rowCount)
+            val widthSpec = View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)
+            val heightSpec = View.MeasureSpec.makeMeasureSpec(dp(42), View.MeasureSpec.EXACTLY)
+            fun addFilter(value: String?) {
+                val item = LinearLayout(ctx).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    addView((LayoutInflater.from(ctx).inflate(
+                        R.layout.sort_bottom_single_choice, this, false
+                    ) as TextView).apply {
+                        text = value?.substringAfter(" · ") ?: ctx.getString(R.string.all)
+                        styleRow(this, value == filter)
+                        maxLines = 1
+                        ellipsize = TextUtils.TruncateAt.END
+                        maxWidth = dp(164)
+                    }, LinearLayout.LayoutParams(-2, -2))
+                    minimumHeight = dp(36)
+                    setPadding(dp(10), 0, dp(10), 0)
+                    alpha = if (value == filter) 1f else .65f
+                    setOnClickListener { filter = value; renderSources() }
+                    enableTvFocus()
+                }
+                // Keep ALL first; assign subsequent buttons to the shorter row.
+                val row = if (rowCount == 2 && rowWidths[1] < rowWidths[0]) 1 else 0
+                if (rowCount == 2) {
+                    item.measure(widthSpec, heightSpec)
+                    rowWidths[row] += item.measuredWidth
+                }
+                filterRows[row].addView(item, LinearLayout.LayoutParams(-2, -1))
+                filterButtons[value] = item
+            }
+            addFilter(null)
+            groups.forEach(::addFilter)
+        }
+        filterGroups = groups
+        filterConfiguration = Configuration(configuration)
+        renderedFilterSelection = filter
+
+        if (restoreFocus && tab == Tab.SOURCES && overlay.isShown) {
+            val target = filterButtons[focusedKey] ?: filterButtons[null] ?: sourceProfileButton
+            target.requestFocus()
+        }
+    }
+
     private fun renderSources() {
         sourceProfileButton.text = QualityDataHelper.getProfileName(qualityProfile()).asString(ctx)
         val source = vm.state.generatorState?.response?.apiName.orEmpty()
@@ -1270,45 +1359,7 @@ internal class ElevatePlayerPanel(
         val keys = entries.map { sourceGroup(it, source) }
         val groups = keys.distinct()
         if (groups.size <= 1 || filter !in groups) filter = null
-        val filterRowCount = if (groups.size >= 6) 2 else 1
-        groupScroll.visibility = if (groups.size <= 1) View.GONE else View.VISIBLE
-        groupScroll.layoutParams = groupScroll.layoutParams.apply {
-            height = dp(42 * filterRowCount)
-        }
-        filters.removeAllViews()
-        val filterRows = Array(filterRowCount) {
-            LinearLayout(ctx).apply { orientation = LinearLayout.HORIZONTAL }.also {
-                filters.addView(it, LinearLayout.LayoutParams(-2, dp(42)))
-            }
-        }
-        var filterButtonCount = 0
-        fun addFilter(value: String?) {
-            val item = LinearLayout(ctx).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-                addView((LayoutInflater.from(ctx).inflate(
-                    R.layout.sort_bottom_single_choice, this, false
-                ) as TextView).apply {
-                    text = value?.substringAfter(" · ") ?: ctx.getString(R.string.all)
-                    styleRow(this, value == filter)
-                    maxLines = 1
-                    ellipsize = TextUtils.TruncateAt.END
-                    maxWidth = dp(164)
-                }, LinearLayout.LayoutParams(-2, -2))
-                minimumHeight = dp(36)
-                setPadding(dp(10), 0, dp(10), 0)
-                alpha = if (value == filter) 1f else .65f
-                setOnClickListener { filter = value; renderSources() }
-                enableTvFocus()
-            }
-            // Keep the 1/3 and 2/4 row order, but size each row independently.
-            filterRows[filterButtonCount++ % filterRowCount]
-                .addView(item, LinearLayout.LayoutParams(-2, -1))
-        }
-        if (groups.size > 1) {
-            addFilter(null)
-            groups.forEach(::addFilter)
-        }
+        renderSourceFilters(groups)
         replaceRows(entries.mapIndexedNotNull { index, link ->
             if (filter != null && keys[index] != filter) return@mapIndexedNotNull null
             val name = link.first?.name ?: link.second?.name ?: "Source"
