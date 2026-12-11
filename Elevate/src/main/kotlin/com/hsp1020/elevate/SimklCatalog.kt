@@ -16,7 +16,8 @@ internal object SimklCatalog {
         val keys: Set<String> get() = listOf("simkl", "mal", "anilist", "kitsu")
             .mapNotNull { kind -> ids[kind]?.let { "$kind:$it" } }.toSet()
     }
-    data class Detail(val title: Title, val relations: List<Title>)
+    data class Detail(val title: Title, val relations: List<Title>,
+        val tvdbSeasons: Set<Int> = emptySet())
     data class Row(val id: String, val local: Int, val season: Int?, val episode: Int?,
         val rating: Double?, val date: String? = null)
     data class Hit(val title: Title, val row: Row)
@@ -54,7 +55,8 @@ internal object SimklCatalog {
         }
     }
     private val details = Cache<Detail>(1024) { 1 + it.relations.size }
-    private val episodes = Cache<List<Row>>(6000) { 1 + it.size }
+    private data class CatalogRows(val rows: List<Row>, val historyCompatible: Boolean)
+    private val episodes = Cache<CatalogRows>(6000) { 1 + it.rows.size }
     private val franchiseHits = Cache<Hit>(32) { 1 }
     private val tvIdentities = Cache<String>(48) { 1 }
     private fun positive(value: String?): String? = value?.toLongOrNull()
@@ -108,24 +110,43 @@ internal object SimklCatalog {
             }
                 ?: return@get null
             val array = root.optJSONArray("relations")
+            val seasons = root.optJSONArray("mapped_tvdb_seasons")
             Detail(current, (0 until (array?.length() ?: 0)).mapNotNull { i ->
                 array?.optJSONObject(i)?.let(::title)
-            }.filter { it.id != key }.distinctBy { it.id })
+            }.filter { it.id != key }.distinctBy { it.id },
+                (0 until (seasons?.length() ?: 0)).mapNotNull { i ->
+                    seasons?.opt(i)?.toString()?.toIntOrNull()?.takeIf { it >= 0 }
+                }.toSet())
         }
     }
 
-    suspend fun rows(id: String?, tv: Boolean = false): List<Row>? {
+    suspend fun rows(id: String?, tv: Boolean = false): List<Row>? = catalogRows(id, tv)?.rows
+
+    // History previously accepted positive native rows without a public episode UID.
+    // Use its authenticated fallback instead of silently dropping any such row.
+    suspend fun historyRows(id: String?): List<Row>? =
+        catalogRows(id, false)?.takeIf { it.historyCompatible }?.rows
+
+    private suspend fun catalogRows(id: String?, tv: Boolean): CatalogRows? {
         val key = positive(id) ?: return null
         val route = if (tv) "tv" else "anime"
         return episodes.get("$route/$key") {
             val raw = body("$route/episodes/$key") ?: return@get null
             val array = runCatching { JSONArray(raw) }.getOrNull() ?: return@get null
             if (array.length() > 5000) return@get null
-            (0 until array.length()).mapNotNull { i ->
+            var historyCompatible = true
+            val rows = (0 until array.length()).mapNotNull { i ->
                 val ep = array.optJSONObject(i) ?: return@mapNotNull null
-                if (ep.text("type") != "episode") return@mapNotNull null
                 val local = ep.optInt("episode").takeIf { it > 0 } ?: return@mapNotNull null
-                val rowId = positive(ep.optJSONObject("ids")?.text("simkl_id")) ?: return@mapNotNull null
+                if (ep.text("type") != "episode") {
+                    if (ep.text("type") != "special") historyCompatible = false
+                    return@mapNotNull null
+                }
+                val rowId = positive(ep.optJSONObject("ids")?.text("simkl_id"))
+                if (rowId == null) {
+                    historyCompatible = false
+                    return@mapNotNull null
+                }
                 val tvdb = ep.optJSONObject("tvdb")
                 val rating = ep.optJSONObject("ratings")?.optJSONObject("imdb")
                     ?.optDouble("rating", Double.NaN)?.takeIf { it.isFinite() && it > 0 && it <= 10 }
@@ -134,6 +155,7 @@ internal object SimklCatalog {
                 val number = if (tv) local else tvdb?.optInt("episode")?.takeIf { it > 0 }
                 Row(rowId, local, season, number, rating, ep.text("date"))
             }
+            CatalogRows(rows, historyCompatible)
         }
     }
 
@@ -218,6 +240,26 @@ internal object SimklCatalog {
         }
         val retried = tvIdentities.get(cacheKey) { resolve() } ?: return null
         return if (matches(retried)) retried else null
+    }
+
+    fun cachedHistoryTitle(id: Int): Title? = synchronized(details.values) {
+        details.values["anime/$id"]?.takeIf {
+            System.currentTimeMillis() - it.first in 0 until TTL
+        }?.second?.title
+    }
+
+    /** Reuse already loaded franchise titles as discovery hints, never as episode proof. */
+    fun cachedHistoryTitles(seed: String?, tvdb: String?, imdb: String): List<Title> {
+        val id = positive(seed) ?: return emptyList()
+        val detail = synchronized(details.values) {
+            details.values["anime/$id"]?.takeIf {
+                System.currentTimeMillis() - it.first in 0 until TTL
+            }?.second
+        } ?: return emptyList()
+        return (listOf(detail.title) + detail.relations).filter {
+            it.ids["imdb"] == imdb && (tvdb == null || it.ids["tvdb"] == tvdb) &&
+                it.type != "movie"
+        }.distinctBy { it.id }
     }
 
     /** Rating-only batch index; the shared playback/history resolver stays unchanged. */

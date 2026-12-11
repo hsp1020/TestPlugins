@@ -27,6 +27,8 @@ import com.lagradost.cloudstream3.ui.result.ResultData
 import com.lagradost.cloudstream3.ui.result.ResultViewModel2
 import com.lagradost.cloudstream3.ui.result.SyncViewModel
 import kotlinx.coroutines.*
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
@@ -161,11 +163,13 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
             private val animeEpisodeCache = LinkedHashMap<Int, AnimeCatalog>(48, .75f, true)
             private val animeSearchCache = LinkedHashMap<Pair<String, Int>, Pair<Long, List<Int>>>(24, .75f, true)
             private val episodeCountCache = LinkedHashMap<Pair<String, String>, Pair<Long, Int>>(48, .75f, true)
+            private val episodeCountFlights = mutableMapOf<Pair<String, String>, CompletableDeferred<Int?>>()
+            private val historyPartGate = Semaphore(5)
         }
 
         private data class Draft(
             var status: SyncWatchType, var watched: Int, var score: Score?,
-            var explicitNone: Boolean = false
+            var explicitNone: Boolean = false, var explicitStatus: Boolean = false
         ) {
             fun snapshot() = copy()
         }
@@ -177,8 +181,11 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
             var error: String? = null, var loading: Boolean = true, var saving: Boolean = false,
             var writeBlocked: String? = null, var simklSeason: SimklSeasonSnapshot? = null,
             var simklAnime: AnimeSnapshot? = null, var ratingLoaded: Boolean = true,
-            var seasonMapping: SeasonTrackerIds? = null
+            var seasonMapping: SeasonTrackerIds? = null,
+            var splitParts: List<SplitPart>? = null
         )
+
+        private data class SplitPart(val id: String, val start: Int, val count: Int, val draft: Draft)
 
         private data class SimklSeasonSnapshot(
             val ids: JSONObject,
@@ -854,7 +861,8 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
 
         private suspend fun simklAnimeRead(
             repo: com.lagradost.cloudstream3.syncproviders.SyncRepo,
-            mapped: SeasonTrackerIds
+            mapped: SeasonTrackerIds,
+            onMapped: (List<AnimeSlot>) -> Unit = {}
         ): AnimeSnapshot? {
             val auth = repo.authToken()
             val headers = SimklApi.getHeaders(auth ?: return null)
@@ -902,6 +910,24 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
 
             suspend fun readCatalog(id: Int, relationOnly: Boolean = false): AnimeCatalog? {
                 try {
+                    val authCached = synchronized(animeEpisodeCache) {
+                        animeEpisodeCache[id]?.takeIf { recent(it.at, 600_000L) }
+                    }
+                    if (authCached != null)
+                        return authCached.takeIf { !relationOnly || matchesRelation(it.tvdb, it.tvdbSeasons) }
+                    // Prefer the shared public catalog; preserve the authenticated path on failure.
+                    val publicDetail = SimklCatalog.detail(id.toString())
+                    if (publicDetail != null) {
+                        val parent = publicDetail.title.ids["tvdb"]?.toIntOrNull()
+                        if (relationOnly && !matchesRelation(parent, publicDetail.tvdbSeasons)) return null
+                        val publicRows = SimklCatalog.historyRows(id.toString())
+                        if (!publicRows.isNullOrEmpty() && publicRows.map { it.local }.distinct().size == publicRows.size) {
+                            return AnimeCatalog(publicDetail.title.ids["mal"]?.toIntOrNull(), parent,
+                                publicRows.map { AnimeSlot(id, it.local, it.season ?: 0, it.episode ?: 0) },
+                                publicDetail.relations.filter { parent != null && it.ids["tvdb"] == parent.toString() }
+                                    .mapNotNull { it.id.toIntOrNull() }.distinct(), publicDetail.tvdbSeasons)
+                        }
+                    }
                     val cached = synchronized(animeEpisodeCache) {
                         animeEpisodeCache[id]?.takeIf { recent(it.at, 600_000L) }
                     }
@@ -968,7 +994,40 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
                 directCatalog.episodes.all { it.tvdbSeason==tvdbSeason && it.tvdbEpisode>0 } &&
                 directCatalog.episodes.size==expected?.size &&
                 directCatalog.episodes.map { it.tvdbEpisode }.toSet()==expected
-            if(!directComplete) {
+            // Relations first when the target set is known. Keep existing search fallbacks.
+            val prefetched = mutableMapOf<Int, AnimeCatalog>()
+            var relationComplete = false
+            if (!directComplete && directCatalog != null && directCatalog.tvdb == tvdbId &&
+                tvdbSeason != null && !expected.isNullOrEmpty() &&
+                (mapped.mal == null || directCatalog.mal == mapped.mal)) {
+                val initial = directCatalog.episodes.filter { it.tvdbSeason == tvdbSeason && it.tvdbEpisode > 0 }
+                    .map { it.tvdbEpisode }
+                val covered = initial.toMutableSet()
+                var ambiguous = false
+                if (initial.isNotEmpty() && initial.size == covered.size && covered.all { it in expected }) {
+                    for (batch in directCatalog.relatedIds.take(24).chunked(3)) {
+                        if (covered == expected) break
+                        val loaded = coroutineScope {
+                            batch.map { id -> async { id to readCatalog(id, relationOnly = true) } }.awaitAll()
+                        }
+                        for ((id, catalog) in loaded) {
+                            if (catalog == null) continue
+                            val numbers = catalog.episodes.filter { it.tvdbSeason == tvdbSeason && it.tvdbEpisode > 0 }
+                                .map { it.tvdbEpisode }
+                            if (numbers.isEmpty() || numbers.any { it !in expected }) continue
+                            if (numbers.distinct().size != numbers.size || numbers.any { it in covered }) {
+                                ambiguous = true
+                                continue
+                            }
+                            prefetched[id] = catalog
+                            covered.addAll(numbers)
+                        }
+                    }
+                    relationComplete = !ambiguous && covered == expected
+                    if (relationComplete) candidates.addAll(prefetched.keys)
+                }
+            }
+            if(!directComplete && !relationComplete) {
                 mapped.mal?.let { search("mal",it) }
                 mapped.tvdb?.let { search("tvdb",it) }
             }
@@ -979,7 +1038,7 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
             var seasonLocalTitles = true
             for(id in candidates.take(24)){
                 try{
-                    val catalog=if(triedDirect && id==directId) directCatalog else readCatalog(id)
+                    val catalog=if(triedDirect && id==directId) directCatalog else prefetched[id] ?: readCatalog(id)
                     if (catalog == null) continue
                     val malMatched=mapped.mal != null && catalog.mal==mapped.mal
                     val direct=mapped.simkl==id
@@ -1008,14 +1067,14 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
                  }
             }
             // Keep the direct and search paths unchanged; discover missing split parts only.
-            if(!directComplete && tvdbId!=null && tvdbSeason!=null && !expected.isNullOrEmpty()) {
+            if(!directComplete && !relationComplete && tvdbId!=null && tvdbSeason!=null && !expected.isNullOrEmpty()) {
                 val covered=slots.mapTo(linkedSetOf()) { it.tvdbEpisode }
                 if(covered.size==slots.size && !covered.containsAll(expected)) {
                     val remaining=related.filterNot { it in candidates }.take(24)
                     for(batch in remaining.chunked(3)) {
                         if(covered.containsAll(expected)) break
                         val catalogs=coroutineScope {
-                            batch.map { id -> async { id to readCatalog(id, relationOnly=true) } }.awaitAll()
+                            batch.map { id -> async { id to (prefetched[id] ?: readCatalog(id, relationOnly=true)) } }.awaitAll()
                         }
                         for((id,catalog) in catalogs) {
                             if(covered.containsAll(expected)) break
@@ -1039,6 +1098,7 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
             if(sorted.isEmpty() || keys.distinct().size != keys.size){
                 return null
             }
+            if (!expected.isNullOrEmpty() && keys.toSet() == expected) onMapped(sorted)
             val grid=simklAnimeWatched(repo,validated) ?: return null
             val targetKeys=sorted.mapTo(linkedSetOf()) { it.key }
             val unifiedStatus=grid.statuses.values.distinct().singleOrNull()
@@ -1194,6 +1254,8 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
         private var rawSyncs: Map<String,String> = emptyMap()
         private var seasonEpisodeIds: Map<Int, Map<String, String>> = emptyMap()
         private var seasonEpisodeProof = emptyMap<Int, Set<String>>()
+        private var seasonPartIds = emptyMap<Int, Map<String, Map<Int, String>>>()
+        private var displayEpisodeKeys = emptyMap<Int, Set<Int>>()
         private var sourceMappings = emptyMap<Int, ElevateAnimeIdResolver.Mapping>()
         private var responseSeasons: Set<Int> = emptySet()
         private var seasonNumbers: List<Int> = emptyList()
@@ -1204,7 +1266,8 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
             val anime: Boolean, val speculative: Boolean, val special: Boolean,
             val sync: Map<String, String>, val identity: ElevateMediaIdentity.Ids,
             val episodeIds: Map<String, String>, val accounts: Map<String, String>,
-            val sourceMapping: ElevateAnimeIdResolver.Mapping?
+            val sourceMapping: ElevateAnimeIdResolver.Mapping?,
+            val partIds: Map<String, Map<Int, String>>, val displayKeys: Set<Int>
         )
         private var resolvedSeasonInputs: SeasonInput? = null
         private var startedFor: String? = null
@@ -1282,8 +1345,11 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
         private fun valid(g: Long, n: Int?): Boolean =
             active && generation == g && season == n
 
+        private fun writeKeys(tracker: Tracker): Set<String> =
+            (tracker.splitParts?.map { it.id } ?: listOf(tracker.id)).mapTo(linkedSetOf()) { "${tracker.prefix}:$it" }
+
         private fun isWriteInFlight(tracker: Tracker): Boolean =
-            tracker.saving || pendingWrites.contains("${tracker.prefix}:${tracker.id}")
+            tracker.saving || writeKeys(tracker).any { it in pendingWrites }
 
         private suspend fun refreshAfterVerifiedWrite(tracker: Tracker, provider: String) {
             val repo = tracker.repo
@@ -1377,6 +1443,8 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
             // automatically valid for every season in a multi-season title.
             val found = linkedMapOf<Int, MutableMap<String, MutableSet<String>>>()
             val proof = linkedMapOf<Int, Set<String>>()
+            val parts = linkedMapOf<Int, MutableMap<String, MutableMap<Int, MutableSet<String>>>>()
+            val display = linkedMapOf<Int, MutableSet<Int>>()
             val episodes = ElevateMediaIdentity.episodes(response)
             responseSeasons = episodes.mapNotNull {
                 it.season ?: if (response is AnimeLoadResponse) null else 1
@@ -1392,12 +1460,24 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
                     ids.imdbEpisode == episode.episode)
                     ids.asMap().keys.intersect(ElevateMediaIdentity.animePrefixes) else emptySet()
                 proof[seasonNumber] = proof[seasonNumber]?.intersect(verified) ?: verified
+                episode.episode?.takeIf { it > 0 }?.let { number ->
+                    display.getOrPut(seasonNumber) { linkedSetOf() }.add(number)
+                    for ((prefix, id) in ids.asMap()) if (prefix in verified) {
+                        parts.getOrPut(seasonNumber) { linkedMapOf() }
+                            .getOrPut(prefix) { linkedMapOf() }
+                            .getOrPut(number) { linkedSetOf() }.add(id)
+                    }
+                }
                 val matches = found.getOrPut(seasonNumber) { linkedMapOf() }
                 ids.asMap().filterKeys { it in allowed }.forEach { (key, value) ->
                     matches.getOrPut(key) { linkedSetOf() }.add(value)
                 }
             }
             seasonEpisodeProof = proof
+            displayEpisodeKeys = display.mapValues { it.value.toSet() }
+            seasonPartIds = parts.mapValues { (_, providers) -> providers.mapValues { (_, episodes) ->
+                episodes.mapNotNull { (episode, ids) -> ids.singleOrNull()?.let { episode to it } }.toMap()
+            } }
             seasonEpisodeIds = found.mapValues { (_, values) ->
                 values.mapNotNull { (key, ids) ->
                     ids.singleOrNull()?.let { key to it }
@@ -1463,7 +1543,8 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
             val inputs = SeasonInput(chosen, maxOf(seasonNumbers.size, responseSeasons.size) > 1,
                 episodeBased, animePage, speculativeAnimeIds, isSpecialSeason(chosen),
                 rawSyncs.filterKeys { it in allowed }, mediaIds,
-                seasonEpisodeIds[chosen].orEmpty(), accounts, sourceMappings[chosen])
+                seasonEpisodeIds[chosen].orEmpty(), accounts, sourceMappings[chosen],
+                seasonPartIds[chosen].orEmpty(), displayEpisodeKeys[chosen].orEmpty())
             if (inputs == resolvedSeasonInputs) {
                 return
             }
@@ -1489,7 +1570,16 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
             val initialSync = rawSyncs
             val initialAnime = animePage
             val speculative = speculativeAnimeIds
-            val multi = maxOf(seasonNumbers.size, responseSeasons.size) > 1
+            val nativeStandalone = ElevateWatchHistoryRules.originalSeasonId(initialIds.original, true).isNotEmpty() &&
+                maxOf(seasonNumbers.size, responseSeasons.size) <= 1
+            val partHints = if (speculative) emptyMap() else seasonPartIds[sn].orEmpty()
+            val foreignParts = if (speculative) emptySet() else seasonPartIds.filterKeys { it != sn }.values
+                .flatMap { byProvider -> byProvider.flatMap { (prefix, ids) ->
+                    ids.values.map { prefix to it }
+                } }.toSet()
+            val displayKeys = displayEpisodeKeys[sn].orEmpty()
+            val splitHint = !nativeStandalone && partHints.values.any { it.values.distinct().size > 1 }
+            val multi = maxOf(seasonNumbers.size, responseSeasons.size) > 1 || splitHint
             val probeResponse = runCatching { responseField?.get(resultModel) as? LoadResponse }.getOrNull()
             val probeEpisode = ElevateMediaIdentity.episodes(probeResponse).firstOrNull {
                 (it.season ?: if (probeResponse is AnimeLoadResponse) 0 else 1) == sn &&
@@ -1664,7 +1754,7 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
                     }
                 }
                 val mode = ElevateWatchHistoryRules.mode(movie, isAnime,
-                    maxOf(seasonNumbers.size, responseSeasons.size))
+                    if (multi) maxOf(2, seasonNumbers.size, responseSeasons.size) else maxOf(seasonNumbers.size, responseSeasons.size))
                 val generalSimkl = mode ==
                     ElevateWatchHistoryRules.MediaMode.GENERAL_SERIES &&
                     syncs.containsKey("simkl")
@@ -1674,7 +1764,8 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
                     return@launch
                 }
                 var mappedSeason: SeasonTrackerIds? = null
-                val ids = if (mode == ElevateWatchHistoryRules.MediaMode.MOVIE ||
+                var selectedMapping = provided ?: seasonMapping
+                val initialTrackerIds = if (mode == ElevateWatchHistoryRules.MediaMode.MOVIE ||
                     (mode == ElevateWatchHistoryRules.MediaMode.SINGLE_ANIME &&
                      localIds.isEmpty() && provided == null)) {
                     syncs.filterKeys { it in allowed }
@@ -1707,6 +1798,7 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
                         teardownUi()
                         return@launch
                     }
+                    if (mapped != null) selectedMapping = mapped
                     val candidates = linkedMapOf<String, String>().apply {
                         mapped?.mal?.let { put("mal", it) }
                         mapped?.anilist?.let { put("anilist", it) }
@@ -1773,6 +1865,7 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
                         } } catch (e: CancellationException) { throw e }
                           catch (_: Exception) { null }
                         val verified = mapping
+                        if (verified != null) selectedMapping = verified
                         mappedSeason = SeasonTrackerIds(
                             verified?.mal?.toIntOrNull() ?: localIds["mal"]?.toIntOrNull(),
                             verified?.anilist?.toIntOrNull() ?: localIds["anilist"]?.toIntOrNull(),
@@ -1804,6 +1897,72 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
                     }
                 }
                 if (!valid(gen, sn)) return@launch
+                val splitImdb = (effectiveIds.imdb ?: IMDb.find(url)?.value)?.takeIf {
+                    isAnime && !movie && sn > 0 && !nativeStandalone && !isSpecialSeason(sn)
+                }
+                val splitTarget = displayKeys.takeIf { keys -> splitImdb != null && keys.isNotEmpty() &&
+                    keys.size == keys.maxOrNull() && keys.minOrNull() == 1 }.orEmpty()
+                val ids = initialTrackerIds.toMutableMap().apply {
+                    if (splitTarget.isNotEmpty()) for ((prefix, hints) in partHints) {
+                        if (prefix in requiredAnime && hints[1] != null &&
+                            (prefix to hints.getValue(1)) !in foreignParts)
+                            putIfAbsent(prefix, hints.getValue(1))
+                    }
+                }
+                // Fill a missing authenticated provider only when an exact first-part
+                // mapping exists; never derive a tracker identity from a title name.
+                val missingAnime = requiredAnime - ids.keys
+                if (splitImdb != null && splitTarget.isNotEmpty() && missingAnime.isNotEmpty()) {
+                    val recovered = try { withContext(Dispatchers.IO) {
+                        fun anchored(m: ElevateAnimeIdResolver.Mapping?) =
+                            m != null && m.episodeImdb == splitImdb && m.imdbSeason == sn &&
+                                m.imdbFromEpisode == 1
+                        val first = selectedMapping?.takeIf { anchored(it) }
+                            ?: ElevateAnimeIdResolver.resolveTrackingImdbEpisode(splitImdb, sn, 1)
+                                ?.takeIf { anchored(it) }
+                        if (first == null) emptyMap<String, String>() else {
+                            val result = linkedMapOf<String, String>()
+                            val crosswalk = if (first.kitsu != null && missingAnime.any {
+                                    (it == "mal" && first.mal == null) || (it == "anilist" && first.anilist == null)
+                                }) ElevateAnimeIdResolver.kitsuTrackingIds(first.kitsu) else emptyMap()
+                            for (prefix in missingAnime) {
+                                val direct = when (prefix) {
+                                    "mal" -> first.mal
+                                    "anilist" -> first.anilist
+                                    "kitsu" -> first.kitsu
+                                    else -> null
+                                }
+                                if (direct != null) { result[prefix] = direct; continue }
+                                if (prefix == "kitsu") {
+                                    val external = first.mal?.let { "mal" to it } ?: first.anilist?.let { "anilist" to it }
+                                    if (external != null) {
+                                        val candidates = ElevateAnimeIdResolver.kitsuTrackingCandidates(external.first, external.second)
+                                        val confirmed = coroutineScope { candidates.take(24).map { candidate -> async {
+                                            ElevateAnimeIdResolver.resolveTrackingSource("kitsu", candidate)
+                                                ?.takeIf { anchored(it) && it.kitsu == candidate }?.kitsu
+                                        } }.awaitAll().filterNotNull().distinct() }
+                                        confirmed.singleOrNull()?.let { result[prefix] = it }
+                                    }
+                                } else {
+                                    val candidate = crosswalk[prefix] ?: continue
+                                    val own = ElevateAnimeIdResolver.resolveTrackingSource(prefix, candidate)
+                                    if (anchored(own) && (if (prefix == "mal") own?.mal else own?.anilist) == candidate)
+                                        result[prefix] = candidate
+                                }
+                            }
+                            result
+                        }
+                    } } catch (e: CancellationException) { throw e }
+                      catch (_: Exception) { emptyMap() }
+                    if (!valid(gen, sn)) return@launch
+                    for ((prefix, id) in recovered) if ((prefix to id) !in foreignParts) ids.putIfAbsent(prefix, id)
+                }
+                val splitSeed = selectedMapping
+                val sameTvdbCoordinates = splitImdb != null && splitSeed != null && splitSeed.episodeImdb == splitImdb &&
+                    splitSeed.imdbSeason == sn && splitSeed.imdbFromEpisode == 1 &&
+                    splitSeed.tvdbSeason == sn && splitSeed.tvdbAbsoluteOrder == false &&
+                    (splitSeed.tvdbFromEpisode ?: 1) == 1 &&
+                    expectedTvdbEpisodes(sn, splitSeed) == splitTarget
                 MetaTrace.log("HISTORY_IDS", "key=$traceKey step=READY mode=$mode providers=${ids.keys} mapped=${mappedSeason != null} ms=${MetaTrace.now() - historyStarted}")
                 val matched = AccountManager.syncApis.filter { ids.containsKey(it.idPrefix) }
                     .filter { it.authUser() != null }
@@ -1829,6 +1988,10 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
                 val simklAnimeReplies =
                     java.util.concurrent.ConcurrentHashMap<String, AnimeSnapshot>()
                 val ratingLoaded = java.util.concurrent.ConcurrentHashMap<String, Boolean>()
+                val splitReplies = java.util.concurrent.ConcurrentHashMap<String, List<SplitPart>>()
+                val splitFailed = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+                val sharedSimklSlots = java.util.concurrent.atomic.AtomicReference<List<AnimeSlot>?>(null)
+                val simklMappingReplies = java.util.concurrent.ConcurrentHashMap<String, SeasonTrackerIds>()
                 val repliesStarted = MetaTrace.now()
                 val replies = matched.map { repo ->
                     async(Dispatchers.IO) {
@@ -1844,15 +2007,31 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
                             MetaTrace.timed("HISTORY_SIMKL_SEASON", "$id:$sn") { simklSeasonRead(repo, id, sn, remote as? SimklApi.SimklSyncStatus) } else null
                         if (generalSimkl && repo.idPrefix == "simkl" && simklExact != null)
                             simklSeasonReplies["simkl"] = simklExact
-                        val animeExact = if (seasonAwareAnime &&
-                            repo.idPrefix == "simkl" && mappedSeason != null) {
-                            MetaTrace.timed("HISTORY_SIMKL_ANIME", "$id:$sn") { simklAnimeRead(repo, mappedSeason!!) }
+                        // Also handle a single displayed season when its verified
+                        // catalog proves the remote first title is only one part.
+                        val singleSimklMapping = if (!seasonAwareAnime && repo.idPrefix == "simkl" &&
+                            sameTvdbCoordinates && splitSeed != null &&
+                            remote?.maxEpisodes?.let { it > 0 && it < splitTarget.size } == true) {
+                            SeasonTrackerIds(splitSeed.mal?.toIntOrNull(), splitSeed.anilist?.toIntOrNull(),
+                                splitSeed.kitsu?.toIntOrNull(), splitSeed.simkl?.toIntOrNull(),
+                                splitSeed.tvdb?.toIntOrNull(), splitSeed.tvdbSeason, splitSeed.tmdbSeason,
+                                expectedTvdbEpisodes = splitTarget)
                         } else null
-                        if (seasonAwareAnime && repo.idPrefix == "simkl" &&
-                            animeExact != null) simklAnimeReplies["simkl"] = animeExact
+                        val animeMapping = if (seasonAwareAnime) mappedSeason else singleSimklMapping
+                        val animeExact = if (repo.idPrefix == "simkl" && animeMapping != null) {
+                            MetaTrace.timed("HISTORY_SIMKL_ANIME", "$id:$sn") {
+                                simklAnimeRead(repo, animeMapping) { slots ->
+                                    if (sameTvdbCoordinates) sharedSimklSlots.set(slots)
+                                }
+                            }?.takeIf { seasonAwareAnime || (!it.mappingIncomplete && it.mapped.size == splitTarget.size) }
+                        } else null
+                        if (repo.idPrefix == "simkl" && animeExact != null && animeMapping != null) {
+                            simklAnimeReplies["simkl"] = animeExact
+                            simklMappingReplies["simkl"] = animeMapping
+                        }
                         var total = when {
                             generalSimkl && repo.idPrefix == "simkl" -> simklExact?.available?.size
-                            seasonAwareAnime && repo.idPrefix == "simkl" ->
+                            repo.idPrefix == "simkl" && (seasonAwareAnime || animeExact != null) ->
                                 animeExact?.mapped?.size
                             else -> remote?.maxEpisodes?.takeIf { it > 0 }
                         }
@@ -1861,53 +2040,13 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
                             else if (repo.idPrefix == "simkl" && multi) "unverified"
                             else if (total != null) "provider-status" else "unknown"
                         if (repo.idPrefix == "kitsu" || (repo.idPrefix == "mal" && total == null)) {
-                            val key = repo.idPrefix to id
-                            val cached = synchronized(episodeCountCache) {
-                                episodeCountCache[key]?.takeIf { recent(it.first, 600_000L) }?.second
-                            }
-                            val count = cached ?: try {
-                                if (repo.idPrefix == "kitsu") {
-                                    var episodes: Int? = null
-                                    for (host in listOf("https://kitsu.io/api/edge", "https://kitsu.app/api/edge")) {
-                                        try {
-                                            val response = app.get("$host/anime/$id?fields[anime]=episodeCount",
-                                                cacheTime = 0)
-                                            if (response.code !in 200..299) {
-                                                response.okhttpResponse.close()
-                                                continue
-                                            }
-                                            episodes = JSONObject(response.text).optJSONObject("data")
-                                                ?.optJSONObject("attributes")?.optInt("episodeCount")
-                                                ?.takeIf { it > 0 }
-                                            if (episodes != null) break
-                                        } catch (e: CancellationException) { throw e }
-                                          catch (_: Exception) {}
-                                    }
-                                    episodes
-                                } else {
-                                    repo.authToken()?.accessToken?.let { token ->
-                                        val response = app.get(
-                                            "https://api.myanimelist.net/v2/anime/$id?fields=num_episodes",
-                                            headers = mapOf("Authorization" to "Bearer $token"), cacheTime = 0)
-                                        if (response.code in 200..299)
-                                            JSONObject(response.text).optInt("num_episodes").takeIf { it > 0 }
-                                        else { response.okhttpResponse.close(); null }
-                                    }
-                                }
-                            } catch (e: CancellationException) { throw e }
-                              catch (_: Exception) { null }
-                            if (count != null) {
-                                if (cached == null) synchronized(episodeCountCache) {
-                                    episodeCountCache[key] = android.os.SystemClock.elapsedRealtime() to count
-                                    if (episodeCountCache.size > 48)
-                                        episodeCountCache.remove(episodeCountCache.keys.first())
-                                }
+                            historyEpisodeCount(repo, id)?.let { count ->
                                 total = count
                                 origin = if (repo.idPrefix == "kitsu") "kitsu-episodeCount" else "mal-lightweight"
                             }
                         }
-                        val fields = if (seasonAwareAnime &&
-                            repo.idPrefix == "simkl") animeExact?.let {
+                        val fields = if (repo.idPrefix == "simkl" &&
+                            (seasonAwareAnime || animeExact != null)) animeExact?.let {
                             val watched=it.watched.size
                             val projected=animeSeasonDisplayStatus(it)
                             val targets=it.sourceIds.map { source ->
@@ -1925,8 +2064,38 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
                                     simklExact?.watched?.size ?: 0
                                 else it.watchedEpisodes ?: 0, it.score)
                         }
-                        MetaTrace.log("HISTORY_PROVIDER", "key=$traceKey provider=${repo.idPrefix} event=END totalSource=$origin count=$total success=${fields != null} ms=${MetaTrace.now() - providerStarted}")
-                        Triple(repo.idPrefix, fields, Pair(total, origin))
+                        var resultFields = fields
+                        if (repo.idPrefix in requiredAnime && splitImdb != null && splitTarget.isNotEmpty() &&
+                            (partHints[repo.idPrefix]?.values?.distinct()?.size?.let { it > 1 } == true ||
+                                total?.let { it < splitTarget.size } == true)) {
+                            var confirmedSplit = partHints[repo.idPrefix]?.values?.distinct()?.size?.let { it > 1 } == true
+                            val split = try {
+                                readSplitParts(repo, splitImdb, sn, splitTarget.size, id, fields, total, origin,
+                                    splitSeed, partHints[repo.idPrefix].orEmpty(),
+                                    foreignParts.filter { it.first == repo.idPrefix }.mapTo(hashSetOf()) { it.second },
+                                    { sharedSimklSlots.get() }, { confirmedSplit = true })
+                            } catch (e: CancellationException) { throw e }
+                              catch (_: Exception) { null }
+                            if (split != null) {
+                                if (split.size > 1 || split.single().id != id) {
+                                    splitReplies[repo.idPrefix] = split
+                                    resultFields = splitDraft(split)
+                                }
+                                total = split.sumOf { it.count }
+                                origin = when (repo.idPrefix) {
+                                    "mal" -> "mal-lightweight"
+                                    "kitsu" -> "kitsu-episodeCount"
+                                    else -> "provider-status"
+                                }
+                            } else if (confirmedSplit) {
+                                splitFailed.add(repo.idPrefix)
+                                resultFields = null
+                                total = null
+                                origin = "split-unverified"
+                            }
+                        }
+                        MetaTrace.log("HISTORY_PROVIDER", "key=$traceKey provider=${repo.idPrefix} event=END totalSource=$origin count=$total success=${resultFields != null} ms=${MetaTrace.now() - providerStarted}")
+                        Triple(repo.idPrefix, resultFields, Pair(total, origin))
                     }
                 }.awaitAll()
                 MetaTrace.log("HISTORY_PROVIDERS", "key=$traceKey count=${replies.size} ms=${MetaTrace.now() - repliesStarted}")
@@ -1935,7 +2104,7 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
                     simkl.simklSeason = simklSeasonReplies["simkl"]
                     simkl.simklAnime = simklAnimeReplies["simkl"]
                     simkl.ratingLoaded = ratingLoaded["simkl"] ?: true
-                    simkl.seasonMapping = mappedSeason
+                    simkl.seasonMapping = simklMappingReplies["simkl"] ?: mappedSeason
                 }
                 val providerTotals = replies.mapNotNull { it.third.first }.filter { it > 0 }
                 val commonTotal = if (!multi) providerTotals.maxOrNull()
@@ -1943,6 +2112,7 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
                 replies.forEach { (prefix, draft, count) ->
                     val target = statuses[prefix] ?: return@forEach
                     target.loading = false
+                    target.splitParts = splitReplies[prefix]
                     target.baseline = draft?.snapshot()
                     target.draft = draft?.snapshot()
                     val trackerTotal = count.first
@@ -1954,6 +2124,7 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
                     target.error = if (draft == null) "status-unavailable" else null
 
                     target.writeBlocked = when {
+                        prefix in splitFailed -> "split-season-map-unverified"
                         generalSimkl && prefix == "simkl" && target.simklSeason == null ->
                             "simkl-season-episodes-unverified"
                         seasonAwareAnime && prefix == "simkl" &&
@@ -2096,6 +2267,7 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
                 return
             }
             edit.status = status
+            if (tracker.splitParts != null) edit.explicitStatus = true
             if ((tracker.prefix == "kitsu" || tracker.prefix == "anilist") &&
                 status == SyncWatchType.NONE) {
                 edit.watched = 0
@@ -2136,6 +2308,7 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
                 (tracker.simklAnime?.mappingIncomplete==true || (total!=null && edit.watched<total))) {
                 edit.status=SyncWatchType.WATCHING
                 edit.explicitNone=false
+                edit.explicitStatus=false
             }
         }
 
@@ -2237,6 +2410,305 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
             } finally { applying = false }
         }
 
+
+        /** Reuse the existing count cache and coalesce concurrent title reads. */
+        private suspend fun historyEpisodeCount(repo: com.lagradost.cloudstream3.syncproviders.SyncRepo,
+            id: String): Int? {
+            val key = repo.idPrefix to id
+            val (flight, owner) = synchronized(episodeCountCache) {
+                episodeCountCache[key]?.takeIf { recent(it.first, 600_000L) }?.second?.let { return it }
+                episodeCountFlights[key]?.let { it to false } ?:
+                    (CompletableDeferred<Int?>().also { episodeCountFlights[key] = it } to true)
+            }
+            if (!owner) return flight.await()
+            var count: Int? = null
+            try {
+                count = historyPartGate.withPermit {
+                    when (repo.idPrefix) {
+                        "kitsu" -> {
+                            var episodes: Int? = null
+                            for (host in listOf("https://kitsu.io/api/edge", "https://kitsu.app/api/edge")) {
+                                try {
+                                    val response = app.get("$host/anime/$id?fields[anime]=episodeCount", cacheTime = 0)
+                                    if (response.code !in 200..299) {
+                                        response.okhttpResponse.close()
+                                        continue
+                                    }
+                                    episodes = JSONObject(response.text).optJSONObject("data")
+                                        ?.optJSONObject("attributes")?.optInt("episodeCount")?.takeIf { it > 0 }
+                                    if (episodes != null) break
+                                } catch (e: CancellationException) { throw e }
+                                  catch (_: Exception) {}
+                            }
+                            episodes
+                        }
+                        "mal" -> repo.authToken()?.accessToken?.let { token ->
+                            val response = app.get("https://api.myanimelist.net/v2/anime/$id?fields=num_episodes",
+                                headers = mapOf("Authorization" to "Bearer $token"), cacheTime = 0)
+                            if (response.code in 200..299)
+                                JSONObject(response.text).optInt("num_episodes").takeIf { it > 0 }
+                            else { response.okhttpResponse.close(); null }
+                        }
+                        else -> null
+                    }
+                }
+                count?.let { value -> synchronized(episodeCountCache) {
+                    episodeCountCache[key] = android.os.SystemClock.elapsedRealtime() to value
+                    if (episodeCountCache.size > 48) episodeCountCache.remove(episodeCountCache.keys.first())
+                } }
+                return count
+            } catch (e: CancellationException) { throw e }
+              catch (_: Exception) { return null }
+            finally {
+                synchronized(episodeCountCache) {
+                    if (episodeCountFlights[key] === flight) episodeCountFlights.remove(key)
+                }
+                flight.complete(count)
+            }
+        }
+
+        private fun splitDraft(parts: List<SplitPart>): Draft {
+            val watched = parts.sumOf { it.draft.watched }
+            val total = parts.sumOf { it.count }
+            val same = parts.map { it.draft.status }.distinct().singleOrNull()
+            val status = if (same == SyncWatchType.COMPLETED && watched != total) SyncWatchType.WATCHING
+                else same ?: if (watched == total) SyncWatchType.COMPLETED
+                    else if (watched > 0) SyncWatchType.WATCHING else SyncWatchType.NONE
+            val score = parts.map { it.draft.score }.distinctBy { it?.toInt(10) }.singleOrNull()
+            return Draft(status, watched, score)
+        }
+
+        /** Resolve only an uncovered boundary; local counts belong to this provider, not Kitsu or Simkl. */
+        private suspend fun readSplitParts(repo: com.lagradost.cloudstream3.syncproviders.SyncRepo,
+            imdb: String, sn: Int, expected: Int, firstId: String, firstDraft: Draft?,
+            firstTotal: Int?, firstOrigin: String, seed: ElevateAnimeIdResolver.Mapping?,
+            hints: Map<Int, String>, foreignIds: Set<String>,
+            simklSlots: () -> List<AnimeSlot>?, onSplitEvidence: () -> Unit): List<SplitPart>? {
+            val prefix = repo.idPrefix
+            fun sourceId(mapping: ElevateAnimeIdResolver.Mapping?) = when (prefix) {
+                "mal" -> mapping?.mal
+                "anilist" -> mapping?.anilist
+                "kitsu" -> mapping?.kitsu
+                else -> null
+            }
+            fun anchored(m: ElevateAnimeIdResolver.Mapping?, start: Int): Boolean =
+                m != null && m.episodeImdb == imdb && m.imdbSeason == sn &&
+                    m.imdbFromEpisode == start
+            val parts = mutableListOf<SplitPart>()
+            val seen = mutableSetOf<String>()
+            val loaded = mutableMapOf<String, SplitPart>()
+            suspend fun load(id: String, start: Int): SplitPart? {
+                loaded[id]?.let { return it.copy(start = start) }
+                val reuse = id == firstId && firstDraft != null
+                val remote = if (reuse) null else historyPartGate.withPermit {
+                    (nativeScope?.statusForElevate(repo, id) ?: repo.status(id)).getOrNull()
+                }
+                val draft = if (reuse) firstDraft!!.snapshot() else remote?.let {
+                    Draft(it.status, it.watchedEpisodes ?: 0, it.score)
+                } ?: return null
+                val count = when (prefix) {
+                    "mal" -> if (reuse && firstOrigin == "mal-lightweight") firstTotal
+                        else historyEpisodeCount(repo, id)
+                    "kitsu" -> if (reuse && firstOrigin == "kitsu-episodeCount") firstTotal
+                        else historyEpisodeCount(repo, id)
+                    else -> if (reuse) firstTotal else remote?.maxEpisodes
+                }?.takeIf { it > 0 } ?: return null
+                if (draft.watched !in 0..count) return null
+                return SplitPart(id, start, count, draft).also { loaded[id] = it }
+            }
+            fun validPart(part: SplitPart): Boolean {
+                val end = part.start.toLong() + part.count - 1
+                return part.id !in seen && part.id !in foreignIds && end <= expected &&
+                    hints.none { (ep, id) -> ep in part.start..end.toInt() && id != part.id } &&
+                    hints.none { (ep, id) -> id == part.id && ep !in part.start..end.toInt() }
+            }
+            var start = 1
+            while (start <= expected && parts.size < 24) {
+                val cached = ElevateAnimeIdResolver.cachedVerifiedEpisode(imdb, sn, start)?.mapping
+                var mapping = listOfNotNull(seed, cached).firstOrNull {
+                    anchored(it, start) && sourceId(it) != null &&
+                        (hints[start] == null || sourceId(it) == hints[start])
+                }
+                var part: SplitPart? = null
+                // The page already proved each of these explicit IDs against IMDb S/E.
+                val hint = hints[start]
+                if (mapping == null && hint != null) {
+                    if (start > 1 && hint !in seen) onSplitEvidence()
+                    val candidate = load(hint, start)
+                    if (candidate != null && validPart(candidate) &&
+                        (start until start + candidate.count).all { hints[it] == hint }) part = candidate
+                    else mapping = ElevateAnimeIdResolver.resolveTrackingSource(prefix, hint)
+                        ?.takeIf { anchored(it, start) && sourceId(it) == hint }
+                }
+                // No waiting for SIMKL: reuse only a fully verified shared season already available.
+                if (part == null && mapping == null) {
+                    val slots = simklSlots()
+                    val hit = slots?.singleOrNull { it.tvdbEpisode == start && it.native == 1 }
+                    if (slots != null && hit != null) {
+                        val group = slots.filter { it.simkl == hit.simkl }.sortedBy { it.native }
+                        val title = SimklCatalog.cachedHistoryTitle(hit.simkl)
+                        val id = title?.ids?.get(prefix)
+                        if (id != null && title != null && title.ids["imdb"] == imdb && title.ids["tvdb"] == seed?.tvdb &&
+                            group.map { it.native } == (1..group.size).toList() &&
+                            group.map { it.tvdbEpisode } == (start until start + group.size).toList() &&
+                            group.all { it.tvdbSeason == sn } && (hint == null || hint == id)) {
+                            val candidate = load(id, start)
+                            // SIMKL can combine titles split by Kitsu/AniList; counts must agree.
+                            if (candidate != null && candidate.count == group.size && validPart(candidate)) {
+                                if (start > 1) onSplitEvidence()
+                                part = candidate
+                            }
+                        }
+                    }
+                }
+                if (part == null) {
+                    if (mapping == null) mapping = ElevateAnimeIdResolver.resolveTrackingImdbEpisode(imdb, sn, start)
+                    var id = sourceId(mapping)
+                    val kitsu = mapping?.kitsu
+                    if (id == null && kitsu != null && prefix != "kitsu") {
+                        val external = ElevateAnimeIdResolver.kitsuTrackingIds(kitsu)[prefix]
+                        if (external != null) {
+                            val own = ElevateAnimeIdResolver.resolveTrackingSource(prefix, external)
+                            if (anchored(own, start) && sourceId(own) == external) {
+                                mapping = own
+                                id = external
+                            }
+                        }
+                    }
+                    if (id == null && prefix == "kitsu") {
+                        val external = mapping?.mal?.let { "mal" to it }
+                            ?: mapping?.anilist?.let { "anilist" to it }
+                        if (external != null) {
+                            val candidates = ElevateAnimeIdResolver.kitsuTrackingCandidates(external.first, external.second)
+                            val matches = coroutineScope { candidates.take(24).map { candidate -> async {
+                                ElevateAnimeIdResolver.resolveTrackingSource(prefix, candidate)
+                                    ?.takeIf { anchored(it, start) && sourceId(it) == candidate }
+                            } }.awaitAll().filterNotNull() }
+                            if (matches.size > 1) return null
+                            matches.singleOrNull()?.let { mapping = it; id = sourceId(it) }
+                        }
+                    }
+                    // SIMKL relations are candidate IDs only unless an exact shared season exists.
+                    if (!anchored(mapping, start) || id == null) {
+                        val parent = seed?.tvdb
+                        val simkl = seed?.simkl
+                        val cachedTitles = SimklCatalog.cachedHistoryTitles(simkl, parent, imdb)
+                        val titles = if (cachedTitles.isNotEmpty()) cachedTitles else
+                            SimklCatalog.detail(simkl)?.let { detail ->
+                                (listOf(detail.title) + detail.relations).filter {
+                                    it.ids["imdb"] == imdb && (parent == null || it.ids["tvdb"] == parent) &&
+                                        it.type != "movie"
+                                }
+                            }.orEmpty()
+                        val candidates = titles.mapNotNull { it.ids[prefix] }.distinct().filterNot { it in seen }
+                        for (batch in candidates.take(24).chunked(5)) {
+                            val matches = coroutineScope { batch.map { candidate -> async {
+                                ElevateAnimeIdResolver.resolveTrackingSource(prefix, candidate)
+                                    ?.takeIf { anchored(it, start) && sourceId(it) == candidate }
+                            } }.awaitAll().filterNotNull() }
+                            if (matches.size > 1) return null
+                            if (matches.size == 1) {
+                                mapping = matches.single()
+                                id = sourceId(mapping)
+                                break
+                            }
+                        }
+                    }
+                    val localId = id ?: return null
+                    val own = mapping?.takeIf { anchored(it, start) } ?: return null
+                    if (start > 1 && localId !in seen) onSplitEvidence()
+                    val candidate = load(localId, start) ?: return null
+                    if (!validPart(candidate)) return null
+                    // Complex range records require endpoint confirmation rather than a blind jump.
+                    if (candidate.count > 1 && (own.tvdbRanges.isNotEmpty() || own.tmdbRanges.isNotEmpty())) {
+                        val end = start + candidate.count - 1
+                        val last = ElevateAnimeIdResolver.resolveTrackingImdbEpisode(imdb, sn, end)
+                        val lastId = sourceId(last) ?: last?.kitsu?.let {
+                            ElevateAnimeIdResolver.kitsuTrackingIds(it)[prefix]
+                        }
+                        if (lastId != localId) return null
+                    }
+                    part = candidate
+                }
+                val verifiedPart = part ?: return null
+                if (!validPart(verifiedPart)) return null
+                if (start > 1) onSplitEvidence()
+                seen.add(verifiedPart.id)
+                parts += verifiedPart
+                start += verifiedPart.count
+            }
+            return parts.takeIf { start == expected + 1 && it.isNotEmpty() }
+        }
+
+        /** Reuse the single-title write/readback logic and preserve untouched per-title fields. */
+        private suspend fun saveSplitParts(tracker: Tracker, draft: Draft, before: Draft): Pair<Boolean, Boolean> {
+            val parts = tracker.splitParts ?: return false to false
+            val progress = ElevateWatchHistoryRules.splitProgress(parts.map { it.count },
+                parts.map { it.draft.watched }, if (draft.explicitNone) 0 else draft.watched)
+                ?: return false to false
+            val desired = parts.mapIndexed { index, part ->
+                val old = part.draft
+                val watched = progress[index]
+                val status = when {
+                    draft.explicitNone -> SyncWatchType.NONE
+                    draft.explicitStatus -> draft.status
+                    watched != old.watched && watched == part.count -> SyncWatchType.COMPLETED
+                    watched != old.watched && (old.status == SyncWatchType.COMPLETED ||
+                        old.status == SyncWatchType.NONE && watched > 0) -> SyncWatchType.WATCHING
+                    else -> old.status
+                }
+                part.copy(draft = Draft(status, watched,
+                    if (draft.explicitNone) null
+                    else if (draft.score != before.score && status != SyncWatchType.NONE) draft.score
+                    else old.score,
+                    draft.explicitNone))
+            }
+            if (!draft.explicitNone && draft.score != before.score &&
+                desired.none { it.draft.status != SyncWatchType.NONE }) return false to false
+            val account = tracker.repo.authUser()?.id ?: return false to false
+            var all = true
+            var accepted = false
+            val actual = parts.toMutableList()
+            // Writes are ordered per provider to avoid concurrent account/library mutations.
+            for (i in parts.indices) {
+                if (tracker.repo.authUser()?.id != account) {
+                    tracker.writeBlocked = "split-account-changed"
+                    return false to accepted
+                }
+                val old = parts[i]
+                val next = desired[i]
+                if (old.draft.status == next.draft.status && old.draft.watched == next.draft.watched &&
+                    old.draft.score == next.draft.score) continue
+                val local = tracker.copy(id = old.id, total = old.count, splitParts = null)
+                val result = try {
+                    if (tracker.prefix == "mal" && next.draft.explicitNone) {
+                        val removed = malRemoveFromLibrary(tracker.repo, old.id)
+                        Triple(removed, false, if (removed) Draft(SyncWatchType.NONE, 0, null) else null)
+                    } else saveOne(local, next.draft, old.draft,
+                        old.count.takeIf { next.draft.status == SyncWatchType.COMPLETED &&
+                            (old.draft.status != next.draft.status || old.draft.watched != next.draft.watched) },
+                        splitWrite = true)
+                } catch (e: CancellationException) { throw e }
+                  catch (_: Exception) { Triple(false, false, null) }
+                accepted = accepted || result.first || result.second
+                if (result.first && (result.third?.watched ?: next.draft.watched) in 0..old.count) {
+                    actual[i] = next.copy(draft = result.third ?: next.draft.copy(explicitNone = false))
+                } else {
+                    all = false
+                    val read = try { tracker.repo.status(old.id).getOrNull() }
+                        catch (e: CancellationException) { throw e }
+                        catch (_: Exception) { null }
+                    if (read != null && (read.watchedEpisodes ?: 0) in 0..old.count) {
+                        val state = Draft(read.status, read.watchedEpisodes ?: 0, read.score)
+                        accepted = accepted || state != old.draft
+                        actual[i] = old.copy(draft = state)
+                    } else tracker.writeBlocked = "split-write-readback-unavailable"
+                }
+                tracker.splitParts = actual.toList()
+            }
+            return all to (!all && accepted)
+        }
+
         private suspend fun malDirectVerify(
             tracker: Tracker, expected: com.lagradost.cloudstream3.syncproviders.SyncAPI.AbstractSyncStatus,
             compareStatus: Boolean, compareProgress: Boolean, compareScore: Boolean
@@ -2271,6 +2743,94 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
                 actual.optInt("score",-1)==(expected.score?.toInt(10) ?: 0)
             val valid=statusOk && progressOk && scoreOk
             return valid
+        }
+
+        private suspend fun saveOne(tracker: Tracker, draft: Draft, before: Draft,
+            completedEpisodes: Int?, splitWrite: Boolean = false): Triple<Boolean, Boolean, Draft?> {
+            val prefix = tracker.prefix
+            val id = tracker.id
+            var writeAcceptedButUnconfirmed = false
+            var actual: Draft? = null
+            val success = run {
+                val fresh = tracker.repo.status(id)
+                val remote = fresh.getOrNull()
+                if (remote == null || (splitWrite && !draft.explicitNone &&
+                    remote.status == SyncWatchType.NONE && draft.status == before.status &&
+                    draft.watched == before.watched && draft.score != before.score)) {
+                    false
+                } else {
+                    if (draft.status != before.status) remote.status = draft.status
+                    if (draft.watched != before.watched) remote.watchedEpisodes = draft.watched
+                    if (draft.score != before.score) remote.score = draft.score
+                    if (remote.status == SyncWatchType.NONE && (remote.watchedEpisodes ?: 0) > 0
+                        && !draft.explicitNone) remote.status = SyncWatchType.WATCHING
+                    if (remote.status != SyncWatchType.NONE && remote.watchedEpisodes == null)
+                        remote.watchedEpisodes = 0
+                    val issued = tracker.repo.updateStatus(id, remote)
+                    val verifyCompletion = completedEpisodes != null &&
+                        draft.status == SyncWatchType.COMPLETED
+                    val verifyRemoval = (prefix == "kitsu" || prefix == "anilist") &&
+                        draft.status == SyncWatchType.NONE && draft.explicitNone
+                    var verified = false
+                    val maxAttempts=if(prefix=="mal")7 else 5
+                    for (attempt in 1..maxAttempts) {
+                        if (attempt > 1) kotlinx.coroutines.delay(
+                            when(attempt) {
+                                2->350L;3->900L;4->1800L;5->3000L
+                                6->4000L;else->5000L
+                            })
+                        if (prefix == "mal") {
+                            verified = malDirectVerify(tracker, remote,
+                                    draft.status != before.status || verifyCompletion,
+                                    draft.watched != before.watched || verifyCompletion,
+                                    draft.score != before.score)
+                            if (verified) break
+                            continue
+                        }
+                        val read = tracker.repo.status(id)
+                        val got = read.getOrNull()
+                        verified = got != null && (if (verifyRemoval) {
+                            ElevateWatchHistoryRules.removedLibraryEntryMatches(
+                                got.status == SyncWatchType.NONE, got.watchedEpisodes)
+                        } else {
+                            (draft.status == before.status || got.status == remote.status) &&
+                                (draft.watched == before.watched ||
+                                    (got.watchedEpisodes ?: 0) == (remote.watchedEpisodes ?: 0)) &&
+                                (draft.score == before.score || got.score == remote.score) &&
+                                (!verifyCompletion || ElevateWatchHistoryRules.completedReadbackMatches(
+                                    completedEpisodes, got.status == SyncWatchType.COMPLETED,
+                                    got.watchedEpisodes))
+                        })
+                        if (verified) {
+                            if (got != null) actual = Draft(got.status, got.watchedEpisodes ?: 0, got.score)
+                            break
+                        }
+                    }
+                    if(!verified && prefix=="mal" && issued.getOrNull()==true)
+                        writeAcceptedButUnconfirmed=true
+                    if (!verified && prefix == "kitsu" && remote.status != SyncWatchType.NONE) {
+                        val fallback = kitsuApiFallback(id, remote, tracker.repo)
+                        if (fallback) {
+                            val after = tracker.repo.status(id).getOrNull()
+                            verified = after != null &&
+                                (draft.status == before.status || after.status == remote.status) &&
+                                (draft.watched == before.watched ||
+                                    (after.watchedEpisodes ?: 0) == (remote.watchedEpisodes ?: 0)) &&
+                                (draft.score == before.score || after.score == remote.score) &&
+                                (!verifyCompletion || ElevateWatchHistoryRules.completedReadbackMatches(
+                                    completedEpisodes, after.status == SyncWatchType.COMPLETED,
+                                    after.watchedEpisodes))
+                            if (verified && after != null)
+                                actual = Draft(after.status, after.watchedEpisodes ?: 0, after.score)
+                        }
+                    }
+                    if (verified && verifyRemoval) actual = Draft(SyncWatchType.NONE, 0, null)
+                    else if (verified && actual == null)
+                        actual = Draft(remote.status, remote.watchedEpisodes ?: 0, remote.score)
+                    verified
+                }
+            }
+            return Triple(success, writeAcceptedButUnconfirmed, actual)
         }
 
         private fun save() {
@@ -2322,10 +2882,10 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
             }
             val updated = draft != before
             if (!updated) { return }
-            if (draft.status == SyncWatchType.NONE && draft.explicitNone &&
+            if (tracker.splitParts == null && draft.status == SyncWatchType.NONE && draft.explicitNone &&
                 before.status == SyncWatchType.NONE && before.watched == 0 &&
                 before.score == null) return
-            if (draft.status == SyncWatchType.NONE && !draft.explicitNone &&
+            if (tracker.splitParts == null && draft.status == SyncWatchType.NONE && !draft.explicitNone &&
                 (draft.score != before.score || draft.watched != before.watched)) {
                 return
             }
@@ -2346,9 +2906,17 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
                   simklWatchlistDestination(draft.status)==null))) {
                 return
             }
-            val operationKey="$prefix:$id"
-            if(!pendingWrites.add(operationKey)) {
-                return
+            val operationKeys = writeKeys(tracker)
+            val locked = synchronized(pendingWrites) {
+                if (operationKeys.any { it in pendingWrites }) false
+                else { pendingWrites.addAll(operationKeys); true }
+            }
+            if (!locked) return
+            val released = java.util.concurrent.atomic.AtomicBoolean(false)
+            fun releaseWrites() {
+                if (released.compareAndSet(false, true)) synchronized(pendingWrites) {
+                    pendingWrites.removeAll(operationKeys)
+                }
             }
             nativeScope?.invalidate(prefix)
             if (prefix == "simkl") clearScoreRead()
@@ -2358,7 +2926,11 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
 
             val task = saveScope.launch(start = CoroutineStart.LAZY) {
                 val result = try { withContext(Dispatchers.IO) {
-                    if(prefix=="mal" && draft.status==SyncWatchType.NONE &&
+                    if (tracker.splitParts != null) {
+                        val saved = saveSplitParts(tracker, draft, before)
+                        writeAcceptedButUnconfirmed = saved.second
+                        saved.first
+                    } else if(prefix=="mal" && draft.status==SyncWatchType.NONE &&
                         draft.explicitNone) {
                         malRemoveFromLibrary(tracker.repo,id)
                     } else if (tracker.simklSeason != null) {
@@ -2380,73 +2952,9 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
                                     JSONObject().put("simkl",source)
                                 },draft.score,true))
                     } else {
-                    val fresh = tracker.repo.status(id)
-                    val remote = fresh.getOrNull()
-                    if (remote == null) {
-                        false
-                    } else {
-                        if (draft.status != before.status) remote.status = draft.status
-                        if (draft.watched != before.watched) remote.watchedEpisodes = draft.watched
-                        if (draft.score != before.score) remote.score = draft.score
-                        if (remote.status == SyncWatchType.NONE && (remote.watchedEpisodes ?: 0) > 0
-                            && !draft.explicitNone) remote.status = SyncWatchType.WATCHING
-                        if (remote.status != SyncWatchType.NONE && remote.watchedEpisodes == null)
-                            remote.watchedEpisodes = 0
-                        val issued = tracker.repo.updateStatus(id, remote)
-                        val verifyCompletion = completedEpisodes != null &&
-                            draft.status == SyncWatchType.COMPLETED
-                        val verifyRemoval = (prefix == "kitsu" || prefix == "anilist") &&
-                            draft.status == SyncWatchType.NONE && draft.explicitNone
-                        var verified = false
-                        val maxAttempts=if(prefix=="mal")7 else 5
-                        for (attempt in 1..maxAttempts) {
-                            if (attempt > 1) kotlinx.coroutines.delay(
-                                when(attempt) {
-                                    2->350L;3->900L;4->1800L;5->3000L
-                                    6->4000L;else->5000L
-                                })
-                            if (prefix == "mal") {
-                                verified = malDirectVerify(tracker, remote,
-                                        draft.status != before.status || verifyCompletion,
-                                        draft.watched != before.watched || verifyCompletion,
-                                        draft.score != before.score)
-                                if (verified) break
-                                continue
-                            }
-                            val read = tracker.repo.status(id)
-                            val got = read.getOrNull()
-                            verified = got != null && (if (verifyRemoval) {
-                                ElevateWatchHistoryRules.removedLibraryEntryMatches(
-                                    got.status == SyncWatchType.NONE, got.watchedEpisodes)
-                            } else {
-                                (draft.status == before.status || got.status == remote.status) &&
-                                    (draft.watched == before.watched ||
-                                        (got.watchedEpisodes ?: 0) == (remote.watchedEpisodes ?: 0)) &&
-                                    (draft.score == before.score || got.score == remote.score) &&
-                                    (!verifyCompletion || ElevateWatchHistoryRules.completedReadbackMatches(
-                                        completedEpisodes, got.status == SyncWatchType.COMPLETED,
-                                        got.watchedEpisodes))
-                            })
-                            if (verified) break
-                        }
-                        if(!verified && prefix=="mal" && issued.getOrNull()==true)
-                            writeAcceptedButUnconfirmed=true
-                        if (!verified && prefix == "kitsu" && remote.status != SyncWatchType.NONE) {
-                            val fallback = kitsuApiFallback(id, remote, tracker.repo)
-                            if (fallback) {
-                                val after = tracker.repo.status(id).getOrNull()
-                                verified = after != null &&
-                                    (draft.status == before.status || after.status == remote.status) &&
-                                    (draft.watched == before.watched ||
-                                        (after.watchedEpisodes ?: 0) == (remote.watchedEpisodes ?: 0)) &&
-                                    (draft.score == before.score || after.score == remote.score) &&
-                                    (!verifyCompletion || ElevateWatchHistoryRules.completedReadbackMatches(
-                                        completedEpisodes, after.status == SyncWatchType.COMPLETED,
-                                        after.watchedEpisodes))
-                            }
-                        }
-                        verified
-                    }
+                        val saved = saveOne(tracker, draft, before, completedEpisodes)
+                        writeAcceptedButUnconfirmed = saved.second
+                        saved.first
                     }
                 } } catch(e:CancellationException) {
                     false
@@ -2460,13 +2968,16 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
                     } catch(e:Exception) {
                     }
                 }
-                pendingWrites.remove(operationKey)
+                releaseWrites()
                 if (valid(gen, sn) && statuses[prefix] === tracker) {
                     tracker.saving = false
                     if (result) {
                         tracker.error = null
                         val anime = tracker.simklAnime
-                        if (anime != null) {
+                        if (tracker.splitParts != null) {
+                            tracker.baseline = splitDraft(tracker.splitParts!!)
+                            tracker.draft = tracker.baseline?.snapshot()
+                        } else if (anime != null) {
                             val count=anime.watched.size
                             val actual=animeSeasonDisplayStatus(anime)
                             val savedScore=if(draft.status==SyncWatchType.NONE && draft.explicitNone)
@@ -2495,8 +3006,16 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
                             tracker.baseline = draft.snapshot()
                             tracker.draft?.let { if (it == draft) it.explicitNone = false }
                         }
-                    } else tracker.error = if(writeAcceptedButUnconfirmed)
-                        "server-write-readback-pending" else "save-or-readback-failed"
+                    } else {
+                        tracker.splitParts?.let { parts ->
+                            tracker.baseline = splitDraft(parts)
+                            tracker.draft = tracker.baseline?.snapshot()
+                        }
+                        tracker.error = if (tracker.splitParts != null) {
+                            if (writeAcceptedButUnconfirmed) "split-save-partial" else "split-save-or-readback-failed"
+                        } else if(writeAcceptedButUnconfirmed)
+                            "server-write-readback-pending" else "save-or-readback-failed"
+                    }
                     render()
                 }
                 nativeScope?.invalidate(prefix)
@@ -2517,7 +3036,7 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
             }
             writeJobs.add(task)
             task.invokeOnCompletion {
-                pendingWrites.remove(operationKey)
+                releaseWrites()
                 writeJobs.remove(task)
             }
             task.start()

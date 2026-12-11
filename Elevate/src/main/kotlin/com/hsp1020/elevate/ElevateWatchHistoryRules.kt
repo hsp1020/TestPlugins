@@ -107,6 +107,24 @@ internal object ElevateWatchHistoryRules {
     fun completedReadbackMatches(total: Int?, completed: Boolean, watched: Int?): Boolean =
         total != null && total > 0 && completed && watched == total
 
+    /** Preserve existing per-title prefix progress; modify only the requested delta. */
+    fun splitProgress(counts: List<Int>, watched: List<Int>, desired: Int): List<Int>? {
+        if (counts.isEmpty() || counts.size != watched.size ||
+            counts.any { it <= 0 } || watched.indices.any { watched[it] !in 0..counts[it] } ||
+            desired < 0 || desired.toLong() > counts.sumOf { it.toLong() }) return null
+        val result = watched.toMutableList()
+        var delta = desired.toLong() - watched.sumOf { it.toLong() }
+        val order = if (delta >= 0) counts.indices else counts.indices.reversed()
+        for (i in order) {
+            if (delta == 0L) break
+            val change = if (delta > 0) minOf(delta, (counts[i] - result[i]).toLong())
+                else -minOf(-delta, result[i].toLong())
+            result[i] += change.toInt()
+            delta -= change
+        }
+        return result.takeIf { delta == 0L }
+    }
+
     /** The returned delta consists exclusively of verified episode keys in the selected season. */
     fun episodeDelta(
         available: List<Int>, watched: Set<Int>, desiredWatched: Int

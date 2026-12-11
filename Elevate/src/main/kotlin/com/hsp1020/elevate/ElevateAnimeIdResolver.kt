@@ -165,6 +165,113 @@ internal object ElevateAnimeIdResolver {
         return resolveByField("imdbId", id, season, allowTrackerOnly = true)
     }
 
+    /** History-only episode lookup: accept IMDb coordinates even when TVDB is absent. */
+    suspend fun resolveTrackingImdbEpisode(imdb: String, season: Int, episode: Int): Mapping? {
+        if (!imdb.matches(Regex("tt[0-9]+")) || season <= 0 || episode <= 0) return null
+        return resolveByField("imdbId", imdb, season, allowTrackerOnly = true,
+            trace = "HISTORY_SPLIT", episode = episode)?.takeIf {
+            it.episodeImdb == imdb && it.imdbSeason == season &&
+                (it.imdbFromEpisode ?: Int.MAX_VALUE) <= episode
+        }
+    }
+
+    // Native Kitsu crosswalks are separate from the Stremio Kitsu metadata API.
+    // Retain only small ID sets and share the existing limiter / same-request flights.
+    private val kitsuCrosswalk = object : LinkedHashMap<String, Pair<Long, Map<String, Set<String>>>>(32, .75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Pair<Long, Map<String, Set<String>>>>) =
+            size > 48
+    }
+    private val kitsuCrosswalkFlights = mutableMapOf<String, Deferred<Map<String, Set<String>>?>>()
+
+    private suspend fun nativeKitsuCrosswalk(key: String, path: String,
+        params: Map<String, String>, reverse: Boolean): Map<String, Set<String>> {
+        val task = synchronized(kitsuCrosswalk) {
+            kitsuCrosswalk[key]?.takeIf { System.currentTimeMillis() - it.first in 0 until POSITIVE_TTL }
+                ?.let { return it.second }
+            kitsuCrosswalkFlights[key] ?: scope.async(start = CoroutineStart.LAZY) {
+                val result = try {
+                    withTimeoutOrNull(10_000L) {
+                        kitsuLimiter.withPermit {
+                            var found: Map<String, Set<String>>? = null
+                            for (host in listOf("https://kitsu.app/api/edge", "https://kitsu.io/api/edge")) {
+                                try {
+                                    val response = app.get("$host/$path", params = params, timeout = 4L)
+                                    if (response.code !in 200..299) {
+                                        response.okhttpResponse.close()
+                                        continue
+                                    }
+                                    val root = JSONObject(response.text)
+                                    // Do not assert uniqueness using an incomplete page.
+                                    if (root.optJSONObject("links")?.optString("next")
+                                            ?.takeUnless { it.isBlank() || it == "null" } != null) continue
+                                    val rows = root.optJSONArray("data") ?: continue
+                                    val ids = linkedMapOf<String, MutableSet<String>>()
+                                    for (i in 0 until rows.length()) {
+                                        val row = rows.optJSONObject(i) ?: continue
+                                        val attrs = row.optJSONObject("attributes") ?: continue
+                                        val provider = when (attrs.optString("externalSite")) {
+                                            "myanimelist/anime" -> "mal"
+                                            "anilist/anime" -> "anilist"
+                                            else -> continue
+                                        }
+                                        val external = attrs.optString("externalId").toLongOrNull()
+                                            ?.takeIf { it > 0 }?.toString() ?: continue
+                                        if (reverse) {
+                                            if (attrs.optString("externalSite") != params["filter[externalSite]"] ||
+                                                external != params["filter[externalId]"]) continue
+                                            val item = row.optJSONObject("relationships")?.optJSONObject("item")
+                                                ?.optJSONObject("data") ?: continue
+                                            if (item.optString("type") != "anime") continue
+                                            val local = item.optString("id").toLongOrNull()
+                                                ?.takeIf { it > 0 }?.toString() ?: continue
+                                            ids.getOrPut("kitsu") { linkedSetOf() }.add(local)
+                                        } else ids.getOrPut(provider) { linkedSetOf() }.add(external)
+                                    }
+                                    found = ids.mapValues { it.value.toSet() }
+                                    break
+                                } catch (e: CancellationException) { throw e }
+                                  catch (_: Exception) {}
+                            }
+                            found
+                        }
+                    }
+                } catch (e: CancellationException) { throw e }
+                  catch (_: Exception) { null }
+                if (result != null) synchronized(kitsuCrosswalk) {
+                    kitsuCrosswalk[key] = System.currentTimeMillis() to result
+                }
+                result
+            }.also { pending ->
+                kitsuCrosswalkFlights[key] = pending
+                pending.invokeOnCompletion { synchronized(kitsuCrosswalk) {
+                    if (kitsuCrosswalkFlights[key] === pending) kitsuCrosswalkFlights.remove(key)
+                } }
+            }
+        }
+        task.start()
+        return task.await().orEmpty()
+    }
+
+    suspend fun kitsuTrackingIds(kitsu: String): Map<String, String> {
+        val id = kitsu.toLongOrNull()?.takeIf { it > 0 }?.toString() ?: return emptyMap()
+        return nativeKitsuCrosswalk("kitsu:$id", "anime/$id/mappings",
+            mapOf("page[limit]" to "20"), false).mapNotNull { (provider, ids) ->
+            ids.singleOrNull()?.let { provider to it }
+        }.toMap()
+    }
+
+    suspend fun kitsuTrackingCandidates(provider: String, rawId: String): Set<String> {
+        val id = rawId.toLongOrNull()?.takeIf { it > 0 }?.toString() ?: return emptySet()
+        val site = when (provider) {
+            "mal" -> "myanimelist/anime"
+            "anilist" -> "anilist/anime"
+            else -> return emptySet()
+        }
+        return nativeKitsuCrosswalk("$provider:$id", "mappings",
+            mapOf("filter[externalSite]" to site, "filter[externalId]" to id,
+                "include" to "item", "page[limit]" to "20"), true)["kitsu"].orEmpty()
+    }
+
     /** Resolve an IMDb title at the selected season, independently of StremioC. */
     suspend fun resolveImdbSeason(rawId: String, season: Int, origin: String? = null): Mapping? {
         val id = rawId.takeIf { it.matches(Regex("tt[0-9]+")) } ?: return null
