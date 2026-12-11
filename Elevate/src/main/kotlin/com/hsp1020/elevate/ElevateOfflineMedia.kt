@@ -24,6 +24,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.sync.withPermit
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -203,7 +204,13 @@ internal object ElevateOfflineMedia {
 internal class ElevateDownloadMetadataCapture(private val application: Application) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val seen = LinkedHashSet<Int>()
+    private val subtitleJobs = HashMap<com.lagradost.cloudstream3.utils.downloader.VideoDownloadManager.EpisodeDownloadInstance, kotlinx.coroutines.Job>()
+    private val subtitleLimiter = kotlinx.coroutines.sync.Semaphore(3)
     private fun schedule(item: DownloadObjects.DownloadQueueWrapper) {
+        if (!ElevateFeaturePrefs.enabled(application, ElevateFeature.AUDIO_TRACKS) &&
+            !ElevateFeaturePrefs.enabled(application, ElevateFeature.SKIP) &&
+            !ElevateFeaturePrefs.enabled(application, ElevateFeature.WATCH_PROGRESS_SYNC) &&
+            !ElevateFeaturePrefs.enabled(application, ElevateFeature.AUTO_MARK_WATCHED)) return
         val task = item.downloadItem ?: return
         synchronized(seen) {
             if (!seen.add(task.episode.id)) return
@@ -217,7 +224,29 @@ internal class ElevateDownloadMetadataCapture(private val application: Applicati
         }
         scope.launch {
             DownloadQueueService.downloadInstances.collect { items ->
-                items.forEach { schedule(it.downloadQueueWrapper) }
+                val active = items.toSet()
+                subtitleJobs.keys.filter { it !in active }.forEach { instance ->
+                    val job = subtitleJobs.remove(instance)
+                    if (!instance.isCompleted || instance.isCancelled || instance.isFailed) job?.cancel()
+                }
+                items.forEach { instance ->
+                    schedule(instance.downloadQueueWrapper)
+                    if (instance.downloadQueueWrapper.downloadItem != null &&
+                        ElevateSubMakerDownloads.autoEnabled(application) &&
+                        !ElevateSubMakerDownloads.externalEnabled(application) &&
+                        !subtitleJobs.containsKey(instance)) {
+                        subtitleJobs[instance] = scope.launch {
+                            subtitleLimiter.withPermit {
+                                try {
+                                    ElevateSubMakerDownloads.supplement(application, instance)
+                                } catch (e: CancellationException) { throw e }
+                                catch (e: Exception) {
+                                    android.util.Log.w("SM_DOWNLOAD", "native search error=${e.javaClass.simpleName}")
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
     }

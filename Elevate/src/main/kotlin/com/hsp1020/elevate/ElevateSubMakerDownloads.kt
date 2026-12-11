@@ -1,6 +1,5 @@
 package com.hsp1020.elevate
 
-import android.app.Application
 import android.content.Context
 import android.os.SystemClock
 import androidx.preference.PreferenceManager
@@ -12,7 +11,6 @@ import com.lagradost.cloudstream3.getFolderPrefix
 import com.lagradost.cloudstream3.isEpisodeBased
 import com.lagradost.cloudstream3.isMovieType
 import com.lagradost.cloudstream3.mvvm.Resource
-import com.lagradost.cloudstream3.services.DownloadQueueService
 import com.lagradost.cloudstream3.ui.APIRepository
 import com.lagradost.cloudstream3.ui.player.RepoLinkGenerator
 import com.lagradost.cloudstream3.ui.player.SubtitleData
@@ -25,19 +23,10 @@ import com.lagradost.cloudstream3.utils.downloader.VideoDownloadManager
 import com.lagradost.cloudstream3.utils.downloader.DownloadObjects
 import com.lagradost.safefile.SafeFile
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.cancel
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.flow.collect
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
-import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
@@ -154,23 +143,22 @@ internal object ElevateSubMakerDownloads {
                 extension.toByteArray(Charsets.UTF_8).size - 14).coerceAtLeast(1)
             val label = ExternalDownloads.safeSubtitlePart(
                 sub.originalName + " " + sub.nameSuffix, capacity)
-            var fileName = "$stem $label.$extension"
+            var fileName = "$stem $label"
             var index = 2
-            // Never overwrite a previously saved track or a native download.
-            while (dir.findFile(fileName)?.exists() == true) {
-                fileName = "$stem $label ($index).$extension"
+            while (dir.findFile("$fileName.$extension")?.exists() == true) {
+                fileName = "$stem $label ($index)"
                 index++
             }
-            val file = dir.createFileOrThrow(fileName)
+            val stream = VideoDownloadManager.setupStream(target.base, fileName, target.folder, extension, false)
             try {
-                file.openOutputStreamOrThrow(false).use { it.write(bytes) }
+                stream.openNew().use { it.write(bytes) }
                 ensureActive()
                 check(allowed()) { "Download context changed" }
             } catch (e: Exception) {
-                runCatching { file.delete() }
+                runCatching { stream.delete() }
                 throw e
             }
-            fileName
+            "$fileName.$extension"
         }
     }
 
@@ -204,31 +192,31 @@ internal object ElevateSubMakerDownloads {
             !instance.isCancelled && !instance.isFailed
         val rows = ordinaryForAuto(collect(context, item.episode, resultUrl = item.resultUrl))
         if (rows.isEmpty() || !allowed()) return
-        // Native has its own max-3 automatic subtitle policy. Fill only unused slots
-        // after the native collection is settled, without replacing or relaunching it.
-        val native = withTimeoutOrNull(120_000L) {
-            var list: List<SubtitleData>? = null
-            while (allowed() && list == null) {
-                list = nativeSubtitles(item)
-                if (list == null) delay(500L)
+        // The host exposes progress events, but no subtitle collection callback for
+        // third-party plugins. Wait on those events instead of polling local state.
+        val signal = kotlinx.coroutines.channels.Channel<Unit>(kotlinx.coroutines.channels.Channel.CONFLATED)
+        val listener: (Pair<Int, VideoDownloadManager.DownloadType>) -> Unit = {
+            if (it.first == item.episode.id) signal.trySend(Unit)
+        }
+        val native = try {
+            VideoDownloadManager.downloadStatusEvent += listener
+            withTimeoutOrNull(240_000L) {
+                while (allowed()) {
+                    val subs = nativeSubtitles(item)
+                    val info = context.getKey<DownloadObjects.DownloadedFileInfo>(
+                        VideoDownloadManager.KEY_DOWNLOAD_INFO, item.episode.id.toString())
+                    if (subs != null && info != null) return@withTimeoutOrNull subs
+                    signal.receive()
+                }
+                null
             }
-            list
+        } finally {
+            VideoDownloadManager.downloadStatusEvent -= listener
+            signal.close()
         } ?: return
         val existing = native.mapTo(HashSet<String>()) { it.url }
+        // Preserve the host's three-track cap while the public collection hook is unavailable.
         val slots = (3 - native.count(::matchesDownloadLanguage)).coerceAtLeast(0)
-        if (slots == 0) return
-        // The native video must have reached its actual destination. Do not
-        // create sidecars for a failed or never-started video.
-        val ready = withTimeoutOrNull(120_000L) {
-            while (allowed()) {
-                val info = context.getKey<DownloadObjects.DownloadedFileInfo>(
-                    VideoDownloadManager.KEY_DOWNLOAD_INFO, item.episode.id.toString())
-                if (info != null) return@withTimeoutOrNull true
-                delay(500L)
-            }
-            false
-        } ?: false
-        if (!ready || !allowed()) return
         for (sub in rows.filter { existing.add(it.url) }.take(slots)) {
             if (!allowed()) break
             try {
@@ -239,44 +227,5 @@ internal object ElevateSubMakerDownloads {
                 android.util.Log.w("SM_DOWNLOAD", "native sidecar error=${e.javaClass.simpleName}")
             }
         }
-    }
-}
-
-/** Observe the native instance lifecycle; never consume or rewrite its queue. */
-internal class ElevateSubMakerDownloadHook(private val app: Application) {
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
-    private val limiter = Semaphore(3)
-    private val jobs = HashMap<VideoDownloadManager.EpisodeDownloadInstance, Job>()
-
-    fun start() {
-        scope.launch {
-            DownloadQueueService.downloadInstances.collect { instances ->
-                val active = instances.toSet()
-                jobs.keys.filter { it !in active }.forEach { instance ->
-                    val job = jobs.remove(instance)
-                    if (!instance.isCompleted || instance.isCancelled || instance.isFailed) job?.cancel()
-                }
-                if (!ElevateSubMakerDownloads.autoEnabled(app) || ElevateSubMakerDownloads.externalEnabled(app))
-                    return@collect
-                for (instance in instances) {
-                    if (instance.downloadQueueWrapper.downloadItem == null || jobs.containsKey(instance)) continue
-                    jobs[instance] = scope.launch(Dispatchers.IO) {
-                        limiter.withPermit {
-                            try {
-                                ElevateSubMakerDownloads.supplement(app, instance)
-                            } catch (e: CancellationException) { throw e }
-                            catch (e: Exception) {
-                                android.util.Log.w("SM_DOWNLOAD", "native search error=${e.javaClass.simpleName}")
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    fun stop() {
-        scope.cancel()
-        jobs.clear()
     }
 }

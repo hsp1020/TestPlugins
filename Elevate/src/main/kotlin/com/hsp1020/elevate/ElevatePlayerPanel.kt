@@ -469,8 +469,7 @@ internal class ElevatePlayerPanel(
         beforeImport = null
         resumeAfterFileImport = false
     }
-    private fun importAction(label: Int, action: () -> Unit) = importAction(ctx.getString(label), action)
-    private fun importAction(label: String, action: () -> Unit) = LinearLayout(ctx).apply {
+    private fun importAction(label: Int, action: () -> Unit) = LinearLayout(ctx).apply {
         orientation = LinearLayout.HORIZONTAL
         gravity = Gravity.CENTER_VERTICAL
         minimumHeight = dp(48)
@@ -480,7 +479,7 @@ internal class ElevatePlayerPanel(
             gravity = Gravity.CENTER
         }, LinearLayout.LayoutParams(dp(24), dp(48)))
         addView(TextView(ctx).apply {
-            text = label
+            text = ctx.getString(label)
             styleRow(this, false)
         }, LinearLayout.LayoutParams(0, -2, 1f))
         setOnClickListener {
@@ -565,16 +564,11 @@ internal class ElevatePlayerPanel(
             }
         }
     }
-    private val saveTranslation = importAction("Download translated subtitle") {
-        beforeImport = null
-        ElevateSubtitleRefreshHook.active()?.saveCurrentTranslation()
-    }.apply { visibility = View.GONE }
     private val importActions = LinearLayout(ctx).apply {
         orientation = LinearLayout.VERTICAL
         addView(fileImport, LinearLayout.LayoutParams(-1, dp(48)))
         addView(onlineImport, LinearLayout.LayoutParams(-1, dp(48)))
         addView(firstImport, LinearLayout.LayoutParams(-1, dp(48)))
-        addView(saveTranslation, LinearLayout.LayoutParams(-1, dp(48)))
     }
     private val subtitleContent = LinearLayout(ctx).apply {
         orientation = LinearLayout.VERTICAL
@@ -1570,8 +1564,6 @@ internal class ElevatePlayerPanel(
     private fun renderSubtitles() {
         syncImportInstance()
         val current = fragment.player.getCurrentPreferredSubtitle()
-        saveTranslation.visibility = if (ElevateSubtitleRefreshHook.active() != null &&
-            current != null && ElevateSubMaker.canSaveTranslation(ctx, current)) View.VISIBLE else View.GONE
         val all = sortSubs(vm.state.subtitles)
             .filter { SubtitleLanguageNormalizer.isSelectable(it) }
         val ranks = SubtitleLanguageNormalizer.activeStremioRanks(vm)

@@ -82,7 +82,6 @@ class ElevatePlugin : Plugin() {
     private var watchHistoryHook: ElevateWatchHistoryHook? = null
     private var enhancedRatings: ElevateEnhancedRatings? = null
     private var downloadPickerPresentation: DownloadPickerPresentationHook? = null
-    private var subMakerDownloadHook: ElevateSubMakerDownloadHook? = null
     private var episodeProgress: EpisodeProgressHook? = null
     private var homeRecyclerGuard: HomeRecyclerCacheGuard? = null
     private var liveHomeAutoplay: LiveHomeAutoplayHook? = null
@@ -298,7 +297,7 @@ class ElevatePlugin : Plugin() {
             enhancedRatings = null
         }
         if (enabled(ElevateFeature.AUDIO_TRACKS) || enabled(ElevateFeature.SKIP) ||
-            progressSyncEnabled || autoMarkEnabled) {
+            progressSyncEnabled || autoMarkEnabled || ElevateSubMaker.searchEnabled(application)) {
             if (downloadMetadataCapture == null) {
                 downloadMetadataCapture = ElevateDownloadMetadataCapture(application)
                     .also { it.start() }
@@ -328,12 +327,6 @@ class ElevatePlugin : Plugin() {
         } else {
             downloadPickerPresentation?.stop()
             downloadPickerPresentation = null
-        }
-        if (ElevateSubMaker.searchEnabled(application)) {
-            if (subMakerDownloadHook == null) subMakerDownloadHook = ElevateSubMakerDownloadHook(application).also { it.start() }
-        } else {
-            subMakerDownloadHook?.stop()
-            subMakerDownloadHook = null
         }
         if (enabled(ElevateFeature.PIP_LIBRARY_BROWSE)) {
             if (pipLibrary == null) pipLibrary = PipLibraryNavigation(application)
@@ -581,8 +574,6 @@ class ElevatePlugin : Plugin() {
         pipLibrary = null
         downloadPickerPresentation?.stop()
         downloadPickerPresentation = null
-        subMakerDownloadHook?.stop()
-        subMakerDownloadHook = null
         externalQueueBridge?.stop()
         externalQueueBridge = null
         watchHistoryHook?.stop()

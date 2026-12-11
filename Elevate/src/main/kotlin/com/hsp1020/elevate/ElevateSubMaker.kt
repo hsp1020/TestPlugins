@@ -60,8 +60,20 @@ internal object ElevateSubMaker {
     private val lastFetch = object : LinkedHashMap<String, Long>(16, .75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Long>?) = size > 128
     }
-    private val translatedCache = object : LinkedHashMap<String, Pair<SubtitleData, Boolean>>(16, .75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Pair<SubtitleData, Boolean>>?) = size > 24
+    private data class CachedTranslation(val subtitle: SubtitleData, val progressive: Boolean,
+                                         val config: Config, val episodes: Set<Pair<String, Int>>)
+    private val translatedCache = object : LinkedHashMap<String, CachedTranslation>(16, .75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, CachedTranslation>?) = size > 24
+    }
+
+    fun translatedSubtitles(context: Context, episode: ResultEpisode): List<SubtitleData> {
+        if (!translationEnabled(context)) return emptyList()
+        val cfg = config(context) ?: return emptyList()
+        val media = episode.apiName to episode.id
+        return synchronized(translatedCache) {
+            translatedCache.values.filter { it.config == cfg && media in it.episodes }
+                .map { it.subtitle }
+        }.filter { runCatching { File(java.net.URI(it.url)).isFile }.getOrDefault(false) }
     }
     private data class Config(val addon: HttpUrl, val server: HttpUrl, val token: String, val query: String?) {
         fun api(name: String) = server.newBuilder().addPathSegment("api").addPathSegment(name).build()
@@ -110,8 +122,8 @@ internal object ElevateSubMaker {
 
     fun markComplete(url: String) {
         synchronized(translatedCache) {
-            val entry = translatedCache.entries.firstOrNull { it.value.first.url == url }
-            if (entry != null) entry.setValue(entry.value.first to false)
+            val entry = translatedCache.entries.firstOrNull { it.value.subtitle.url == url }
+            if (entry != null) entry.setValue(entry.value.copy(progressive = false))
         }
         runCatching {
             val file = File(java.net.URI(url))
@@ -349,7 +361,7 @@ internal object ElevateSubMaker {
     )
 
     suspend fun translate(context: Context, sub: SubtitleData, lang: String,
-                          protectedUrls: Set<String> = emptySet()): Result = withContext(Dispatchers.IO) {
+                          protectedUrls: Set<String> = emptySet(), media: Pair<String, Int>? = null): Result = withContext(Dispatchers.IO) {
         translationGate.withLock {
             val cfg = config(context) ?: error("Invalid SubMaker manifest URL")
             check(lang in targets(context)) { "SubMaker target language changed" }
@@ -363,14 +375,21 @@ internal object ElevateSubMaker {
             val marker = File(dir, path.name + ".complete")
             val suffix = "SubMaker · " + name(sourceLang)
             val cached = synchronized(translatedCache) { translatedCache[key] }
+            fun remember(track: SubtitleData, progressive: Boolean): Result {
+                synchronized(translatedCache) {
+                    val episodes = (cached?.episodes.orEmpty() + listOfNotNull(media)).toList().takeLast(24).toSet()
+                    translatedCache[key] = CachedTranslation(track, progressive, cfg, episodes)
+                }
+                return Result(track, progressive)
+            }
             if (path.isFile && marker.isFile &&
                 System.currentTimeMillis() - marker.lastModified() < 7L * 86_400_000L) {
                 path.setLastModified(System.currentTimeMillis())
-                return@withLock Result(cached?.first ?: fileTrack(path, lang, suffix), false)
+                return@withLock remember(cached?.subtitle ?: fileTrack(path, lang, suffix), false)
             }
-            if (cached != null && cached.second && path.isFile &&
-                ElevateSubtitleRefreshRegistry.find(cached.first.url)?.bridge == true) {
-                return@withLock Result(cached.first, true)
+            if (cached != null && cached.progressive && path.isFile &&
+                ElevateSubtitleRefreshRegistry.find(cached.subtitle.url)?.bridge == true) {
+                return@withLock remember(cached.subtitle, true)
             }
             marker.delete()
             // Use a private namespace derived from the config and subtitle content,
@@ -414,7 +433,7 @@ internal object ElevateSubMaker {
             val track = fileTrack(file, lang, suffix)
             if (remote != null) ElevateSubtitleRefreshRegistry.registerBridge(track.url, remote, lang)
             val progressive = remote != null && !result.complete
-            synchronized(translatedCache) { translatedCache[key] = track to progressive }
+            remember(track, progressive)
             if (!progressive) markComplete(track.url)
             // Never remove files registered with the current video.
             val protected = protectedUrls + track.url

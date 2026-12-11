@@ -47,6 +47,9 @@ import android.os.SystemClock
 import android.view.animation.LinearInterpolator
 import android.os.Build
 import android.content.Context
+import com.lagradost.cloudstream3.utils.DOWNLOAD_HEADER_CACHE
+import com.lagradost.cloudstream3.utils.downloader.DownloadObjects
+import com.lagradost.cloudstream3.utils.DataStore.getKey
 import android.content.res.Resources
 import android.content.res.ColorStateList
 import android.graphics.drawable.Drawable
@@ -141,7 +144,6 @@ internal class ElevateSubtitleController(
     private val refreshedCues = linkedMapOf<String, ElevateSubtitleRefreshRegistry.Prepared>()
     private val refreshScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var refreshJob: Job? = null
-    private var saveJob: Job? = null
     private var activeRefreshUrl: String? = null
     private var refreshGeneration = 0L
     private var autoRefreshUrl: String? = null
@@ -203,8 +205,6 @@ internal class ElevateSubtitleController(
     } as Player.Listener
 
     private fun clearRefreshState() {
-        saveJob?.cancel()
-        saveJob = null
         refreshGeneration++
         refreshJob?.cancel()
         refreshJob = null
@@ -383,7 +383,6 @@ internal class ElevateSubtitleController(
                     if (ElevateSubMaker.translationEnabled(f.requireContext()) && sortPopup(popup)) {
                         installRefreshIcons(popup)
                     }
-                    installSaveAction(popup, f)
                     sortedDialog = popup
                 }
             }
@@ -603,56 +602,6 @@ internal class ElevateSubtitleController(
         }
     }
 
-    private fun installSaveAction(dialog: Dialog, target: GeneratorPlayer) {
-        val context = target.context ?: return
-        val sub = target.player.getCurrentPreferredSubtitle() ?: return
-        if (!ElevateSubMaker.canSaveTranslation(context, sub)) return
-        val list = dialog.findViewById<ListView>(R.id.sort_subtitles) ?: return
-        if (list.findViewWithTag<View>("elevate_save_translation") != null) return
-        val row = android.view.LayoutInflater.from(context)
-            .inflate(R.layout.sort_bottom_footer_add_choice, list, false) as? TextView ?: return
-        row.tag = "elevate_save_translation"
-        row.text = "Download translated subtitle"
-        row.isFocusable = true
-        row.setOnClickListener { saveCurrentTranslation() }
-        list.addFooterView(row, null, false)
-    }
-
-    fun saveCurrentTranslation() {
-        val target = fragment ?: return
-        val vm = model ?: return
-        val context = target.context ?: return
-        val sub = target.player.getCurrentPreferredSubtitle() ?: return
-        if (!ElevateSubMaker.canSaveTranslation(context, sub) || saveJob?.isActive == true) return
-        val state = vm.state
-        val media = state.generatorState ?: return
-        val episode = media.meta as? ResultEpisode
-        val offline = media.meta as? ExtractorUri
-        val id = episode?.id ?: media.id
-        val page = media.response
-        val title = page?.name ?: episode?.headerName ?: offline?.name ?: "Subtitle"
-        val manifest = context.getSharedPreferences(ElevateFeaturePrefs.FILE, Context.MODE_PRIVATE)
-            .getString(ElevateFeaturePrefs.SUBMAKER_URL, null)
-        fun current() = fragment === target && vm.state.instance == state.instance &&
-            vm.state.generatorState?.id == media.id &&
-            context.getSharedPreferences(ElevateFeaturePrefs.FILE, Context.MODE_PRIVATE)
-                .getString(ElevateFeaturePrefs.SUBMAKER_URL, null) == manifest &&
-            (ElevateSubMaker.translationEnabled(context) || ElevateSubMaker.searchEnabled(context))
-        CommonActivity.showToast(target.activity, "Preparing subtitle download", android.widget.Toast.LENGTH_SHORT)
-        saveJob = refreshScope.launch {
-            try {
-                val file = ElevateSubMakerDownloads.save(context.applicationContext, sub, id, title,
-                    page?.type ?: episode?.tvType ?: offline?.tvType,
-                    episode?.name, episode?.season ?: offline?.season, episode?.episode ?: offline?.episode,
-                    ::current)
-                if (current()) CommonActivity.showToast(target.activity, "Subtitle saved: $file", android.widget.Toast.LENGTH_SHORT)
-            } catch (e: CancellationException) { throw e }
-            catch (_: Exception) {
-                if (current()) CommonActivity.showToast(target.activity, "Subtitle download failed", android.widget.Toast.LENGTH_SHORT)
-            }
-        }
-    }
-
     private fun startTranslation(entry: ElevateSubtitleRefreshRegistry.Entry,
                                  button: ImageButton?, automatic: Boolean): Boolean {
         val target = fragment ?: return false
@@ -696,8 +645,17 @@ internal class ElevateSubtitleController(
                 if (!current()) return@launch
                 val language = chooseTarget(context, languages) ?: return@launch
                 if (!current()) return@launch
+                val media = vm.state.generatorState
+                val episode = media?.meta as? ResultEpisode
+                val offline = media?.meta as? ExtractorUri
+                val key = episode?.let { it.apiName to it.id } ?: offline?.parentId?.let { parent ->
+                    val header = context.getKey<DownloadObjects.DownloadHeaderCached>(
+                        DOWNLOAD_HEADER_CACHE, parent.toString())
+                    val id = media?.id
+                    if (header != null && id != null) header.apiName to id else null
+                }
                 val result = ElevateSubMaker.translate(context, sub, language,
-                    protectedUrls = vm.state.subtitles.map { it.url }.toSet())
+                    protectedUrls = vm.state.subtitles.map { it.url }.toSet(), media = key)
                 if (!current()) return@launch
                 val translated = result.subtitle
                 val next = if (automatic && result.progressive)
@@ -1366,7 +1324,6 @@ internal class ElevateSubtitleRefreshHook(
     fun refreshSelected(automatic: Boolean = false, button: ImageButton? = null,
                         expectedUrl: String? = null, pendingSelection: Boolean = false) =
         controller.refreshSelected(automatic, button, expectedUrl, pendingSelection)
-    fun saveCurrentTranslation() = controller.saveCurrentTranslation()
     fun applyTranslationIcon(button: ImageButton) = controller.applyTranslationIcon(button)
     fun releasePanelRefreshButton(button: ImageButton) =
         controller.releasePanelRefreshButton(button)
