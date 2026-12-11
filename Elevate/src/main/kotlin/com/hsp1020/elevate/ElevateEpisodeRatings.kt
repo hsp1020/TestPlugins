@@ -64,17 +64,16 @@ internal class ElevateEpisodeRatings(private val fragment: Fragment, private val
             fun number(key: String) = json?.optInt(key, -1)?.takeIf { it >= 0 }
             if (number("season") == 0 || number("imdbSeason") == 0) return null
             val raw = text("id") ?: input.data.takeIf { localId.matches(it) || imdbEpisode.matches(it) }
+            // An episode's own identity outranks the page's anime title ID.
+            // A numbered native ID remains title-local even if it has a stream IMDb alias.
             val local = localId.matchEntire(raw.orEmpty())
-                ?: localId.matchEntire(text("originalAnimeId").orEmpty())
-                ?: localId.matchEntire(titleId.orEmpty())
-            if (local != null) {
+            if (local != null && local.groupValues[3].isNotEmpty()) {
                 val kind = local.groupValues[1]
                 val id = local.groupValues[2]
-                val a = local.groupValues[3].toIntOrNull()
+                val a = local.groupValues[3].toIntOrNull() ?: return null
                 val b = local.groupValues[4].toIntOrNull()
                 if (b != null && a == 0) return null
-                if (a == null && input.season != 1) return null
-                val n = b ?: a ?: input.number
+                val n = b ?: a
                 if (n <= 0) return null
                 return Lookup(input, "$kind:$id", n)
             }
@@ -85,6 +84,19 @@ internal class ElevateEpisodeRatings(private val fragment: Fragment, private val
                 val n = explicit.groupValues[3].toIntOrNull()?.takeIf { it > 0 } ?: return null
                 return Lookup(input, null, n, explicit.groupValues[1], s)
             }
+            // Resolution supplies localTitle only for a title-scoped season.
+            // originalAnimeId is page-wide and cannot prove an episode's local ID.
+            val scoped = localId.matchEntire(titleId.orEmpty())
+            if (scoped != null && input.season == 1 &&
+                (local == null || local.groupValues[1] == scoped.groupValues[1] &&
+                    local.groupValues[2] == scoped.groupValues[2])) {
+                return Lookup(input, "${scoped.groupValues[1]}:${scoped.groupValues[2]}", input.number)
+            }
+            // Without title scope, an anime title ID cannot establish IMDb S/E
+            // from display numbers. Require explicit IMDb coordinates instead.
+            if ((local != null || localId.matches(text("originalAnimeId").orEmpty()) ||
+                    localId.matches(ids.original.orEmpty())) &&
+                (number("imdbSeason") == null || number("imdbEpisode") == null)) return null
             val imdb = (text("imdbId") ?: raw?.takeIf(imdbId::matches) ?: ids.imdb)
                 ?.takeIf(imdbId::matches) ?: return null
             if (raw?.startsWith("tmdb:") == true &&
