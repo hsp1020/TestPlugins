@@ -1654,10 +1654,15 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
             // payload (including later cours). A uniform ID is only a seed, not
             // episode-level evidence for the entire season.
             val partHints = rawPartHints.filterValues { it.values.distinct().size > 1 }
-            val foreignParts = if (speculative) emptySet() else seasonPartIds.filterKeys { it != sn }.values
-                .flatMap { byProvider -> byProvider.flatMap { (prefix, ids) ->
-                    ids.values.map { prefix to it }
-                } }.toSet()
+            // Other display seasons may contain copied representative IDs, not
+            // independently verified provider coordinates. Keep these as hints.
+            val foreignParts = buildMap<String, MutableSet<String>> {
+                if (!speculative) for ((other, providers) in seasonPartIds) {
+                    if (other == sn) continue
+                    for ((prefix, ids) in providers)
+                        getOrPut(prefix) { hashSetOf() }.addAll(ids.values)
+                }
+            }
             val displayKeys = displayEpisodeKeys[sn].orEmpty()
             val sourceKeys = sourceEpisodeKeys[sn].orEmpty()
             val splitHint = !nativeStandalone && partHints.values.any { it.values.distinct().size > 1 }
@@ -2023,14 +2028,15 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
                     if (verifiedTvdbSeed != null && tvdbTarget) {
                         mapOf("mal" to verifiedTvdbSeed.mal, "anilist" to verifiedTvdbSeed.anilist,
                             "kitsu" to verifiedTvdbSeed.kitsu).forEach { (prefix, id) ->
-                            if (prefix in requiredAnime && id != null && (prefix to id) !in foreignParts)
-                                put(prefix, id)
+                            // This ID comes from a verified first episode, not a
+                            // copied representative ID in another display season.
+                            if (prefix in requiredAnime && id != null) put(prefix, id)
                         }
                         verifiedTvdbSeed.simkl?.let { put("simkl", JSONObject().put("Simkl", it).toString()) }
                     }
                     if (splitTarget.isNotEmpty()) for ((prefix, hints) in partHints) {
                         if (prefix in requiredAnime && hints[1] != null &&
-                            (prefix to hints.getValue(1)) !in foreignParts)
+                            hints.getValue(1) !in foreignParts[prefix].orEmpty())
                             putIfAbsent(prefix, hints.getValue(1))
                     }
                 }
@@ -2046,6 +2052,11 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
                                 ?.takeIf { anchored(it) }
                         if (first == null) emptyMap<String, String>() else {
                             val result = linkedMapOf<String, String>()
+                            fun accept(prefix: String, id: String, mapping: ElevateAnimeIdResolver.Mapping) {
+                                if (id !in foreignParts[prefix].orEmpty() ||
+                                    (anchored(mapping) && mapping.tvdbRanges.isEmpty() && mapping.tmdbRanges.isEmpty()))
+                                    result[prefix] = id
+                            }
                             val crosswalk = if (first.kitsu != null && missingAnime.any {
                                     (it == "mal" && first.mal == null) || (it == "anilist" && first.anilist == null)
                                 }) ElevateAnimeIdResolver.kitsuTrackingIds(first.kitsu) else emptyMap()
@@ -2056,22 +2067,25 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
                                     "kitsu" -> first.kitsu
                                     else -> null
                                 }
-                                if (direct != null) { result[prefix] = direct; continue }
+                                if (direct != null) { accept(prefix, direct, first); continue }
                                 if (prefix == "kitsu") {
                                     val external = first.mal?.let { "mal" to it } ?: first.anilist?.let { "anilist" to it }
                                     if (external != null) {
                                         val candidates = ElevateAnimeIdResolver.kitsuTrackingCandidates(external.first, external.second)
                                         val confirmed = coroutineScope { candidates.take(24).map { candidate -> async {
                                             ElevateAnimeIdResolver.resolveTrackingSource("kitsu", candidate)
-                                                ?.takeIf { anchored(it) && it.kitsu == candidate }?.kitsu
-                                        } }.awaitAll().filterNotNull().distinct() }
-                                        confirmed.singleOrNull()?.let { result[prefix] = it }
+                                                ?.takeIf { anchored(it) && it.kitsu == candidate }
+                                        } }.awaitAll().filterNotNull().distinctBy { it.kitsu } }
+                                        confirmed.singleOrNull()?.let { mapping ->
+                                            mapping.kitsu?.let { accept(prefix, it, mapping) }
+                                        }
                                     }
                                 } else {
                                     val candidate = crosswalk[prefix] ?: continue
                                     val own = ElevateAnimeIdResolver.resolveTrackingSource(prefix, candidate)
-                                    if (anchored(own) && (if (prefix == "mal") own?.mal else own?.anilist) == candidate)
-                                        result[prefix] = candidate
+                                    if (own != null && anchored(own) &&
+                                        (if (prefix == "mal") own.mal else own.anilist) == candidate)
+                                        accept(prefix, candidate, own)
                                 }
                             }
                             result
@@ -2079,7 +2093,7 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
                     } } catch (e: CancellationException) { throw e }
                       catch (_: Exception) { emptyMap() }
                     if (!valid(gen, sn)) return@launch
-                    for ((prefix, id) in recovered) if ((prefix to id) !in foreignParts) ids.putIfAbsent(prefix, id)
+                    for ((prefix, id) in recovered) ids.putIfAbsent(prefix, id)
                 }
                 val sameTvdbCoordinates = tvdbTarget && splitTarget.isNotEmpty() &&
                     sourceTarget == splitTarget
@@ -2220,7 +2234,7 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
                             val split = try {
                                 readSplitParts(repo, splitImdb, sn, splitTarget.size, id, fields, total, origin,
                                     splitSeed, tvdbSeed, partHints[repo.idPrefix].orEmpty(),
-                                    foreignParts.filter { it.first == repo.idPrefix }.mapTo(hashSetOf()) { it.second },
+                                    foreignParts[repo.idPrefix].orEmpty(),
                                     { sharedSimklSlots.await() }, { confirmedSplit = true })
                             } catch (e: CancellationException) { throw e }
                               catch (e: Exception) {
@@ -2676,11 +2690,18 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
                 if (draft.watched !in 0..count) return null
                 return SplitPart(id, start, count, draft).also { loaded[id] = it }
             }
-            fun validPart(part: SplitPart): Boolean {
+            fun partConflict(part: SplitPart, coordinateVerified: Boolean): String? {
                 val end = part.start.toLong() + part.count - 1
-                return part.id !in seen && part.id !in foreignIds && end <= expected &&
-                    hints.none { (ep, id) -> ep in part.start..end.toInt() && id != part.id } &&
-                    hints.none { (ep, id) -> id == part.id && ep !in part.start..end.toInt() }
+                return when {
+                    part.id in seen -> "DUPLICATE_PART_ID"
+                    part.count <= 0 || part.start <= 0 || end > expected -> "RANGE_OUTSIDE_SEASON"
+                    hints.any { (ep, id) -> ep in part.start..end.toInt() && id != part.id } ->
+                        "EPISODE_HINT_CONFLICT"
+                    hints.any { (ep, id) -> id == part.id && ep !in part.start..end.toInt() } ->
+                        "ID_HINT_OUTSIDE_PART"
+                    part.id in foreignIds && !coordinateVerified -> "FOREIGN_ID_UNVERIFIED"
+                    else -> null
+                }
             }
             var start = 1
             while (start <= expected && parts.size < 24) {
@@ -2690,13 +2711,14 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
                         (hints[start] == null || sourceId(it) == hints[start])
                 }
                 var part: SplitPart? = null
-                // The page already proved each of these explicit IDs against IMDb S/E.
+                var coordinateVerified = false
+                // Page episode IDs are hints; foreign IDs require independent proof.
                 val hint = hints[start]
                 MetaTrace.log("HISTORY_SPLIT", "imdb=$imdb season=$sn provider=$prefix event=BOUNDARY start=$start seed=${sourceId(mapping)} hint=$hint")
                 if (mapping == null && hint != null) {
                     if (start > 1 && hint !in seen) onSplitEvidence()
                     val candidate = load(hint, start)
-                    if (candidate != null && validPart(candidate) &&
+                    if (candidate != null && partConflict(candidate, false) == null &&
                         (start until start + candidate.count).all { hints[it] == hint }) part = candidate
                     else mapping = ElevateAnimeIdResolver.resolveTrackingSource(prefix, hint)
                         ?.takeIf { anchored(it, start) && sourceId(it) == hint }
@@ -2716,8 +2738,10 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
                             group.all { it.tvdbSeason == sn } && (hint == null || hint == id)) {
                             val candidate = load(id, start)
                             // SIMKL can combine titles split by Kitsu/AniList; counts must agree.
-                            if (candidate != null && candidate.count == group.size && validPart(candidate)) {
+                            if (candidate != null && candidate.count == group.size &&
+                                partConflict(candidate, true) == null) {
                                 if (start > 1) onSplitEvidence()
+                                coordinateVerified = true
                                 part = candidate
                             }
                         }
@@ -2789,7 +2813,11 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
                         ?: return fail("COORDINATE_MISMATCH", start, localId)
                     if (start > 1 && localId !in seen) onSplitEvidence()
                     val candidate = load(localId, start) ?: return fail("STATUS_OR_COUNT_UNAVAILABLE", start, localId)
-                    if (!validPart(candidate)) return fail("RANGE_OR_ID_CONFLICT", start, localId)
+                    // A standalone, independently anchored title can override
+                    // another display season's copied ID. Multi-range titles
+                    // retain the foreign-ID guard and endpoint verification.
+                    coordinateVerified = own.tvdbRanges.isEmpty() && own.tmdbRanges.isEmpty()
+                    partConflict(candidate, coordinateVerified)?.let { return fail(it, start, localId) }
                     // Complex range records require endpoint confirmation rather than a blind jump.
                     if (candidate.count > 1 && (own.tvdbRanges.isNotEmpty() || own.tmdbRanges.isNotEmpty())) {
                         val end = start + candidate.count - 1
@@ -2802,7 +2830,10 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
                     part = candidate
                 }
                 val verifiedPart = part ?: return fail("PART_UNAVAILABLE", start)
-                if (!validPart(verifiedPart)) return fail("RANGE_OR_ID_CONFLICT", start, verifiedPart.id)
+                // Every assignment above has already passed the appropriate
+                // range/ID check. Don't reapply a hint-only veto to proven parts.
+                if (coordinateVerified && verifiedPart.id in foreignIds)
+                    MetaTrace.log("HISTORY_SPLIT", "imdb=$imdb season=$sn provider=$prefix event=FOREIGN_HINT_IGNORED id=${verifiedPart.id} start=$start count=${verifiedPart.count}")
                 if (start > 1) onSplitEvidence()
                 seen.add(verifiedPart.id)
                 parts += verifiedPart
