@@ -149,6 +149,9 @@ class ElevatePlugin : Plugin() {
                 featurePrefs = preferences
                 featureListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
                     if (ElevateFeature.entries.any { it.name == key } ||
+                        key == ElevateFeaturePrefs.SUBMAKER_SEARCH ||
+                        key == ElevateFeaturePrefs.SUBMAKER_TRANSLATION ||
+                        key == ElevateFeaturePrefs.SUBMAKER_URL ||
                         key == ElevateFeaturePrefs.METADATA_SWAP_PROVIDER ||
                         key == ElevateFeaturePrefs.METADATA_SWAP_ADDON_URL ||
                         key == ElevateFeaturePrefs.PLOT_TRANSLATION_ENGINE ||
@@ -172,7 +175,15 @@ class ElevatePlugin : Plugin() {
                                     } else if (key == ElevateFeaturePrefs.ACTOR_TRANSLATION_ENGINE ||
                                         key == ElevateFeaturePrefs.ACTOR_GEMINI_API_KEY) {
                                         app?.let { syncActorTranslation(it, restart = true) }
-                                    } else syncFeatures()
+                                    } else {
+                                        if (key == ElevateFeaturePrefs.SUBMAKER_URL ||
+                                            key == ElevateFeaturePrefs.SUBMAKER_SEARCH ||
+                                            key == ElevateFeaturePrefs.SUBMAKER_TRANSLATION) {
+                                            subtitleRefresh?.stop()
+                                            subtitleRefresh = null
+                                        }
+                                        syncFeatures()
+                                    }
                                     if (key == ElevateFeaturePrefs.METADATA_SWAP_PROVIDER ||
                                         key == ElevateFeaturePrefs.METADATA_SWAP_ADDON_URL) {
                                         metadataSwap?.refresh()
@@ -475,13 +486,20 @@ class ElevatePlugin : Plugin() {
             nativeEpisodeOverlay?.stop()
             nativeEpisodeOverlay = null
         }
-        if (enabled(ElevateFeature.SUBTITLE_REFRESH)) {
-            if (subtitleSourceObserver == null) {
-                subtitleSourceObserver = ElevateSubtitleSourceObserver().also { it.start() }
+        if (ElevateSubMaker.searchEnabled(application) || ElevateSubMaker.translationEnabled(application)) {
+            if (ElevateSubMaker.translationEnabled(application)) {
+                if (subtitleSourceObserver == null) {
+                    subtitleSourceObserver = ElevateSubtitleSourceObserver().also { it.start() }
+                }
+            } else {
+                subtitleSourceObserver?.stop()
+                subtitleSourceObserver = null
             }
             if (subtitleRefresh == null) {
                 subtitleRefresh = ElevateSubtitleRefreshHook(application,
-                    resources ?: application.resources).also { it.start() }
+                    resources ?: application.resources) { player, subtitle ->
+                    embeddedSubtitles?.onPanelSubtitleSelected(player, subtitle)
+                }.also { it.start() }
             }
         } else {
             subtitleRefresh?.stop()

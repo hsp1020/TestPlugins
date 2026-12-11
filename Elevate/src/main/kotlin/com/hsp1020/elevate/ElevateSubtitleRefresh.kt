@@ -54,7 +54,8 @@ internal object ElevateSubtitleRefreshRegistry {
     data class TimedCues(val startTimeMs: Long, val endTimeMs: Long, val cues: List<Cue>)
     data class Prepared(
         val cues: List<TimedCues>, val timeline: SubtitleTimeline,
-        val preserveAssLayout: Boolean = false, val fingerprint: ByteArray = byteArrayOf()
+        val preserveAssLayout: Boolean = false, val fingerprint: ByteArray = byteArrayOf(),
+        val complete: Boolean = false
     )
 
     data class Entry(
@@ -66,7 +67,8 @@ internal object ElevateSubtitleRefreshRegistry {
         val position: Int,
         val headers: Map<String, String>,
         val latestUrl: String = originalUrl,
-        val ambiguous: Boolean = false
+        val ambiguous: Boolean = false,
+        val bridge: Boolean = false
     )
 
     private val entries = object : LinkedHashMap<String, Entry>(32, 0.75f, true) {
@@ -150,7 +152,7 @@ internal object ElevateSubtitleRefreshRegistry {
     private const val MAX_SUB_BYTES = 4 * 1024 * 1024
     private const val MAX_LIST_BYTES = 512 * 1024
 
-    private suspend fun readBytes(url: String, headers: Map<String, String>, max: Int): ByteArray {
+    internal suspend fun readBytes(url: String, headers: Map<String, String>, max: Int): ByteArray {
         if (url.startsWith("content://", true) || url.startsWith("file://", true)) {
             return withContext(Dispatchers.IO) {
                 val source = if (url.startsWith("content://", true)) {
@@ -212,6 +214,12 @@ internal object ElevateSubtitleRefreshRegistry {
         }
     }
 
+    @Synchronized
+    fun registerBridge(localUrl: String, remoteUrl: String, lang: String) {
+        entries[localUrl] = Entry(localUrl, "", null, lang, null, 0, emptyMap(),
+            latestUrl = remoteUrl, bridge = true)
+    }
+
     /**
      * Refresh only the originating addon request and selected subtitle body.
      * A changed URL is matched by id; if id is absent we only accept the
@@ -247,12 +255,16 @@ internal object ElevateSubtitleRefreshRegistry {
             }
             if (updated != null) url = updated
         }
-        val bytes = readBytes(url, entry.headers, MAX_SUB_BYTES)
+        val translation = if (entry.bridge || ElevateSubMaker.isMakeUrl(url))
+            ElevateSubMaker.fetchTranslation(url) else null
+        val bytes = translation?.bytes ?: readBytes(url, entry.headers, MAX_SUB_BYTES)
         check(bytes.isNotEmpty()) { "Empty subtitle" }
         val fingerprint = MessageDigest.getInstance("SHA-256").digest(bytes)
         if (previous != null && previous.fingerprint.contentEquals(fingerprint)) {
             update(entry, url)
-            return@withContext previous
+            if (entry.bridge && translation?.complete == true) ElevateSubMaker.markComplete(entry.originalUrl)
+            return@withContext if (previous.complete == (translation?.complete == true)) previous
+                else previous.copy(complete = translation?.complete == true)
         }
         val preview = bytes.copyOfRange(0, minOf(bytes.size, 256)).toString(Charsets.UTF_8)
         check(!preview.contains("<html", true)) { "Unexpected HTML" }
@@ -281,10 +293,20 @@ internal object ElevateSubtitleRefreshRegistry {
             val timeline = SubtitleTimeline(
                 cues.map { it.startTimeMs }.toLongArray(), cues.map { it.endTimeMs }.toLongArray()
             )
-            Prepared(cues, timeline, isAss, fingerprint)
+            Prepared(cues, timeline, isAss, fingerprint, translation?.complete == true)
         }
         check(prepared.cues.isNotEmpty()) { "No valid subtitle cues" }
         ensureActive()
+        if (entry.bridge) {
+            val file = java.io.File(java.net.URI(entry.originalUrl))
+            val temp = java.io.File.createTempFile("subtitle-", ".tmp", file.parentFile)
+            try {
+                temp.writeBytes(bytes)
+                ensureActive()
+                check(temp.renameTo(file)) { "Could not update translated subtitle" }
+            } finally { temp.delete() }
+            if (prepared.complete) ElevateSubMaker.markComplete(entry.originalUrl)
+        }
         update(entry, url)
         prepared
     }

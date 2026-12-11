@@ -91,8 +91,8 @@ internal enum class ElevateFeature(
         "Open Sources, Audio, Subtitles and Episodes in one right-side panel without pausing playback."),
     COMPACT_PLAYER_CONTROLS("Playback & Subtitles", "Compact Player Controls",
         "Show compact icon-only player controls when player button names are hidden."),
-    SUBTITLE_REFRESH("Playback & Subtitles", "Subtitle Refresh",
-        "Enable manual and long-press automatic refresh for external text subtitles across providers."),
+    SUBTITLE_SEARCH_TRANSLATION("Playback & Subtitles", "Subtitle Search & Translation",
+        "Search for subtitles and translate external text subtitles using SubMaker."),
     EMBEDDED_SUBTITLES("Playback & Subtitles", "Embedded Subtitle Management",
         "Automatically select embedded subtitles in the preferred language and manage tracks."),
     SUBTITLE_LANGUAGE_NAMES("Playback & Subtitles", "Subtitle Language Names",
@@ -128,6 +128,9 @@ internal object ElevateFeaturePrefs {
     const val GEMINI_API_KEY = "GEMINI_API_KEY"
     const val ACTOR_TRANSLATION_ENGINE = "ACTOR_TRANSLATION_ENGINE"
     const val ACTOR_GEMINI_API_KEY = "ACTOR_GEMINI_API_KEY"
+    const val SUBMAKER_URL = "SUBMAKER_URL"
+    const val SUBMAKER_SEARCH = "SUBMAKER_SEARCH"
+    const val SUBMAKER_TRANSLATION = "SUBMAKER_TRANSLATION"
     const val METADATA_SWAP_ADDON_URL = "METADATA_SWAP_ADDON_URL"
     fun defaultEnabled(@Suppress("UNUSED_PARAMETER") feature: ElevateFeature): Boolean = false
     fun enabled(context: Context, feature: ElevateFeature): Boolean =
@@ -447,6 +450,67 @@ class ElevateSettingsFragment(private val host: FragmentActivity) {
                         }
                     }
                 } else null
+                val subMakerControls = if (feature == ElevateFeature.SUBTITLE_SEARCH_TRANSLATION) {
+                    LinearLayout(ctx).apply {
+                        orientation = LinearLayout.VERTICAL
+                        setPaddingRelative(dp(24), 0, 0, dp(ELEVATE_SETTINGS_GROUP_GAP_DP))
+                        addView(EditText(ctx).apply {
+                            hint = "SubMaker manifest.json URL"
+                            inputType = android.text.InputType.TYPE_CLASS_TEXT or
+                                android.text.InputType.TYPE_TEXT_VARIATION_URI
+                            isSingleLine = true
+                            applyElevateSettingsField()
+                            setText(preferences.getString(ElevateFeaturePrefs.SUBMAKER_URL, "").orEmpty())
+                            addTextChangedListener(object : TextWatcher {
+                                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+                                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
+                                    preferences.edit().putString(ElevateFeaturePrefs.SUBMAKER_URL, s.toString().trim()).apply()
+                                }
+                                override fun afterTextChanged(s: Editable?) = Unit
+                            })
+                        }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(ELEVATE_SETTINGS_FIELD_HEIGHT_DP)))
+                        addView(TextView(ctx).apply {
+                            text = "Subtitle Options"
+                            applyElevateSettingsText(15f, 600, 19f)
+                            setPadding(0, dp(10), 0, dp(5))
+                        })
+                        for ((key, title, description) in listOf(
+                            Triple(ElevateFeaturePrefs.SUBMAKER_SEARCH, "Subtitle Search",
+                                "Search for original and translated subtitles from SubMaker."),
+                            Triple(ElevateFeaturePrefs.SUBMAKER_TRANSLATION, "Subtitle Translation",
+                                "Translate external text subtitles across providers and refresh ongoing translations.")
+                        )) {
+                            val item = LinearLayout(ctx).apply {
+                                orientation = LinearLayout.HORIZONTAL
+                                gravity = Gravity.CENTER_VERTICAL
+                                minimumHeight = dp(48)
+                                setPaddingRelative(dp(12), dp(6), 0, dp(6))
+                            }
+                            item.addView(LinearLayout(ctx).apply {
+                                orientation = LinearLayout.VERTICAL
+                                addView(TextView(ctx).apply {
+                                    text = title
+                                    applyElevateSettingsText(14f, 400, 18f)
+                                })
+                                addView(TextView(ctx).apply {
+                                    text = description
+                                    applyElevateSettingsText(13f, 400, 17f)
+                                    alpha = 0.80f
+                                    setPadding(0, dp(2), 0, 0)
+                                })
+                            }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                            item.addView(SwitchCompat(ctx).apply {
+                                contentDescription = title
+                                isChecked = preferences.getBoolean(key, false)
+                                setOnCheckedChangeListener { _, checked ->
+                                    preferences.edit().putBoolean(key, checked).apply()
+                                }
+                            }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT,
+                                ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginStart = dp(12) })
+                            addView(item)
+                        }
+                    }
+                } else null
                 val progressControls = if (feature == ElevateFeature.WATCH_PROGRESS_SYNC) {
                     LinearLayout(ctx).apply {
                         orientation = LinearLayout.VERTICAL
@@ -659,6 +723,7 @@ class ElevateSettingsFragment(private val host: FragmentActivity) {
                     posterControls?.visibility = if (isChecked) android.view.View.VISIBLE else android.view.View.GONE
                     skipControls?.visibility = if (isChecked) android.view.View.VISIBLE else android.view.View.GONE
                     externalControls?.visibility = if (isChecked) android.view.View.VISIBLE else android.view.View.GONE
+                    subMakerControls?.visibility = if (isChecked) View.VISIBLE else View.GONE
                     progressControls?.visibility = if (isChecked) android.view.View.VISIBLE else android.view.View.GONE
 
                     metadataControls?.visibility = if (isChecked) View.VISIBLE else View.GONE
@@ -672,6 +737,7 @@ class ElevateSettingsFragment(private val host: FragmentActivity) {
                             if (checked) android.view.View.VISIBLE else android.view.View.GONE
                         externalControls?.visibility =
                             if (checked) android.view.View.VISIBLE else android.view.View.GONE
+                        subMakerControls?.visibility = if (checked) View.VISIBLE else View.GONE
                         progressControls?.visibility =
                             if (checked) android.view.View.VISIBLE else android.view.View.GONE
                         metadataControls?.visibility = if (checked) View.VISIBLE else View.GONE
@@ -680,6 +746,7 @@ class ElevateSettingsFragment(private val host: FragmentActivity) {
                 }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginStart = dp(12) })
                 content.addView(row)
+                subMakerControls?.let { content.addView(it) }
                 progressControls?.let { content.addView(it) }
                 metadataControls?.let { content.addView(it) }
                 translationControls?.let { content.addView(it) }

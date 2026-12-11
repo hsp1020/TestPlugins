@@ -299,7 +299,7 @@ internal class ElevatePlayerPanel(
                 ), LinearLayout.LayoutParams(0, -2, 1f))
                 addView(ImageButton(ctx).apply {
                     setImageResource(android.R.drawable.ic_popup_sync)
-                    contentDescription = "Refresh subtitle"
+                    contentDescription = "Translate subtitle"
                     background = null
                     scaleType = ImageView.ScaleType.CENTER_INSIDE
                     isFocusable = false
@@ -349,6 +349,7 @@ internal class ElevatePlayerPanel(
             isClickable = false
             isLongClickable = false
             if (refresh != null && refreshUrl != null) {
+                ElevateSubtitleRefreshHook.active()?.applyTranslationIcon(this)
                 ElevateSubtitleRefreshHook.active()?.syncPanelRefreshButton(refreshUrl, this)
             } else {
                 ElevateSubtitleRefreshHook.active()?.releasePanelRefreshButton(this)
@@ -468,7 +469,8 @@ internal class ElevatePlayerPanel(
         beforeImport = null
         resumeAfterFileImport = false
     }
-    private fun importAction(label: Int, action: () -> Unit) = LinearLayout(ctx).apply {
+    private fun importAction(label: Int, action: () -> Unit) = importAction(ctx.getString(label), action)
+    private fun importAction(label: String, action: () -> Unit) = LinearLayout(ctx).apply {
         orientation = LinearLayout.HORIZONTAL
         gravity = Gravity.CENTER_VERTICAL
         minimumHeight = dp(48)
@@ -478,7 +480,7 @@ internal class ElevatePlayerPanel(
             gravity = Gravity.CENTER
         }, LinearLayout.LayoutParams(dp(24), dp(48)))
         addView(TextView(ctx).apply {
-            text = ctx.getString(label)
+            text = label
             styleRow(this, false)
         }, LinearLayout.LayoutParams(0, -2, 1f))
         setOnClickListener {
@@ -563,11 +565,16 @@ internal class ElevatePlayerPanel(
             }
         }
     }
+    private val subMakerImport = importAction("Search SubMaker subtitles") {
+        beforeImport = null
+        ElevateSubtitleRefreshHook.active()?.openSearch(fragment)
+    }
     private val importActions = LinearLayout(ctx).apply {
         orientation = LinearLayout.VERTICAL
         addView(fileImport, LinearLayout.LayoutParams(-1, dp(48)))
         addView(onlineImport, LinearLayout.LayoutParams(-1, dp(48)))
         addView(firstImport, LinearLayout.LayoutParams(-1, dp(48)))
+        addView(subMakerImport, LinearLayout.LayoutParams(-1, dp(48)))
     }
     private val subtitleContent = LinearLayout(ctx).apply {
         orientation = LinearLayout.VERTICAL
@@ -1561,6 +1568,8 @@ internal class ElevatePlayerPanel(
     }
 
     private fun renderSubtitles() {
+        subMakerImport.visibility = if (ElevateSubMaker.searchEnabled(ctx) &&
+            ElevateSubtitleRefreshHook.active() != null) View.VISIBLE else View.GONE
         syncImportInstance()
         val current = fragment.player.getCurrentPreferredSubtitle()
         val all = sortSubs(vm.state.subtitles)
@@ -1613,7 +1622,8 @@ internal class ElevatePlayerPanel(
             }
             val selected = sub.url == current
             val refreshHook = ElevateSubtitleRefreshHook.active()
-            val entry = if (selected) ElevateSubtitleRefreshRegistry.entryFor(sub) else null
+            val entry = if (selected && ElevateSubMaker.canTranslate(ctx, sub))
+                ElevateSubtitleRefreshRegistry.entryFor(sub) else null
             val refreshable = selected && refreshHook != null && entry != null
             Row(label, { setSubtitle(sub) },
                 if (refreshable) ({ button: ImageButton ->

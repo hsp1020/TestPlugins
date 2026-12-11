@@ -32,6 +32,7 @@ internal class ElevateSubtitleSourceObserver {
                         val url = item.optString("url")
                         if (!url.startsWith("http://", true) &&
                             !url.startsWith("https://", true)) return
+                        if (!ElevateSubMaker.isMakeUrl(url)) return
                         val headers = mutableMapOf<String, String>()
                         item.optJSONObject("headers")?.let { objectHeaders ->
                             objectHeaders.keys().forEach { key ->
