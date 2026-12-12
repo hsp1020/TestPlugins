@@ -53,7 +53,7 @@ import kotlinx.coroutines.launch
 internal class ElevatePlotTranslationHook(
     private val application: Application,
     val engine: TranslationEngine,
-    private val swappedPlot: (LoadResponse) -> String?,
+    private val presentation: (LoadResponse) -> ElevateMetadataSwap.PlayerPresentation?,
     private val ready: (Fragment, Boolean) -> Boolean
 ) : Application.ActivityLifecycleCallbacks {
     private val translator = ElevateTranslation(application, engine)
@@ -66,6 +66,10 @@ internal class ElevatePlotTranslationHook(
     private data class PlotKey(val url: String, val locale: String, val text: String)
     private data class CompletedPlot(val key: PlotKey, val api: String, val text: String)
     private var completedPlot: CompletedPlot? = null
+    // Share the last published range without retaining its fragment, adapter or player.
+    private data class CompletedRange(val url: String, val api: String, val locale: String,
+        val texts: Map<TranslationInput, String>)
+    private var completedRange: CompletedRange? = null
     private data class WorkReference(val url: String, val api: String, val context: TranslationContext)
     private var lastWorkReference: WorkReference? = null
 
@@ -176,10 +180,8 @@ internal class ElevatePlotTranslationHook(
             if (active) return
             active = true
             root.viewTreeObserver.addOnGlobalLayoutListener(layout)
-            if (translates) {
-                list?.addOnScrollListener(scroll)
-                title?.addTextChangedListener(textWatcher)
-            }
+            if (translates) list?.addOnScrollListener(scroll)
+            title?.addTextChangedListener(textWatcher)
             overview?.addTextChangedListener(textWatcher)
             schedule()
         }
@@ -254,10 +256,16 @@ internal class ElevatePlotTranslationHook(
                 target = locale
             }
             val state = model.state.generatorState ?: return
+            val response = state.response
+            val snapshot = response?.let(presentation)
+            val shared = completedRange?.takeIf {
+                response != null && it.url == response.url && it.api == response.apiName && it.locale == locale
+            }?.texts
             val needed = linkedSetOf<TranslationInput>()
             fun translation(source: String, type: TranslationType): String? {
                 if (!translates || locale == null || source.isBlank()) return null
                 val input = TranslationInput(source, type)
+                shared?.get(input)?.let { return it }
                 if (!results.containsKey(input)) needed.add(input)
                 return results[input]
             }
@@ -268,34 +276,36 @@ internal class ElevatePlotTranslationHook(
                 translation(source, TranslationType.EPISODE_PLOT)?.let { paint(view, raw, it.html()) }
             }
 
-            val name = when (val meta = state.meta) {
-                is ResultEpisode -> meta.name
-                is ExtractorUri -> meta.name
-                else -> null
-            }
+            val episode = state.meta as? ResultEpisode
+            val nativeName = episode?.name ?: (state.meta as? ExtractorUri)?.name
+            val name = episode?.let { snapshot?.present(it)?.name } ?: nativeName
             val titleView = title
-            if (translates && titleView != null && titleView.visibility == View.VISIBLE && !name.isNullOrBlank()) {
+            if (titleView != null && titleView.visibility == View.VISIBLE) {
                 val raw = original(titleView).toString()
-                val suffix = " - $name"
                 val full = runCatching { nativeTitleMethod?.invoke(fragment) as? String }.getOrNull()
-                    ?: raw
                 val limit = runCatching { limitField?.getInt(fragment) }.getOrNull() ?: 0
                 fun limited(value: String): String = if (limit > 0 && value.length - limit > 3)
                     value.substring(0, limit - 1) + "..." else value
-                if (full.endsWith(suffix) && raw == limited(full)) {
-                    translation(name, TranslationType.EPISODE_TITLE)?.let { value ->
-                        paint(titleView, raw, limited(full.removeSuffix(suffix) + " - " +
-                            formattedTitle(name, value)))
+                // Preserve CloudStream's title prefix, hidden-title setting and truncation.
+                if (full != null && full.isNotBlank() && limit >= 0 && raw == limited(full)) {
+                    val suffix = nativeName?.takeIf { it.isNotBlank() && it != episode?.headerName }
+                        ?.let { " - $it" }.orEmpty()
+                    if (full.endsWith(suffix)) {
+                        val shown = if (name.isNullOrBlank() || name == episode?.headerName) full else {
+                            val translated = translation(name, TranslationType.EPISODE_TITLE)
+                            val label = translated?.let { formattedTitle(name, it) } ?: name
+                            full.removeSuffix(suffix) + " - " + label
+                        }
+                        paint(titleView, raw, limited(shown))
                     }
                 }
             }
             // The native view may contain a different provider's original synopsis.
             // Validate that binding separately from the selected translation source.
-            val response = state.response
             val overviewView = overview
             if (response != null && overviewView != null && overviewShown()) {
                 val native = response.plot?.takeIf(String::isNotBlank)
-                val source = swappedPlot(response) ?: native
+                val source = snapshot?.text ?: native
                 if (source == null) {
                     restoreOverviewVisibility()
                 } else {
@@ -640,6 +650,8 @@ internal class ElevatePlotTranslationHook(
                         val results = translator.translateTyped(texts, target, reference)
                         if (rangeKey == selected && active) {
                             rangeResult = rangeResult + results
+                            completedRange = CompletedRange(page.url, page.apiName.asString(root.context), target, rangeResult)
+                            refreshPlayers()
                             resolvedTexts = resolvedTexts + texts
                             appliedVersion = -1
                             schedule()
@@ -720,6 +732,7 @@ internal class ElevatePlotTranslationHook(
         screens.clear()
         players.values.toList().forEach { it.pause() }
         players.clear()
+        completedRange = null
         completedPlot = null
     }
 

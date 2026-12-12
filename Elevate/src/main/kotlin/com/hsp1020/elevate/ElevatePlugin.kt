@@ -36,6 +36,7 @@ import com.lagradost.cloudstream3.ui.player.PlayerGeneratorViewModel
 import com.lagradost.cloudstream3.ui.player.SubtitleData
 import com.lagradost.cloudstream3.ui.result.ACTION_CLICK_DEFAULT
 import com.lagradost.cloudstream3.ui.result.EpisodeAdapter
+import com.lagradost.cloudstream3.LoadResponse
 import com.lagradost.cloudstream3.ui.result.ResultEpisode
 import com.lagradost.cloudstream3.ui.result.ResultViewModel2
 import android.app.Application
@@ -185,6 +186,7 @@ class ElevatePlugin : Plugin() {
                                     if (key == ElevateFeaturePrefs.METADATA_SWAP_PROVIDER ||
                                         key == ElevateFeaturePrefs.METADATA_SWAP_ADDON_URL) {
                                         metadataSwap?.refresh()
+                                        nativeEpisodeOverlay?.refreshEpisodes()
                                         plotTranslation?.refreshPlayers()
                                     }
                                 } catch (failure: Exception) {
@@ -206,6 +208,8 @@ class ElevatePlugin : Plugin() {
         featurePrefs?.getBoolean(feature.name, ElevateFeaturePrefs.defaultEnabled(feature))
             ?: ElevateFeaturePrefs.defaultEnabled(feature)
 
+    private fun playerPresentation(response: LoadResponse) = metadataSwap?.playerPresentation(response)
+
     private fun syncPlotTranslation(application: Application) {
         val translate = enabled(ElevateFeature.PLOT_TRANSLATION)
         val engine = if (translate) TranslationEngine.fromPreference(
@@ -215,7 +219,7 @@ class ElevatePlugin : Plugin() {
             if (plotTranslation?.engine != engine) {
                 plotTranslation?.stop()
                 plotTranslation = ElevatePlotTranslationHook(application, engine,
-                    { response -> metadataSwap?.playerPlot(response) }) { fragment, episodes ->
+                    ::playerPresentation) { fragment, episodes ->
                     metadataSwap?.plotReady(fragment, episodes) ?: true
                 }.also { it.start() }
             } else plotTranslation?.refreshPlayers()
@@ -365,12 +369,14 @@ class ElevatePlugin : Plugin() {
         if (enabled(ElevateFeature.METADATA_SWAP)) {
             if (metadataSwap == null) {
                 metadataSwap = ElevateMetadataSwap(application) { fragment ->
+                    nativeEpisodeOverlay?.refreshEpisodes()
                     plotTranslation?.refresh(fragment)
                 }.also { it.start() }
             }
-        } else {
+        } else if (metadataSwap != null) {
             metadataSwap?.stop()
             metadataSwap = null
+            nativeEpisodeOverlay?.refreshEpisodes()
         }
         syncPlotTranslation(application)
         syncActorTranslation(application)
@@ -486,7 +492,7 @@ class ElevatePlugin : Plugin() {
         nativePanelEnabled = panelEnabled
         if (enabled(ElevateFeature.EPISODE_OVERLAY) || panelEnabled) {
             if (nativeEpisodeOverlay == null) {
-                nativeEpisodeOverlay = NativeEpisodeOverlayHook(application, panelEnabled, ::manualSubtitle)
+                nativeEpisodeOverlay = NativeEpisodeOverlayHook(application, panelEnabled, ::manualSubtitle, ::playerPresentation)
                     .also { it.start() }
             }
         } else {
@@ -951,12 +957,16 @@ private class NativeDetailSearchHook(private val app: Application) : Application
 internal class NativeEpisodeOverlayHook(
     private val application: Application,
     private val playerPanelEnabled: Boolean = false,
-    private val onManualSubtitle: (GeneratorPlayer, Int, SubtitleData?) -> Unit
+    private val onManualSubtitle: (GeneratorPlayer, Int, SubtitleData?) -> Unit,
+    private val presentation: (LoadResponse) -> ElevateMetadataSwap.PlayerPresentation?
 ) :
     Application.ActivityLifecycleCallbacks {
     private val main = Handler(Looper.getMainLooper())
     private var activity: FragmentActivity? = null
     private val screens = LinkedHashMap<GeneratorPlayer, Screen>()
+
+    fun refreshEpisodes() = screens.values.forEach { it.refreshEpisodes() }
+
     private val previousPlayStatusField by lazy {
         runCatching {
             FullScreenPlayer::class.java.getDeclaredField("previousPlayStatus")
@@ -1518,6 +1528,7 @@ internal class NativeEpisodeOverlayHook(
             if (distinct.size <= 1) {
                 removeSelector()
                 filteredAdapter = null
+                refreshEpisodes()
                 return
             }
 
@@ -1563,13 +1574,31 @@ internal class NativeEpisodeOverlayHook(
             renderSeason()
         }
 
+        private fun presented(rows: List<ResultEpisode>): List<ResultEpisode> {
+            val snapshot = model?.state?.generatorState?.response?.let(presentation) ?: return rows
+            return if (snapshot.episodes.isEmpty()) rows else rows.map(snapshot::present)
+        }
+
+        // A late metadata result must not reset the user's season, scroll or TV focus.
+        fun refreshEpisodes() {
+            if (fragment.view !== root || overlay?.isShown != true || fullEpisodes.isEmpty()) return
+            val adapter = list?.adapter as? EpisodeAdapter ?: return
+            val rows = when (adapter) {
+                filteredAdapter -> fullEpisodes.filter { seasonOf(it) == selectedSeason }
+                lastNativeAdapter -> fullEpisodes
+                else -> return
+            }
+            val updated = presented(rows)
+            if (updated != adapter.immutableCurrentList) adapter.submitList(updated)
+        }
+
         private fun renderSeason(focusEpisode: Boolean = true) {
             val season = selectedSeason ?: return
             val visible = fullEpisodes.filter { seasonOf(it) == season }
             val currentId = (model?.state?.generatorState?.meta as? ResultEpisode)?.id
             val currentPosition = visible.indexOfFirst { it.id == currentId }
                 .takeIf { it >= 0 } ?: 0
-            filteredAdapter?.submitList(visible) {
+            filteredAdapter?.submitList(presented(visible)) {
                 if (selectedSeason != season || fragment.view !== root) return@submitList
                 list?.scrollToPosition(currentPosition)
                 if (focusEpisode && isLayout(TV or EMULATOR)) {

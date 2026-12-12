@@ -474,9 +474,13 @@ internal class ElevateMetadataSwap(
 
     /** Presentation is not a tracker ID. Keep it outside ResultData.syncData. */
     companion object {
+        private fun ResultEpisode.withPresentation(source: ResultEpisode): ResultEpisode =
+            copy(name = source.name, description = source.description, poster = source.poster,
+                score = source.score, airDate = source.airDate, runTime = source.runTime)
+
         private data class Presentation(val url: String, val api: String?, val data: Map<String, String>)
         private val presentations = java.util.WeakHashMap<ResultViewModel2, Presentation>()
-        private var playerPresentation: Presentation? = null
+        private var playerSync: Presentation? = null
 
         fun presentationValue(model: ResultViewModel2, page: ResultData?, key: String): String? {
             if (page == null) return null
@@ -496,7 +500,7 @@ internal class ElevateMetadataSwap(
         fun presentationSync(response: LoadResponse?): Map<String, String>? {
             if (response == null) return null
             val extra = synchronized(presentations) {
-                playerPresentation?.takeIf { it.url == response.url && it.api == response.apiName }?.data
+                playerSync?.takeIf { it.url == response.url && it.api == response.apiName }?.data
             }
             return if (extra == null) response.syncData else response.syncData + extra
         }
@@ -505,35 +509,41 @@ internal class ElevateMetadataSwap(
             response: LoadResponse?, data: Map<String, String>) = synchronized(presentations) {
             val entry = Presentation(page.url, response?.takeIf { it.url == page.url }?.apiName, data)
             presentations[model] = entry
-            if (entry.api != null) playerPresentation = entry
+            if (entry.api != null) playerSync = entry
         }
 
         private fun clearPresentation(model: ResultViewModel2, clearPlayer: Boolean) =
             synchronized(presentations) {
                 val removed = presentations.remove(model)
-                if (clearPlayer && removed != null && playerPresentation === removed)
-                    playerPresentation = null
+                if (clearPlayer && removed != null && playerSync === removed)
+                    playerSync = null
             }
 
-        private fun clearPlayerPresentation() = synchronized(presentations) { playerPresentation = null }
+        private fun clearPlayerPresentation() = synchronized(presentations) { playerSync = null }
     }
 
     private val prefs = application.getSharedPreferences(ElevateFeaturePrefs.FILE, Context.MODE_PRIVATE)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val screens = mutableMapOf<Fragment, Screen>()
     // Keep only the last resolved work across the detail view's destruction on playback.
-    private data class PlayerPlot(val url: String, val api: String, val locale: String,
-        val provider: String, val manifest: String, val text: String)
-    private var lastPlayerPlot: PlayerPlot? = null
+    internal data class PlayerPresentation(val url: String, val api: String, val locale: String,
+        val provider: String, val manifest: String, val text: String?,
+        val episodes: Map<Pair<Int, String>, ResultEpisode> = emptyMap()) {
+        fun present(row: ResultEpisode): ResultEpisode {
+            val source = episodes[row.id to row.data] ?: return row
+            return if (row === source) row else row.withPresentation(source)
+        }
+    }
+    private var lastPlayerPresentation: PlayerPresentation? = null
 
-    private fun PlayerPlot.matchesSettings() =
+    private fun PlayerPresentation.matchesSettings() =
         locale == tmdbAppLocale(application) &&
             provider == prefs.getString(ElevateFeaturePrefs.METADATA_SWAP_PROVIDER, "TMDB") &&
             manifest == prefs.getString(ElevateFeaturePrefs.METADATA_SWAP_ADDON_URL, "").orEmpty()
 
-    fun playerPlot(response: LoadResponse): String? = lastPlayerPlot?.takeIf {
+    fun playerPresentation(response: LoadResponse): PlayerPresentation? = lastPlayerPresentation?.takeIf {
         it.url == response.url && it.api == response.apiName && it.matchesSettings()
-    }?.text
+    }
 
     private var host: FragmentActivity? = null
     private val responseField = ElevateHostAccess.response
@@ -739,10 +749,11 @@ internal class ElevateMetadataSwap(
             val source = metadata?.overview?.takeIf(String::isNotBlank)
             val response = nativeResponse
             metadata?.let { putPresentation(model, page, response, it.presentationData()) }
-            lastPlayerPlot = if (source != null && response != null && response.url == page.url)
-                PlayerPlot(page.url, response.apiName, detailLocale,
+            lastPlayerPresentation = if (response != null && response.url == page.url)
+                PlayerPresentation(page.url, response.apiName, detailLocale,
                     prefs.getString(ElevateFeaturePrefs.METADATA_SWAP_PROVIDER, "TMDB") ?: "TMDB",
-                    prefs.getString(ElevateFeaturePrefs.METADATA_SWAP_ADDON_URL, "").orEmpty(), source)
+                    prefs.getString(ElevateFeaturePrefs.METADATA_SWAP_ADDON_URL, "").orEmpty(), source,
+                    playerPresentation(response)?.episodes.orEmpty())
             else null
             if (page.contentRatingText != null) {
                 fragment.view?.findViewById<android.widget.TextView>(R.id.result_meta_content_rating)
@@ -757,7 +768,7 @@ internal class ElevateMetadataSwap(
         private val observer = Observer<Resource<ResultData>?> { state ->
             when (state) {
                 is Resource.Loading -> if (state !== pendingPage) {
-                    if (lastPlayerPlot?.url == original?.url) lastPlayerPlot = null
+                    if (lastPlayerPresentation?.url == original?.url) lastPlayerPresentation = null
                     clearPresentation(model, clearPlayer = true)
                     job?.cancel()
                     resetMappingPrefetch()
@@ -848,10 +859,6 @@ internal class ElevateMetadataSwap(
             live.value = loading
         }
 
-        private fun ResultEpisode.withPresentation(source: ResultEpisode): ResultEpisode =
-            copy(name = source.name, description = source.description, poster = source.poster,
-                score = source.score, airDate = source.airDate, runTime = source.runTime)
-
         /** Update the host's complete index and its already-created playback generator.
          * Never replace episode identity, stream payload, ordering or watch state. */
         private fun updateHostEpisodePresentation(
@@ -897,6 +904,15 @@ internal class ElevateMetadataSwap(
             }
         }
 
+        // Retain the same immutable index for a player opened before the swap finished.
+        private fun publishPlayerEpisodes(items: Map<Pair<Int, String>, ResultEpisode>) {
+            val response = nativeResponse ?: return
+            val current = playerPresentation(response) ?: return
+            if (current.episodes === items) return
+            lastPlayerPresentation = current.copy(episodes = items)
+            onPlotReady(fragment)
+        }
+
         private fun publishHostEpisodes(items: Map<Pair<Int, String>, ResultEpisode>) {
             MetaTrace.timed("SWAP_HOST_INDEX_UPDATE", original?.url?.hashCode().toString()) { applyHostEpisodePresentation(items) }
             // Preserve the host's current page, season, sort order and watch state.
@@ -905,6 +921,7 @@ internal class ElevateMetadataSwap(
             }
             swappedEpisodes = visible
             nativeEpisodes(visible)
+            publishPlayerEpisodes(items)
         }
 
         private fun applyHostEpisodePresentation(items: Map<Pair<Int, String>, ResultEpisode>) {
@@ -972,7 +989,7 @@ internal class ElevateMetadataSwap(
         private fun update(page: ResultData) {
             clearPresentation(model, clearPlayer = true)
             clearPlayerPresentation()
-            lastPlayerPlot = null
+            lastPlayerPresentation = null
             restoreHostEpisodePresentation()
             if (original?.url != page.url) {
                 originalEpisodes = null
@@ -1199,7 +1216,8 @@ internal class ElevateMetadataSwap(
         private fun buildAioSeries(
             response: TvSeriesLoadResponse,
             source: Metadata,
-            tmdb: Map<Pair<Int, Int>, EpisodeMeta>
+            tmdb: Map<Pair<Int, Int>, EpisodeMeta>,
+            originalText: Map<Int, Episode>
         ): TvSeriesLoadResponse {
             val path = response.url.substringBefore('?').substringAfter("/meta/", "")
             val type = path.substringBefore('/')
@@ -1208,14 +1226,6 @@ internal class ElevateMetadataSwap(
             val specialSeason = if (source.videos.any { it.season == 0 })
                 (source.videos.mapNotNull { it.season?.takeIf { n -> n > 0 } }
                     .maxOrNull() ?: 0) + 1 else null
-            val needsOriginalText = source.videos.any { video ->
-                val key = video.season?.let { season -> video.number?.let { season to it } }
-                val target = key?.let(tmdb::get)
-                val info = video.meta.withoutDefaultAt(target?.tmdbNumber).withFallback(target)
-                info.realName.isNullOrBlank() || info.description.isNullOrBlank()
-            }
-            val originalText = if (needsOriginalText)
-                originalEpisodeText(response, source.videos) else emptyMap()
             val episodes = source.videos.mapIndexed { index, video ->
                 val season = if (video.season == 0) specialSeason else video.season
                 val number = video.number ?: index + 1
@@ -1337,31 +1347,57 @@ internal class ElevateMetadataSwap(
                     val response = nativeSeries
                         ?: (runCatching { responseField?.get(model) as? TvSeriesLoadResponse }.getOrNull())
                     if (response != null && response.url == original?.url) {
-                        val rebuilt = buildAioSeries(response, source, tmdbEpisodes)
+                        // A player opened during an AIO rebuild retains its original payloads.
+                        // Reuse the same unambiguous ID matches as the episode text fallback.
+                        val oldRows = runCatching { (generatorField?.get(model) as? RepoLinkGenerator)?.videos }.getOrNull()
+                        val originals = withContext(Dispatchers.Default) {
+                            originalEpisodeText(response, source.videos)
+                        }
+                        if (generation != serial || metadata !== source || !fragment.isAdded ||
+                            originalEpisodes !== baseRef || response.url != original?.url) return@launch
+                        val rebuilt = buildAioSeries(response, source, tmdbEpisodes, originals)
+                        val aliases = originals.entries.associate { (index, ep) ->
+                            ep.data to rebuilt.episodes[index].data
+                        }
                         if (nativeSeries == null) nativeSeries = response
-                            rebuildingHost = true
-                            rebuiltSeries = rebuilt
-                            responseField?.set(model, rebuilt)
-                            val references = source.videos.zip(rebuilt.episodes).mapNotNull { (video, ep) ->
-                                val season = video.season ?: return@mapNotNull null
-                                val number = video.number ?: return@mapNotNull null
-                                ElevateEpisodeMapping.Reference(ep.data, season, number)
+                        rebuildingHost = true
+                        rebuiltSeries = rebuilt
+                        responseField?.set(model, rebuilt)
+                        val references = source.videos.zip(rebuilt.episodes).mapNotNull { (video, ep) ->
+                            val season = video.season ?: return@mapNotNull null
+                            val number = video.number ?: return@mapNotNull null
+                            ElevateEpisodeMapping.Reference(ep.data, season, number)
+                        }
+                        ElevateEpisodeMapping.publish(model,
+                            ElevateEpisodeMapping.Published(rebuilt, input, resolution, references, aliases))
+                        val published = rebuildHostEpisodes(model, rebuilt)
+                        if (published) {
+                            aioRebuilt = true
+                        } else {
+                            rebuiltSeries = null
+                            ElevateEpisodeMapping.clear(model)
+                            responseField?.set(model, response)
+                        }
+                        rebuildingHost = false
+                        if (published) {
+                            val generator = runCatching { generatorField?.get(model) as? RepoLinkGenerator }.getOrNull()
+                            if (generator == null) onPlotReady(fragment)
+                            else {
+                                val rows = withContext(Dispatchers.Default) {
+                                    val result = generator.videos.associateByTo(mutableMapOf()) { it.id to it.data }
+                                    val byData = generator.videos.associateBy { it.data }
+                                    for (old in oldRows.orEmpty()) {
+                                        val data = aliases[old.data] ?: continue
+                                        val match = byData[data] ?: continue
+                                        result.putIfAbsent(old.id to old.data, match)
+                                    }
+                                    result
+                                }
+                                if (generation == serial && metadata === source && rebuiltSeries === rebuilt)
+                                    publishPlayerEpisodes(rows)
                             }
-                            ElevateEpisodeMapping.publish(model,
-                                ElevateEpisodeMapping.Published(rebuilt, input, resolution, references))
-                            val published = rebuildHostEpisodes(model, rebuilt)
-                            if (published) {
-                                aioRebuilt = true
-                            } else {
-                                rebuiltSeries = null
-                                ElevateEpisodeMapping.clear(model)
-                                responseField?.set(model, response)
-                            }
-                            rebuildingHost = false
-                            if (published) {
-                                onPlotReady(fragment)
-                                return@launch
-                            }
+                            return@launch
+                        }
                     }
                     // Do not publish a partial original/AIO episode merge.
                     val fallback = originalEpisodes.orEmpty()
@@ -1487,7 +1523,7 @@ internal class ElevateMetadataSwap(
         screens[fragment]?.plotReady(episodes) ?: false
 
     fun refresh() {
-        if (lastPlayerPlot?.matchesSettings() == false) lastPlayerPlot = null
+        if (lastPlayerPresentation?.matchesSettings() == false) lastPlayerPresentation = null
         screens.values.toList().forEach { it.refresh() }
     }
     fun start() {
@@ -1498,7 +1534,7 @@ internal class ElevateMetadataSwap(
         application.unregisterActivityLifecycleCallbacks(this)
         detach(restoreOriginal = true)
         clearPlayerPresentation()
-        lastPlayerPlot = null
+        lastPlayerPresentation = null
         scope.cancel()
     }
     override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) = Unit

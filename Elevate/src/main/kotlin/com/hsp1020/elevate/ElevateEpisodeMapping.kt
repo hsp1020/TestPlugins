@@ -454,7 +454,7 @@ internal object ElevateEpisodeMapping {
 
     // Only the currently published mapping for each live detail model. Not an API cache.
     data class Published(val response: LoadResponse, val input: Input, val resolution: Resolution,
-        val references: List<Reference>) {
+        val references: List<Reference>, val originalToRebuilt: Map<String, String> = emptyMap()) {
         private val keys = if (input.completeAio)
             ElevateMediaIdentity.episodes(response).mapTo(HashSet()) { it.data }
         else input.base.mapTo(HashSet()) { it.data }

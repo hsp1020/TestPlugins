@@ -42,6 +42,8 @@ import com.lagradost.cloudstream3.ui.result.ResultData
 import com.lagradost.cloudstream3.ui.result.ResultEpisode
 import com.lagradost.cloudstream3.ui.result.ResultFragmentPhone
 import com.lagradost.cloudstream3.ui.result.ResultFragmentTv
+import com.lagradost.cloudstream3.ui.player.GeneratorPlayer
+import com.lagradost.cloudstream3.ui.player.PlayerGeneratorViewModel
 import com.lagradost.cloudstream3.ui.result.ResultViewModel2
 import com.lagradost.cloudstream3.utils.AppContextUtils.html
 import kotlinx.coroutines.CancellationException
@@ -119,6 +121,32 @@ internal class ElevateEnhancedRatings(
     private val bindings = mutableMapOf<Fragment, Binding>()
     private val episodeBindings = mutableMapOf<Fragment, EpisodeBinding>()
     private val prefs = application.getSharedPreferences(ElevateFeaturePrefs.FILE, android.content.Context.MODE_PRIVATE)
+
+    // Only the paired, completed result is shared. Never start a second ratings
+    // request from playback. The renderer matches each bound item by stream data.
+    private data class PlayerScores(val url: String, val api: String,
+        val imdb: Map<String, Double?>, val tmdb: Map<String, Double>, val aliases: Map<String, String>)
+    private var lastScores: PlayerScores? = null
+    private val players = mutableMapOf<GeneratorPlayer, PlayerBinding>()
+
+    private inner class PlayerBinding(player: GeneratorPlayer) {
+        private val model = ViewModelProvider(player)[PlayerGeneratorViewModel::class.java]
+        private val owner = player.viewLifecycleOwner.isolatedElevateOwner()
+        private val renderer = ElevateEpisodeRatings(player, artwork, com.lagradost.cloudstream3.R.id.player_episode_list)
+
+        fun start() = model.loadingLinks.observe(owner) { update() }
+
+        fun update() {
+            val response = model.state.generatorState?.response
+            val scores = lastScores?.takeIf { response != null && it.url == response.url && it.api == response.apiName }
+            if (scores == null) renderer.clear() else renderer.show(scores.imdb, scores.tmdb, scores.aliases)
+        }
+
+        fun stop() {
+            model.loadingLinks.removeObservers(owner)
+            renderer.clear()
+        }
+    }
 
     private inner class EpisodeBinding(val fragment: Fragment, val root: View) {
         private val model = ViewModelProvider(fragment)[ResultViewModel2::class.java]
@@ -247,6 +275,9 @@ internal class ElevateEnhancedRatings(
                 withContext(Dispatchers.Main.immediate) {
                     if (stillCurrent()) {
                         presentation.show(scores, tmdbScores)
+                        lastScores = PlayerScores(response.url, response.apiName, scores, tmdbScores,
+                            published?.originalToRebuilt.orEmpty())
+                        players.values.forEach { it.update() }
                         MetaTrace.log("RATINGS_UI", "key=${response.url.hashCode()} imdb=${scores.size} tmdb=${tmdbScores.size}")
                     }
                 }
@@ -264,6 +295,9 @@ internal class ElevateEnhancedRatings(
     private fun clearEpisodeRatings() {
         episodeBindings.values.toList().forEach { it.stop() }
         episodeBindings.clear()
+        players.values.forEach { it.stop() }
+        players.clear()
+        lastScores = null
     }
     private var homeBinding: HomeBinding? = null
     private data class Key(val provider: String, val id: String, val movie: Boolean)
@@ -988,6 +1022,10 @@ internal class ElevateEnhancedRatings(
     }
 
     private fun attach(fragment: Fragment, root: View) {
+        if (fragment is GeneratorPlayer) {
+            if (fragment !in players) players[fragment] = PlayerBinding(fragment).also { it.start() }
+            return
+        }
         if ((fragment is ResultFragmentPhone || fragment is ResultFragmentTv) &&
             !episodeBindings.containsKey(fragment)) {
             runCatching { EpisodeBinding(fragment, root).also { episodeBindings[fragment] = it; it.start() } }
@@ -1015,6 +1053,7 @@ internal class ElevateEnhancedRatings(
             bindings[f]?.let { it.render() } ?: f.view?.let { attach(f, it) }
         }
         override fun onFragmentViewDestroyed(fm: FragmentManager, f: Fragment) {
+            if (f is GeneratorPlayer) players.remove(f)?.stop()
             episodeBindings.remove(f)?.stop()
             bindings.remove(f)?.stop()
             if (homeBinding?.fragment === f) {
