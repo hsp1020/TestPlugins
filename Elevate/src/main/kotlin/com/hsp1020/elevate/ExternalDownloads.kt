@@ -350,7 +350,7 @@ internal object ExternalDownloads {
         val languages = SubtitlesFragment.getDownloadSubsLanguageTagIETF()
         return SubtitleLanguageNormalizer.subtitleChoices(context, subs).asSequence().filter { choice ->
             val sub = choice.subtitle
-            (!SubtitleLanguageNormalizer.isTranslationAction(sub) || ElevateSubMakerDownloads.handles(sub.url)) &&
+            (!ElevateSubMaker.isTranslationAction(sub) || ElevateSubMakerDownloads.handles(sub.url)) &&
                 languages.any { language ->
                     sub.getIETF_tag()?.equals(language, true) == true ||
                         sub.originalName.contains(

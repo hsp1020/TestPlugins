@@ -1581,8 +1581,7 @@ internal class ElevatePlayerPanel(
     /** Use the same language localization for grouped and downloaded subtitle rows. */
     private fun subtitleDisplayName(sub: SubtitleData): String {
         if (!ElevateFeaturePrefs.enabled(ctx, ElevateFeature.SUBTITLE_LANGUAGE_NAMES) ||
-            sub.originalName.startsWith("Make ", true) ||
-            sub.originalName.startsWith("Translate ", true)) return sub.originalName
+            ElevateSubMaker.isTranslationAction(sub)) return sub.originalName
         val code = if (sub.languageCode.equals("ms-ind", true)) "id" else sub.languageCode
         return fromTagToLanguageName(
             knownSubtitleTag(code) ?: trackLanguageTag(sub.originalName)

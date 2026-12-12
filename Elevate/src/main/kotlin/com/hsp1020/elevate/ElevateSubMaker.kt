@@ -170,7 +170,11 @@ internal object ElevateSubMaker {
         val prefix = cfg.addon.pathSegments.dropLast(1)
         val parts = url.pathSegments
         if (parts.take(prefix.size) != prefix) return null
-        var offset = prefix.size
+        return translationRoute(parts, prefix.size)
+    }
+
+    private fun translationRoute(parts: List<String>, start: Int): MakeRoute? {
+        var offset = start
         if (parts.getOrNull(offset)?.let(versionSegment::matches) == true) offset++
         if (parts.size != offset + 3 || parts[offset] != "translate") return null
         val source = parts[offset + 1].takeIf { it.isNotBlank() } ?: return null
@@ -489,11 +493,25 @@ internal object ElevateSubMaker {
 
     // CloudStream also uses nameSuffix as a filename. Keep the complete picker
     // label separate from that short, filesystem-safe track identifier.
-    private data class SearchLabel(val text: String, val rank: Int)
+    private data class SearchLabel(val text: String, val rank: Int, val translation: Boolean)
     private val searchLabels = android.util.LruCache<String, SearchLabel>(2400)
     private var nextRank = 0
     fun searchLabel(url: String): String? = searchLabels.get(url)?.text
     fun searchRank(url: String): Int? = searchLabels.get(url)?.rank
+
+    fun isTranslationAction(sub: SubtitleData): Boolean {
+        if (sub.origin != SubtitleOrigin.URL) return false
+        searchLabels.get(sub.url)?.let { return it.translation }
+        if (!sub.url.contains("/translate/")) return false
+        val entry = ElevateSubtitleRefreshRegistry.find(sub.url)
+        if (entry != null && !entry.bridge && entry.addonUrl.isNotBlank()) return true
+        // A provider can supply a translation without a configured Elevate addon.
+        // This only classifies the row. Requests still require makeRoute(cfg, url).
+        val parts = sub.url.toHttpUrlOrNull()?.pathSegments ?: return false
+        val addon = parts.lastIndexOf("addon")
+        if (addon < 0 || parts.getOrNull(addon + 1).isNullOrBlank()) return false
+        return translationRoute(parts, addon + 2) != null
+    }
 
     fun optionLabel(url: String, number: Int): String? = searchLabel(url)?.let {
         if (it.isBlank()) number.toString() else "$number($it)"
@@ -546,11 +564,8 @@ internal object ElevateSubMaker {
                 val make = translation != null
                 val targetCode = translation?.targetCode
                 val source = translation?.let { sourceLanguage(row, it, originals) }
-                val baseName = if (make) {
-                    if (lang.startsWith("Make ", true)) lang
-                    else "Make " + (languageTag(targetCode)?.let(::name) ?: targetCode ?: lang)
-                } else code?.let(::name) ?: lang
-                if (make || lang.startsWith("Make ", true) || row.optString("id").startsWith("translate_")) {
+                val baseName = if (make) lang else code?.let(::name) ?: lang
+                if (make || row.optString("id").startsWith("translate_")) {
                     Log.i("SM_MAKE", "trace=$trace route=${route.type} row=$i recognized=$make " +
                         "versioned=${make && parsed.pathSegments.dropLast(3).lastOrNull()?.let(versionSegment::matches) == true} " +
                         "target=${languageTag(targetCode) ?: "unknown"} source=${source ?: "unknown"}")
@@ -564,7 +579,7 @@ internal object ElevateSubMaker {
                 // Native sortSubs sorts by filename. Retain provider order across late batches.
                 synchronized(searchLabels) {
                     val rank = searchRank(parsed.toString()) ?: nextRank++
-                    searchLabels.put(parsed.toString(), SearchLabel(detail, rank))
+                    searchLabels.put(parsed.toString(), SearchLabel(detail, rank, make))
                 }
                 val subtitle = SubtitleData(safeLabel(group), suffix.trim(), parsed.toString(),
                     SubtitleOrigin.URL, parsed.encodedPath.toSubtitleMimeType(), headers,

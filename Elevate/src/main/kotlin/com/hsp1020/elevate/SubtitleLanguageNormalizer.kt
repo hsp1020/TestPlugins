@@ -142,7 +142,7 @@ internal class SubtitleLanguageNormalizer(private val application: Application) 
         ): Long {
             if (sub.origin != SubtitleOrigin.EMBEDDED_IN_VIDEO) {
                 ElevateSubMaker.searchRank(sub.url)?.let { return SUBMAKER_BASE + it }
-                return ADDON_BASE + ((stremioRanks?.get(sub.url) as? Number)?.toInt() ?: 40_000)
+                return ADDON_BASE + ((stremioRanks?.get(sub.url) as? Number)?.toInt() ?: Int.MAX_VALUE)
             }
             val format = tracks?.groups?.asSequence()
                 ?.filter { it.type == C.TRACK_TYPE_TEXT }
@@ -170,7 +170,7 @@ internal class SubtitleLanguageNormalizer(private val application: Application) 
         }
 
         private fun matchesAppLanguage(sub: SubtitleData, appLanguage: String): Boolean {
-            if (isTranslationAction(sub)) return false
+            if (ElevateSubMaker.isTranslationAction(sub)) return false
             val code = sub.languageCode?.replace('_', '-')
             val tag = SubtitleHelper.fromCodeToLangTagIETF(code)
                 ?: SubtitleHelper.fromCodeToLangTagIETF(code?.substringBefore('-'))
@@ -261,20 +261,17 @@ internal class SubtitleLanguageNormalizer(private val application: Application) 
             val details = stremioDetailCache()
             val localize = ElevateFeaturePrefs.enabled(context, ElevateFeature.SUBTITLE_LANGUAGE_NAMES)
             val appLanguage = getCurrentLocale(context).substringBefore('-')
-            data class Row(val index: Int, val language: String, val suffix: String, val priority: Int, val rank: Long)
+            data class Row(val index: Int, val language: String, val suffix: String, val priority: Long, val rank: Long)
 
             val rows = subs.mapIndexedNotNull { index, sub ->
                 if (!isSelectable(sub)) return@mapIndexedNotNull null
-                val label = if (localize) localized(sub, ranks) else sub
+                val label = if (localize) localized(sub) else sub
                 val rank = subtitlePriority(sub, null, ranks)
                 val priority = when {
-                    matchesAppLanguage(sub, appLanguage) -> 0
-                    rank in SUBMAKER_BASE until ADDON_BASE -> 1
-                    // StremioC encodes the provider family before the configured addon index.
-                    rank in ADDON_BASE until ADDON_BASE + 10_000 -> 2
-                    rank in ADDON_BASE + 10_000 until ADDON_BASE + 20_000 -> 3
-                    rank in ADDON_BASE + 20_000 until ADDON_BASE + 30_000 -> 4
-                    else -> 5
+                    matchesAppLanguage(sub, appLanguage) -> 0L
+                    rank in SUBMAKER_BASE until ADDON_BASE -> 1L
+                    // Use the provider's complete ordering without interpreting its rank ranges.
+                    else -> rank
                 }
                 Row(index, displayName(label.originalName), label.nameSuffix, priority, rank)
             }
@@ -293,9 +290,6 @@ internal class SubtitleLanguageNormalizer(private val application: Application) 
                 SubtitleChoice(sub, title, row.index)
             }
         }
-
-        internal fun isTranslationAction(sub: SubtitleData) =
-            sub.originalName.startsWith("Make ", true) || sub.originalName.startsWith("Translate ", true)
 
         /** StremioC's saved URL ranks are meaningful only for its playback. */
         internal fun activeStremioRanks(vm: PlayerGeneratorViewModel): Map<*, *>? {
@@ -337,7 +331,7 @@ internal class SubtitleLanguageNormalizer(private val application: Application) 
         field.get(null) as? Map<*, *>
     }.getOrNull()
 
-    internal fun localized(sub: SubtitleData, ranks: Map<*, *>?): SubtitleData {
+    internal fun localized(sub: SubtitleData): SubtitleData {
         // Keep the player's original embedded track object (including its language code).
         // Media3 reports the same track again after reload; copied data is not equal to it.
         if (sub.origin == SubtitleOrigin.EMBEDDED_IN_VIDEO) return sub
@@ -347,10 +341,7 @@ internal class SubtitleLanguageNormalizer(private val application: Application) 
             else sub.languageCode
         if (sub.origin != SubtitleOrigin.URL) return sub
 
-        // StremioC preserves subtitle detail metadata separately from the language group.
-        // Rank ranges 1000/10000/20000 refer to registered StremioC/CineStream/StreamPlay addons.
-        val rank = (ranks?.get(sub.url) as? Number)?.toInt()
-        val integrationSubtitle = rank != null && rank >= 10_000
+        if (ElevateSubMaker.isTranslationAction(sub)) return sub
 
         val sourceName = sub.originalName.trim()
         val stremio = sourceName.endsWith(" (Stremio)", ignoreCase = true)
@@ -360,13 +351,11 @@ internal class SubtitleLanguageNormalizer(private val application: Application) 
         val exactLanguage = languageName.substringBefore(" (").trim()
         val tag = SubtitleHelper.fromCodeToLangTagIETF(exactLanguage)
             ?: SubtitleHelper.fromLanguageToTagIETF(exactLanguage)
-            ?: (if (!sourceName.startsWith("Make ", ignoreCase = true) &&
-                !sourceName.startsWith("Translate ", ignoreCase = true))
-                SubtitleHelper.fromCodeToLangTagIETF(code)
-                    ?: SubtitleHelper.fromLanguageToTagIETF(code) else null)
+            ?: SubtitleHelper.fromCodeToLangTagIETF(code)
+            ?: SubtitleHelper.fromLanguageToTagIETF(code)
             ?: return sub
         val displayLanguage = SubtitleHelper.fromTagToLanguageName(tag) ?: return sub
-        val displayed = displayLanguage + if (stremio && !integrationSubtitle) " (Stremio)" else ""
+        val displayed = displayLanguage + if (stremio) " (Stremio)" else ""
         if (displayed == sub.originalName && code == sub.languageCode) return sub
 
         // Native right-hand options keep the original track label when it held detail.
@@ -772,7 +761,7 @@ internal class SubtitleLanguageNormalizer(private val application: Application) 
             val before = subtitles
             val normalized = before.map { sub ->
                 val localized = if (ElevateFeaturePrefs.enabled(application,
-                        ElevateFeature.SUBTITLE_LANGUAGE_NAMES)) localized(sub, ranks) else sub
+                        ElevateFeature.SUBTITLE_LANGUAGE_NAMES)) localized(sub) else sub
                 if (details != null && sub.origin == SubtitleOrigin.URL &&
                     localized.originalName != sub.originalName) {
                     val original = sub.originalName.trim()
