@@ -685,7 +685,12 @@ internal class ElevatePlayerPanel(
     private val syncList = nativeSync.findViewById<RecyclerView>(R.id.subtitle_offset_recyclerview)
     private val noCues = nativeSync.findViewById<TextView>(R.id.no_subtitles_loaded_notice)
     private val syncAdapter = SubtitleOffsetItemAdapter(0L) { cue ->
-        offsetInput.setText((cue.startTimeMs - (fragment.player.getPosition() ?: 0L)).toString())
+        val position = fragment.player.getPosition() ?: return@SubtitleOffsetItemAdapter
+        val player = fragment.playerView?.player
+        // Account for 500 ms of reaction time at the current playback speed.
+        val reactionMs = if (player?.isPlaying == true) (500L * player.playbackParameters.speed).toLong() else 0L
+        val heardAt = (position - reactionMs).coerceAtLeast(0L)
+        offsetInput.setText((cue.startTimeMs - heardAt).toString())
     }
     private var syncActiveCue = -1
     private val syncProgressTick = object : Runnable {
