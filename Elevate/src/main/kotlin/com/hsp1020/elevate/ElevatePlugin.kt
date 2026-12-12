@@ -248,8 +248,8 @@ class ElevatePlugin : Plugin() {
     }
 
     private fun manualSubtitle(player: GeneratorPlayer, instance: Int, subtitle: SubtitleData?) {
-        SubtitleLanguageNormalizer.markManualSubtitle(player, instance)
-        embeddedSubtitles?.onPanelSubtitleSelected(player, subtitle)
+        SubtitleLanguageNormalizer.markManualSubtitle(player, instance, subtitle)
+        embeddedSubtitles?.onPanelSubtitleSelected(player)
     }
 
     private fun syncFeatures() {
@@ -543,9 +543,11 @@ class ElevatePlugin : Plugin() {
             subtitleLanguageNormalizer?.stop()
             subtitleLanguageNormalizer = null
         }
-        if (enabled(ElevateFeature.EMBEDDED_SUBTITLES)) {
-            if (embeddedSubtitles == null) {
-                embeddedSubtitles = EmbeddedSubtitleController(application).also { it.start() }
+        val manageEmbedded = enabled(ElevateFeature.EMBEDDED_SUBTITLES)
+        if (manageEmbedded || panelEnabled || subMakerSearch) {
+            if (embeddedSubtitles?.manageEmbedded != manageEmbedded) {
+                embeddedSubtitles?.stop()
+                embeddedSubtitles = EmbeddedSubtitleController(application, manageEmbedded).also { it.start() }
             }
         } else {
             embeddedSubtitles?.stop()

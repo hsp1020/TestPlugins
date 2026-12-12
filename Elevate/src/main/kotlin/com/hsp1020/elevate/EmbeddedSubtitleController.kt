@@ -42,7 +42,7 @@ import java.lang.ref.WeakReference
 import java.lang.reflect.Proxy
 
 @OptIn(UnstableApi::class)
-internal class EmbeddedSubtitleController(private val application: Application) :
+internal class EmbeddedSubtitleController(private val application: Application, val manageEmbedded: Boolean) :
     Application.ActivityLifecycleCallbacks {
     companion object {
         private var activeController: WeakReference<EmbeddedSubtitleController>? = null
@@ -83,15 +83,10 @@ internal class EmbeddedSubtitleController(private val application: Application) 
     private var previousEmbedded = emptySet<SubtitleData>()
     private var lastHandledSubtitles: Set<SubtitleData>? = null
     private var lastHandledInstance: Int? = null
-    private var manualOverride = false
-    private var panelManualOverride = false
-    private var manualSubtitleUrl: String? = null
-    private var manualSubtitleOrigin: SubtitleOrigin? = null
     private var selectionDialog: Dialog? = null
     private var selectionBeforeDialog: SubtitleData? = null
     private var settings: SharedPreferences? = null
     private var preferredLanguage: String? = null
-    private val trackIdPrefix = Regex("^\\d+:")
     private val extraCaptionRegex = Regex(
         """（[^（）]*）[ \t]*|^[ \t]*[♬♪♫~～]+[ \t]*(?:\r?\n|$)|[⸨⸩≪≫⚟《》＜＞｟｠📱🔊\u2190-\u21FF\u2794\u2798-\u27AF\u27B1-\u27BE\u27F0-\u27FF\u2900-\u297F\u2B00-\u2B11\u2B30-\u2B4C\u2B60-\u2B73\u2B76-\u2B95\u2B98-\u2BB9]""",
         RegexOption.MULTILINE
@@ -143,9 +138,16 @@ internal class EmbeddedSubtitleController(private val application: Application) 
         arrayOf(Media3Player.Listener::class.java)
     ) { proxy, method, args ->
         when (method.name) {
-            "onTracksChanged" -> {
+            "onTracksChanged", "onRenderedFirstFrame" -> {
                 synchronizeSource()
-                (args?.getOrNull(0) as? Tracks)?.let(::selectEmbedded)
+                // CloudStream also sets its remembered subtitle during first render.
+                // Reconcile the latest selection after the host callback has finished.
+                val active = player
+                val episode = instance
+                fragment?.view?.post {
+                    if (active != null && active === player && episode == instance)
+                        selectEmbedded(active.currentTracks)
+                }
                 null
             }
             "equals" -> proxy === args?.getOrNull(0)
@@ -158,13 +160,9 @@ internal class EmbeddedSubtitleController(private val application: Application) 
     private val settingsListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
         if (key == SUBTITLE_AUTO_SELECT_KEY) {
             preferredLanguage = readPreferredLanguage()
-            val dialog = runCatching { dialogField?.get(fragment) as? Dialog }.getOrNull()
-            if (panelManualOverride || dialog?.isShowing == true) {
-                manualOverride = true
-            } else {
-                manualOverride = false
-                manualSubtitleUrl = null
-                manualSubtitleOrigin = null
+            val f = fragment ?: return@OnSharedPreferenceChangeListener
+            val dialog = runCatching { dialogField?.get(f) as? Dialog }.getOrNull()
+            if (dialog?.isShowing != true) {
                 player?.currentTracks?.let(::selectEmbedded)
             }
         }
@@ -181,27 +179,20 @@ internal class EmbeddedSubtitleController(private val application: Application) 
     private fun selectedByHost(f: GeneratorPlayer): SubtitleData? =
         runCatching { selectedField?.get(f) as? SubtitleData }.getOrNull()
 
-    /** The integrated panel is a native user selection even without the old dialog. */
-    fun onPanelSubtitleSelected(candidate: GeneratorPlayer, subtitle: SubtitleData?) {
+    fun onPanelSubtitleSelected(candidate: GeneratorPlayer) {
         if (candidate !== fragment) return
         synchronizeSource()
-        panelManualOverride = true
-        manualOverride = true
-        manualSubtitleUrl = subtitle?.url
-        manualSubtitleOrigin = subtitle?.origin
-        // The native picker checks activeSubtitles before choosing a reload.
-        // Reconcile only tracks already exposed by the current Media3 player.
-        player?.currentTracks?.let(::selectEmbedded)
+        // Keep embedded tracks active for the native picker before it checks for reload.
+        if (manageEmbedded) player?.currentTracks?.let { tracks ->
+            val available = SubtitleLanguageNormalizer.textTracks(tracks)
+            activeEmbedded(candidate, available)
+        }
     }
 
     private fun rememberDialogSelection(f: GeneratorPlayer) {
         val selected = selectedByHost(f)
         if (selected == selectionBeforeDialog) return
-        instance?.let { SubtitleLanguageNormalizer.markManualSubtitle(f, it) }
-
-        manualOverride = true
-        manualSubtitleUrl = selected?.url
-        manualSubtitleOrigin = selected?.origin
+        instance?.let { SubtitleLanguageNormalizer.markManualSubtitle(f, it, selected) }
     }
 
     private fun trackDialog(f: GeneratorPlayer) {
@@ -233,35 +224,6 @@ internal class EmbeddedSubtitleController(private val application: Application) 
         }
     }
 
-    private fun restoreManualSubtitle(tracks: Tracks) {
-        val url = manualSubtitleUrl ?: return
-        val origin = manualSubtitleOrigin ?: return
-        val f = fragment ?: return
-        val current = player ?: return
-        val target = model?.state?.subtitles?.firstOrNull {
-            it.url == url && it.origin == origin
-        } ?: return
-        val id = target.getId()
-        for (group in tracks.groups) {
-            if (group.type != C.TRACK_TYPE_TEXT) continue
-            for (index in 0 until group.length) {
-                if (group.getTrackFormat(index).id?.replace(trackIdPrefix, "") != id ||
-                    !group.isTrackSupported(index)) continue
-                if (!group.isTrackSelected(index)) {
-                    runCatching {
-                        current.trackSelectionParameters = current.trackSelectionParameters
-                            .buildUpon()
-                            .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
-                            .setOverrideForType(TrackSelectionOverride(group.mediaTrackGroup, index))
-                            .build()
-                    }.onFailure { return }
-                }
-                if (selectedByHost(f) != target) runCatching { selectedField?.set(f, target) }
-                return
-            }
-        }
-    }
-
     private fun prepareSourceChange(candidate: GeneratorPlayer, nextLink: VideoLink) {
         if (fragment !== candidate) return
         previousEmbedded = previousEmbedded + model?.state?.subtitles.orEmpty().filter {
@@ -276,13 +238,13 @@ internal class EmbeddedSubtitleController(private val application: Application) 
         val stale = previousEmbedded
         previousEmbedded = emptySet()
         if (stale.isEmpty()) return
-        if (manualSubtitleOrigin == SubtitleOrigin.EMBEDDED_IN_VIDEO) {
-            manualOverride = false
-            panelManualOverride = false
-            manualSubtitleUrl = null
-            manualSubtitleOrigin = null
-        }
         val f = fragment
+        if (f != null) {
+            val manual = SubtitleLanguageNormalizer.manualChoice(f, instance)?.subtitle
+            if (manual?.origin == SubtitleOrigin.EMBEDDED_IN_VIDEO && stale.any { it.url == manual.url })
+                SubtitleLanguageNormalizer.restoreAutomatic(f)
+        }
+        if (!manageEmbedded) return
         if (f != null) {
             if (selectedByHost(f)?.let {
                     it.origin == SubtitleOrigin.EMBEDDED_IN_VIDEO && it in stale
@@ -473,12 +435,7 @@ internal class EmbeddedSubtitleController(private val application: Application) 
         if (nextUrl != null) linkUrl = nextUrl
         if (changedSource) {
             // A new episode has its own selection state; a mirror change does not.
-            if (changedInstance) {
-                panelManualOverride = false
-                manualOverride = false
-                manualSubtitleUrl = null
-                manualSubtitleOrigin = null
-            }
+            if (changedInstance) SubtitleLanguageNormalizer.restoreAutomatic(f, nextInstance)
             selectionDialog = null
             selectionBeforeDialog = null
             discardPreviousEmbedded()
@@ -515,36 +472,81 @@ internal class EmbeddedSubtitleController(private val application: Application) 
             true
         }.getOrDefault(false)
 
+    private fun activeEmbedded(f: GeneratorPlayer, available: Map<String, Pair<Tracks.Group, Int>>): Set<SubtitleData> {
+        val embedded = model?.state?.subtitles.orEmpty().filter {
+            it.origin == SubtitleOrigin.EMBEDDED_IN_VIDEO && it.url in available
+        }.distinctBy { it.url }.toSet()
+        if (embedded.isNotEmpty()) markActive(f, embedded)
+        return embedded
+    }
+
     private fun selectEmbedded(tracks: Tracks) {
         val f = fragment ?: return
         val current = player ?: return
         if (current !== f.playerView?.player || instance != model?.state?.instance) return
         trackDialog(f)
-        restoreManualSubtitle(tracks)
-        val subtitles = model?.state?.subtitles ?: return
-
+        if (selectionDialog?.isShowing == true) return
+        val choice = SubtitleLanguageNormalizer.manualChoice(f, instance)
+        if (!manageEmbedded && choice == null) return
         val available = SubtitleLanguageNormalizer.textTracks(tracks)
         if (available.isEmpty()) return
-        val embedded = subtitles.filter {
-            it.origin == SubtitleOrigin.EMBEDDED_IN_VIDEO && it.url in available
-        }.distinctBy { it.url }.toSet()
-        if (embedded.isEmpty()) return
-
-        trackDialog(f)
-        if (!markActive(f, embedded)) return
-        if (manualOverride || selectionDialog?.isShowing == true) return
-        val language = preferredLanguage?.takeIf { it.isNotEmpty() } ?: return
-        val candidates = embedded.asSequence().filter {
-            SubtitleLanguageNormalizer.supportedEmbedded(it, available)
+        val embedded = if (manageEmbedded) activeEmbedded(f, available) else emptySet()
+        val target = if (choice != null) {
+            // Keep the exact ID used when the media source was built, even if
+            // later localization or suffix numbering changed the display name.
+            choice.subtitle?.let { original ->
+                if (original.getId() in available) original else
+                    model?.state?.subtitles?.firstOrNull {
+                        it.origin == original.origin && it.url == original.url && it.getId() in available
+                    }
+            }?.takeIf {
+                val (group, index) = available.getValue(it.getId())
+                group.isTrackSupported(index)
+            }
+        } else {
+            val language = preferredLanguage ?: return
+            val candidates = embedded.asSequence().filter {
+                SubtitleLanguageNormalizer.supportedEmbedded(it, available)
+            }
+            SubtitleLanguageNormalizer.automaticSubtitle(candidates, language, null, available)
+                ?: run {
+                    // Only reject a known, mismatched embedded default. Preserve
+                    // a preferred external track when it is already available.
+                    if (embedded.none { sub ->
+                            val (group, index) = available.getValue(sub.url)
+                            group.isTrackSelected(index) && !SubtitleLanguageNormalizer.matchesPreference(sub, language)
+                        }) return
+                    selectedByHost(f)?.takeIf {
+                        it.origin != SubtitleOrigin.EMBEDDED_IN_VIDEO && it.getId() in available &&
+                            SubtitleLanguageNormalizer.matchesPreference(it, language)
+                    }
+                }
         }
-        val match = SubtitleLanguageNormalizer.automaticSubtitle(candidates, language, null, available) ?: return
-        val (group, index) = available[match.url] ?: return
-        if (group.isTrackSelected(index)) return
+        if (target == null) {
+            val playing = available.values.any { (group, index) -> group.isTrackSelected(index) }
+            runCatching {
+                if (choice?.subtitle == null) {
+                    if (playing || selectedByHost(f) != null) ElevateHostAccess.select(f, null)
+                } else if (playing) {
+                    // Keep the pending host selection until its track becomes available.
+                    current.trackSelectionParameters = current.trackSelectionParameters.buildUpon()
+                        .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true).build()
+                }
+            }
+            return
+        }
+        val (group, index) = available[target.getId()] ?: return
+        if (!group.isTrackSupported(index)) return
+        if (group.isTrackSelected(index) && selectedByHost(f) == target) return
+        // Update both GeneratorPlayer and CS3IPlayer so onRenderFirst cannot
+        // reapply a stale track. Never reload the video from a track callback.
         runCatching {
-            current.trackSelectionParameters = current.trackSelectionParameters.buildUpon()
-                .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
-                .setOverrideForType(TrackSelectionOverride(group.mediaTrackGroup, index))
-                .build()
+            if (ElevateHostAccess.select(f, target) != false) {
+                current.trackSelectionParameters = current.trackSelectionParameters.buildUpon()
+                    .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+                    .setOverrideForType(TrackSelectionOverride(group.mediaTrackGroup, index))
+                    .build()
+            }
         }
     }
 
@@ -558,15 +560,17 @@ internal class EmbeddedSubtitleController(private val application: Application) 
 
     fun start() {
         activeController = WeakReference(this)
-        cleanExtraCaptions = SubtitlesFragment.getCurrentSavedStyle().removeCaptions
-        SubtitlesFragment.applyStyleEvent += captionStyleListener
+        if (manageEmbedded) {
+            cleanExtraCaptions = SubtitlesFragment.getCurrentSavedStyle().removeCaptions
+            SubtitlesFragment.applyStyleEvent += captionStyleListener
+        }
         application.registerActivityLifecycleCallbacks(this)
         PipLibraryNavigation.currentPlayerHost()?.let(::use)
     }
 
     fun stop() {
         if (activeController?.get() === this) activeController = null
-        SubtitlesFragment.applyStyleEvent -= captionStyleListener
+        if (manageEmbedded) SubtitlesFragment.applyStyleEvent -= captionStyleListener
         application.unregisterActivityLifecycleCallbacks(this)
         host?.supportFragmentManager?.unregisterFragmentLifecycleCallbacks(callbacks)
         detach()
@@ -607,7 +611,7 @@ internal class EmbeddedSubtitleController(private val application: Application) 
                 inspectDialogs()
             }
         }
-        settings = candidate.context?.getSharedPreferences(PREFERENCES_NAME, Context.MODE_PRIVATE)
+        if (manageEmbedded) settings = candidate.context?.getSharedPreferences(PREFERENCES_NAME, Context.MODE_PRIVATE)
         preferredLanguage = readPreferredLanguage()
         settings?.registerOnSharedPreferenceChangeListener(settingsListener)
         val observerOwner = candidate.viewLifecycleOwner.isolatedElevateOwner()
@@ -654,6 +658,7 @@ internal class EmbeddedSubtitleController(private val application: Application) 
         settings = null
         removeObserver?.invoke()
         removeObserver = null
+        fragment?.let { SubtitleLanguageNormalizer.restoreAutomatic(it) }
         fragment = null
         model = null
         instance = null
@@ -661,10 +666,6 @@ internal class EmbeddedSubtitleController(private val application: Application) 
         previousEmbedded = emptySet()
         lastHandledSubtitles = null
         lastHandledInstance = null
-        manualOverride = false
-        panelManualOverride = false
-        manualSubtitleUrl = null
-        manualSubtitleOrigin = null
         selectionDialog = null
         selectionBeforeDialog = null
     }

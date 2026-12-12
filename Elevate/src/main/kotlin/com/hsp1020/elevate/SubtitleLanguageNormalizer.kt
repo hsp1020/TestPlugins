@@ -93,7 +93,8 @@ internal class SubtitleLanguageNormalizer(private val application: Application) 
             selectionBeforeDialog = null
             f.view?.post {
                 if (fragment !== f || model !== vm || instance != vm.state.instance) return@post
-                if (before != ElevateHostAccess.selected?.get(f)) markManualSubtitle(f, instance)
+                val selected = ElevateHostAccess.selected?.get(f) as? SubtitleData
+                if (before != selected) markManualSubtitle(f, instance, selected)
                 normalize(vm)
             }
         }
@@ -132,35 +133,35 @@ internal class SubtitleLanguageNormalizer(private val application: Application) 
     // Share original extractor descriptions through the existing URL metadata cache,
     // without modifying nameSuffix, which is part of the native track identity.
     companion object {
-        // Selection and lifecycle callbacks run on the main thread. Only suspend
-        // CloudStream's in-memory preference for the current episode.
-        private class ManualChoice(var instance: Int? = null, var saved: String? = null)
+        // Main thread only. A choice with no subtitle means an explicit "Off".
+        internal class ManualChoice(val instance: Int, val subtitle: SubtitleData?, val saved: String?)
         private val manualChoices = java.util.WeakHashMap<GeneratorPlayer, ManualChoice>()
 
-        internal fun markManualSubtitle(player: GeneratorPlayer, instance: Int) {
-            val choice = manualChoices[player] ?: return
-            choice.instance = instance
-            val field = ElevateHostAccess.autoLanguage ?: return
-            runCatching {
-                val previous = field.get(player) as? String ?: return
-                field.set(player, null)
-                choice.saved = previous
-            }
+        internal fun markManualSubtitle(player: GeneratorPlayer, instance: Int, subtitle: SubtitleData?) {
+            restoreAutomatic(player, instance)
+            val previous = manualChoices[player]
+            val field = ElevateHostAccess.autoLanguage
+            val language = runCatching { field?.get(player) as? String }.getOrNull()
+            val saved = if (previous != null && language == "") previous.saved else language
+            manualChoices[player] = ManualChoice(instance, subtitle, saved)
+            // CloudStream accepts ANY active track when this is null. Empty disables
+            // language matching for this episode without writing the account preference.
+            runCatching { field?.set(player, "") }
         }
 
-        private fun restoreAutomatic(player: GeneratorPlayer, instance: Int? = null) {
+        internal fun restoreAutomatic(player: GeneratorPlayer, instance: Int? = null) {
             val choice = manualChoices[player] ?: return
-            if (instance == null) manualChoices.remove(player)
             if (choice.instance == instance) return
-            choice.instance = null
-            val saved = choice.saved ?: return
-            choice.saved = null
+            manualChoices.remove(player)
             val field = ElevateHostAccess.autoLanguage ?: return
-            runCatching { if (field.get(player) == null) field.set(player, saved) }
+            runCatching { if (field.get(player) == "") field.set(player, choice.saved) }
         }
+
+        internal fun manualChoice(player: GeneratorPlayer, instance: Int?) =
+            manualChoices[player]?.takeIf { it.instance == instance }
 
         private fun manuallyChanged(player: GeneratorPlayer, instance: Int): Boolean =
-            manualChoices[player]?.instance == instance
+            manualChoice(player, instance) != null
 
         private val embeddedSdhLabel = Regex("""(?i)\b(?:SDH|CC|HOH|HI)\b|hearing[\s-]*impaired""")
         private val embeddedForcedLabel = Regex("""(?i)\bforced?\b|강제""")
@@ -277,6 +278,12 @@ internal class SubtitleLanguageNormalizer(private val application: Application) 
             return tag.equals(preferred, true) ||
                 ('-' !in preferred && baseLanguage(tag).equals(preferred, true))
         }
+
+        // A temporary Media3 default must not block a late preferred subtitle.
+        private fun currentSelection(f: GeneratorPlayer, preferred: String, embedded: Boolean) =
+            f.player.getCurrentPreferredSubtitle()?.takeUnless {
+                embedded && it.origin == SubtitleOrigin.EMBEDDED_IN_VIDEO && !matchesPreference(it, preferred)
+            }
 
         internal fun supportedEmbedded(
             sub: SubtitleData, tracks: Map<String, Pair<Tracks.Group, Int>>
@@ -761,7 +768,6 @@ internal class SubtitleLanguageNormalizer(private val application: Application) 
             candidate.view == null || candidate === fragment) return
         detach()
         fragment = candidate
-        manualChoices[candidate] = ManualChoice()
         val vm = ViewModelProvider(candidate)[PlayerGeneratorViewModel::class.java]
         model = vm
         val observer = Observer<VideoLive<Set<SubtitleData>>> { event ->
@@ -839,12 +845,12 @@ internal class SubtitleLanguageNormalizer(private val application: Application) 
                     (ElevateHostAccess.subtitleDialog?.get(f) as? Dialog)?.isShowing == true) return@launch
                 val preferred = getAutoSelectLanguageTagIETF().trim().replace('_', '-')
                 if (preferred.isBlank() || preferred.equals("und", true)) return@launch
-                val current = f.player.getCurrentPreferredSubtitle()
+                val embedded = ElevateFeaturePrefs.enabled(application, ElevateFeature.EMBEDDED_SUBTITLES)
+                val current = currentSelection(f, preferred, embedded)
                 if (current != null && (current.origin != SubtitleOrigin.URL ||
                         !matchesPreference(current, preferred))) return@launch
                 val ranks = activeStremioRanks(vm)
                 val tracks = textTracks(media.currentTracks)
-                val embedded = ElevateFeaturePrefs.enabled(application, ElevateFeature.EMBEDDED_SUBTITLES)
                 val candidates = vm.state.subtitles.asSequence().filter { sub ->
                     sub.origin == SubtitleOrigin.URL || (embedded && supportedEmbedded(sub, tracks))
                 }
@@ -894,12 +900,12 @@ internal class SubtitleLanguageNormalizer(private val application: Application) 
         attempts: Int = 4
     ) {
         if (fragment !== playerFragment || vm.state.instance != instance ||
-            manuallyChanged(playerFragment, instance) ||
-        playerFragment.player.getCurrentPreferredSubtitle() != null) return
+            manuallyChanged(playerFragment, instance)) return
 
         val preferred = getAutoSelectLanguageTagIETF().trim().replace('_', '-')
         if (preferred.isBlank() || preferred.equals("und", true)) return
         val embedded = ElevateFeaturePrefs.enabled(application, ElevateFeature.EMBEDDED_SUBTITLES)
+        if (currentSelection(playerFragment, preferred, embedded) != null) return
         val tracks = textTracks(playerFragment.playerView?.player?.currentTracks)
         val candidates = vm.state.subtitles.asSequence().filter { sub ->
             sub.origin == SubtitleOrigin.DOWNLOADED_FILE ||
