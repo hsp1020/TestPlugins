@@ -131,6 +131,8 @@ internal class DownloadPickerPresentationHook(private val app: Application) :
     ): SelectPopup? {
         val ctx = fragment.context ?: return null
         val title = popup.getTitle(ctx)
+        val external = ElevateFeaturePrefs.enabled(ctx, ElevateFeature.EXTERNAL_DOWNLOADS)
+        if (!external && title != ctx.getString(R.string.episode_action_download_subtitle)) return null
         return when (title) {
             ctx.getString(R.string.episode_action_download_subtitle) -> {
                 val subs = capturedResult(popup.callback)?.subs
@@ -138,10 +140,10 @@ internal class DownloadPickerPresentationHook(private val app: Application) :
                 val episode = capturedEpisode(popup.callback)
                     ?: (model.movie.value as? Resource.Success)?.value?.second
                     ?: (model.episodes.value as? Resource.Success)?.value?.singleOrNull()
-                if (subs == null || episode == null) {
+                if (!external || subs == null || episode == null) {
                     val options = popup.options.mapIndexedNotNull { index, label ->
                         val raw = label.asString(ctx)
-                        if (!SubtitleLanguageNormalizer.isSelectableLabel(raw)) null
+                        if (external && !SubtitleLanguageNormalizer.isSelectableLabel(raw)) null
                         else {
                             val fixed = SubtitleLanguageNormalizer.displayName(raw)
                             (if (raw == fixed) label else txt(fixed)) to index

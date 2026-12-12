@@ -343,7 +343,7 @@ internal object ExternalDownloads {
         val languages = SubtitlesFragment.getDownloadSubsLanguageTagIETF()
         return SubtitleLanguageNormalizer.subtitleChoices(context, subs).asSequence().filter { choice ->
             val sub = choice.subtitle
-            (!ElevateSubMaker.isTranslationAction(sub) || ElevateSubMakerDownloads.handles(sub.url)) &&
+            !ElevateSubMaker.isTranslationAction(sub) &&
                 languages.any { language ->
                     sub.getIETF_tag()?.equals(language, true) == true ||
                         sub.originalName.contains(
@@ -511,11 +511,12 @@ internal object ExternalDownloads {
                 subtitleTransfer(stem, choice.subtitle, choice.title)
             }
         }
-        val (translated, external) = transfers.partition {
-            it.queued == null && ElevateSubMakerDownloads.handles(it.url)
+        // Completed local files have no URL that an external app can read.
+        val (local, external) = transfers.partition {
+            it.queued == null && ElevateSubMakerHook.isLocal(it.url)
         }
         if (dispatch(context, app, external)) {
-            translated.forEach { saveTranslation(context.applicationContext, it) }
+            local.forEach { saveTranslation(context.applicationContext, it) }
         }
     }
 

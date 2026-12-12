@@ -316,16 +316,21 @@ class ElevatePlugin : Plugin() {
             if (externalQueueBridge == null) {
                 externalQueueBridge = ExternalQueueBridge(application).also { it.start() }
             }
+        } else {
+            externalQueueBridge?.stop()
+            externalQueueBridge = null
+            externalDownloaderLifecycle?.stop()
+            externalDownloaderLifecycle = null
+        }
+        val subMakerSearch = ElevateSubMaker.searchEnabled(application)
+        if (enabled(ElevateFeature.EXTERNAL_DOWNLOADS) || subMakerSearch ||
+            enabled(ElevateFeature.SUBTITLE_LANGUAGE_NAMES)) {
             if (downloadPickerPresentation == null) {
                 downloadPickerPresentation = DownloadPickerPresentationHook(application).also { it.start() }
             }
         } else {
             downloadPickerPresentation?.stop()
             downloadPickerPresentation = null
-            externalQueueBridge?.stop()
-            externalQueueBridge = null
-            externalDownloaderLifecycle?.stop()
-            externalDownloaderLifecycle = null
         }
         if (enabled(ElevateFeature.PIP_LIBRARY_BROWSE)) {
             if (pipLibrary == null) pipLibrary = PipLibraryNavigation(application)
@@ -488,7 +493,7 @@ class ElevatePlugin : Plugin() {
             nativeEpisodeOverlay?.stop()
             nativeEpisodeOverlay = null
         }
-        if (ElevateSubMaker.searchEnabled(application) || ElevateSubMaker.translationEnabled(application)) {
+        if (subMakerSearch || ElevateSubMaker.translationEnabled(application)) {
             if (ElevateSubMaker.translationEnabled(application)) {
                 if (subtitleSourceObserver == null) {
                     subtitleSourceObserver = ElevateSubtitleSourceObserver().also { it.start() }
@@ -523,7 +528,7 @@ class ElevatePlugin : Plugin() {
             skipController?.stop()
             skipController = null
         }
-        if (enabled(ElevateFeature.SUBTITLE_LANGUAGE_NAMES) || panelEnabled ||
+        if (enabled(ElevateFeature.SUBTITLE_LANGUAGE_NAMES) || panelEnabled || subMakerSearch ||
             enabled(ElevateFeature.EXTERNAL_DOWNLOADS)) {
             if (subtitleLanguageNormalizer == null) {
                 subtitleLanguageNormalizer = SubtitleLanguageNormalizer(application).also { it.start() }

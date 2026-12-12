@@ -459,37 +459,9 @@ internal class ElevatePlayerPanel(
     private var beforeImport: Set<String>? = null
     private var resumeAfterFileImport = false
     private var importInstance = -1
-    // The host re-runs auto-selection when late subtitles arrive. Suspend only
-    // its in-memory preference until this episode ends, never the saved setting.
-    private val autoLanguageField by lazy(LazyThreadSafetyMode.NONE) {
-        runCatching {
-            GeneratorPlayer::class.java.getDeclaredField("preferredAutoSelectSubtitles")
-                .apply { isAccessible = true }
-        }.getOrNull()
-    }
-    private var suspendedAutoLanguage: String? = null
-
-    private fun suspendAutoLanguage() {
-        val field = autoLanguageField ?: return
-        runCatching {
-            val language = field.get(fragment) as? String ?: return
-            field.set(fragment, null)
-            suspendedAutoLanguage = language
-        }
-    }
-
-    private fun restoreAutoLanguage() {
-        val language = suspendedAutoLanguage ?: return
-        suspendedAutoLanguage = null
-        val field = autoLanguageField ?: return
-        runCatching {
-            if (field.get(fragment) == null) field.set(fragment, language)
-        }
-    }
 
     private fun syncImportInstance() {
         if (importInstance == vm.state.instance) return
-        restoreAutoLanguage()
         importInstance = vm.state.instance
         subtitleDetails.clear()
         beforeImport = null
@@ -1098,7 +1070,6 @@ internal class ElevatePlayerPanel(
     }
 
     fun detach() {
-        restoreAutoLanguage()
         restoreNativeSpeedup?.invoke()
         restoreNativeSpeedup = null
         ElevateJavaAllocationProfile.traceHook("ElevatePlayerPanel", "DETACH", fragment.activity, fragment)
@@ -1499,7 +1470,6 @@ internal class ElevatePlayerPanel(
         pendingSubtitleInstance = vm.state.instance
         runCatching {
             val requiresReload = ElevateHostAccess.select(fragment, sub) == true
-            suspendAutoLanguage()
             if (requiresReload) {
                 currentLink()?.let { link ->
                     if (wasPlaying) resumeAfterSubtitleReloadInstance = vm.state.instance
@@ -1523,8 +1493,9 @@ internal class ElevatePlayerPanel(
     /** Use the same language localization for grouped and downloaded subtitle rows. */
     private fun subtitleDisplayName(sub: SubtitleData): String {
         if (!ElevateFeaturePrefs.enabled(ctx, ElevateFeature.SUBTITLE_LANGUAGE_NAMES) ||
-            ElevateSubMaker.isTranslationAction(sub)) return sub.originalName
-        return fromTagToLanguageName(SubtitleLanguageNormalizer.languageTag(sub)) ?: sub.originalName
+            ElevateSubMaker.isTranslationAction(sub)) return SubtitleLanguageNormalizer.displayName(sub.originalName)
+        return fromTagToLanguageName(SubtitleLanguageNormalizer.languageTag(sub))
+            ?: SubtitleLanguageNormalizer.displayName(sub.originalName)
     }
 
     private fun renderSubtitles() {

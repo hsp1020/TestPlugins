@@ -460,9 +460,12 @@ internal class ElevateSubtitleController(
                                 this.generatorState?.id != videoId) return@modifyState this
                             val seen = subtitles.mapTo(HashSet<String>()) { it.url }
                             val fresh = rows.filter { sub ->
+                                val filterRow = if (ElevateSubMaker.isTranslationAction(sub))
+                                    sub.copy(originalName = SubtitleLanguageNormalizer.displayName(sub.originalName))
+                                else sub
                                 when {
-                                    !SubtitleLanguageNormalizer.isSelectable(sub) ||
-                                        !vm.isValidSubtitle(sub) -> { invalid++; false }
+                                    !SubtitleLanguageNormalizer.isSelectable(filterRow) ||
+                                        !vm.isValidSubtitle(filterRow) -> { invalid++; false }
                                     !seen.add(sub.url) -> { duplicate++; false }
                                     else -> true
                                 }

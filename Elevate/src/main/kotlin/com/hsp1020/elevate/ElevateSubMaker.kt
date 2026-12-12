@@ -502,15 +502,30 @@ internal object ElevateSubMaker {
     fun searchLabel(url: String): String? = searchLabels.get(url)?.text
     fun searchRank(url: String): Int? = searchLabels.get(url)?.rank
 
+    // CloudStream also infers language from originalName. Keep manual actions opaque
+    // until the picker decodes the label, including when replaying the host cache.
+    internal fun manualGroup(label: String) = buildString {
+        var i = 0
+        while (i < label.length) {
+            val cp = Character.codePointAt(label, i)
+            append("&#").append(cp).append(';')
+            i += Character.charCount(cp)
+        }
+    }
+
     fun isTranslationAction(sub: SubtitleData): Boolean {
         if (sub.origin != SubtitleOrigin.URL) return false
         searchLabels.get(sub.url)?.let { return it.translation }
-        if (!sub.url.contains("/translate/")) return false
-        val entry = ElevateSubtitleRefreshRegistry.find(sub.url)
+        return isTranslationUrl(sub.url)
+    }
+
+    internal fun isTranslationUrl(url: String): Boolean {
+        if (!url.contains("/translate/")) return false
+        val entry = ElevateSubtitleRefreshRegistry.find(url)
         if (entry != null && !entry.bridge && entry.addonUrl.isNotBlank()) return true
         // A provider can supply a translation without a configured Elevate addon.
         // This only classifies the row. Requests still require makeRoute(cfg, url).
-        val parts = sub.url.toHttpUrlOrNull()?.pathSegments ?: return false
+        val parts = url.toHttpUrlOrNull()?.pathSegments ?: return false
         val addon = parts.lastIndexOf("addon")
         if (addon < 0 || parts.getOrNull(addon + 1).isNullOrBlank()) return false
         return translationRoute(parts, addon + 2) != null
@@ -564,7 +579,7 @@ internal object ElevateSubMaker {
                 val headers = mutableMapOf<String, String>()
                 row.optJSONObject("headers")?.let { h -> h.keys().forEach { headers[it] = h.optString(it) } }
                 val translation = makeRoute(cfg, parsed)
-                val make = translation != null
+                val make = translation != null || isTranslationUrl(parsed.toString())
                 val targetCode = translation?.targetCode
                 val source = translation?.let { sourceLanguage(row, it, originals) }
                 val baseName = if (make) lang else code?.let(::name) ?: lang
@@ -584,16 +599,17 @@ internal object ElevateSubMaker {
                     val rank = searchRank(parsed.toString()) ?: nextRank++
                     searchLabels.put(parsed.toString(), SearchLabel(detail, rank, make))
                 }
-                val subtitle = SubtitleData(safeLabel(group), suffix.trim(), parsed.toString(),
+                val title = safeLabel(group)
+                val subtitle = SubtitleData(if (make) manualGroup(title) else title, suffix.trim(), parsed.toString(),
                     SubtitleOrigin.URL, parsed.encodedPath.toSubtitleMimeType(), headers,
-                    if (make) languageTag(targetCode) ?: targetCode else code ?: lang)
-                if (make) ElevateSubtitleRefreshRegistry.remember(
+                    if (make) null else code ?: lang)
+                if (translation != null) ElevateSubtitleRefreshRegistry.remember(
                     subtitle.url, cfg.addon.toString(), row.optString("id").takeIf { it.isNotBlank() },
                     lang, url.toString(), i, headers
                 )
                 subtitle
             }.distinctBy { it.url }
-            val counts = rows.groupingBy { it.originalName }.eachCount()
+            val counts = rows.groupingBy { SubtitleLanguageNormalizer.displayName(it.originalName) }.eachCount()
             Log.i("SM_SEARCH_HTTP", "trace=$trace type=${route.type} id=${route.id} status=${response.status} " +
                 "ms=${SystemClock.elapsedRealtime() - started} raw=${entries.size} rows=${rows.size} languages=$counts")
             return rows

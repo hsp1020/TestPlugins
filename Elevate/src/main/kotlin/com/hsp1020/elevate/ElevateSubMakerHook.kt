@@ -170,8 +170,11 @@ internal object ElevateSubMakerHook {
                             }
                         } else for (row in rows) {
                             ensureActive()
-                            if (seen.add(row.url))
-                                subtitleCallback(newSubtitleFile(row.originalName, row.url) { headers = row.headers })
+                            if (!seen.add(row.url)) continue
+                            // RepoLinkGenerator decodes one layer before caching SubtitleFile.
+                            val label = if (ElevateSubMaker.isTranslationAction(row))
+                                row.originalName.replace("&#", "&amp;#") else row.originalName
+                            subtitleCallback(newSubtitleFile(label, row.url) { headers = row.headers })
                         }
                     }
                     if (!isCasting && ElevateSubMaker.translationEnabled(ctx)) publish(translations(ctx, key))
@@ -179,7 +182,13 @@ internal object ElevateSubMakerHook {
                 } catch (e: CancellationException) { throw e }
                 catch (e: Exception) { Log.w("SM_SEARCH", "Collection skipped: ${e.javaClass.simpleName}") }
             }
-            source.loadLinks(data, isCasting, subtitleCallback, callback)
+            source.loadLinks(data, isCasting, { file ->
+                // Other providers can publish the same action before our own search.
+                if (ElevateSubMaker.isTranslationUrl(file.url) && !file.lang.startsWith("&amp;#")) {
+                    val label = SubtitleLanguageNormalizer.displayName(file.lang)
+                    subtitleCallback(file.copy(lang = ElevateSubMaker.manualGroup(label).replace("&#", "&amp;#")))
+                } else subtitleCallback(file)
+            }, callback)
         }
     }
 

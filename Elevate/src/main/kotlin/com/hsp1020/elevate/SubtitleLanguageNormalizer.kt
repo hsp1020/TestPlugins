@@ -4,11 +4,15 @@ import android.app.Activity
 import android.app.Application
 import android.content.Context
 import android.net.Uri
+import com.lagradost.cloudstream3.mvvm.Resource
 import androidx.media3.common.C
 import androidx.media3.common.Tracks
 import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import com.lagradost.cloudstream3.ui.player.RepoLinkGenerator
 import kotlinx.coroutines.withContext
 import com.lagradost.cloudstream3.ui.player.CSPlayerEvent
 import com.lagradost.cloudstream3.ui.player.DownloadFileGenerator
@@ -69,6 +73,8 @@ internal class SubtitleLanguageNormalizer(private val application: Application) 
     private var originalGroupClick: AdapterView.OnItemClickListener? = null
     private var singleGroupClick: AdapterView.OnItemClickListener? = null
     private var pendingDialogView: android.view.View? = null
+    private var selectionBeforeDialog: SubtitleData? = null
+    private var dialogInstance = -1
     private val onDialogDetached = object : android.view.View.OnAttachStateChangeListener {
         override fun onViewAttachedToWindow(view: android.view.View) = Unit
         override fun onViewDetachedFromWindow(view: android.view.View) {
@@ -78,8 +84,13 @@ internal class SubtitleLanguageNormalizer(private val application: Application) 
             clearSingleOptionDialog()
             val f = fragment ?: return
             val vm = model ?: return
+            val before = selectionBeforeDialog
+            val instance = dialogInstance
+            selectionBeforeDialog = null
             f.view?.post {
-                if (fragment === f && model === vm) normalize(vm)
+                if (fragment !== f || model !== vm || instance != vm.state.instance) return@post
+                if (before != ElevateHostAccess.selected?.get(f)) markManualSubtitle(f, instance)
+                normalize(vm)
             }
         }
     }
@@ -117,12 +128,35 @@ internal class SubtitleLanguageNormalizer(private val application: Application) 
     // Share original extractor descriptions through the existing URL metadata cache,
     // without modifying nameSuffix, which is part of the native track identity.
     companion object {
-        private val manualChoices = java.util.WeakHashMap<GeneratorPlayer, Int>()
+        // Selection and lifecycle callbacks run on the main thread. Only suspend
+        // CloudStream's in-memory preference for the current episode.
+        private class ManualChoice(var instance: Int? = null, var saved: String? = null)
+        private val manualChoices = java.util.WeakHashMap<GeneratorPlayer, ManualChoice>()
+
         internal fun markManualSubtitle(player: GeneratorPlayer, instance: Int) {
-            synchronized(manualChoices) { manualChoices[player] = instance }
+            val choice = manualChoices[player] ?: return
+            choice.instance = instance
+            val field = ElevateHostAccess.autoLanguage ?: return
+            runCatching {
+                val previous = field.get(player) as? String ?: return
+                field.set(player, null)
+                choice.saved = previous
+            }
         }
+
+        private fun restoreAutomatic(player: GeneratorPlayer, instance: Int? = null) {
+            val choice = manualChoices[player] ?: return
+            if (instance == null) manualChoices.remove(player)
+            if (choice.instance == instance) return
+            choice.instance = null
+            val saved = choice.saved ?: return
+            choice.saved = null
+            val field = ElevateHostAccess.autoLanguage ?: return
+            runCatching { if (field.get(player) == null) field.set(player, saved) }
+        }
+
         private fun manuallyChanged(player: GeneratorPlayer, instance: Int): Boolean =
-            synchronized(manualChoices) { manualChoices[player] == instance }
+            manualChoices[player]?.instance == instance
 
         private val embeddedSdhLabel = Regex("""(?i)\b(?:SDH|CC|HOH|HI)\b|hearing[\s-]*impaired""")
         private val embeddedForcedLabel = Regex("""(?i)\bforced?\b|강제""")
@@ -222,23 +256,33 @@ internal class SubtitleLanguageNormalizer(private val application: Application) 
         private fun appLanguage(context: Context) = baseLanguage(getCurrentLocale(context))
 
         internal fun matchesPreference(sub: SubtitleData, preferred: String): Boolean {
-            if (preferred.isBlank() || preferred.equals("und", true)) return false
+            if (preferred.isBlank() || preferred.equals("und", true) ||
+                ElevateSubMaker.isTranslationAction(sub)) return false
             val tag = languageTag(sub) ?: return false
             return tag.equals(preferred, true) ||
                 ('-' !in preferred && baseLanguage(tag).equals(preferred, true))
         }
 
-        private fun matchesAppLanguage(sub: SubtitleData, appLanguage: String): Boolean {
-            if (ElevateSubMaker.isTranslationAction(sub)) return false
-            return matchesPreference(sub, appLanguage)
+        internal fun supportedEmbedded(
+            sub: SubtitleData, tracks: Map<String, Pair<Tracks.Group, Int>>
+        ): Boolean {
+            if (sub.origin != SubtitleOrigin.EMBEDDED_IN_VIDEO) return false
+            val (group, index) = tracks[sub.url] ?: return false
+            return group.isTrackSupported(index)
         }
+
+        internal fun automaticSubtitle(
+            candidates: Sequence<SubtitleData>, preferred: String, ranks: Map<*, *>?,
+            tracks: Map<String, Pair<Tracks.Group, Int>>
+        ): SubtitleData? = candidates.filter { matchesPreference(it, preferred) }
+            .minByOrNull { subtitlePriority(it, ranks, tracks) }
 
         internal fun <T> appLanguageFirst(
             context: Context, groups: List<T>, subtitles: (T) -> List<SubtitleData>
         ): List<T> {
             val language = appLanguage(context)
             val (matching, rest) = groups.partition { group ->
-                subtitles(group).any { matchesAppLanguage(it, language) }
+                subtitles(group).any { matchesPreference(it, language) }
             }
             return if (matching.isEmpty()) groups else matching + rest
         }
@@ -339,7 +383,7 @@ internal class SubtitleLanguageNormalizer(private val application: Application) 
                 val label = if (localize) localized(sub) else sub
                 val rank = subtitlePriority(sub, ranks)
                 val priority = when {
-                    matchesAppLanguage(sub, appLanguage) -> 0L
+                    matchesPreference(sub, appLanguage) -> 0L
                     rank in SUBMAKER_BASE until ADDON_BASE -> 1L
                     // Use the provider's complete ordering without interpreting its rank ranges.
                     else -> rank
@@ -418,6 +462,8 @@ internal class SubtitleLanguageNormalizer(private val application: Application) 
             if (pendingDialogView !== decor) {
                 pendingDialogView?.removeOnAttachStateChangeListener(onDialogDetached)
                 pendingDialogView = decor
+                selectionBeforeDialog = ElevateHostAccess.selected?.get(f) as? SubtitleData
+                dialogInstance = model?.state?.instance ?: -1
                 decor.addOnAttachStateChangeListener(onDialogDetached)
             }
         }
@@ -582,7 +628,10 @@ internal class SubtitleLanguageNormalizer(private val application: Application) 
             fm: FragmentManager, f: Fragment, v: android.view.View, saved: Bundle?
         ) = watch(f)
 
-        override fun onFragmentResumed(fm: FragmentManager, f: Fragment) = watch(f)
+        override fun onFragmentResumed(fm: FragmentManager, f: Fragment) {
+            if (f is GeneratorPlayer && f === fragment) model?.let { scheduleOnlineSelection(it, f) }
+            else watch(f)
+        }
         override fun onFragmentViewDestroyed(fm: FragmentManager, f: Fragment) = detach(f)
     }
 
@@ -612,17 +661,30 @@ internal class SubtitleLanguageNormalizer(private val application: Application) 
             candidate.view == null || candidate === fragment) return
         detach()
         fragment = candidate
+        manualChoices[candidate] = ManualChoice()
         val vm = ViewModelProvider(candidate)[PlayerGeneratorViewModel::class.java]
         model = vm
         val observer = Observer<VideoLive<Set<SubtitleData>>> { event ->
             if (event != null && event.instance == vm.state.instance &&
                 fragment === candidate) {
+                restoreAutomatic(candidate, event.instance)
                 trackLateDownloadedSubtitles(vm, candidate, event.value, event.instance)
                 normalize(vm)
             }
         }
-        vm.currentSubtitles.observe(candidate.viewLifecycleOwner.isolatedElevateOwner(), observer)
-        removeObserver = { vm.currentSubtitles.removeObserver(observer) }
+        val owner = candidate.viewLifecycleOwner.isolatedElevateOwner()
+        val loaded = Observer<VideoLive<Resource<Unit>>> { event ->
+            if (event != null && event.instance == vm.state.instance && fragment === candidate) {
+                restoreAutomatic(candidate, event.instance)
+                if (event.value is Resource.Success) scheduleOnlineSelection(vm, candidate)
+            }
+        }
+        vm.currentSubtitles.observe(owner, observer)
+        vm.loadingLinks.observe(owner, loaded)
+        removeObserver = {
+            vm.currentSubtitles.removeObserver(observer)
+            vm.loadingLinks.removeObserver(loaded)
+        }
         candidate.activity?.window?.decorView?.viewTreeObserver?.takeIf { it.isAlive }?.let {
             focusTree = it
             it.addOnWindowFocusChangeListener(focusListener)
@@ -637,13 +699,72 @@ internal class SubtitleLanguageNormalizer(private val application: Application) 
         clearSingleOptionDialog()
         focusTree?.takeIf { it.isAlive }?.removeOnWindowFocusChangeListener(focusListener)
         focusTree = null
+        selectionBeforeDialog = null
+        onlineSelection?.cancel()
+        onlineSelection = null
         removeObserver?.invoke()
         removeObserver = null
+        fragment?.let { restoreAutomatic(it) }
         fragment = null
         model = null
         scannedOfflineKey = null
         trackedSubtitleInstance = -1
         trackedDownloadedUrls = emptySet()
+    }
+
+    private var onlineSelection: Job? = null
+
+    // Native selection can run before the full set arrives and keeps the first
+    // language match. Only upgrade an automatic choice, never a tie or an import.
+    private fun scheduleOnlineSelection(vm: PlayerGeneratorViewModel, f: GeneratorPlayer) {
+        onlineSelection?.cancel()
+        if (vm.generator !is RepoLinkGenerator || vm.state.loading !is Resource.Success ||
+            vm.state.subtitles.none { it.origin == SubtitleOrigin.URL }) return
+        if (!ElevateFeaturePrefs.enabled(application, ElevateFeature.SUBTITLE_LANGUAGE_NAMES) &&
+            !ElevateFeaturePrefs.enabled(application, ElevateFeature.PLAYER_PANEL) &&
+            !ElevateSubMaker.searchEnabled(application)) return
+        val instance = vm.state.instance
+        onlineSelection = f.viewLifecycleOwner.lifecycleScope.launch {
+            delay(150)
+            // Source discovery may precede player creation. Wait for the initial tracks.
+            for (attempt in 0 until 36) {
+                if (fragment !== f || model !== vm || vm.state.instance != instance ||
+                    manuallyChanged(f, instance)) return@launch
+                val media = f.playerView?.player
+                if (media == null || media.currentTracks.groups.isEmpty()) {
+                    delay(if (attempt < 8) 250L else 1000L)
+                    continue
+                }
+                if (!f.isResumed || (dialogField?.get(f) as? Dialog)?.isShowing == true ||
+                    (ElevateHostAccess.subtitleDialog?.get(f) as? Dialog)?.isShowing == true) return@launch
+                val preferred = getAutoSelectLanguageTagIETF().trim().replace('_', '-')
+                if (preferred.isBlank() || preferred.equals("und", true)) return@launch
+                val current = f.player.getCurrentPreferredSubtitle()
+                if (current != null && (current.origin != SubtitleOrigin.URL ||
+                        !matchesPreference(current, preferred))) return@launch
+                val ranks = activeStremioRanks(vm)
+                val tracks = textTracks(media.currentTracks)
+                val embedded = ElevateFeaturePrefs.enabled(application, ElevateFeature.EMBEDDED_SUBTITLES)
+                val candidates = vm.state.subtitles.asSequence().filter { sub ->
+                    sub.origin == SubtitleOrigin.URL || (embedded && supportedEmbedded(sub, tracks))
+                }
+                val best = automaticSubtitle(candidates, preferred, ranks, tracks) ?: return@launch
+                // EmbeddedSubtitleController owns the actual Media3 override.
+                if (best.origin != SubtitleOrigin.URL || current?.url == best.url ||
+                    (current != null && subtitlePriority(current, ranks, tracks) <=
+                        subtitlePriority(best, ranks, tracks))) return@launch
+                val ctx = f.context ?: return@launch
+                val play = media.playWhenReady
+                runCatching {
+                    if (ElevateHostAccess.select(f, best) == true) {
+                        f.player.saveData()
+                        f.player.reloadPlayer(ctx)
+                        if (play) f.player.handleEvent(CSPlayerEvent.Play)
+                    }
+                }
+                return@launch
+            }
+        }
     }
 
     private var trackedSubtitleInstance = -1
@@ -680,12 +801,11 @@ internal class SubtitleLanguageNormalizer(private val application: Application) 
         if (preferred.isBlank() || preferred.equals("und", true)) return
         val embedded = ElevateFeaturePrefs.enabled(application, ElevateFeature.EMBEDDED_SUBTITLES)
         val tracks = textTracks(playerFragment.playerView?.player?.currentTracks)
-        val chosen = vm.state.subtitles.asSequence().filter { sub ->
+        val candidates = vm.state.subtitles.asSequence().filter { sub ->
             sub.origin == SubtitleOrigin.DOWNLOADED_FILE ||
                 (embedded && sub.origin == SubtitleOrigin.EMBEDDED_IN_VIDEO)
-        }.filter { sub ->
-            matchesPreference(sub, preferred)
-        }.minByOrNull { subtitlePriority(it, null, tracks) } ?: return
+        }
+        val chosen = automaticSubtitle(candidates, preferred, null, tracks) ?: return
         if (playerFragment.playerView?.player == null) {
             if (attempts > 0) playerFragment.view?.postDelayed({
                 selectLateOfflineSubtitle(vm, playerFragment, instance, attempts - 1)
@@ -774,6 +894,7 @@ internal class SubtitleLanguageNormalizer(private val application: Application) 
         pendingDialogView?.removeOnAttachStateChangeListener(onDialogDetached)
         pendingDialogView = null
         val state = vm.state
+        scheduleOnlineSelection(vm, f)
         scanExternalOfflineSubtitles(vm)
         if (state.subtitles.isEmpty()) return
         val ranks = stremioRanks()

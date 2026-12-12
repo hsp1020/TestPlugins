@@ -534,13 +534,11 @@ internal class EmbeddedSubtitleController(private val application: Application) 
         if (!markActive(f, embedded)) return
         if (manualOverride || selectionDialog?.isShowing == true) return
         val language = preferredLanguage?.takeIf { it.isNotEmpty() } ?: return
-        val match = embedded.asSequence().filter { it.matchesLanguageCode(language) }
-            .mapNotNull { subtitle ->
-                val (group, index) = available[subtitle.url] ?: return@mapNotNull null
-                if (!group.isTrackSupported(index)) return@mapNotNull null
-                Triple(SubtitleLanguageNormalizer.subtitlePriority(subtitle, null, available), group, index)
-            }.minByOrNull { it.first } ?: return
-        val (_, group, index) = match
+        val candidates = embedded.asSequence().filter {
+            SubtitleLanguageNormalizer.supportedEmbedded(it, available)
+        }
+        val match = SubtitleLanguageNormalizer.automaticSubtitle(candidates, language, null, available) ?: return
+        val (group, index) = available[match.url] ?: return
         if (group.isTrackSelected(index)) return
         runCatching {
             current.trackSelectionParameters = current.trackSelectionParameters.buildUpon()

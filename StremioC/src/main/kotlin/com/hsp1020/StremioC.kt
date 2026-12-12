@@ -1178,6 +1178,8 @@ open class StremioC(
         // Download-only metadata; preserve normal source labels and bound memory usage.
         internal val streamFilenameByLink = Collections.synchronizedMap(lruCacheMap<String, String>(256))
 
+        private val translationPath = Regex("""/addon/[^/]+/(?:v[0-9]+(?:\.[0-9]+)*/)?translate/[^/]+/[^/]+$""")
+
         // CloudStream decodes subtitle names once on registration and once in the picker.
         // Keep translation labels opaque to language auto-selection until the picker.
         internal fun translationGroupId(label: String): String = buildString {
@@ -6922,7 +6924,10 @@ open class StremioC(
             subtitleSourceByUrl[subtitleUrl] = sourceLabel
         }
         // Keep translated choices distinct from actual target-language subtitles.
-        val groupKey = if (sourceLanguage != null) translationGroupId(displayLanguage) else language
+        // The source row may be absent from a partial response.
+        val manual = sourceLanguage != null || (subtitleUrl.contains("/translate/") &&
+            subtitleUrl.toHttpUrlOrNull()?.encodedPath?.let(translationPath::containsMatchIn) == true)
+        val groupKey = if (manual) translationGroupId(displayLanguage) else language
         return newSubtitleFile(groupKey, subtitleUrl)
     }
     private data class ProxyHeaders(@JsonProperty("request") val request: Map<String, String>?)   
