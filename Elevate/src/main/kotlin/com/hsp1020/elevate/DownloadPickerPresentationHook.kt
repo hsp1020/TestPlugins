@@ -130,7 +130,6 @@ internal class DownloadPickerPresentationHook(private val app: Application) :
         fragment: Fragment, model: ResultViewModel2, popup: SelectPopup.SelectText
     ): SelectPopup? {
         val ctx = fragment.context ?: return null
-        val external = ElevateFeaturePrefs.enabled(ctx, ElevateFeature.EXTERNAL_DOWNLOADS)
         val title = popup.getTitle(ctx)
         return when (title) {
             ctx.getString(R.string.episode_action_download_subtitle) -> {
@@ -139,8 +138,7 @@ internal class DownloadPickerPresentationHook(private val app: Application) :
                 val episode = capturedEpisode(popup.callback)
                     ?: (model.movie.value as? Resource.Success)?.value?.second
                     ?: (model.episodes.value as? Resource.Success)?.value?.singleOrNull()
-                if (subs == null) {
-                    if (!external) return null
+                if (subs == null || episode == null) {
                     val options = popup.options.mapIndexedNotNull { index, label ->
                         val raw = label.asString(ctx)
                         if (!SubtitleLanguageNormalizer.isSelectableLabel(raw)) null
@@ -157,8 +155,8 @@ internal class DownloadPickerPresentationHook(private val app: Application) :
                     SelectPopup.SelectArray(
                         popup.text, options.map { txt(it.title) to it.originalIndex }
                     ) { originalIndex ->
-                        if (originalIndex == null || !external || episode == null) {
-                            popup.callback(originalIndex)
+                        if (originalIndex == null) {
+                            popup.callback(null)
                         } else {
                             val subtitle = subs.getOrNull(originalIndex)
                             val label = options.firstOrNull { it.originalIndex == originalIndex }?.title
@@ -177,7 +175,6 @@ internal class DownloadPickerPresentationHook(private val app: Application) :
                 }
             }
             ctx.getString(R.string.episode_action_download_mirror) -> {
-                if (!external) return null
                 val profile = QualityDataHelper.getProfiles().firstOrNull {
                     QualityDataHelper.QualityProfileType.Download in it.types
                 } ?: run {

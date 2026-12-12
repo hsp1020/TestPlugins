@@ -370,58 +370,53 @@ internal object ExternalDownloads {
         val ranks = SubtitleLanguageNormalizer.stremioRanks()
         val details = SubtitleLanguageNormalizer.stremioDetailCache()
         val localize = ElevateFeaturePrefs.enabled(context, ElevateFeature.SUBTITLE_LANGUAGE_NAMES)
-        val localized = subs.map { sub ->
-            if (localize) SubtitleLanguageNormalizer.localized(sub, ranks) else sub
-        }
-        val choices = subs.indices.filter { SubtitleLanguageNormalizer.isSelectable(subs[it]) }
-            .groupBy { displayName(localized[it].originalName) }
-            .toSortedMap(String.CASE_INSENSITIVE_ORDER).flatMap { (language, indices) ->
-                indices.sortedWith(compareBy<Int> {
-                    ElevateSubMaker.searchRank(subs[it].url)
-                        ?: (ranks?.get(subs[it].url) as? Number)?.toInt() ?: Int.MAX_VALUE
-                }.thenBy { it }).mapIndexed { position, index ->
-                    val suffix = displayName(localized[index].nameSuffix)
-                    val detail = ElevateSubMaker.searchLabel(subs[index].url)
-                        ?: details?.get(subs[index].url)?.takeIf { it.isNotBlank() }
-                        ?: suffix.takeIf { it.isNotBlank() && it.toIntOrNull() == null }
-                    val title = language + " " + (position + 1) +
-                        (detail?.takeIf { it.isNotBlank() }?.let { "($it)" } ?: "")
-                    SubtitleChoice(subs[index], title, index)
-                }
-            }
-        if (!localize) return choices
         val appLanguage = getCurrentLocale(context).substringBefore('-')
-        // Keep numbering within each language. Make actions are not actual app-language tracks.
-        val priority = localized.map { sub ->
-            val make = sub.originalName.startsWith("Make ", true) ||
-                sub.originalName.startsWith("Translate ", true)
-            val tag = sub.languageCode?.takeIf { it.isNotBlank() } ?: sub.getIETF_tag()
-            when {
-                !make && tag?.substringBefore('-').equals(appLanguage, true) -> 0
-                ElevateSubMaker.searchRank(sub.url) != null -> 1
+        data class Row(val index: Int, val language: String, val suffix: String, val priority: Int, val rank: Int)
+
+        val rows = subs.mapIndexedNotNull { index, sub ->
+            if (!SubtitleLanguageNormalizer.isSelectable(sub)) return@mapIndexedNotNull null
+            val label = if (localize) SubtitleLanguageNormalizer.localized(sub, ranks) else sub
+            val makerRank = ElevateSubMaker.searchRank(sub.url)
+            val tag = SubtitleHelper.fromCodeToLangTagIETF(sub.languageCode) ?: sub.getIETF_tag()
+            val priority = when {
+                !isTranslationAction(sub) && tag?.substringBefore('-').equals(appLanguage, true) -> 0
+                makerRank != null -> 1
                 else -> 2
             }
+            Row(index, displayName(label.originalName), label.nameSuffix, priority,
+                makerRank ?: (ranks?.get(sub.url) as? Number)?.toInt() ?: Int.MAX_VALUE)
         }
-        return choices.sortedBy { priority[it.originalIndex] }
+        // A language may span several priority groups. Keep its numbering continuous.
+        val counts = java.util.TreeMap<String, Int>(String.CASE_INSENSITIVE_ORDER)
+        return rows.sortedWith(compareBy<Row> { it.priority }
+            .thenBy(String.CASE_INSENSITIVE_ORDER) { it.language }
+            .thenBy { it.rank }.thenBy { it.index }).map { row ->
+            val sub = subs[row.index]
+            val number = (counts[row.language] ?: 0) + 1
+            counts[row.language] = number
+            val detail = ElevateSubMaker.searchLabel(sub.url)
+                ?: details?.get(sub.url)?.takeIf { it.isNotBlank() }
+                ?: displayName(row.suffix).takeIf { it.isNotBlank() && it.toIntOrNull() == null }
+            val title = "${row.language} $number" + (detail?.takeIf { it.isNotBlank() }?.let { "($it)" } ?: "")
+            SubtitleChoice(sub, title, row.index)
+        }
     }
+
+    private fun isTranslationAction(sub: SubtitleData) =
+        sub.originalName.startsWith("Make ", true) || sub.originalName.startsWith("Translate ", true)
 
     private fun matchingSubtitles(context: Context, subs: List<SubtitleData>): List<SubtitleChoice> {
         val languages = SubtitlesFragment.getDownloadSubsLanguageTagIETF()
-        val ranks = SubtitleLanguageNormalizer.stremioRanks()
-        return subtitleChoices(context, subs).filter { choice ->
+        return subtitleChoices(context, subs).asSequence().filter { choice ->
             val sub = choice.subtitle
-            (ElevateSubMakerDownloads.handles(sub.url) ||
-                (!sub.originalName.startsWith("Make ", true) &&
-                    !sub.originalName.startsWith("Translate ", true))) &&
+            (!isTranslationAction(sub) || ElevateSubMakerDownloads.handles(sub.url)) &&
                 languages.any { language ->
                     sub.getIETF_tag()?.equals(language, true) == true ||
                         sub.originalName.contains(
                             SubtitleHelper.fromTagToEnglishLanguageName(language) ?: language, true
                         )
                 }
-        }.sortedWith(compareBy<SubtitleChoice> {
-            (ranks?.get(it.subtitle.url) as? Number)?.toInt() ?: Int.MAX_VALUE
-        }.thenBy { it.originalIndex }).take(5)
+        }.take(5).toList()
     }
 
     /** Manual subtitle downloads use the same external app as video downloads. */
