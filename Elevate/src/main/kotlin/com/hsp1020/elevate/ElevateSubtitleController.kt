@@ -141,13 +141,13 @@ internal class ElevateSubtitleController(
     private var autoRefreshUrl: String? = null
     private var autoSpinView: ImageButton? = null
     private var autoSpinAnimator: ObjectAnimator? = null
-    private var panelPendingTimeout: Job? = null
     private var observedPlayer: Player? = null
     private var observedRoot: View? = null
     private val playerLayoutListener = View.OnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
         bindPlayer()
     }
     private var selectedUrl: String? = null
+    private var translatedSource: String? = null
     private var panelListener: ((GeneratorPlayer, String) -> Unit)? = null
     private var iconSelectionUrl: String? = null
     private data class DeferredRefresh(
@@ -169,12 +169,7 @@ internal class ElevateSubtitleController(
                 null
             }
             "onMediaItemTransition" -> {
-                val deferred = appliedRefresh?.takeIf {
-                    it.instance == model?.state?.instance &&
-                        it.videoId == model?.state?.generatorState?.id
-                }
-                clearRefreshState()
-                appliedRefresh = deferred
+                resetPlayerOutput()
                 null
             }
             "onTracksChanged" -> {
@@ -196,12 +191,57 @@ internal class ElevateSubtitleController(
         }
     } as Player.Listener
 
-    private fun clearRefreshState() {
+    private fun selected(
+        target: GeneratorPlayer, actual: String? = target.player.getCurrentPreferredSubtitle()?.url
+    ): String? {
+        val choice = SubtitleLanguageNormalizer.manualChoice(target, model?.state?.instance)
+        return if (choice != null) choice.subtitle?.url else actual
+    }
+
+    fun onSelection(target: GeneratorPlayer, instance: Int, sub: SubtitleData?) {
+        if (target !== fragment || model?.state?.instance != instance) return
+        val url = sub?.url
+        changeSelection(url)
+        if (appliedRefresh?.entry?.originalUrl != url) appliedRefresh = null
+        if (sub?.origin == SubtitleOrigin.URL && ElevateSubMaker.isTranslationAction(sub) &&
+            target.context?.let(ElevateSubMaker::translationEnabled) == true &&
+            target.player.getCurrentPreferredSubtitle()?.url != url) {
+            ElevateSubMakerDownloads.selectPlayback(url)
+        }
+    }
+
+    // Player replacement during the same episode invalidates only the display.
+    private fun resetPlayerOutput() {
+        if (model?.state?.instance != lastInstance) clearRefreshState()
+        else {
+            refreshedOverlay.detach()
+            refreshedOffsetDialog = null
+        }
+    }
+
+    private fun changeSelection(url: String?) {
+        if (url == selectedUrl) return
+        cancelRefresh()
+        ElevateSubMakerDownloads.selectPlayback(null)
+        translatedSource?.let { refreshedCues.remove(it) }
+        translatedSource = null
+        refreshedOverlay.detach()
+        selectedUrl = url
+    }
+
+    private fun cancelRefresh() {
         refreshGeneration++
         refreshJob?.cancel()
         refreshJob = null
         activeRefreshUrl = null
         endAutoRefresh()
+    }
+
+    private fun clearRefreshState() {
+        cancelRefresh()
+        ElevateSubMakerDownloads.selectPlayback(null)
+        selectedUrl = null
+        translatedSource = null
         if (searchInstance != model?.state?.instance ||
             searchVideoId != model?.state?.generatorState?.id) cancelSearch()
         refreshedCues.clear()
@@ -223,14 +263,8 @@ internal class ElevateSubtitleController(
         val current = fragment?.playerView?.player
         if (current === observedPlayer) return
         observedPlayer?.removeListener(playerListener)
-        val deferred = appliedRefresh?.takeIf {
-            it.instance == model?.state?.instance &&
-                it.videoId == model?.state?.generatorState?.id
-        }
-        clearRefreshState()
-        appliedRefresh = deferred
+        resetPlayerOutput()
         observedPlayer = current
-        selectedUrl = fragment?.player?.getCurrentPreferredSubtitle()?.url
         current?.addListener(playerListener)
         runAppliedRefresh()
         appliedRefresh?.let { pending ->
@@ -246,11 +280,8 @@ internal class ElevateSubtitleController(
             appliedRefresh = null
             return
         }
-        if (target.playerView?.player == null ||
-            target.player.getCurrentPreferredSubtitle()?.url != deferred.entry.originalUrl) return
+        if (selected(target) != deferred.entry.originalUrl) return
         appliedRefresh = null
-        panelPendingTimeout?.cancel()
-        panelPendingTimeout = null
         requestSubtitleRefresh(deferred.entry, null, deferred.automatic)
     }
 
@@ -272,14 +303,12 @@ internal class ElevateSubtitleController(
         }
         val currentUrl = target.player.getCurrentPreferredSubtitle()?.url
         refreshPickerIcons(currentUrl)
-        if (selectedUrl != currentUrl) {
-            refreshGeneration++
-            refreshJob?.cancel()
-            refreshJob = null
-            activeRefreshUrl = null
-            endAutoRefresh()
+        val requested = selected(target, currentUrl)
+        changeSelection(requested)
+        if (currentUrl != requested) {
             refreshedOverlay.detach()
-            selectedUrl = currentUrl
+            runAppliedRefresh()
+            return
         }
         refreshedOverlay.bind(target)
         currentUrl?.let { url ->
@@ -534,19 +563,9 @@ internal class ElevateSubtitleController(
         val context = target.context ?: return false
         val sub = vm.state.subtitles.firstOrNull { it.url == entry.originalUrl } ?: return false
         if (!ElevateSubMaker.canTranslate(context, sub)) return false
-        if (automatic && autoRefreshUrl == entry.originalUrl && refreshJob?.isActive == true) {
-            refreshGeneration++
-            refreshJob?.cancel()
-            refreshJob = null
-            activeRefreshUrl = null
-            endAutoRefresh()
-            panelListener?.invoke(target, entry.originalUrl)
-            return false
-        }
-        if (refreshJob?.isActive == true) return false
         val instance = vm.state.instance
         val videoId = vm.state.generatorState?.id
-        val mediaPlayer = target.playerView?.player
+        val pending = target.player.getCurrentPreferredSubtitle()?.url != entry.originalUrl
         val generation = ++refreshGeneration
         activeRefreshUrl = entry.originalUrl
         if (automatic) {
@@ -562,8 +581,7 @@ internal class ElevateSubtitleController(
         refreshJob = refreshScope.launch {
             fun current() = generation == refreshGeneration && fragment === target &&
                 vm.state.instance == instance && vm.state.generatorState?.id == videoId &&
-                target.playerView?.player === mediaPlayer &&
-                target.player.getCurrentPreferredSubtitle()?.url == entry.originalUrl &&
+                selected(target) == entry.originalUrl &&
                 ElevateSubMaker.translationEnabled(context)
             try {
                 val languages = ElevateSubMaker.targets(context)
@@ -585,6 +603,20 @@ internal class ElevateSubtitleController(
                 val translated = result.subtitle
                 val next = if (automatic && result.progressive)
                     ElevateSubtitleRefreshRegistry.entryFor(translated) else null
+                // Native import unconditionally reloads the video. During startup
+                // use the selected source for timing and display the translated cues.
+                if (pending) {
+                    val prepared = ElevateSubtitleRefreshRegistry.fromTranslation(translated.url, !result.progressive)
+                    if (!current()) return@launch
+                    translatedSource = entry.originalUrl
+                    showResult(target, entry.originalUrl, prepared)
+                    if (vm.state.subtitles.none { it.url == translated.url }) vm.modifyState { add(translated) }
+                    if (next != null) {
+                        delay(AUTO_REFRESH_INTERVAL_MS)
+                        poll(target, next, entry.originalUrl, true, ::current)
+                    }
+                    return@launch
+                }
                 activeRefreshUrl = null
                 refreshJob = null
                 endAutoRefresh()
@@ -934,7 +966,7 @@ internal class ElevateSubtitleController(
     ) {
         val target = fragment ?: return
         val instance = model?.state?.instance ?: return
-        if (target.player.getCurrentPreferredSubtitle()?.url == entry.originalUrl) {
+        if (selected(target) == entry.originalUrl) {
             queuedRefresh = null
             requestSubtitleRefresh(entry, button, automatic)
         } else if (sortedDialog?.isShowing == true) {
@@ -960,6 +992,46 @@ internal class ElevateSubtitleController(
         }
     }
 
+    private fun showResult(target: GeneratorPlayer, url: String, result: ElevateSubtitleRefreshRegistry.Prepared) {
+        if (url !in refreshedCues && refreshedCues.size >= 4) {
+            refreshedCues.keys.firstOrNull { it != selectedUrl }?.let(refreshedCues::remove)
+        }
+        refreshedCues[url] = result
+        if (target.player.getCurrentPreferredSubtitle()?.url == url) refreshedOverlay.attach(target, url, result)
+        panelListener?.invoke(target, url)
+    }
+
+    private suspend fun poll(
+        target: GeneratorPlayer, entry: ElevateSubtitleRefreshRegistry.Entry, displayUrl: String,
+        automatic: Boolean, current: () -> Boolean
+    ) {
+        val deadline = SystemClock.elapsedRealtime() + AUTO_REFRESH_DURATION_MS
+        val attempts = if (automatic) AUTO_REFRESH_MAX_REQUESTS else 1
+        for (attempt in 0 until attempts) {
+            if (!current()) {
+                break
+            }
+            val previous = refreshedCues[displayUrl]
+            val starting = attempt == 0 && target.player.getCurrentPreferredSubtitle()?.url != displayUrl
+            val result = if (automatic) {
+                val remaining = deadline - SystemClock.elapsedRealtime()
+                if (remaining <= 0L) break
+                // Joining the initial translation may outlast a normal polling request.
+                withTimeout(if (starting) remaining else minOf(30_000L, remaining)) {
+                    ElevateSubtitleRefreshRegistry.refresh(entry, previous, checkList = !starting && attempt % 3 == 0)
+                }
+            } else ElevateSubtitleRefreshRegistry.refresh(entry, previous, checkList = !starting)
+            if (!current()) {
+                break
+            }
+            if (result !== previous) showResult(target, displayUrl, result)
+            else panelListener?.invoke(target, displayUrl)
+            if (result.complete || !automatic || attempt + 1 >= attempts ||
+                SystemClock.elapsedRealtime() + AUTO_REFRESH_INTERVAL_MS >= deadline) break
+            delay(AUTO_REFRESH_INTERVAL_MS)
+        }
+    }
+
     private fun requestSubtitleRefresh(
         entry: ElevateSubtitleRefreshRegistry.Entry, button: ImageButton?, automatic: Boolean = false
     ): Boolean {
@@ -971,21 +1043,13 @@ internal class ElevateSubtitleController(
         }
         if (target.context?.let(ElevateSubMaker::translationEnabled) != true) return false
         bindPlayer()
-        val actual = target.player.getCurrentPreferredSubtitle()?.url
+        val actual = selected(target)
         if (actual != entry.originalUrl) {
             return false
         }
-        if (!entry.bridge && !ElevateSubMaker.isMakeUrl(entry.originalUrl)) {
-            return startTranslation(entry, button, automatic)
-        }
-        // A selection can become active before its first onEvents callback.
-        selectedUrl = actual
+        changeSelection(actual)
         if (automatic && autoRefreshUrl == entry.originalUrl) {
-            refreshGeneration++
-            refreshJob?.cancel()
-            refreshJob = null
-            activeRefreshUrl = null
-            endAutoRefresh()
+            cancelRefresh()
             panelListener?.invoke(target, entry.originalUrl)
             button?.isEnabled = true
             button?.alpha = 1f
@@ -994,9 +1058,10 @@ internal class ElevateSubtitleController(
         if (refreshJob?.isActive == true) {
             return false
         }
-        val mediaPlayer = observedPlayer ?: run {
-            return false
+        if (!entry.bridge && !ElevateSubMaker.isMakeUrl(entry.originalUrl)) {
+            return startTranslation(entry, button, automatic)
         }
+        val videoId = model?.state?.generatorState?.id
         val generation = ++refreshGeneration
         activeRefreshUrl = entry.originalUrl
         val originalTint = button?.imageTintList
@@ -1017,41 +1082,10 @@ internal class ElevateSubtitleController(
         }
         refreshJob = refreshScope.launch {
             fun current(): Boolean = generation == refreshGeneration && fragment === target &&
-                model?.state?.instance == instance && target.playerView?.player === mediaPlayer &&
-                target.player.getCurrentPreferredSubtitle()?.url == entry.originalUrl
+                model?.state?.instance == instance && model?.state?.generatorState?.id == videoId &&
+                selected(target) == entry.originalUrl
             try {
-                val deadline = SystemClock.elapsedRealtime() + AUTO_REFRESH_DURATION_MS
-                val attempts = if (automatic) AUTO_REFRESH_MAX_REQUESTS else 1
-                for (attempt in 0 until attempts) {
-                    if (!current()) {
-                        break
-                    }
-                    val previous = refreshedCues[entry.originalUrl]
-                    val result = if (automatic) {
-                        val remaining = deadline - SystemClock.elapsedRealtime()
-                        if (remaining <= 0L) break
-                        withTimeout(minOf(30_000L, remaining)) {
-                            ElevateSubtitleRefreshRegistry.refresh(
-                                entry, previous, checkList = attempt % 3 == 0
-                            )
-                        }
-                    } else ElevateSubtitleRefreshRegistry.refresh(entry, previous)
-                    if (!current()) {
-                        break
-                    }
-                    if (result !== previous) {
-                        // Only rebuild the overlay when the subtitle body changed.
-                        if (entry.originalUrl !in refreshedCues && refreshedCues.size >= 4) {
-                            refreshedCues.keys.firstOrNull { it != selectedUrl }?.let(refreshedCues::remove)
-                        }
-                        refreshedCues[entry.originalUrl] = result
-                        refreshedOverlay.attach(target, entry.originalUrl, result)
-                    }
-                    panelListener?.invoke(target, entry.originalUrl)
-                    if (result.complete || !automatic || attempt + 1 >= attempts ||
-                        SystemClock.elapsedRealtime() + AUTO_REFRESH_INTERVAL_MS >= deadline) break
-                    delay(AUTO_REFRESH_INTERVAL_MS)
-                }
+                poll(target, entry, entry.originalUrl, automatic, ::current)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -1069,11 +1103,11 @@ internal class ElevateSubtitleController(
                     if (automatic) endAutoRefresh()
                     refreshJob = null
                     if (button != null && button.tag == entry.originalUrl) {
-                        val selected = fragment === target && model?.state?.instance == instance &&
-                            target.player.getCurrentPreferredSubtitle()?.url == entry.originalUrl
-                        button.visibility = if (selected) View.VISIBLE else View.GONE
-                        button.isEnabled = selected
-                        button.alpha = if (selected) 1f else 0.35f
+                        val visible = fragment === target && model?.state?.instance == instance &&
+                            selected(target) == entry.originalUrl
+                        button.visibility = if (visible) View.VISIBLE else View.GONE
+                        button.isEnabled = visible
+                        button.alpha = if (visible) 1f else 0.35f
                         button.imageTintList = originalTint
                     }
                     panelListener?.invoke(target, entry.originalUrl)
@@ -1112,49 +1146,16 @@ internal class ElevateSubtitleController(
 
     /** Called directly from the integrated panel, never through a fake Dialog. */
     fun refreshSelected(automatic: Boolean = false, button: ImageButton? = null,
-                        expectedUrl: String? = null, pendingSelection: Boolean = false): Boolean {
+                        expectedUrl: String? = null): Boolean {
         val target = fragment ?: run {
             return false
         }
-        // Make Korean reloads Media3 without loading links again. Observe the replacement now.
-        bindPlayer()
-        val actual = target.player.getCurrentPreferredSubtitle()?.url
-        val url = expectedUrl ?: actual ?: run {
-            return false
-        }
+        val url = expectedUrl ?: selected(target) ?: return false
         val subtitle = model?.state?.subtitles?.firstOrNull { it.url == url } ?: run {
             return false
         }
         val entry = translationEntry(subtitle) ?: run {
             return false
-        }
-        if (actual != url) {
-            if (!pendingSelection || expectedUrl != url) {
-                return false
-            }
-            val instance = model?.state?.instance ?: return false
-            if (automatic && appliedRefresh?.entry?.originalUrl == url &&
-                appliedRefresh?.automatic == true) {
-                appliedRefresh = null
-                panelPendingTimeout?.cancel()
-                panelPendingTimeout = null
-                panelListener?.invoke(target, url)
-                return false
-            }
-            val pending = DeferredRefresh(entry, automatic, instance,
-                model?.state?.generatorState?.id)
-            appliedRefresh = pending
-            panelPendingTimeout?.cancel()
-            panelPendingTimeout = refreshScope.launch {
-                delay(20_000L)
-                if (appliedRefresh === pending) {
-                    appliedRefresh = null
-                    panelPendingTimeout = null
-                    panelListener?.invoke(target, url)
-                }
-            }
-            panelListener?.invoke(target, url)
-            return true
         }
         return requestSubtitleRefresh(entry, button, automatic)
     }
@@ -1180,8 +1181,6 @@ internal class ElevateSubtitleController(
         removeLinksObserver = null
         observedRoot?.removeOnLayoutChangeListener(playerLayoutListener)
         observedRoot = null
-        panelPendingTimeout?.cancel()
-        panelPendingTimeout = null
         observedPlayer?.removeListener(playerListener)
         observedPlayer = null
         selectedUrl = null
@@ -1249,8 +1248,10 @@ internal class ElevateSubtitleRefreshHook(
         unbind()
     }
     fun refreshSelected(automatic: Boolean = false, button: ImageButton? = null,
-                        expectedUrl: String? = null, pendingSelection: Boolean = false) =
-        controller.refreshSelected(automatic, button, expectedUrl, pendingSelection)
+                        expectedUrl: String? = null) =
+        controller.refreshSelected(automatic, button, expectedUrl)
+    fun onSelection(player: GeneratorPlayer, instance: Int, sub: SubtitleData?) =
+        controller.onSelection(player, instance, sub)
     fun applyTranslationIcon(button: ImageButton) = controller.applyTranslationIcon(button)
     fun releasePanelRefreshButton(button: ImageButton) =
         controller.releasePanelRefreshButton(button)

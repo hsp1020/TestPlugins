@@ -8,6 +8,7 @@ import com.lagradost.cloudstream3.ui.player.SubtitleData
 import com.lagradost.cloudstream3.ui.player.SubtitleOrigin
 import com.lagradost.cloudstream3.utils.downloader.VideoDownloadManager
 import kotlinx.coroutines.*
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.Call
 import okhttp3.Interceptor
 import okhttp3.Protocol
@@ -29,6 +30,37 @@ internal object ElevateSubMakerDownloads {
 
     fun handles(url: String) = ElevateSubMakerHook.isLocal(url) ||
         (context != null && url.contains("/translate/") && ElevateSubMaker.isMakeUrl(url))
+
+    // Only the selected track can share a progressive response. Never put it
+    // into the completed-file cache used by the download manager.
+    private class Playback(val url: String, @Volatile var response: Deferred<ElevateSubMaker.TranslationBody>) {
+        val requestUrl = url.toHttpUrlOrNull()
+        val started = SystemClock.elapsedRealtime()
+    }
+    @Volatile private var playback: Playback? = null
+
+    fun selectPlayback(url: String?) {
+        val old = playback
+        if (old?.url == url && old?.response?.isCancelled != true) return
+        playback = null
+        old?.response?.cancel()
+        if (url == null || context == null || !url.contains("/translate/") || !ElevateSubMaker.isMakeUrl(url)) return
+        val first = scope.async(start = CoroutineStart.LAZY) { ElevateSubMaker.fetchTranslation(url) }
+        playback = Playback(url, first)
+        first.start()
+    }
+
+    suspend fun refreshPlayback(original: String, url: String, initial: Boolean): ElevateSubMaker.TranslationBody {
+        val active = playback?.takeIf { it.url == original }
+        if (active != null) {
+            val response = active.response
+            if (!response.isCancelled && (!response.isCompleted ||
+                    (initial && SystemClock.elapsedRealtime() - active.started < ElevateSubMaker.TRANSLATE_INTERVAL))) {
+                return response.await()
+            }
+        }
+        return ElevateSubMaker.fetchTranslation(url).also { active?.response = CompletableDeferred(it) }
+    }
 
     private fun record(call: Call) {
         val req = call.request()
@@ -66,10 +98,29 @@ internal object ElevateSubMakerDownloads {
         val request = chain.request()
         val url = request.url.toString()
         val local = ElevateSubMakerHook.isLocal(url)
-        if (!local && downloads.remove(chain.call()) != true) return@Interceptor chain.proceed(request)
-        val ctx = context ?: throw IOException("SubMaker disabled")
-        val data = try { runBlocking { bytes(ctx, url) } }
-        catch (e: Exception) { throw IOException("SubMaker translation unavailable", e) }
+        val data = if (local || downloads.remove(chain.call()) == true) {
+            val ctx = context ?: throw IOException("SubMaker disabled")
+            try { runBlocking { bytes(ctx, url) } }
+            catch (e: Exception) { throw IOException("SubMaker translation unavailable", e) }
+        } else {
+            val active = playback
+            if (active == null || request.method != "GET" || request.url != active.requestUrl ||
+                request.tag(ElevateSubMaker::class.java) != null) return@Interceptor chain.proceed(request)
+            // Media3 can arrive before the first response. Join it without
+            // blocking cancellation of an abandoned player load.
+            try {
+                runBlocking {
+                    while (!active.response.isCompleted) {
+                        if (chain.call().isCanceled()) throw IOException("Cancelled")
+                        withTimeoutOrNull(250L) { active.response.join() }
+                    }
+                    active.response.await().bytes
+                }
+            } catch (e: Exception) {
+                if (chain.call().isCanceled() || playback !== active) throw IOException("Cancelled", e)
+                return@Interceptor chain.proceed(request)
+            }
+        }
         if (chain.call().isCanceled()) throw IOException("Cancelled")
         Response.Builder().request(request).protocol(Protocol.HTTP_1_1).code(200).message("OK")
             .header("Cache-Control", "no-store").header("Accept-Ranges", "none")
@@ -83,6 +134,7 @@ internal object ElevateSubMakerDownloads {
     }
 
     fun stop() {
+        selectPlayback(null)
         context = null
         ElevateHttpCallHooks.set(this, null)
         if (app.baseClient.interceptors.any { it === guard })

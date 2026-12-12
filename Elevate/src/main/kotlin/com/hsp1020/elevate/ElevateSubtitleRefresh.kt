@@ -255,8 +255,12 @@ internal object ElevateSubtitleRefreshRegistry {
             }
             if (updated != null) url = updated
         }
-        val translation = if (entry.bridge || ElevateSubMaker.isMakeUrl(url))
-            ElevateSubMaker.fetchTranslation(url) else null
+        val translation = when {
+            entry.bridge -> ElevateSubMaker.fetchTranslation(url)
+            ElevateSubMaker.isMakeUrl(url) ->
+                ElevateSubMakerDownloads.refreshPlayback(entry.originalUrl, url, previous == null)
+            else -> null
+        }
         val bytes = translation?.bytes ?: readBytes(url, entry.headers, MAX_SUB_BYTES)
         check(bytes.isNotEmpty()) { "Empty subtitle" }
         val fingerprint = MessageDigest.getInstance("SHA-256").digest(bytes)
@@ -266,6 +270,19 @@ internal object ElevateSubtitleRefreshRegistry {
             return@withContext if (previous.complete == (translation?.complete == true)) previous
                 else previous.copy(complete = translation?.complete == true)
         }
+        val prepared = decode(bytes, fingerprint, translation?.complete == true)
+        ensureActive()
+        if (entry.bridge) ElevateSubMaker.writeBridge(entry.originalUrl, bytes, prepared.complete)
+        update(entry, url)
+        prepared
+    }
+
+    suspend fun fromTranslation(fileUrl: String, complete: Boolean): Prepared = withContext(Dispatchers.IO) {
+        val bytes = readBytes(fileUrl, emptyMap(), MAX_SUB_BYTES)
+        decode(bytes, MessageDigest.getInstance("SHA-256").digest(bytes), complete)
+    }
+
+    private suspend fun decode(bytes: ByteArray, fingerprint: ByteArray, complete: Boolean): Prepared {
         val preview = bytes.copyOfRange(0, minOf(bytes.size, 256)).toString(Charsets.UTF_8)
         check(!preview.contains("<html", true)) { "Unexpected HTML" }
         val trimmed = preview.trimStart('\uFEFF', ' ', '\n', '\r', '\t')
@@ -293,13 +310,10 @@ internal object ElevateSubtitleRefreshRegistry {
             val timeline = SubtitleTimeline(
                 cues.map { it.startTimeMs }.toLongArray(), cues.map { it.endTimeMs }.toLongArray()
             )
-            Prepared(cues, timeline, isAss, fingerprint, translation?.complete == true)
+            Prepared(cues, timeline, isAss, fingerprint, complete)
         }
         check(prepared.cues.isNotEmpty()) { "No valid subtitle cues" }
-        ensureActive()
-        if (entry.bridge) ElevateSubMaker.writeBridge(entry.originalUrl, bytes, prepared.complete)
-        update(entry, url)
-        prepared
+        return prepared
     }
 }
 

@@ -52,7 +52,7 @@ import kotlin.coroutines.resumeWithException
 internal object ElevateSubMaker {
     private const val MAX_BYTES = 4 * 1024 * 1024
     private const val FILE_LIMIT = 1024 * 1024
-    private const val TRANSLATE_INTERVAL = 6_000L
+    internal const val TRANSLATE_INTERVAL = 6_000L
     private val translationGate = Mutex()
     private val lastFetch = object : LinkedHashMap<String, Long>(16, .75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Long>?) = size > 128
@@ -242,6 +242,7 @@ internal object ElevateSubMaker {
         // No provider-specific auth headers or cross-origin redirects.
         val client = client(long, animeSearch)
         val builder = Request.Builder().url(url)
+            .tag(ElevateSubMaker::class.java, this)
             .cacheControl(CacheControl.Builder().noCache().noStore().build())
         if (body != null) builder.post(body.toString().toRequestBody("application/json".toMediaType()))
         return suspendCancellableCoroutine { continuation ->

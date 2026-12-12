@@ -1562,18 +1562,14 @@ internal class ElevatePlayerPanel(
             val refreshable = selected && refreshHook != null && entry != null
             Row(label, { setSubtitle(sub) },
                 if (refreshable) ({ button: ImageButton ->
-                    val pending = pendingSubtitleInstance == vm.state.instance &&
-                        pendingSubtitleUrl == sub.url
-                    val accepted = ElevateSubtitleRefreshHook.active()?.refreshSelected(false, button, sub.url, pending)
+                    val accepted = ElevateSubtitleRefreshHook.active()?.refreshSelected(false, button, sub.url)
                     if (accepted != true) {
                         ElevateSubtitleRefreshHook.active()?.syncPanelRefreshButton(sub.url, button)
                     }
                     Unit
                 }) else null,
                 if (refreshable) ({ button: ImageButton ->
-                    val pending = pendingSubtitleInstance == vm.state.instance &&
-                        pendingSubtitleUrl == sub.url
-                    val accepted = ElevateSubtitleRefreshHook.active()?.refreshSelected(true, button, sub.url, pending)
+                    val accepted = ElevateSubtitleRefreshHook.active()?.refreshSelected(true, button, sub.url)
                     if (accepted != true) {
                         ElevateSubtitleRefreshHook.active()?.syncPanelRefreshButton(sub.url, button)
                     }

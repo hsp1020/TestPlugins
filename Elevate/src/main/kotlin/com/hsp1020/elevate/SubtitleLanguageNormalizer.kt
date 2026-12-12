@@ -147,6 +147,7 @@ internal class SubtitleLanguageNormalizer(private val application: Application) 
             // CloudStream accepts ANY active track when this is null. Empty disables
             // language matching for this episode without writing the account preference.
             runCatching { field?.set(player, "") }
+            ElevateSubtitleRefreshHook.active()?.onSelection(player, instance, subtitle)
         }
 
         internal fun restoreAutomatic(player: GeneratorPlayer, instance: Int? = null) {
