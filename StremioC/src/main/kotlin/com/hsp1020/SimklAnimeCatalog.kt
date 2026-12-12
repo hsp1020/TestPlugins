@@ -57,32 +57,29 @@ internal object SimklAnimeCatalog {
     private val gate = Semaphore(3)
     private const val TTL = 600_000L
     private class Cache<T>(private val limit: Int, private val weight: (T) -> Int) {
-        val values = LinkedHashMap<String, Pair<Long, T>>(32, .75f, true)
-        val flights = mutableMapOf<String, Deferred<T?>>()
-        fun peek(key: String): T? = synchronized(values) {
+        private val values = LinkedHashMap<String, Pair<Long, T>>(32, .75f, true)
+        private val flights = mutableMapOf<String, Deferred<T?>>()
+        private var total = 0
+        fun peek(key: String): T? = synchronized(flights) {
             values[key]?.takeIf { System.currentTimeMillis() - it.first in 0 until TTL }?.second
         }
         suspend fun get(key: String, load: suspend () -> T?): T? {
-            val task = synchronized(values) {
-                values[key]?.takeIf { System.currentTimeMillis() - it.first in 0 until TTL }
-                    ?.let { return it.second }
-                flights[key]
-                    ?: scope.async(start = CoroutineStart.LAZY) {
-                    val value = load()
-                    if (value != null) synchronized(values) {
-                        values[key] = System.currentTimeMillis() to value
-                        while (values.size > 32 || values.values.sumOf { weight(it.second) } > limit)
-                            values.remove(values.keys.first())
+            val task = synchronized(flights) {
+                peek(key)?.let { return it }
+                scope.sharedRequest(flights, key) {
+                    val value = load() ?: return@sharedRequest null
+                    synchronized(flights) {
+                        val old = values.put(key, System.currentTimeMillis() to value)
+                        total += weight(value) - (old?.let { weight(it.second) } ?: 0)
+                        while (values.size > 32 || total > limit) {
+                            val oldest = values.entries.first()
+                            total -= weight(oldest.value.second)
+                            values.remove(oldest.key)
+                        }
                     }
                     value
-                }.also { pending ->
-                    flights[key] = pending
-                    pending.invokeOnCompletion {
-                        synchronized(values) { if (flights[key] === pending) flights.remove(key) }
-                    }
                 }
             }
-            task.start()
             return task.await()
         }
     }
@@ -264,18 +261,18 @@ internal object SimklAnimeCatalog {
     }
 
     fun <T> sortRelations(order: List<RelationOrder<T>>): List<T> {
+        val coordinates = compareBy<RelationOrder<T>> { it.start!!.first }.thenBy { it.start!!.second }
         val sorted = order.groupBy { it.group }.toSortedMap().values.flatMap { group ->
             // Unknown years retain chronology by known coordinates when every item has one.
             if (group.first().group < 2 && group.any { it.year == Int.MAX_VALUE } &&
                 group.all { it.start != null }) {
-                group.sortedWith(compareBy<RelationOrder<T>> { it.start!!.first }
-                    .thenBy { it.start!!.second })
+                group.sortedWith(coordinates)
             } else group.groupBy { it.year }.toSortedMap().values.flatMap { items ->
                 when {
                     items.all { it.date != null } -> items.sortedWith(compareBy<RelationOrder<T>> { it.date }
                         .thenBy { it.start?.first ?: Int.MAX_VALUE }.thenBy { it.start?.second ?: Int.MAX_VALUE })
                     items.first().group < 2 && items.all { it.start != null } ->
-                        items.sortedWith(compareBy<RelationOrder<T>> { it.start!!.first }.thenBy { it.start!!.second })
+                        items.sortedWith(coordinates)
                     else -> items.sortedWith(compareBy<RelationOrder<T>> { it.date ?: "9999-99-99" })
                 }
             }

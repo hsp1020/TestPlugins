@@ -612,6 +612,9 @@ internal class CollectionFolderPages(val summary: StremioCollectionFolder) {
         (if (source < 0) pages.any { it.more || detail?.merge == "alternating" && it.mergedBatches < it.batchEnds.size }
          else activePage(source)?.more == true)
 
+    private fun catalogIndex(catalogs: List<StremioC.Catalog>) =
+        catalogs.asReversed().associateBy { it.type to it.id } // First declaration wins.
+
     suspend fun prepare(provider: StremioC, limit: Semaphore) {
         if (detail != null) return
         val (folder, catalogs) = withContext(Dispatchers.IO) {
@@ -622,8 +625,9 @@ internal class CollectionFolderPages(val summary: StremioCollectionFolder) {
                 folder to if (folder.sources.isEmpty()) emptyList() else provider.browseCatalogs()
             }
         }
+        val byId = catalogIndex(catalogs)
         pages = folder.sources.map { source ->
-            val catalog = catalogs.firstOrNull { it.type == source.type && it.id == source.catalogId }
+            val catalog = byId[source.type to source.catalogId]
             val title = if (source.title == source.catalogId) catalog?.name?.takeIf { it.isNotBlank() } ?: source.title else source.title
             SourcePage(source.copy(title = title), catalog)
         }
@@ -649,16 +653,18 @@ internal class CollectionFolderPages(val summary: StremioCollectionFolder) {
                 else if (folder.merge == "sequential") listOfNotNull(pages.firstOrNull { it.more })
                 else pages.filter { it.more }
             val failures = coroutineScope {
+                // Only missing sources need a retry. Share one refresh per page request.
+                val refresh = if (eligible.any { it.catalog == null }) async(Dispatchers.IO) {
+                    runSuspendCatching { limit.withPermit { catalogIndex(provider.browseCatalogs()) } }
+                        .getOrNull()
+                } else null
                 eligible.map { page -> async {
                     try {
-                        if (page.catalog == null) page.catalog = withContext(Dispatchers.IO) {
-                            limit.withPermit { provider.browseCatalogs().firstOrNull {
-                                it.type == page.source.type && it.id == page.source.catalogId
-                            } }
-                        }
+                        if (page.catalog == null) page.catalog = refresh?.await()
+                            ?.get(page.source.type to page.source.catalogId)
                         val catalog = requireNotNull(page.catalog) { "Catalog unavailable" }
                         require(StremioC.isCatalogAddonEnabled(provider.mainUrl, provider.addonId)) { "Addon disabled" }
-                        require(catalog.browseBlockReason() == null) { catalog.browseBlockReason().orEmpty() }
+                        catalog.browseBlockReason()?.let { throw IllegalArgumentException(it) }
                         val genre = if (filtered) requestedGenre else defaultGenre(page)
                         val (items, count) = withContext(Dispatchers.IO) {
                             limit.withPermit { provider.browsePage(catalog, genre, page.offset) }

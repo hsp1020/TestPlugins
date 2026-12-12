@@ -20,7 +20,6 @@ import com.lagradost.cloudstream3.CloudStreamApp.Companion.getActivity
 import com.lagradost.cloudstream3.APIHolder
 import com.lagradost.cloudstream3.ui.subtitles.SUBTITLE_AUTO_SELECT_KEY
 import com.lagradost.cloudstream3.utils.DataStore.getSharedPrefs
-import org.json.JSONArray
 import org.json.JSONObject
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.cancel
@@ -30,12 +29,11 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.joinAll
+import kotlinx.coroutines.async
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
+import android.content.SharedPreferences
 import com.lagradost.cloudstream3.utils.AppUtils.parseJson
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
@@ -43,8 +41,6 @@ import kotlinx.coroutines.sync.withPermit
 @CloudstreamPlugin
 class StremioCPlugin : Plugin() {
     private val PREF_FILE = "StremioC"
-    private val PREF_KEY_LINKS = "stremio_saved_links"
-    private var pluginIoScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var reloadScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private val reloadMutex = Mutex()
     private var reloadGeneration = 0
@@ -76,7 +72,6 @@ class StremioCPlugin : Plugin() {
 
     override fun load(context: Context) {
         if (isUnloaded) {
-            pluginIoScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
             reloadScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
         }
         isUnloaded = false
@@ -141,52 +136,6 @@ class StremioCPlugin : Plugin() {
                 }
             }
         } catch (e: Throwable) {
-        }
-
-        pluginIoScope.launch {
-            try {
-                val prefs = appContext.getSharedPreferences("StremioC", Context.MODE_PRIVATE)
-                val json = prefs.getString("stremio_saved_links", null) ?: "[]"
-                val arr = JSONArray(json)
-                val links = mutableListOf<String>()
-                for (i in 0 until arr.length()) {
-                    val obj = arr.optJSONObject(i) ?: continue
-                    if (!obj.optBoolean("enabled", true)) continue
-                    val link = obj.optString("link", "")
-                    if (link.isNotBlank()) {
-                        links.add(link)
-                    }
-                }
-
-                val manifestPrefs = appContext.getSharedPreferences("StremioC_Manifest", Context.MODE_PRIVATE)
-
-                val manifestFetchSemaphore = Semaphore(4)
-                coroutineScope {
-                    links.distinct().map { link ->
-                        launch {
-                            val currentUrl = stremioManifestUrl(link)
-                            val uniqueKey = stremioCatalogKey(link)
-                            if (manifestPrefs.contains(uniqueKey)) return@launch
-
-                            manifestFetchSemaphore.withPermit {
-                                try {
-                                    val responseText = com.lagradost.cloudstream3.app.get(currentUrl, timeout = 15L).text
-                                    if (responseText.isNotBlank()) {
-                                        val parsed = JSONObject(responseText)
-                                        if (parsed.has("catalogs")) {
-                                            synchronized(manifestPrefs) {
-                                                manifestPrefs.edit().putString(uniqueKey, responseText).commit()
-                                            }
-                                        }
-                                    }
-                                } catch (e: Throwable) {
-                                }
-                            }
-                        }
-                    }.joinAll()
-                }
-            } catch (e: Throwable) {
-            }
         }
 
         try {
@@ -268,7 +217,6 @@ class StremioCPlugin : Plugin() {
         lastHomeProviderSignature = null
         reloadGeneration++
         reloadScope.cancel()
-        pluginIoScope.cancel()
         ratingUiHandler.post {
             activeBrowser?.dismiss()
             activeBrowser = null
@@ -280,6 +228,21 @@ class StremioCPlugin : Plugin() {
         super.beforeUnload()
     }
 
+    private suspend fun reloadManifest(prefs: SharedPreferences, source: String): String? {
+        val url = stremioManifestUrl(source)
+        stremioReadManifest(prefs, source, requireFresh = true)?.let { return it }
+        return runSuspendCatching {
+            val response = StremioC.customSession.get(url, timeout = 15L)
+            if (response.code !in 200..299) return@runSuspendCatching null
+            val raw = response.text
+            val parsed = JSONObject(raw)
+            if (parsed.optJSONArray("catalogs") == null) return@runSuspendCatching null
+            StremioC.saveManifest(prefs, url, raw, stremioManifestCachePolicy(response.headers),
+                parsed.optString("version").takeIf { it.isNotBlank() })
+            raw
+        }.getOrNull() ?: stremioReadManifest(prefs, source)
+    }
+
     fun reload(context: Context) {
         if (isUnloaded) return
         val appContext = context.applicationContext
@@ -289,22 +252,7 @@ class StremioCPlugin : Plugin() {
                 if (isUnloaded || requestGeneration != reloadGeneration) return@withLock
                 try {
                 val prefs = appContext.getSharedPreferences(PREF_FILE, Context.MODE_PRIVATE)
-                val json = prefs.getString(PREF_KEY_LINKS, null) ?: "[]"
-
-                val arr = JSONArray(json)
-                val links = mutableListOf<LinkEntry>()
-                for (i in 0 until arr.length()) {
-                    val obj = arr.optJSONObject(i) ?: continue
-                    if (!obj.optBoolean("enabled", true)) continue
-                    links.add(
-                        LinkEntry(
-                            id = obj.optLong("id", System.currentTimeMillis()),
-                            name = obj.optString("name", ""),
-                            link = obj.optString("link", ""),
-                            type = obj.optString("type", "StremioC")
-                        )
-                    )
-                }
+                val links = SettingsRepository.readLinks(prefs).filter { it.enabled && it.link.isNotBlank() }
 
                 registeredProviders.forEach { provider ->
                     APIHolder.allProviders.remove(provider)
@@ -314,14 +262,19 @@ class StremioCPlugin : Plugin() {
                 val manifestPrefs = appContext.getSharedPreferences("StremioC_Manifest", Context.MODE_PRIVATE)
                 val pluginsOnline: Array<PluginData> = PluginManager.getPluginsOnline()
                 val unloadedPluginPaths = mutableSetOf<String>()
-
+                // Fetch distinct manifests in parallel, but register providers in the saved order.
+                val limit = Semaphore(4)
+                val manifests = links.distinctBy { stremioManifestUrl(it.link) }.associate { item ->
+                    stremioManifestUrl(item.link) to async(Dispatchers.IO) {
+                        runSuspendCatching {
+                            val raw = limit.withPermit { reloadManifest(manifestPrefs, item.link) }
+                            raw?.let { parseJson<StremioC.Manifest>(it) }
+                        }.getOrNull()
+                    }
+                }
                 for (item in links) {
-                    var found: PluginData? = null
-                    for (p in pluginsOnline) {
-                        if (p.internalName.contains(item.name, ignoreCase = true)) {
-                            found = p
-                            break
-                        }
+                    val found = pluginsOnline.firstOrNull {
+                        item.name.isNotBlank() && it.internalName.contains(item.name, ignoreCase = true)
                     }
                     if (found != null && unloadedPluginPaths.add(found.filePath)) {
                         try {
@@ -332,75 +285,40 @@ class StremioCPlugin : Plugin() {
                     } 
 
                     try {
-                        val rawManifest = withContext(Dispatchers.IO) {
-                            stremioReadManifest(manifestPrefs, item.link, requireFresh = true)
-                                ?: (runCatching {
-                                    StremioC.customSession.get(stremioManifestUrl(item.link), timeout = 15L)
-                                }.getOrNull()?.let { response ->
-                                    val raw = response.text.takeIf { it.isNotBlank() }
-                                        ?: return@let null
-                                    if (!runCatching { JSONObject(raw).has("catalogs") }.getOrDefault(false)) {
-                                        return@let null
-                                    }
-                                    val key = stremioCatalogKey(item.link)
-                                    val cachePolicy = stremioManifestCachePolicy(response.headers)
-                                    val noStore = cachePolicy.noStore
-                                    val ttl = cachePolicy.ttlMs
-                                    val newVersion = runCatching { JSONObject(raw).optString("version") }
-                                        .getOrNull()?.takeIf { it.isNotBlank() }
-                                    manifestPrefs.edit().apply {
-                                        if (noStore) {
-                                            putBoolean("manifest_no_store_" + key, true)
-                                            remove(key)
-                                            remove("manifest_saved_at_" + key)
-                                            remove("manifest_ttl_ms_" + key)
-                                        } else {
-                                            putBoolean("manifest_no_store_" + key, false)
-                                            putString(key, raw)
-                                            putLong("manifest_saved_at_" + key, System.currentTimeMillis())
-                                            putLong("manifest_ttl_ms_" + key, ttl)
-                                        }
-                                        if (newVersion != null) putString("manifest_version_" + key, newVersion)
-                                    }.apply()
-                                    raw
-                                })
-                                ?: stremioReadManifest(manifestPrefs, item.link)
-                        }
+                        val manifest = manifests.getValue(stremioManifestUrl(item.link)).await()
                         currentCoroutineContext().ensureActive()
-                        val manifest = rawManifest?.let {
-                            runCatching { parseJson<StremioC.Manifest>(it) }.getOrNull()
-                        }
                         val searchCatalogs = manifest?.catalogs.orEmpty()
                             .filter { it.supportsSearch() && !it.id.isNullOrBlank() && !it.type.isNullOrBlank() }
                             .distinctBy { it.id to it.type }
 
                         val homeProvider = StremioC(item.link, item.name, item.id, disableSearch = true)
-                        manifest?.let {
-                            val noStore = manifestPrefs.getBoolean(
-                                "manifest_no_store_" + stremioCatalogKey(item.link), false)
-                            val ttl = manifestPrefs.getLong(
-                                "manifest_ttl_ms_" + stremioCatalogKey(item.link), 3_600_000L)
-                            homeProvider.primeManifest(it, if (noStore) 0L else ttl)
+                        val key = stremioCatalogKey(item.link)
+                        val ttl = if (manifestPrefs.getBoolean("manifest_no_store_$key", false)) 0L else {
+                            val now = System.currentTimeMillis()
+                            val age = now - manifestPrefs.getLong("manifest_saved_at_$key", now)
+                            val lifetime = manifestPrefs.getLong("manifest_ttl_ms_$key", 3_600_000L)
+                            if (age in 0 until lifetime) lifetime - age else 0L
                         }
+                        manifest?.let { homeProvider.primeManifest(it, ttl) }
                         registerMainAPI(homeProvider)
                         registeredProviders.add(homeProvider)
 
+                        val occupied = APIHolder.allProviders.mapTo(HashSet()) { it.name }
                         searchCatalogs.forEach { catalog ->
                             val catalogName = catalog.name?.trim().orEmpty()
                                 .ifBlank { catalog.id.orEmpty() }
                             val typeName = catalog.type.orEmpty().replaceFirstChar { it.uppercase() }
                             val label = "${catalogName} - ${typeName}"
-                            val occupied = APIHolder.allProviders.mapTo(HashSet()) { it.name }
                             var uniqueLabel = label
                             var suffix = 2
-                            while (uniqueLabel in occupied) {
+                            while (!occupied.add(uniqueLabel)) {
                                 uniqueLabel = "${label} (${suffix++})"
                             }
                             val provider = StremioC(
                                 item.link, uniqueLabel, item.id, catalog.id, catalog.type,
                                 showHome = false, searchResultProvider = homeProvider
                             )
-                            provider.primeManifest(requireNotNull(manifest))
+                            provider.primeManifest(requireNotNull(manifest), ttl)
                             registerMainAPI(provider)
                             registeredProviders.add(provider)
                         }
@@ -426,11 +344,4 @@ class StremioCPlugin : Plugin() {
             }
         }
     }
-
-    data class LinkEntry(
-        val id: Long,
-        val name: String,
-        val link: String,
-        val type: String
-    )
 }

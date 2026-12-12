@@ -63,7 +63,6 @@ import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.Protocol
 import java.net.URI
 import java.net.URLDecoder
-import java.net.URLEncoder
 import java.util.Collections
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
@@ -84,8 +83,6 @@ inline fun <T> runSuspendCatching(block: () -> T): Result<T> {
 }
 
 
-private fun String.urlEncode(): String = try { URLEncoder.encode(this, "UTF-8").replace("+", "%20") } catch (e: Exception) { this }
-
 private val stremioRuntimePattern = Regex("""(?i)^(?:(\d+)\s*h(?:ours?|rs?)?\s*)?(?:(\d+)\s*m(?:in(?:utes?)?)?\s*)?$""")
 
 private fun stremioRuntimeMinutes(runtime: String?): Int? {
@@ -98,6 +95,30 @@ private fun stremioRuntimeMinutes(runtime: String?): Int? {
     val total = hours.toLong() * 60L + minutes
     return total.takeIf { it in 1L..Int.MAX_VALUE.toLong() }?.toInt()
 }
+
+// Share only overlapping work. Each request family owns its keys and response policy.
+internal fun <T> CoroutineScope.sharedRequest(
+    flights: MutableMap<String, Deferred<T>>, key: String,
+    trace: String? = null,
+    load: suspend () -> T
+): Deferred<T> {
+    val task = synchronized(flights) {
+        val current = flights[key]
+        if (trace != null) MetaTrace.log("HTTP_FLIGHT",
+            "key=${key.hashCode()} $trace state=${if (current != null) "JOIN" else "MISS"}")
+        current ?: async(start = CoroutineStart.LAZY) { load() }.also { pending ->
+            flights[key] = pending
+            pending.invokeOnCompletion {
+                synchronized(flights) { if (flights[key] === pending) flights.remove(key) }
+            }
+        }
+    }
+    task.start()
+    return task
+}
+
+private fun String.querySuffix(): String =
+    substringAfter("?", "").takeIf { it.isNotEmpty() }?.let { "?$it" }.orEmpty()
 
 private fun String.cleanBaseUrl(): String {
     return this.substringBefore("?").replace("/manifest.json", "").trimEnd('/')
@@ -128,6 +149,21 @@ private fun canonicalDetailType(type: String?): String? = when (type?.lowercase(
     else -> type.lowercase()
 }
 
+private fun httpTtl(
+    directives: List<String>, age: Long, expires: String?, date: String?, limit: Long
+): Long? {
+    val maxAge = directives.firstOrNull { it.startsWith("max-age=") }
+        ?.substringAfter('=')?.trim('"', ' ')?.toLongOrNull()
+    if (maxAge != null) return (maxAge.coerceAtLeast(0L) - age).coerceIn(0L, limit / 1000L) * 1000L
+    if (expires.isNullOrBlank()) return null
+    val format = java.text.SimpleDateFormat("EEE, dd MMM yyyy HH:mm:ss zzz", java.util.Locale.US)
+    fun parse(value: String?) = runCatching { format.parse(value.orEmpty())?.time }.getOrNull()
+    val end = parse(expires) ?: return null
+    val start = parse(date) ?: System.currentTimeMillis()
+    val lifetime = (end - start).coerceAtLeast(0L)
+    return (lifetime - age.coerceAtMost(lifetime / 1000L + 1) * 1000L).coerceIn(0L, limit)
+}
+
 internal data class StremioManifestCachePolicy(val ttlMs: Long, val noStore: Boolean)
 
 internal fun stremioManifestCachePolicy(
@@ -140,22 +176,8 @@ internal fun stremioManifestCachePolicy(
     val noStore = "no-store" in directives
     if (noStore || "no-cache" in directives) return StremioManifestCachePolicy(0L, noStore)
     val age = header("Age")?.trim()?.toLongOrNull()?.coerceAtLeast(0L) ?: 0L
-    val maxAge = directives.firstOrNull { it.startsWith("max-age=") }
-        ?.substringAfter('=')?.trim('"', ' ')?.toLongOrNull()
-    val ttl = if (maxAge != null) {
-        (maxAge - age).coerceIn(0L, 72L * 3600L) * 1000L
-    } else {
-        fun parseDate(value: String?): Long? = runCatching {
-            java.text.SimpleDateFormat(
-                "EEE, dd MMM yyyy HH:mm:ss zzz", java.util.Locale.US
-            ).parse(value ?: "")?.time
-        }.getOrNull()
-        val expires = parseDate(header("Expires"))
-        if (expires != null) {
-            val serverDate = parseDate(header("Date")) ?: System.currentTimeMillis()
-            (expires - serverDate - age * 1000L).coerceIn(0L, 72L * 3600L * 1000L)
-        } else 3_600_000L
-    }
+    val ttl = httpTtl(directives, age, header("Expires"), header("Date"), 72L * 3600_000L)
+        ?: 3_600_000L
     return StremioManifestCachePolicy(ttl, false)
 }
 
@@ -458,7 +480,7 @@ open class StremioC(
             it.all(Char::isDigit) && it.toLongOrNull()?.let { n -> n > 0L } == true
         }
         val id = imdbId ?: tmdbId?.let { "tmdb:$it" } ?: return null
-        return "$base/meta/$type/${id.urlEncode()}.json"
+        return "$base/meta/$type/${id.urlEncodeLocal()}.json"
     }
 
     private suspend fun simklLibraryMetaUrl(url: String, base: String): String? {
@@ -610,7 +632,7 @@ open class StremioC(
             else -> null
         } ?: return null
         val type = animeLibraryMetaType(name, itemId) ?: return null
-        return "$base/meta/$type/${directId.urlEncode()}.json"
+        return "$base/meta/$type/${directId.urlEncodeLocal()}.json"
     }
 
     override val hasMainPage get() = showHome && mainUrl.isNotBlank() && isAddonEnabled()
@@ -703,7 +725,7 @@ open class StremioC(
     }
 
     fun getUnifiedMetaUrl(type: String, id: String): String =
-        "${mainUrl.cleanBaseUrl()}/meta/$type/${id.urlEncode()}.json"
+        "${mainUrl.cleanBaseUrl()}/meta/$type/${id.urlEncodeLocal()}.json"
 
     fun getTargetApiName(): String {
         val (_, syncMap, _) = getSyncSettings()
@@ -742,7 +764,6 @@ open class StremioC(
         private data class SimklSuggestionCache(val entries: List<SimklSuggestion>?, val at: Long)
         private val simklSuggestionCache = lruCacheMap<String, SimklSuggestionCache>(160)
         private val simklSuggestionFlights = mutableMapOf<String, Deferred<List<SimklSuggestion>>>()
-        private val simklSuggestionLock = Any()
         // A separate supervisor prevents the parent detail load from joining background requests.
         private val simklSuggestionScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         private val simklSuggestionSemaphore = Semaphore(3)
@@ -942,32 +963,20 @@ open class StremioC(
                 }) {
                 return CompletableDeferred(cached.entries.orEmpty())
             }
-            val task = synchronized(simklSuggestionLock) {
-                simklSuggestionFlights[key] ?: simklSuggestionScope.async(start = CoroutineStart.LAZY) {
-                    val result = try {
-                        withTimeoutOrNull(6500L) {
-                            loadSimklSuggestions(type, tmdbId, imdbId, malId, seed, key)
-                        }
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (e: Exception) {
-                        null
+            return simklSuggestionScope.sharedRequest(simklSuggestionFlights, key) {
+                val result = try {
+                    withTimeoutOrNull(6500L) {
+                        loadSimklSuggestions(type, tmdbId, imdbId, malId, seed, key)
                     }
-                    // Failed requests use a brief passive cooldown, not the 15-minute empty-result TTL.
-                    simklSuggestionCache[key] = SimklSuggestionCache(result, System.currentTimeMillis())
-                    result.orEmpty()
-                }.also {
-                    simklSuggestionFlights[key] = it
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    null
                 }
+                // Failed requests use a brief passive cooldown, not the 15-minute empty-result TTL.
+                simklSuggestionCache[key] = SimklSuggestionCache(result, System.currentTimeMillis())
+                result.orEmpty()
             }
-            
-            task.invokeOnCompletion {
-                synchronized(simklSuggestionLock) {
-                    if (simklSuggestionFlights[key] === task) simklSuggestionFlights.remove(key)
-                }
-            }
-            task.start()
-            return task
         }
 
         private val IMDB_ID_REGEX = "tt[0-9]+".toRegex()
@@ -990,7 +999,8 @@ open class StremioC(
             val catalogAddons: List<StreamSubtitleAddon> = emptyList(),
             val cineStreamIntegrationMap: Map<String, Boolean> = emptyMap(),
             val streamPlayIntegrationMap: Map<String, Boolean> = emptyMap(),
-            val vixSrcIntegrationMap: Map<String, Boolean> = emptyMap()
+            val vixSrcIntegrationMap: Map<String, Boolean> = emptyMap(),
+            val declaredNames: Map<String, String> = emptyMap()
         )
         @Volatile private var cachedSyncSettings: SyncSettings? = null
         @Volatile private var cachedSyncSettingsTime: Long = 0
@@ -999,7 +1009,7 @@ open class StremioC(
         fun invalidateSyncSettingsCache() = synchronized(StremioC::class.java) {
             cachedSyncSettings = null
             cachedSyncSettingsTime = 0L
-
+            settingsCache.clear()
         }
 
         internal fun isCatalogAddonEnabled(url: String, id: Long? = null): Boolean {
@@ -1054,6 +1064,7 @@ open class StremioC(
                 val catalogEnabled = mutableMapOf<String, Boolean>()
                 val catalogEnabledIds = mutableMapOf<Long, Boolean>()
                 val catalogAddons = mutableListOf<StreamSubtitleAddon>()
+                val declaredNames = mutableMapOf<String, String>()
                 val cineIntegrationMap = mutableMapOf<String, Boolean>()
                 val streamPlayIntegrationMap = mutableMapOf<String, Boolean>()
                 val vixSrcIntegrationMap = mutableMapOf<String, Boolean>()
@@ -1061,32 +1072,32 @@ open class StremioC(
                     try {
                         val arr = org.json.JSONArray(json)
                         for (i in 0 until arr.length()) {
-                            val obj = arr.getJSONObject(i)
-                            val rawLink = obj.optString("link", "")
-                            val enabled = obj.optBoolean("enabled", true)
+                            val obj = arr.optJSONObject(i) ?: continue
+                            val item = SettingsRepository.decodeLink(obj)
+                            val rawLink = item.link
+                            val enabled = item.enabled
                             if (libraryUrl.isBlank() && enabled && rawLink.isNotBlank()) libraryUrl = rawLink
                             if (obj.has("id")) catalogEnabledIds[obj.optLong("id")] = enabled
                             if (rawLink.isNotBlank()) {
                                 val key = stremioManifestUrl(rawLink)
                                 catalogEnabled[key] = catalogEnabled[key] == true || enabled
+                                val label = item.name.trim()
+                                if (label.isNotEmpty() && !label.equals("StremioC", true))
+                                    declaredNames.getOrPut(key) { label }
                             }
                             if (!enabled) continue
                             if (rawLink.isNotBlank()) catalogAddons.add(
-                                StreamSubtitleAddon(obj.optString("name").trim(), rawLink)
+                                StreamSubtitleAddon(item.name.trim(), rawLink)
                             )
-                            val link = obj.optString("link", "").cleanBaseUrl().lowercase()
+                            val link = rawLink.cleanBaseUrl().lowercase()
                             if (link.isNotBlank()) {
-                                map[link] = obj.optBoolean("isSyncEnabled", true)
-                                progressMap[link] = obj.optBoolean("isProgressSyncEnabled", true)
-                                val previous = obj.optBoolean("isStreamSubtitleSyncEnabled", false)
-                                streamsMap[link] = obj.optBoolean("isStreamsAddonEnabled", previous)
-                                subtitlesMap[link] = obj.optBoolean("isSubtitlesAddonEnabled", previous)
-                                if (obj.has("isCineStreamIntegrationEnabled"))
-                                    cineIntegrationMap[link] = obj.optBoolean("isCineStreamIntegrationEnabled")
-                                if (obj.has("isStreamPlayIntegrationEnabled"))
-                                    streamPlayIntegrationMap[link] = obj.optBoolean("isStreamPlayIntegrationEnabled")
-                                if (obj.has("isVixSrcIntegrationEnabled"))
-                                    vixSrcIntegrationMap[link] = obj.optBoolean("isVixSrcIntegrationEnabled")
+                                map[link] = item.isSyncEnabled
+                                progressMap[link] = item.isProgressSyncEnabled
+                                streamsMap[link] = item.isStreamsAddonEnabled
+                                subtitlesMap[link] = item.isSubtitlesAddonEnabled
+                                item.isCineStreamIntegrationEnabled?.let { cineIntegrationMap[link] = it }
+                                item.isStreamPlayIntegrationEnabled?.let { streamPlayIntegrationMap[link] = it }
+                                item.isVixSrcIntegrationEnabled?.let { vixSrcIntegrationMap[link] = it }
                             }
                         }
                     } catch (e: Exception) {
@@ -1106,7 +1117,7 @@ open class StremioC(
                 }.getOrDefault(emptyList()).distinctBy { stremioManifestUrl(it.url) }
                 val result = SyncSettings(libraryUrl, map, progressMap, streamsMap, subtitlesMap, extraUrls,
                     catalogEnabled.filterValues { !it }.keys.toSet(), catalogEnabledIds, catalogAddons,
-                    cineIntegrationMap, streamPlayIntegrationMap, vixSrcIntegrationMap)
+                    cineIntegrationMap, streamPlayIntegrationMap, vixSrcIntegrationMap, declaredNames)
                 cachedSyncSettings = result
                 cachedSyncSettingsTime = System.currentTimeMillis()
                 return result
@@ -1158,8 +1169,7 @@ open class StremioC(
         // IMDb mapping identity and the last native season used for season-zero specials.
         internal val seasonalAnimeByUrl = lruCacheMap<String, Pair<String?, Int?>>(200)
 
-        private val subtitleAnimeManifestCache = lruCacheMap<String, Pair<String?, Long>>(80)
-        private val subtitleAnimeManifestLocks = ConcurrentHashMap<String, Mutex>()
+        private val subtitleManifestFlights = mutableMapOf<String, Deferred<String?>>()
 
         internal val seasonEpisodeCountsByUrl = lruCacheMap<String, Map<Int, Int>>(200)
         internal val subtitleOrderByUrl = Collections.synchronizedMap(lruCacheMap<String, Int>(1200))
@@ -1194,59 +1204,31 @@ open class StremioC(
         private val animeHttpFlights = mutableMapOf<String, Deferred<String>>()
 
         private suspend fun fetchSharedMetadataText(url: String): String {
-            val caller = MetaTrace.caller()
-            val task = synchronized(metadataTextFlights) {
-                MetaTrace.log("HTTP_FLIGHT", "key=${url.hashCode()} kind=metadata origin=$caller state=${if (metadataTextFlights[url] != null) "JOIN" else "MISS"}")
-                metadataTextFlights[url]
-                    ?: addonMetaScope.async(start = CoroutineStart.LAZY) {
-                    try {
-                        val response = MetaTrace.timed("STREMIO_SHARED_HTTP", url.hashCode().toString()) { customSession.get(url) }
-                        if (url.contains("/find/") && response.code != 200)
-                            throw IllegalStateException("TMDB find HTTP ${response.code}")
-                        val text = MetaTrace.timed("STREMIO_SHARED_BODY", url.hashCode().toString()) { response.text }
-                        text
-                    } catch (error: Throwable) {
-                        throw error
-                    } finally {
-                        synchronized(metadataTextFlights) { metadataTextFlights.remove(url) }
-                    }
-                }.also {
-                    metadataTextFlights[url] = it
-                    it.start()
-                }
+            val task = addonMetaScope.sharedRequest(metadataTextFlights, url, "kind=metadata origin=${MetaTrace.caller()}") {
+                val response = MetaTrace.timed("STREMIO_SHARED_HTTP", url.hashCode().toString()) { customSession.get(url) }
+                if (url.contains("/find/") && response.code != 200)
+                    throw IllegalStateException("TMDB find HTTP ${response.code}")
+                MetaTrace.timed("STREMIO_SHARED_BODY", url.hashCode().toString()) { response.text }
             }
             return MetaTrace.timed("STREMIO_SHARED_AWAIT", url.hashCode().toString()) { task.await() }
         }
 
         private suspend fun fetchSharedAnimeText(url: String): String {
-            val caller = MetaTrace.caller()
-            val task = synchronized(animeHttpFlights) {
-                MetaTrace.log("HTTP_FLIGHT", "key=${url.hashCode()} kind=anime origin=$caller state=${if (animeHttpFlights[url] != null) "JOIN" else "MISS"}")
-                animeHttpFlights[url] ?: addonMetaScope.async(start = CoroutineStart.LAZY) {
-                    try {
-                        val response = aioAnimeSession.get(url, headers = mapOf(
-                            "Cache-Control" to "no-cache, no-store",
-                            "Pragma" to "no-cache"
-                        ))
-                        val text = response.text
-                        if (url.contains("/api/v1/anime?")) {
-                            if (response.code !in 200..299) throw IllegalStateException("AIO HTTP ${response.code}")
-                        } else if (url.startsWith("https://anime-kitsu.strem.fun/")) {
-                            val notFound = response.code in setOf(200, 404) &&
-                                runCatching { parseJson<JsonNode>(text).get("err")?.asText() == "not found" }.getOrDefault(false)
-                            if (response.code != 200 && !notFound)
-                                throw IllegalStateException("Kitsu HTTP ${response.code}")
-                        }
-                        text
-                    } catch (error: Throwable) {
-                        throw error
-                    } finally {
-                        synchronized(animeHttpFlights) { animeHttpFlights.remove(url) }
-                    }
-                }.also {
-                    animeHttpFlights[url] = it
-                    it.start()
+            val task = addonMetaScope.sharedRequest(animeHttpFlights, url, "kind=anime origin=${MetaTrace.caller()}") {
+                val response = aioAnimeSession.get(url, headers = mapOf(
+                    "Cache-Control" to "no-cache, no-store",
+                    "Pragma" to "no-cache"
+                ))
+                val text = response.text
+                if (url.contains("/api/v1/anime?")) {
+                    if (response.code !in 200..299) throw IllegalStateException("AIO HTTP ${response.code}")
+                } else if (url.startsWith("https://anime-kitsu.strem.fun/")) {
+                    val notFound = response.code in setOf(200, 404) &&
+                        runCatching { parseJson<JsonNode>(text).get("err")?.asText() == "not found" }.getOrDefault(false)
+                    if (response.code != 200 && !notFound)
+                        throw IllegalStateException("Kitsu HTTP ${response.code}")
                 }
+                text
             }
             return MetaTrace.timed("STREMIO_ANIME_AWAIT", url.hashCode().toString()) { task.await() }
         }
@@ -1311,26 +1293,8 @@ open class StremioC(
                 it == "no-store" || it == "no-cache" || it == "private" ||
                     it == "max-age=0" || it == "s-maxage=0"
             }) return 0L
-            val headerSeconds = directives.firstOrNull { it.startsWith("max-age=") }
-                ?.substringAfter('=')?.trim('"', ' ')?.toLongOrNull()
             val ageSeconds = age?.trim()?.toLongOrNull()?.coerceAtLeast(0L) ?: 0L
-            if (headerSeconds != null) {
-                return (headerSeconds - ageSeconds)
-                    .coerceIn(0L, ADDON_META_MAX_TTL_MS / 1000L) * 1000L
-            }
-            if (!expires.isNullOrBlank()) {
-                fun parseHttpDate(value: String?): Long? = runCatching {
-                    java.text.SimpleDateFormat(
-                        "EEE, dd MMM yyyy HH:mm:ss zzz", java.util.Locale.US
-                    ).parse(value ?: "")?.time
-                }.getOrNull()
-                val expiryTime = parseHttpDate(expires)
-                if (expiryTime != null) {
-                    val referenceTime = parseHttpDate(date) ?: System.currentTimeMillis()
-                    return (expiryTime - referenceTime - ageSeconds * 1000L)
-                        .coerceIn(0L, ADDON_META_MAX_TTL_MS)
-                }
-            }
+            httpTtl(directives, ageSeconds, expires, date, ADDON_META_MAX_TTL_MS)?.let { return it }
             val addonSeconds = root.get("cacheMaxAge")?.takeIf { it.isNumber }?.asLong()
             if (addonSeconds != null) {
                 return (addonSeconds - ageSeconds)
@@ -1392,6 +1356,30 @@ open class StremioC(
             return "$language|$version|$url"
         }
 
+        internal fun saveManifest(
+            prefs: SharedPreferences, url: String, raw: String, policy: StremioManifestCachePolicy,
+            version: String?, now: Long = System.currentTimeMillis()
+        ) {
+            val key = stremioCatalogKey(url)
+            val previous = prefs.getString("manifest_version_$key", null)
+            if (previous != null && version != null && previous != version) {
+                invalidateAddonVersionCache(stremioManifestUrl(url))
+            }
+            prefs.edit().apply {
+                putBoolean("manifest_no_store_$key", policy.noStore)
+                if (policy.noStore) {
+                    remove(key)
+                    remove("manifest_saved_at_$key")
+                    remove("manifest_ttl_ms_$key")
+                } else {
+                    putString(key, raw)
+                    putLong("manifest_saved_at_$key", now)
+                    putLong("manifest_ttl_ms_$key", policy.ttlMs)
+                }
+                if (version != null) putString("manifest_version_$key", version)
+            }.apply()
+        }
+
         private fun invalidateAddonVersionCache(manifestUrl: String) {
             val prefix = manifestUrl.substringBefore("/manifest.json") + "/meta/"
             synchronized(addonMetaCache) {
@@ -1432,54 +1420,44 @@ open class StremioC(
                 }
             }
             val flightKey = (if (skipCache) "uncached|" else if (forceRefresh) "force|" else "normal|") + storageKey
-            val flight = synchronized(addonMetaFlights) {
-                addonMetaFlights[flightKey]
-                    ?: addonMetaScope.async(start = CoroutineStart.LAZY) {
-                    try {
-                        val response = MetaTrace.timed("STREMIO_ADDON_HTTP", storageKey.hashCode().toString()) { customSession.get(url, headers = if (forceRefresh)
-                            mapOf("Cache-Control" to "no-cache") else emptyMap()) }
-                        if (response.code !in 200..299) {
-                            throw IllegalStateException("Stremio meta HTTP " + response.code)
-                        }
-                        val body = MetaTrace.timed("STREMIO_ADDON_BODY", storageKey.hashCode().toString()) { response.text }
-                        if (skipCache || isMetadataSwapAllowed(url.substringBefore("/meta/"))) {
-                            // The caller still parses the metadata once for the LoadResponse.
-                            // Avoid a second JSON tree and validation allocation just for caching.
-                            return@async body
-                        }
-                        val root = MetaTrace.timed("STREMIO_ADDON_CACHE_PARSE", storageKey.hashCode().toString()) { parseJson<JsonNode>(body) }
-                        fun header(name: String): String? = response.headers
-                            .firstOrNull { it.first.equals(name, ignoreCase = true) }?.second
-                        val policy = header("Cache-Control")
-                        val vary = header("Vary")
-                        val ttlMs = addonMetaTtlMs(
-                            url, policy, header("Age"), header("Expires"), header("Date"), root
-                        )
-
-                        val safeVary = vary.orEmpty().split(',').all {
-                            it.trim().isEmpty() || it.trim().equals("Accept-Encoding", true)
-                        }
-                        val rejectReason = addonMetaRejectReason(url, root)
-                        val valid = rejectReason == null
-                        val transient = containsTransientMetaLinks(root)
-                        val image = body.contains("data:image/", ignoreCase = true)
-                        val cacheable = !isMetadataSwapAllowed(url.substringBefore("/meta/")) &&
-                            valid && ttlMs > 0L && safeVary && !transient && !image
-                        if (cacheable) {
-                            cacheAddonMetaInRam(storageKey, body, ttlMs)
-                            addonMetaScope.launch {
-                                if (!isMetadataSwapAllowed(url.substringBefore("/meta/")))
-                                    MetadataDiskCache.write("meta", storageKey, body, ttlMs)
-                            }
-                        }
-                        body
-                    } finally {
-                        synchronized(addonMetaFlights) { addonMetaFlights.remove(flightKey) }
-                    }
-                }.also { deferred ->
-                    addonMetaFlights[flightKey] = deferred
-                    deferred.start()
+            val flight = addonMetaScope.sharedRequest(addonMetaFlights, flightKey) {
+                val response = MetaTrace.timed("STREMIO_ADDON_HTTP", storageKey.hashCode().toString()) { customSession.get(url, headers = if (forceRefresh)
+                    mapOf("Cache-Control" to "no-cache") else emptyMap()) }
+                if (response.code !in 200..299) {
+                    throw IllegalStateException("Stremio meta HTTP " + response.code)
                 }
+                val body = MetaTrace.timed("STREMIO_ADDON_BODY", storageKey.hashCode().toString()) { response.text }
+                if (skipCache || isMetadataSwapAllowed(url.substringBefore("/meta/"))) {
+                    // The caller still parses the metadata once for the LoadResponse.
+                    // Avoid a second JSON tree and validation allocation just for caching.
+                    return@sharedRequest body
+                }
+                val root = MetaTrace.timed("STREMIO_ADDON_CACHE_PARSE", storageKey.hashCode().toString()) { parseJson<JsonNode>(body) }
+                fun header(name: String): String? = response.headers
+                    .firstOrNull { it.first.equals(name, ignoreCase = true) }?.second
+                val policy = header("Cache-Control")
+                val vary = header("Vary")
+                val ttlMs = addonMetaTtlMs(
+                    url, policy, header("Age"), header("Expires"), header("Date"), root
+                )
+
+                val safeVary = vary.orEmpty().split(',').all {
+                    it.trim().isEmpty() || it.trim().equals("Accept-Encoding", true)
+                }
+                val rejectReason = addonMetaRejectReason(url, root)
+                val valid = rejectReason == null
+                val transient = containsTransientMetaLinks(root)
+                val image = body.contains("data:image/", ignoreCase = true)
+                val cacheable = !isMetadataSwapAllowed(url.substringBefore("/meta/")) &&
+                    valid && ttlMs > 0L && safeVary && !transient && !image
+                if (cacheable) {
+                    cacheAddonMetaInRam(storageKey, body, ttlMs)
+                    addonMetaScope.launch {
+                        if (!isMetadataSwapAllowed(url.substringBefore("/meta/")))
+                            MetadataDiskCache.write("meta", storageKey, body, ttlMs)
+                    }
+                }
+                body
             }
             return try {
                 MetaTrace.timed("STREMIO_ADDON_AWAIT", storageKey.hashCode().toString()) { flight.await() }
@@ -1566,25 +1544,8 @@ open class StremioC(
         private val homeHostBackoff = ConcurrentHashMap<String, Long>()
         private val homeJsonFlights = mutableMapOf<String, Deferred<HomeCatalogResponse>>()
 
-        private suspend fun fetchHomeJson(url: String): HomeCatalogResponse {
-            val task = synchronized(homeJsonFlights) {
-                homeJsonFlights[url]
-                    ?: addonMetaScope.async(start = CoroutineStart.LAZY) {
-                    try {
-                        val body = fetchHomeJsonUnshared(url)
-                        body
-                    } catch (error: Throwable) {
-                        throw error
-                    } finally {
-                        synchronized(homeJsonFlights) { homeJsonFlights.remove(url) }
-                    }
-                }.also {
-                    homeJsonFlights[url] = it
-                    it.start()
-                }
-            }
-            return task.await()
-        }
+        private suspend fun fetchHomeJson(url: String): HomeCatalogResponse =
+            addonMetaScope.sharedRequest(homeJsonFlights, url) { fetchHomeJsonUnshared(url) }.await()
 
         private suspend fun fetchHomeJsonUnshared(url: String): HomeCatalogResponse {
             currentCoroutineContext().ensureActive()
@@ -1665,39 +1626,36 @@ open class StremioC(
                     return instantiate(clazz)
                 } catch (e: Exception) {}
             }
+            return findPluginLoader(pluginKeyword) { candidate ->
+                val provider = try {
+                    instantiate(candidate.loadClass(className))
+                } catch (_: ClassNotFoundException) { null }
+                if (provider != null) cachedClassLoaderRef = WeakReference(candidate)
+                provider
+            }
+        }
+
+        internal fun <T : Any> findPluginLoader(vararg keywords: String, use: (ClassLoader) -> T?): T? {
             try {
-                val pmClass = Class.forName("com.lagradost.cloudstream3.plugins.PluginManager")
-                val pmInstance = pmClass.getField("INSTANCE").get(null)
-
-                for (field in pmClass.declaredFields) {
-                    field.isAccessible = true
-                    val obj = runSuspendCatching { field.get(pmInstance) }.getOrNull()
-                    val items = when (obj) {
-                        is Map<*, *> -> obj.values
-                        is java.util.Collection<*> -> obj
-                        is Array<*> -> obj.toList()
-                        else -> null
+                val manager = Class.forName("com.lagradost.cloudstream3.plugins.PluginManager")
+                val instance = manager.getField("INSTANCE").get(null)
+                for (field in manager.declaredFields) {
+                    val items = when (val value = runCatching {
+                        field.isAccessible = true
+                        field.get(instance)
+                    }.getOrNull()) {
+                        is Map<*, *> -> value.values
+                        is Collection<*> -> value
+                        is Array<*> -> value.asList()
+                        else -> continue
                     }
-
-                    if (items != null) {
-                        for (plugin in items) {
-                            val pName = plugin?.javaClass?.name ?: ""
-                            if (pName.contains(pluginKeyword, true)) {
-                                try {
-                                    val candidateLoader = plugin!!.javaClass.classLoader
-                                    val provider = instantiate(candidateLoader.loadClass(className))
-                                    if (provider != null) {
-                                        cachedClassLoaderRef = WeakReference(candidateLoader)
-                                        return provider
-                                    }
-                                } catch (_: ClassNotFoundException) {
-
-                                }
-                            }
-                        }
+                    for (plugin in items) {
+                        val type = plugin?.javaClass ?: continue
+                        if (keywords.none { type.name.contains(it, true) }) continue
+                        use(type.classLoader ?: continue)?.let { return it }
                     }
                 }
-            } catch (e: Exception) {}
+            } catch (_: Exception) {}
             return null
         }
 
@@ -1760,6 +1718,11 @@ open class StremioC(
 
     private fun isLibraryAnimeId(id: String?): Boolean =
         id != null && ':' in id && id.substringBefore(':') in animePrefixes
+
+    private fun parentMediaId(id: String): String =
+        if (isLibraryAnimeId(id) || id.startsWith("tmdb:"))
+            id.substringBefore(':') + ":" + id.substringAfter(':').substringBefore(':')
+        else id.substringBefore(':')
 
     private fun isTmdbEligibleId(id: String?): Boolean {
         if (id.isNullOrBlank()) return false
@@ -1874,8 +1837,14 @@ open class StremioC(
     private suspend fun fetchTmdbDetailForLoad(
         tmdbId: String,
         mediaType: String
+    ): TmdbDetailResponse? = runSuspendCatching {
+        tmdbDetail(tmdbId, mediaType, mediaType == "movie")
+    }.getOrNull()
+
+    private suspend fun tmdbDetail(
+        tmdbId: String, mediaType: String, isMovie: Boolean
     ): TmdbDetailResponse? {
-        val detailAppend = if (mediaType == "movie") {
+        val detailAppend = if (isMovie) {
             "release_dates,images,videos,external_ids,recommendations,translations"
         } else {
             "content_ratings,images,videos,external_ids,recommendations,translations"
@@ -1894,22 +1863,13 @@ open class StremioC(
                 }
             }
         }
-        val result: TmdbDetailResponse? = if (cached != null) {
-            cached.first
-        } else {
-            runSuspendCatching {
-                val text = run { fetchSharedMetadataText(detailUrl) }
-                val fetched = run {
-                    if (text.isNotBlank()) parseJson<TmdbDetailResponse>(text) else null
-                }
-                if (fetched != null) {
-                    tmdbDetailsCache[detailUrl] = Pair(fetched, System.currentTimeMillis())
-                    MetadataDiskCache.write("detail", detailUrl, text)
-                }
-                fetched
-            }.getOrNull()
-        }
-        return result
+        cached?.let { return it.first }
+        val text = fetchSharedMetadataText(detailUrl)
+        if (text.isBlank()) return null
+        val fetched = parseJson<TmdbDetailResponse>(text)
+        tmdbDetailsCache[detailUrl] = fetched to System.currentTimeMillis()
+        MetadataDiskCache.write("detail", detailUrl, text)
+        return fetched
     }
 
     private fun rememberDetailLoadHint(url: String, type: String, id: String, tmdbId: String?) {
@@ -1958,15 +1918,8 @@ open class StremioC(
         return mainUrl.fixSourceUrl().cleanBaseUrl()
     }
 
-    private fun querySuffix(): String {
-        return mainUrl.substringAfter("?", "")
-            .takeIf { it.isNotEmpty() }
-            ?.let { "?$it" }
-            ?: ""
-    }
-
     private fun buildUrl(path: String): String {
-        return "${baseUrl()}$path${querySuffix()}"
+        return "${baseUrl()}$path${mainUrl.querySuffix()}"
     }
 
     private fun getActorUrl(link: String?): String? {
@@ -2011,7 +1964,7 @@ open class StremioC(
     private suspend fun fetchManifestLocked(): Manifest? {
         val currentUrl = stremioManifestUrl(mainUrl)
         val now = System.currentTimeMillis()
-        val isExpired = (now - lastCacheTime) > manifestCacheTtlMs
+        val isExpired = now - lastCacheTime !in 0L until manifestCacheTtlMs
 
         if (cachedManifest != null && lastManifestUrl == currentUrl && !isExpired && !cachedManifest?.catalogs.isNullOrEmpty()) {
             return cachedManifest
@@ -2019,7 +1972,7 @@ open class StremioC(
         val manifestResponse = runSuspendCatching {
             customSession.get(currentUrl, timeout = 15L)
         }.getOrNull()
-        val resText = manifestResponse?.text
+        val resText = manifestResponse?.takeIf { it.code in 200..299 }?.text
 
         if (!resText.isNullOrBlank()) {
             try {
@@ -2030,32 +1983,14 @@ open class StremioC(
                     manifestCacheTtlMs = cachePolicy.ttlMs
                     val context = CloudStreamApp.context
                     val stored = context?.getSharedPreferences("StremioC_Manifest", Context.MODE_PRIVATE)
-                    val manifestKey = currentUrl.toUniqueKey()
                     val newVersion = runCatching {
                         parseJson<JsonNode>(resText).get("version")?.asText()?.trim()
                     }.getOrNull()?.takeIf { it.isNotBlank() }
-                    val oldVersion = stored?.getString("manifest_version_" + manifestKey, null)
-                    if (oldVersion != null && newVersion != null && oldVersion != newVersion) {
-                        invalidateAddonVersionCache(currentUrl)
-                    }
                     cachedManifest = parsed
                     preparedMainPageManifest = PreparedMainPageManifest(currentUrl, resText.toUniqueKey(), parsed)
                     lastManifestUrl = currentUrl
                     lastCacheTime = now
-                    stored?.edit()?.apply {
-                        if (cachePolicy.noStore) {
-                            putBoolean("manifest_no_store_" + manifestKey, true)
-                            remove(manifestKey)
-                            remove("manifest_saved_at_" + manifestKey)
-                            remove("manifest_ttl_ms_" + manifestKey)
-                        } else {
-                            putBoolean("manifest_no_store_" + manifestKey, false)
-                            putString(manifestKey, resText)
-                            putLong("manifest_saved_at_" + manifestKey, now)
-                            putLong("manifest_ttl_ms_" + manifestKey, manifestCacheTtlMs)
-                        }
-                        if (newVersion != null) putString("manifest_version_" + manifestKey, newVersion)
-                    }?.apply()
+                    if (stored != null) saveManifest(stored, currentUrl, resText, cachePolicy, newVersion, now)
                     return parsed
                 }
             } catch (e: Exception) {
@@ -2114,15 +2049,9 @@ open class StremioC(
         }
     }
 
-    private fun buildMainPageData(): List<MainPageData> {
-        val context = CloudStreamApp.context ?: return emptyList()
-        val prefs = context.getSharedPreferences("StremioC", Context.MODE_PRIVATE)
-        val manifestPrefs = context.getSharedPreferences("StremioC_Manifest", Context.MODE_PRIVATE)
-
+    private fun buildMainPageData(prefs: SharedPreferences, diskCache: String?): List<MainPageData> {
         val currentUrl = stremioManifestUrl(mainUrl)
         val uniqueKey = stremioCatalogKey(mainUrl)
-        migrateStremioCatalogSettings(prefs, mainUrl)
-        val diskCache = stremioReadManifest(manifestPrefs, mainUrl)
         val rawCatalogs = if (!diskCache.isNullOrBlank()) {
             val parsed = parseMainPageManifestSingleFlight(
                 diskCache,
@@ -2138,8 +2067,7 @@ open class StremioC(
 
         val flatTabs = mutableListOf<FlatTab>()
         rawCatalogs.forEach { catalog ->
-            if (catalog.type.equals("collection", true) || !catalog.supportsHome() ||
-                (catalog.requiresExtra("skip") && !catalog.supportsExtra("skip"))) return@forEach
+            if (catalog.type.equals("collection", true) || !catalog.homeSelectable()) return@forEach
             val catalogId = catalog.id ?: ""
             val catalogType = catalog.type ?: "movie"
             val catalogName = catalog.name ?: catalogId
@@ -2189,10 +2117,11 @@ open class StremioC(
             if (!showHome || !isAddonEnabled()) return emptyList()
             val context = CloudStreamApp.context ?: return emptyList()
             val manifestPrefs = context.getSharedPreferences("StremioC_Manifest", Context.MODE_PRIVATE)
+            val prefs = context.getSharedPreferences("StremioC", Context.MODE_PRIVATE)
             val currentUrl = stremioManifestUrl(mainUrl)
+            migrateStremioCatalogSettings(prefs, mainUrl)
             val raw = stremioReadManifest(manifestPrefs, mainUrl)
             if (!raw.isNullOrBlank()) {
-                val prefs = context.getSharedPreferences("StremioC", Context.MODE_PRIVATE)
                 val addonKey = stremioCatalogKey(mainUrl)
                 val homeSettings = prefs.all.filterKeys {
                     it == "catalog_order_$addonKey" || it.startsWith("tab_enabled_${addonKey}_") ||
@@ -2204,31 +2133,31 @@ open class StremioC(
                         return prepared.data
                     }
                 }
-                val built = buildMainPageData()
+                val built = buildMainPageData(prefs, raw)
                 if (built.isNotEmpty()) {
                     preparedMainPageData = PreparedMainPageData(currentUrl, signature, built)
                 }
                 return built
             }
-            return buildMainPageData()
+            return buildMainPageData(prefs, raw)
         }
 
     private fun getCatalogStateKey(request: MainPageRequest): String {
         return "$mainUrl|${request.data}"
+    }
+    private fun homeStateKey(target: CatalogShortcutTarget): String? {
+        val path = "/catalog/${target.type.urlEncodeLocal()}/${target.catalogId.urlEncodeLocal()}"
+        val tab = mainPage.firstOrNull {
+            it.data.startsWith("$path/") || it.data.startsWith("$path.json")
+        } ?: return null
+        return "$mainUrl|${tab.data}"
     }
 
     internal fun homeCursorFor(target: CatalogShortcutTarget, visible: List<SearchResponse>): Int? {
         if (visible.isEmpty()) {
             return null
         }
-        val path = "/catalog/${target.type.urlEncodeLocal()}/${target.catalogId.urlEncodeLocal()}"
-        val tab = mainPage.firstOrNull {
-            it.data.startsWith("$path/") || it.data.startsWith("$path.json")
-        }
-        if (tab == null) {
-            return null
-        }
-        val stateKey = "$mainUrl|${tab.data}"
+        val stateKey = homeStateKey(target) ?: return null
         val offsets = catalogHomeCursors[stateKey]
         if (offsets == null) {
             return null
@@ -2257,15 +2186,7 @@ open class StremioC(
         if (rawCount < 0) {
             return null
         }
-        val path = "/catalog/" + target.type.urlEncodeLocal() + "/" +
-            target.catalogId.urlEncodeLocal()
-        val tab = mainPage.firstOrNull {
-            it.data.startsWith("$path/") || it.data.startsWith("$path.json")
-        }
-        if (tab == null) {
-            return null
-        }
-        val stateKey = mainUrl + "|" + tab.data
+        val stateKey = homeStateKey(target) ?: return null
         return pageMutex.withLock {
             val currentSkip = catalogSkipState[stateKey]
             val active = activePageRequests.keys.count { it.startsWith("$stateKey|page=") }
@@ -2715,7 +2636,7 @@ open class StremioC(
         }
 
         val normalizedId = try { normalizeId(res.id ?: "") } catch (e: Exception) { res.id ?: "" }
-        val encodedId = normalizedId.urlEncode()
+        val encodedId = normalizedId.urlEncodeLocal()
 
         val authoritativeMetaUrl = getUnifiedMetaUrl(res.type ?: "movie", res.id ?: "")
         val reuseHintedMeta = hintMatchesAuthoritative && hintedMetaUrl == authoritativeMetaUrl
@@ -2946,9 +2867,10 @@ open class StremioC(
             if (seenStremioSubtitles.add(sub.url)) subtitleCallback(sub)
         }
         val currentMainUrl = loadData.addonUrl?.takeIf { it.isNotBlank() } ?: mainUrl
+        val integrationAddons = getIntegrationStremioAddons(currentMainUrl)
         val stremioSourceNames = Collections.synchronizedSet(mutableSetOf<String>()).apply {
             name.trim().takeIf { it.isNotEmpty() }?.let { add(it.lowercase()) }
-            getIntegrationStremioAddons(currentMainUrl).forEach { addon ->
+            integrationAddons.forEach { addon ->
                 addon.name.trim().takeIf { it.isNotEmpty() }?.let { add(it.lowercase()) }
             }
         }
@@ -2967,30 +2889,33 @@ open class StremioC(
         }
 
         val cleanBaseUrl = currentMainUrl.fixSourceUrl().cleanBaseUrl()
-        val querySuffix = currentMainUrl.substringAfter("?", "").takeIf { it.isNotEmpty() }?.let { "?$it" } ?: ""
+        val querySuffix = currentMainUrl.querySuffix()
 
         val syncSettings = getSyncSettings()
         val libraryUrl = syncSettings.libraryUrl
         val currentCleanUrl = currentMainUrl.cleanBaseUrl().lowercase()
+        val currentManifest = stremioManifestUrl(currentMainUrl)
 
         val savedStreamsAddon = syncSettings.streamsAddonMap[currentCleanUrl]
         val savedSubtitlesAddon = syncSettings.subtitlesAddonMap[currentCleanUrl]
         val libraryAddonDefault = savedStreamsAddon == null && savedSubtitlesAddon == null && mainUrl.isBlank() &&
             libraryUrl.isNotBlank() && currentCleanUrl == libraryUrl.cleanBaseUrl().lowercase() &&
-            stremioManifestUrl(currentMainUrl) !in syncSettings.disabledCatalogUrls
+            currentManifest !in syncSettings.disabledCatalogUrls
         val streamsAddonEnabled = savedStreamsAddon ?: libraryAddonDefault
         val subtitlesAddonEnabled = savedSubtitlesAddon ?: libraryAddonDefault
         val extraUrls = if (streamsAddonEnabled || subtitlesAddonEnabled) {
             syncSettings.streamSubtitleUrls.filter { addon ->
                 val parsed = addon.url.toHttpUrlOrNull()
                 parsed != null && (parsed.scheme == "http" || parsed.scheme == "https")
-            }.filterNot { stremioManifestUrl(it.url) == stremioManifestUrl(currentMainUrl) }
+            }.filterNot { stremioManifestUrl(it.url) == currentManifest }
         } else emptyList()
         val stremioAddons = (syncSettings.catalogAddons + syncSettings.streamSubtitleUrls)
             .distinctBy { stremioManifestUrl(it.url) }
-        val integrationAddons = getIntegrationStremioAddons(currentMainUrl)
-        val cineAddons = integrationAddons.filter { it.fromCineStream }
-        val streamPlayAddons = integrationAddons.filterNot { it.fromCineStream }
+        val ranks = listOf(
+            stremioAddons.map { it.name to stremioManifestUrl(it.url) },
+            integrationAddons.filter { it.fromCineStream }.map { it.name to stremioManifestUrl(it.url) },
+            integrationAddons.filterNot { it.fromCineStream }.map { it.name to stremioManifestUrl(it.url) }
+        )
         fun rankSubtitle(sub: SubtitleFile, group: Int, addonUrl: String? = null) {
             if (sub.url.isBlank()) return
             // Retain details from direct integration callbacks as well as Stremio API responses.
@@ -2999,15 +2924,10 @@ open class StremioC(
                 if (subtitleDetailByUrl[sub.url] == null) subtitleDetailByUrl[sub.url] = originalDetail
             }
             val source = subtitleSourceByUrl[sub.url] ?: sub.lang.substringAfterLast(" — ", "").trim()
-            val addons = when (group) {
-                0 -> stremioAddons.map { it.name to it.url }
-                1 -> cineAddons.map { it.name to it.url }
-                2 -> streamPlayAddons.map { it.name to it.url }
-                else -> emptyList()
-            }
-            val index = addons.indexOfFirst { (addonName, url) ->
-                (addonUrl != null && stremioManifestUrl(url) == stremioManifestUrl(addonUrl)) ||
-                    (addonUrl == null && addonName.isNotBlank() && addonName.equals(source, true))
+            val manifest = addonUrl?.let(::stremioManifestUrl)
+            val index = ranks.getOrNull(group).orEmpty().indexOfFirst { (addonName, url) ->
+                if (manifest != null) manifest == url
+                else addonName.isNotBlank() && addonName.equals(source, true)
             }
             val priority = when {
                 group == 0 && index >= 0 -> 1_000 + index
@@ -3021,72 +2941,54 @@ open class StremioC(
             }
         }
 
-        fun stremioSubtitleFrom(addonUrl: String, group: Int = 0): (SubtitleFile) -> Unit = { sub ->
+        fun emitRanked(sub: SubtitleFile, addonUrl: String?, group: Int) {
             rankSubtitle(sub, group, addonUrl)
             emitUniqueSubtitle(sub)
         }
-        fun integratedSubtitleFrom(group: Int): (SubtitleFile) -> Unit = { sub ->
-            rankSubtitle(sub, group)
-            emitUniqueSubtitle(sub)
-        }
-        fun extractorSubtitleFrom(addonUrl: String, group: Int = 0): (SubtitleFile) -> Unit = { sub ->
-            rankSubtitle(sub, group, addonUrl)
-            emitUniqueSubtitle(sub)
-        }
+        fun subtitleFrom(addonUrl: String?, group: Int = 0): (SubtitleFile) -> Unit =
+            { sub -> emitRanked(sub, addonUrl, group) }
 
         val requestedSubtitleUrls = Collections.synchronizedSet(mutableSetOf<String>())
 
         suspend fun animeSubtitleRequestType(addonUrl: String): String? {
             val manifestUrl = stremioManifestUrl(addonUrl)
-            fun cached(): Pair<String?, Long>? = synchronized(subtitleAnimeManifestCache) {
-                stremioCacheMemoryRead(subtitleAnimeManifestCache[manifestUrl], 3_600_000L)
-            }
-            cached()?.let { return it.first }
-            val mutex = subtitleAnimeManifestLocks.getOrPut(manifestUrl) { Mutex() }
-            mutex.lock()
-            try {
-                cached()?.let { return it.first }
+            return addonMetaScope.sharedRequest(subtitleManifestFlights, manifestUrl) {
                 val prefs = CloudStreamApp.context
                     ?.getSharedPreferences("StremioC_Manifest", Context.MODE_PRIVATE)
                 val raw = prefs?.let { stremioReadManifest(it, addonUrl, requireFresh = true) }
-                    ?: runSuspendCatching {
-                        val response = customSession.get(manifestUrl, timeout = 5L)
-                        val text = response.text
-                        val policy = stremioManifestCachePolicy(response.headers.toList())
-                        if (text.isNotBlank() && !policy.noStore && policy.ttlMs > 0L) {
-                            prefs?.edit()
-                                ?.putString(stremioCatalogKey(addonUrl), text)
-                                ?.putLong("manifest_saved_at_" + stremioCatalogKey(addonUrl), System.currentTimeMillis())
-                                ?.putLong("manifest_ttl_ms_" + stremioCatalogKey(addonUrl), policy.ttlMs)
-                                ?.apply()
-                        }
-                        text
-                    }.getOrNull()
-                val manifest = raw?.let { runCatching { org.json.JSONObject(it) }.getOrNull() }
-                val types = manifest?.optJSONArray("types")
-                val resources = manifest?.optJSONArray("resources")
-                val supportsAnime = types != null && (0 until types.length()).any {
+                val cached = raw?.let { runCatching { org.json.JSONObject(it) }.getOrNull() }
+                    ?.takeIf { it.optJSONArray("resources") != null || it.optJSONArray("catalogs") != null }
+                val manifest = cached ?: runSuspendCatching {
+                    val response = customSession.get(manifestUrl, timeout = 5L)
+                    if (response.code !in 200..299) return@runSuspendCatching null
+                    val text = response.text
+                    val parsed = org.json.JSONObject(text)
+                    if (parsed.optJSONArray("resources") == null && parsed.optJSONArray("catalogs") == null)
+                        return@runSuspendCatching null
+                    val policy = stremioManifestCachePolicy(response.headers.toList())
+                    if (prefs != null) {
+                        saveManifest(prefs, manifestUrl, text, policy, parsed.optString("version").takeIf { it.isNotBlank() })
+                    }
+                    parsed
+                }.getOrNull() ?: return@sharedRequest null
+                val types = manifest.optJSONArray("types") ?: return@sharedRequest null
+                val resources = manifest.optJSONArray("resources")
+                val supportsAnime = (0 until types.length()).any {
                     types.optString(it).equals("anime", true)
                 }
                 val supportsSubtitles = resources != null && (0 until resources.length()).any {
                     val entry = resources.opt(it)
                     entry == "subtitles" || (entry as? org.json.JSONObject)?.optString("name") == "subtitles"
                 }
-                val prefixes = manifest?.optJSONArray("idPrefixes")
+                val prefixes = manifest.optJSONArray("idPrefixes")
                 val supportsAniList = prefixes == null || (0 until prefixes.length()).any {
                     "anilist:".startsWith(prefixes.optString(it), true)
                 }
-                val type = if (supportsAnime && supportsSubtitles && supportsAniList) {
-                    if (types != null && (0 until types.length()).any { types.optString(it) == "series" })
+                if (supportsAnime && supportsSubtitles && supportsAniList) {
+                    if ((0 until types.length()).any { types.optString(it) == "series" })
                         "series" else "anime"
                 } else null
-                synchronized(subtitleAnimeManifestCache) {
-                    subtitleAnimeManifestCache[manifestUrl] = type to System.currentTimeMillis()
-                }
-                return type
-            } finally {
-                mutex.unlock()
-            }
+            }.await()
         }
 
         suspend fun fetchStremioSubtitles(
@@ -3117,12 +3019,9 @@ open class StremioC(
                 return
             }
 
-            val subtitleSuffix = addonUrl.substringAfter("?", "")
-                .takeIf { it.isNotEmpty() }
-                ?.let { "?$it" }
-                ?: ""
+            val subtitleSuffix = addonUrl.querySuffix()
             val subtitleRequestUrl =
-                "$cleanSubtitleBase/subtitles/$requestType/${subId.urlEncode()}.json$subtitleSuffix"
+                "$cleanSubtitleBase/subtitles/$requestType/${subId.urlEncodeLocal()}.json$subtitleSuffix"
 
             val animeIdRequest = subId.startsWith("anilist:", ignoreCase = true)
             if (!requestedSubtitleUrls.add(subtitleRequestUrl)) {
@@ -3137,7 +3036,7 @@ open class StremioC(
                     ?: name.takeIf { addonUrl == currentMainUrl && !it.equals("StremioC", true) }
                 res?.subtitles?.let { entries -> entries.forEachIndexed { position, sub ->
                     sub.toCloudStreamSubtitle(addonSource, preferredName, sub.translationSourceLanguage(entries))?.let { file ->
-                        stremioSubtitleFrom(addonUrl, group)(file)
+                        emitRanked(file, addonUrl, group)
                     }
                 } }
             }.onFailure { error ->
@@ -3150,10 +3049,15 @@ open class StremioC(
         val animeRouteDeferred = async(Dispatchers.IO, start = CoroutineStart.LAZY) {
             if (!actualIsMovie) resolveAnimeEpisodeRoute(loadData) else null
         }
-        val mappingDeferred = async(Dispatchers.IO, start = CoroutineStart.LAZY) {
+        // A local anime type and the external provider's series type can differ.
+        val mediaByType = mutableMapOf<String, IntegrationData>()
+        suspend fun mediaFor(type: String): IntegrationData {
             val route = animeRouteDeferred.await()
-            val mapped = route?.mapping
-            mapped
+            return synchronized(mediaByType) {
+                mediaByType.getOrPut(type) {
+                    integrationData(loadData, type, globalId, globalSeason, globalEpisode, route?.mapping, route)
+                }
+            }
         }
 
         suspend fun fetchAniListSubtitles(
@@ -3219,7 +3123,6 @@ open class StremioC(
             streams: List<Stream>?,
             source: String,
             subtitleHandler: (SubtitleFile) -> Unit,
-            extractorSubtitleHandler: (SubtitleFile) -> Unit,
             category: String,
             preferredName: String? = null,
             addonUrl: String? = null,
@@ -3230,7 +3133,7 @@ open class StremioC(
             val jobs = streams.orEmpty().map { stream -> async(Dispatchers.IO) {
                 val readyLinks = Collections.synchronizedList(mutableListOf<ExtractorLink>())
                 withStreamCallback(category) {
-                    stream.runCallback(this@StremioC, source, subtitleHandler, extractorSubtitleHandler,
+                    stream.runCallback(this@StremioC, source, subtitleHandler,
                         { readyLinks.add(it) }, preferredName, addonUrl, emitLinks, emitSubtitles,
                         extractorFlights)
                 }
@@ -3264,22 +3167,21 @@ open class StremioC(
                     cineSubtitleLimiter.withPermit {
                         val base = addon.url.fixSourceUrl().cleanBaseUrl()
                         if (base.isBlank()) return@withPermit
-                        val suffix = addon.url.substringAfter("?", "").takeIf { it.isNotEmpty() }
-                            ?.let { "?$it" } ?: ""
-                        val requestUrl = "$base/stream/$type/${id.urlEncode()}.json$suffix"
+                        val suffix = addon.url.querySuffix()
+                        val requestUrl = "$base/stream/$type/${id.urlEncodeLocal()}.json$suffix"
                         if (!cineSubtitleRequests.add(requestUrl)) {
                             return@withPermit
                         }
                         runSuspendCatching {
                             val text = customSession.get(requestUrl, timeout = 30L).text
-                            val response = if (text.isNotBlank()) parseJson<StreamsResponse>(text) else null
+                            val response = parseStreams(text)
                             response?.streams.orEmpty().forEach { stream ->
                                 if (stream.url == null && stream.infoHash == null &&
                                     stream.externalUrl == null && stream.ytId == null) return@forEach
                                 stream.subtitles.forEachIndexed { position, sub ->
                                     sub.toCloudStreamSubtitle(addon.name, addon.name,
                                         sub.translationSourceLanguage(stream.subtitles))?.let { file ->
-                                        stremioSubtitleFrom(addon.url, 1)(file)
+                                        emitRanked(file, addon.url, 1)
                                     }
                                 }
                             }
@@ -3303,7 +3205,7 @@ open class StremioC(
                                 stream.copy(title = loadData.embeddedStreamTitle) else stream
                         }
                         val count = emitOrderedAddonStreams(namedStreams, name,
-                            stremioSubtitleFrom(currentMainUrl), extractorSubtitleFrom(currentMainUrl),
+                            subtitleFrom(currentMainUrl),
                             "embedded", addonUrl = currentMainUrl)
                     }
                 }
@@ -3313,12 +3215,12 @@ open class StremioC(
                 if (cleanBaseUrl.isNotBlank() && request != null) {
                     suspend fun fetchMainStreams(route: Pair<String, String>): Int =
                         runSuspendCatching {
-                            val streamRequestUrl = "$cleanBaseUrl/stream/${route.first}/${route.second.urlEncode()}.json$querySuffix"
+                            val streamRequestUrl = "$cleanBaseUrl/stream/${route.first}/${route.second.urlEncodeLocal()}.json$querySuffix"
                             val response = customSession.get(streamRequestUrl, timeout = 30L)
                             val text = response.text
                             val res = parseStreams(text)
                             val emitted = emitOrderedAddonStreams(res?.streams, name,
-                                stremioSubtitleFrom(currentMainUrl), extractorSubtitleFrom(currentMainUrl),
+                                subtitleFrom(currentMainUrl),
                                 "main", addonUrl = currentMainUrl)
                             emitted
                         }.onFailure { error ->
@@ -3362,8 +3264,7 @@ open class StremioC(
                                 val addonUrl = addon.url
                                 val actualUrl = addonUrl.fixSourceUrl()
                                 val base = actualUrl.cleanBaseUrl()
-                                val suffix = actualUrl.substringAfter("?", "").takeIf { it.isNotEmpty() }
-                                    ?.let { "?$it" } ?: ""
+                                val suffix = actualUrl.querySuffix()
                                 val season = if (loadData.originalAnimeId != null || integrationImdbId == null) loadData.season else globalSeason
                                 val episode = if (loadData.originalAnimeId != null || integrationImdbId == null) loadData.episode else globalEpisode
                                 val extraType = if (loadData.originalAnimeId != null) targetType else integrationTargetType
@@ -3375,12 +3276,12 @@ open class StremioC(
                                 runAllAsync({
                                     if (request != null && base.isNotBlank()) {
                                         suspend fun fetchExtraStreams(route: Pair<String, String>): Int = runSuspendCatching {
-                                            val requestUrl = "$base/stream/${route.first}/${route.second.urlEncode()}.json$suffix"
+                                            val requestUrl = "$base/stream/${route.first}/${route.second.urlEncodeLocal()}.json$suffix"
                                             val response = customSession.get(requestUrl, timeout = 30L)
                                             val text = response.text
                                             val streams = parseStreams(text)
                                             val emitted = emitOrderedAddonStreams(streams?.streams, source,
-                                                stremioSubtitleFrom(addonUrl), extractorSubtitleFrom(addonUrl),
+                                                subtitleFrom(addonUrl),
                                                 "extra", addon.name, addonUrl, streamsAddonEnabled, subtitlesAddonEnabled)
                                             val resultCount = if (streamsAddonEnabled) emitted
                                                 else streams?.streams?.count { it.subtitles.isNotEmpty() } ?: 0
@@ -3433,39 +3334,31 @@ open class StremioC(
                 }
             },
             {
-                invokeCineStream(loadData, integrationTargetType, globalId, globalSeason, globalEpisode, isCasting, integratedSubtitleFrom(1), wrappedCallback, mappingDeferred, animeRouteDeferred, ::fetchCineInlineSubtitles)
+                invokeCineStream(loadData, integrationTargetType, ::mediaFor, isCasting, subtitleFrom(null, 1), wrappedCallback, ::fetchCineInlineSubtitles)
             },
             {
-                invokeTmdbStremioIntegrationFallback(
-                    loadData,
-                    targetType,
-                    globalId,
-                    globalSeason,
-                    globalEpisode,
-                    { sub, url, group -> stremioSubtitleFrom(url, group)(sub) },
-                    { sub, url, group -> extractorSubtitleFrom(url, group)(sub) },
-                    wrappedCallback,
-                    mappingDeferred.await(), animeRouteDeferred.await()
-                )
+                if (integrationAddons.isNotEmpty() && (targetType == "movie" || targetType == "series")) {
+                    invokeTmdbStremioIntegrationFallback(
+                        targetType, mediaFor(targetType), integrationAddons, ::emitRanked, wrappedCallback
+                    )
+                }
             },
             {
-                invokeStreamPlay(loadData, integrationTargetType, globalId, globalSeason, globalEpisode, isCasting, integratedSubtitleFrom(2), wrappedCallback, mappingDeferred, animeRouteDeferred)
+                invokeStreamPlay(loadData, integrationTargetType, ::mediaFor, isCasting, subtitleFrom(null, 2), wrappedCallback)
             },
             {
                 if (isCatalogIntegrationEnabled("vixsrc_integration_enabled", currentMainUrl)) {
-                    val media = integrationData(loadData, targetType, globalId, globalSeason, globalEpisode,
-                        mappingDeferred.await(), animeRouteDeferred.await())
+                    val media = mediaFor(targetType)
                     val useTmdb = media.tmdbId != null && (media.isMovie ||
                         media.tmdbSeason != null && media.tmdbEpisode != null)
                     VixSrcExtractor.invokeVixSrc(
                         if (useTmdb) media.tmdbId?.toString() else media.imdbId, targetType,
                         if (useTmdb) media.tmdbSeason else media.imdbSeason,
                         if (useTmdb) media.tmdbEpisode else media.imdbEpisode,
-                        integratedSubtitleFrom(3), wrappedCallback)
+                        subtitleFrom(null, 3), wrappedCallback)
                 }
             }
         )
-        mappingDeferred.cancel()
         animeRouteDeferred.cancel()
         }
         return true
@@ -4383,18 +4276,7 @@ open class StremioC(
         }
         if (!manifestName.isNullOrBlank() && !manifestName.equals("StremioC", true)) return manifestName
 
-        val savedJson = context.getSharedPreferences("StremioC", Context.MODE_PRIVATE)
-            .getString("stremio_saved_links", null) ?: return null
-        val saved = runCatching { org.json.JSONArray(savedJson) }.getOrNull() ?: return null
-        val target = stremioManifestUrl(addonUrl)
-        for (i in 0 until saved.length()) {
-            val entry = saved.optJSONObject(i) ?: continue
-            val link = entry.optString("link").takeIf { it.isNotBlank() } ?: continue
-            if (stremioManifestUrl(link) != target) continue
-            val declaredName = entry.optString("name").trim()
-            if (declaredName.isNotBlank() && !declaredName.equals("StremioC", true)) return declaredName
-        }
-        return null
+        return getSyncSettings().declaredNames[stremioManifestUrl(addonUrl)]
     }
 
     private fun isCatalogIntegrationEnabled(prefKey: String, catalogUrl: String?): Boolean {
@@ -4411,7 +4293,7 @@ open class StremioC(
         return state ?: isIntegrationEnabled(prefKey)
     }
 
-    private fun getIntegrationStremioAddons(catalogUrl: String? = null): List<IntegrationStremioAddon> {
+    private fun getIntegrationStremioAddons(catalogUrl: String): List<IntegrationStremioAddon> {
         val context = CloudStreamApp.context ?: return emptyList()
         val addons = linkedMapOf<Pair<String, Boolean>, IntegrationStremioAddon>()
 
@@ -4460,22 +4342,12 @@ open class StremioC(
     }
 
     private suspend fun invokeTmdbStremioIntegrationFallback(
-        loadData: LoadData,
         targetType: String,
-        globalId: String?,
-        globalSeason: Int?,
-        globalEpisode: Int?,
-        stremioSubtitleCallback: (SubtitleFile, String, Int) -> Unit,
-        extractorSubtitleCallback: (SubtitleFile, String, Int) -> Unit,
-        callback: (ExtractorLink) -> Unit,
-        mapping: AnimeSeasonMapping?,
-        route: AnimeEpisodeRoute?
+        media: IntegrationData,
+        addons: List<IntegrationStremioAddon>,
+        emitRanked: (SubtitleFile, String?, Int) -> Unit,
+        callback: (ExtractorLink) -> Unit
     ) {
-        if (targetType != "movie" && targetType != "series") {
-            return
-        }
-
-        val media = integrationData(loadData, targetType, globalId, globalSeason, globalEpisode, mapping, route)
         if (!media.imdbId.isNullOrBlank() && (media.isMovie || media.imdbSeason != null && media.imdbEpisode != null)) {
             return
         }
@@ -4490,9 +4362,7 @@ open class StremioC(
         } else {
             "tmdb:$tmdbId"
         }
-        val encodedId = stremioId.urlEncode()
-        val addons = getIntegrationStremioAddons(loadData.addonUrl)
-        if (addons.isEmpty()) return
+        val encodedId = stremioId.urlEncodeLocal()
 
         supervisorScope {
             addons.map { addon ->
@@ -4501,10 +4371,7 @@ open class StremioC(
                         val cleanBaseUrl = addon.url.fixSourceUrl().cleanBaseUrl()
                         if (cleanBaseUrl.isBlank()) return@runSuspendCatching
 
-                        val querySuffix = addon.url.substringAfter("?", "")
-                            .takeIf { it.isNotEmpty() }
-                            ?.let { "?$it" }
-                            ?: ""
+                        val querySuffix = addon.url.querySuffix()
 
                         if (addon.subtitleOnly) {
                             val requestUrl = "$cleanBaseUrl/subtitles/$targetType/${encodedId}.json$querySuffix"
@@ -4512,24 +4379,19 @@ open class StremioC(
                             val res = if (text.isNotBlank()) parseJson<SubtitlesResponse>(text) else null
                             res?.subtitles?.forEachIndexed { position, sub ->
                                 sub.toCloudStreamSubtitle(addon.name)?.let { subFile ->
-                                    stremioSubtitleCallback(subFile, addon.url, if (addon.fromCineStream) 1 else 2)
+                                    emitRanked(subFile, addon.url, if (addon.fromCineStream) 1 else 2)
                                 }
                             }
                         } else {
                             val requestUrl = "$cleanBaseUrl/stream/$targetType/${encodedId}.json$querySuffix"
                             val response = customSession.get(requestUrl, timeout = 30L)
                             val text = response.text
-                            val res = if (text.isNotBlank()) parseJson<StreamsResponse>(text) else null
+                            val res = parseStreams(text)
                             res?.streams?.forEach { stream ->
                                 stream.runCallback(
                                     this@StremioC,
                                     addon.name,
-                                    { subFile ->
-                                        stremioSubtitleCallback(subFile, addon.url, if (addon.fromCineStream) 1 else 2)
-                                    },
-                                    { subFile ->
-                                        extractorSubtitleCallback(subFile, addon.url, if (addon.fromCineStream) 1 else 2)
-                                    },
+                                    { subFile -> emitRanked(subFile, addon.url, if (addon.fromCineStream) 1 else 2) },
                                     callback,
                                     addonUrl = addon.url
                                 )
@@ -4546,14 +4408,10 @@ open class StremioC(
     private suspend fun invokeCineStream(
         loadData: LoadData,
         targetType: String,
-        globalId: String?,
-        globalSeason: Int?,
-        globalEpisode: Int?,
+        mediaFor: suspend (String) -> IntegrationData,
         isCasting: Boolean,
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit,
-        mappingDeferred: Deferred<AnimeSeasonMapping?>?,
-        animeRouteDeferred: Deferred<AnimeEpisodeRoute?>,
         inlineSubtitleLoader: suspend (Map<String, Any?>) -> Unit,
     ) {
         if (!isCatalogIntegrationEnabled("cinestream_integration_enabled", loadData.addonUrl)) {
@@ -4567,8 +4425,7 @@ open class StremioC(
             val cineStreamProvider = getCineStreamProvider() ?: run {
                 return
             }
-            val media = integrationData(loadData, targetType, globalId, globalSeason, globalEpisode,
-                mappingDeferred?.await(), animeRouteDeferred.await())
+            val media = mediaFor(targetType)
             val originalSpecial = media.originalImdbEpisode && media.imdbSeason == 0
             val linksFound = java.util.concurrent.atomic.AtomicInteger(0)
             val trackedCallback: (ExtractorLink) -> Unit = { link ->
@@ -4636,14 +4493,10 @@ open class StremioC(
     private suspend fun invokeStreamPlay(
         loadData: LoadData,
         targetType: String,
-        globalId: String?,
-        globalSeason: Int?,
-        globalEpisode: Int?,
+        mediaFor: suspend (String) -> IntegrationData,
         isCasting: Boolean,
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit,
-        mappingDeferred: Deferred<AnimeSeasonMapping?>?,
-        animeRouteDeferred: Deferred<AnimeEpisodeRoute?>,
     ) {
         if (!isCatalogIntegrationEnabled("streamplay_integration_enabled", loadData.addonUrl)) {
             return
@@ -4653,8 +4506,7 @@ open class StremioC(
         }
 
         try {
-            val media = integrationData(loadData, targetType, globalId, globalSeason, globalEpisode,
-                mappingDeferred?.await(), animeRouteDeferred.await())
+            val media = mediaFor(targetType)
             val originalSpecial = media.originalImdbEpisode && media.imdbSeason == 0
             val streamPlayProvider = getStreamPlayProvider()
             suspend fun callStreamPlay(route: String, payload: Map<String, Any?>) {
@@ -4871,6 +4723,8 @@ open class StremioC(
                 ?: options.firstOrNull { it.equals("All", ignoreCase = true) }
         } else null
 
+        fun homeSelectable(): Boolean = supportsHome() && (!requiresExtra("skip") || supportsExtra("skip"))
+
         fun supportsHome(): Boolean {
             if (type.equals("collection", true)) return !id.isNullOrBlank() && browseBlockReason() == null
             if (showInHome == false) return false
@@ -4904,7 +4758,7 @@ open class StremioC(
             val allMetasWithType = coroutineScope {
                 activeTypes.map { type ->
                     async(Dispatchers.IO) {
-                        val path = "/catalog/${type}/${id}/search=${query.urlEncode()}.json"
+                        val path = "/catalog/${type}/${id}/search=${query.urlEncodeLocal()}.json"
                         fetchMetas(provider, path).map { it to type }
                     }
                 }.awaitAll().flatten()
@@ -5471,35 +5325,7 @@ open class StremioC(
             
             var fetchedRecommendations: List<RecommendationCandidate>? = null
 
-            val detailAppend = if (isMovie) "release_dates,images,videos,external_ids,recommendations,translations" else "content_ratings,images,videos,external_ids,recommendations,translations"
-            val videoLanguages = if (tmdbMediaType == "tv") arrayOf(
-                "include_video_language" to tmdbTrailerLanguages().joinToString(",")
-            ) else emptyArray()
-            val detailUrl = provider.buildTmdbUrl("/$tmdbMediaType/$tmdbIdStr",
-                "append_to_response" to detailAppend, "include_image_language" to tmdbLogoLanguages(),
-                *videoLanguages)
-            val cacheKey = detailUrl
-            val fromRam = stremioCacheMemoryRead(tmdbDetailsCache[cacheKey], METADATA_CACHE_TTL)
-            val cached = fromRam ?: MetadataDiskCache.read("detail", cacheKey)?.let { (json, stamp) ->
-                runCatching { parseJson<TmdbDetailResponse>(json) }.getOrNull()?.let { value ->
-                    Pair(value, stamp).also {
-                    tmdbDetailsCache[cacheKey] = it
-                }
-                }
-            }
-            val detailRes = preFetchedDetail ?: if (cached != null) {
-                cached.first
-            } else {
-                val text = run { fetchSharedMetadataText(detailUrl) }
-                val fetched = run {
-                    if (text.isNotBlank()) parseJson<TmdbDetailResponse>(text) else null
-                }
-                if (fetched != null) {
-                    tmdbDetailsCache[cacheKey] = Pair(fetched, System.currentTimeMillis())
-                    MetadataDiskCache.write("detail", cacheKey, text)
-                }
-                fetched
-            }
+            val detailRes = preFetchedDetail ?: provider.tmdbDetail(tmdbIdStr, tmdbMediaType, isMovie)
 
             if (detailRes == null) {
                 
@@ -5853,14 +5679,7 @@ open class StremioC(
                         else video.imdbEpisode ?: video.episode ?: video.number
 
                     val rawEpImdbId = video.imdb_id ?: finalImdbId
-                    val epImdbId = rawEpImdbId?.let { idStr ->
-                        val parts = idStr.split(":")
-                        if (provider.isLibraryAnimeId(idStr) || idStr.startsWith("tmdb:")) {
-                            if (parts.size >= 2) "${parts[0]}:${parts[1]}" else idStr
-                        } else {
-                            parts[0]
-                        }
-                    }
+                    val epImdbId = rawEpImdbId?.let(provider::parentMediaId)
 
                     val isSpecial = video.seasonNumber == 0
                     val mapping = if (isSpecial) null else animeEpisodeSeasons[displaySeason]
@@ -6471,14 +6290,7 @@ open class StremioC(
             val finalKitsuId = imdbSyncMapping?.kitsuId?.toIntOrNull()?.takeIf { it > 0 }
                 ?: fetchedKitsuId?.toIntOrNull()?.takeIf { it > 0 }
                 ?: originalTrackerId?.takeIf { originalAnimeId?.startsWith("kitsu:") == true }
-            val cleanImdbId = finalImdbId?.let { idStr ->
-                val parts = idStr.split(":")
-                if (provider.isLibraryAnimeId(idStr) || idStr.startsWith("tmdb:")) {
-                    if (parts.size >= 2) "${parts[0]}:${parts[1]}" else idStr
-                } else {
-                    parts[0]
-                }
-            }
+            val cleanImdbId = finalImdbId?.let(provider::parentMediaId)
             val cleanTmdbId = tmdbIdStr?.substringBefore(":")
             val tmdbRecommendations = tmdbData?.fetchedRecommendations
             val recommendationJob = resolvedSimklJob
@@ -6679,15 +6491,24 @@ open class StremioC(
                 trailers = NoNativeTrailerPreview()
             }
 
+            val seasonCounts = finalVideos.orEmpty().asSequence().mapNotNull { it.seasonNumber }
+                .filter { it > 0 }.groupingBy { it }.eachCount()
+            fun LoadResponse.finishDetail(metaUrl: String): LoadResponse {
+                plot = finalDescription
+                tags = finalGenre
+                recommendations = recommendationsForPage
+                contentRating = finalAgeRating
+                finalLogo?.let { logoUrl = it }
+                scheduleRecommendationRefresh(provider, metaUrl, relations, tmdbRecommendations, recommendationJob, currentIdentity, recommendationEntry, expandedRelations)
+                attachMappedIds()
+                return this
+            }
             if (finalVideos.isNullOrEmpty() || isSingleMovie(finalType, finalVideos)) {
                 val metaUrl = provider.getUnifiedMetaUrl(finalType ?: "movie", this@CatalogEntry.id ?: "")
                 StremioC.animeAudioByUrl[metaUrl] = isAnimeMedia
                 StremioC.episodeBasedByUrl[metaUrl] = false
                 StremioC.seasonalAnimeByUrl.remove(metaUrl)
-                StremioC.seasonEpisodeCountsByUrl[metaUrl] = finalVideos.orEmpty()
-                    .mapNotNull { video -> video.seasonNumber?.takeIf { it > 0 }?.let { it to video } }
-                    .groupBy({ it.first }, { it.second })
-                    .mapValues { (_, videos) -> videos.size }
+                StremioC.seasonEpisodeCountsByUrl[metaUrl] = seasonCounts
                 StremioC.genreCatalogsByUrl[metaUrl] = genreTargets
                 val resolvedMovieId = if (finalType != "movie" && finalType != "series" && finalVideos?.size == 1) {
                     finalVideos[0].id ?: movieId
@@ -6722,18 +6543,11 @@ open class StremioC(
                     )
                 ) {
                     posterUrl = finalPoster; backgroundPosterUrl = finalBackground; score = Score.from10(finalRatingValue); year = finalYear
-                    this.plot = finalDescription
-                    this.tags = finalGenre
-                    this.recommendations = recommendationsForPage
                     this.duration = stremioRuntimeMinutes(detailedEntry.runtime ?: this@CatalogEntry.runtime)
                         ?: finalVideos?.singleOrNull()?.runtime?.let(::stremioRuntimeMinutes)
                         ?: tmdbData?.fetchedRuntime
-                    this.contentRating = finalAgeRating
-                    finalLogo?.let { this.logoUrl = it }
-
                 } }
-                scheduleRecommendationRefresh(provider, metaUrl, relations, tmdbRecommendations, recommendationJob, currentIdentity, recommendationEntry, expandedRelations)
-                return@coroutineScope run { response.apply { attachMappedIds() } }
+                return@coroutineScope response.finishDetail(metaUrl)
 
             } else {
                 val representativeRunTime = stremioRuntimeMinutes(detailedEntry.runtime ?: this@CatalogEntry.runtime)
@@ -6811,10 +6625,7 @@ open class StremioC(
                     StremioC.seasonalAnimeByUrl[metaUrl] =
                         cleanImdbId?.takeIf { IMDB_ID_REGEX.matches(it) } to specialsSeason
                 } else StremioC.seasonalAnimeByUrl.remove(metaUrl)
-                StremioC.seasonEpisodeCountsByUrl[metaUrl] = finalVideos.orEmpty()
-                    .mapNotNull { video -> video.seasonNumber?.takeIf { it > 0 }?.let { it to video } }
-                    .groupBy({ it.first }, { it.second })
-                    .mapValues { (_, videos) -> videos.size }
+                StremioC.seasonEpisodeCountsByUrl[metaUrl] = seasonCounts
                 StremioC.genreCatalogsByUrl[metaUrl] = genreTargets
                 val response = run { provider.newTvSeriesLoadResponse(
                     finalName, metaUrl, finalSeriesType, finalEpisodes
@@ -6857,15 +6668,8 @@ open class StremioC(
                             ?.let { "$it S" } ?: "S"
                         this.seasonNames = listOf(SeasonData(specialsSeason, seasonLabel))
                     }
-                    this.plot = finalDescription
-                    this.tags = finalGenre
-                    this.recommendations = recommendationsForPage
-                    this.contentRating = finalAgeRating
-                    finalLogo?.let { this.logoUrl = it }
-
                 } }
-                scheduleRecommendationRefresh(provider, metaUrl, relations, tmdbRecommendations, recommendationJob, currentIdentity, recommendationEntry, expandedRelations)
-                return@coroutineScope run { response.apply { attachMappedIds() } }
+                return@coroutineScope response.finishDetail(metaUrl)
             }
         }
     }
@@ -7185,7 +6989,6 @@ open class StremioC(
             provider: StremioC,
             sourceName: String,
             stremioSubtitleCallback: (SubtitleFile) -> Unit,
-            extractorSubtitleCallback: (SubtitleFile) -> Unit,
             callback: (ExtractorLink) -> Unit,
             preferredName: String? = null,
             addonUrl: String? = null,
@@ -7235,18 +7038,15 @@ open class StremioC(
                 })
             }
 
-            if ((emitLinks || emitSubtitles) && ytId != null) {
-                val target = "https://m.youtube.com/watch?v=$ytId"
-                val subs = if (emitSubtitles) extractorSubtitleCallback else { _: SubtitleFile -> }
+            if ((emitLinks || emitSubtitles) && (ytId != null || externalUrl != null)) {
+                val subs = if (emitSubtitles) stremioSubtitleCallback else { _: SubtitleFile -> }
                 val links = if (emitLinks) callback else { _: ExtractorLink -> }
-                if (extractorFlights != null) extractorFlights.load("youtube", target, subs, links)
-                else loadExtractor(target, subs, links)
-            }
-            if ((emitLinks || emitSubtitles) && externalUrl != null) {
-                val subs = if (emitSubtitles) extractorSubtitleCallback else { _: SubtitleFile -> }
-                val links = if (emitLinks) callback else { _: ExtractorLink -> }
-                if (extractorFlights != null) extractorFlights.load("external", externalUrl, subs, links)
-                else loadExtractor(externalUrl, subs, links)
+                suspend fun extract(kind: String, target: String) {
+                    if (extractorFlights != null) extractorFlights.load(kind, target, subs, links)
+                    else loadExtractor(target, subs, links)
+                }
+                ytId?.let { extract("youtube", "https://m.youtube.com/watch?v=$it") }
+                externalUrl?.let { extract("external", it) }
             }
             if (emitLinks && infoHash != null) {
                 val displayTitle = description ?: title ?: name ?: ""
@@ -7305,7 +7105,7 @@ private object StremioTorrentFiles {
                 tracker.startsWith("http://", true) ||
                 tracker.startsWith("https://", true)) {
                 if (known.add(tracker)) {
-                    added.append("&tr=").append(tracker.urlEncode())
+                    added.append("&tr=").append(tracker.urlEncodeLocal())
                 }
             }
         }
@@ -7530,7 +7330,7 @@ private data class FlatTab(val key: String, val displayName: String, val urlPath
 
 internal fun stremioManifestUrl(source: String): String {
     val base = source.substringBefore("?").trimEnd('/').removeSuffix("/manifest.json")
-    val query = source.substringAfter("?", "").takeIf { it.isNotEmpty() }?.let { "?$it" } ?: ""
+    val query = source.querySuffix()
     return "$base/manifest.json$query"
 }
 
@@ -7595,6 +7395,6 @@ internal fun stremioReadManifest(
     val maxAge = if (requireFresh) prefs.getLong(
         "manifest_ttl_ms_" + key, 3_600_000L
     ).coerceIn(0L, 72L * 60 * 60 * 1000) else 72L * 60 * 60 * 1000
-    val valid = savedAt <= now && now - savedAt <= maxAge
+    val valid = savedAt <= now && (if (requireFresh) now - savedAt < maxAge else now - savedAt <= maxAge)
     return raw.takeIf { valid }
 }

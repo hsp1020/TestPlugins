@@ -345,16 +345,16 @@ object VixSrcExtractor {
         "User-Agent" to USER_AGENT
     )
 
-    private fun embedHeaders(referer: String) = mapOf(
+    private fun browserHeaders(referer: String, embed: Boolean) = linkedMapOf(
         "Referer" to referer,
-        "Accept" to "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8",
+        "Accept" to if (embed) "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8" else "*/*",
         "Accept-Language" to ACCEPT_LANGUAGE,
         "User-Agent" to USER_AGENT,
         "Sec-Ch-Ua" to "\"Chromium\";v=\"137\", \"Not/A)Brand\";v=\"24\"",
         "Sec-Ch-Ua-Mobile" to "?0",
         "Sec-Ch-Ua-Platform" to "\"Linux\"",
-        "Sec-Fetch-Dest" to "iframe",
-        "Sec-Fetch-Mode" to "navigate",
+        "Sec-Fetch-Dest" to if (embed) "iframe" else "empty",
+        "Sec-Fetch-Mode" to if (embed) "navigate" else "cors",
         "Sec-Fetch-Site" to "same-origin"
     )
 
@@ -378,18 +378,7 @@ object VixSrcExtractor {
         referer: String,
         cookie: String,
         includeOrigin: Boolean
-    ): MutableMap<String, String> = linkedMapOf(
-        "Referer" to referer,
-        "Accept" to "*/*",
-        "Accept-Language" to ACCEPT_LANGUAGE,
-        "User-Agent" to USER_AGENT,
-        "Sec-Ch-Ua" to "\"Chromium\";v=\"137\", \"Not/A)Brand\";v=\"24\"",
-        "Sec-Ch-Ua-Mobile" to "?0",
-        "Sec-Ch-Ua-Platform" to "\"Linux\"",
-        "Sec-Fetch-Dest" to "empty",
-        "Sec-Fetch-Mode" to "cors",
-        "Sec-Fetch-Site" to "same-origin"
-    ).apply {
+    ): MutableMap<String, String> = browserHeaders(referer, embed = false).apply {
         if (includeOrigin) put("Origin", BASE_URL)
         if (cookie.isNotEmpty()) put("Cookie", cookie)
     }
@@ -401,32 +390,16 @@ object VixSrcExtractor {
         masterUrl: String,
         cookie: String
     ): MasterResult? {
-        if (!isMovie) {
-            val headers = playerHeaders(embedUrl, cookie, includeOrigin = false)
+        val referers = if (isMovie) listOf("$BASE_URL/", apiUrl, embedUrl) else listOf(embedUrl)
+        for (referer in referers) {
+            val headers = playerHeaders(referer, cookie, includeOrigin = isMovie)
             val text = try {
                 StremioC.customSession.get(masterUrl, headers = headers).text
                     .takeIf { it.trimStart().startsWith("#EXTM3U") }
-            } catch (_: Exception) {
-                null
-            }
-            return MasterResult(text, headers)
-        }
-
-        val candidates = listOf(
-            playerHeaders("$BASE_URL/", cookie, includeOrigin = true),
-            playerHeaders(apiUrl, cookie, includeOrigin = true),
-            playerHeaders(embedUrl, cookie, includeOrigin = true)
-        )
-
-        for (headers in candidates) {
-            val text = try {
-                StremioC.customSession.get(masterUrl, headers = headers).text
-            } catch (_: Exception) {
-                null
-            }
-            if (text?.trimStart()?.startsWith("#EXTM3U") == true) {
-                return MasterResult(text, headers)
-            }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) { null }
+            if (!isMovie || text != null) return MasterResult(text, headers)
         }
         return null
     }
@@ -493,7 +466,7 @@ object VixSrcExtractor {
 
             val embedResponse = StremioC.customSession.get(
                 embedUrl,
-                headers = embedHeaders(requestUrl)
+                headers = browserHeaders(requestUrl, embed = true)
             )
             val playlistData = parsePlaylistData(embedResponse.text) ?: return
             val masterUrl = buildMasterUrl(vid, playlistData, isMovie)

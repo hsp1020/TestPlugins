@@ -400,13 +400,17 @@ internal class RatingPlotImageHook(
     }
 
     fun stop() {
+        app.unregisterActivityLifecycleCallbacks(this)
+        detachHost()
+    }
+
+    private fun detachHost() {
         removeHomeProviderObserver?.invoke()
         removeHomeProviderObserver = null
         homeRoot = null
         homeEntries.detach()
         collectionHome.close()
         clearRatioScreens()
-        app.unregisterActivityLifecycleCallbacks(this)
         host?.supportFragmentManager?.unregisterFragmentLifecycleCallbacks(fragmentCallback)
         watchers.values.toList().forEach { it.detach() }
         watchers.clear()
@@ -415,15 +419,7 @@ internal class RatingPlotImageHook(
 
     private fun use(activity: FragmentActivity) {
         if (host === activity) return
-        removeHomeProviderObserver?.invoke()
-        removeHomeProviderObserver = null
-        homeRoot = null
-        homeEntries.detach()
-        collectionHome.close()
-        clearRatioScreens()
-        host?.supportFragmentManager?.unregisterFragmentLifecycleCallbacks(fragmentCallback)
-        watchers.values.toList().forEach { it.detach() }
-        watchers.clear()
+        detachHost()
         host = activity
         activity.supportFragmentManager.registerFragmentLifecycleCallbacks(fragmentCallback, true)
         ratioFocusTree = activity.window.decorView.viewTreeObserver.also {
@@ -579,17 +575,8 @@ internal class RatingPlotImageHook(
         if (activity is MainActivity) runCatching { use(activity) }
     }
     override fun onActivityDestroyed(activity: Activity) {
-        if (host === activity) {
-        removeHomeProviderObserver?.invoke()
-        removeHomeProviderObserver = null
-        homeRoot = null
-        homeEntries.detach()
-        collectionHome.close()
-        clearRatioScreens()
-        host?.supportFragmentManager?.unregisterFragmentLifecycleCallbacks(fragmentCallback)
-        watchers.values.toList().forEach { it.detach() }
-        watchers.clear(); host = null
-    } }
+        if (host === activity) detachHost()
+    }
     override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) = Unit
     override fun onActivityStarted(activity: Activity) = Unit
     override fun onActivityPaused(activity: Activity) = Unit

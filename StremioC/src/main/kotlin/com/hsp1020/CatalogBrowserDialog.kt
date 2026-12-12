@@ -839,7 +839,7 @@ internal class CatalogBrowserDialog(
             else backCollection()
         }
     }
-    private val catalogEmpty = TextView(activity).apply {
+    private fun emptyLabel() = TextView(activity).apply {
         text = "No results"
         gravity = Gravity.CENTER
         setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
@@ -847,6 +847,7 @@ internal class CatalogBrowserDialog(
         setTextColor(activity.colorFromAttribute(R.attr.textColor))
         visibility = View.GONE
     }
+    private val catalogEmpty = emptyLabel()
     private var showCatalogEnd = false
     private val catalogEndLabel = TextView(activity).apply {
         text = "No more results"
@@ -896,17 +897,8 @@ internal class CatalogBrowserDialog(
     private val inlineAdapter = ParentItemAdapter(
         "StremioCCatalogInlineSearch".hashCode(),
         { click ->
-            if (!closed && (click.action == SEARCH_ACTION_LOAD ||
-                    click.action == SEARCH_ACTION_SHOW_METADATA) &&
-                detailHandoff.acceptMediaClick()) when (click.action) {
-                SEARCH_ACTION_SHOW_METADATA -> SearchHelper.handleSearchClickCallback(click)
-                SEARCH_ACTION_LOAD -> {
-                    val covered = detailHandoff.begin()
-                    if (covered) holdNativeNavigation()
-                    SearchHelper.handleSearchClickCallback(click)
-                    if (!covered) dismiss()
-                }
-            }
+            if (click.action == SEARCH_ACTION_LOAD || click.action == SEARCH_ACTION_SHOW_METADATA)
+                clickMedia(click)
         },
         { item ->
             inlineSheet?.dismiss()
@@ -918,14 +910,7 @@ internal class CatalogBrowserDialog(
         expandCallback = { provider -> scope.launch { inlineModel.expandAndReturn(provider) } }
     )
     private val inlineLoading = ProgressBar(activity).apply { visibility = View.GONE }
-    private val inlineEmpty = TextView(activity).apply {
-        text = "No results"
-        gravity = Gravity.CENTER
-        setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
-        applyStremioCNativeFont(bold = true)
-        setTextColor(activity.colorFromAttribute(R.attr.textColor))
-        visibility = View.GONE
-    }
+    private val inlineEmpty = emptyLabel()
     private var inlineActive = false
     private var inlineSubmitted = false
     private var inlineProviders = emptyList<String>()
@@ -1782,16 +1767,9 @@ internal class CatalogBrowserDialog(
     }
 
     private fun reset() {
-        generation++
         fetchingCatalogs = false
-        job?.cancel()
-        grid.stopScroll()
-        collectionRows.stopScroll()
-        loading = false
-        initialProgress(false)
-        pageProgress(false)
+        stopPageRequest()
         offset = 0
-        autoFillCount = 0
         items.clear()
         collectionFolders.clear()
         clearCollectionMode()
@@ -2357,7 +2335,7 @@ internal class CatalogBrowserDialog(
         level.selected.orEmpty() + ":" + (selectedFolderPages()?.selectedSource ?: -1) +
             ":" + selectedFolderPages()?.selectedGenre.orEmpty()
 
-    private fun stopCollectionRequest() {
+    private fun stopPageRequest() {
         generation++
         job?.cancel()
         grid.stopScroll()
@@ -2403,7 +2381,7 @@ internal class CatalogBrowserDialog(
             saveCollectionScroll(previous)
             collectionParents.add(previous)
         }
-        stopCollectionRequest()
+        stopPageRequest()
         val level = CollectionLevel(title, folders.toMutableList(), selected.id, forceGrid)
         collectionLevel = level
         val state = pages(selected)
@@ -2432,7 +2410,7 @@ internal class CatalogBrowserDialog(
 
     private fun backCollection() {
         if (collectionLevel == null) return
-        stopCollectionRequest()
+        stopPageRequest()
         if (collectionParents.isNotEmpty()) {
             collectionLevel = collectionParents.removeAt(collectionParents.lastIndex)
             showCollectionContent(restore = true)
@@ -2458,7 +2436,7 @@ internal class CatalogBrowserDialog(
         val level = collectionLevel ?: return
         if (level.selected == id || level.rows) return
         saveCollectionScroll(level)
-        stopCollectionRequest()
+        stopPageRequest()
         level.selected = id
         level.folders.firstOrNull { it.id == id }?.let(::pages)
         showCollectionContent(restore = true)
@@ -2470,7 +2448,7 @@ internal class CatalogBrowserDialog(
         val state = selectedFolderPages() ?: return
         if (state.selectedSource == index) return
         saveCollectionScroll(level)
-        stopCollectionRequest()
+        stopPageRequest()
         state.selectedSource = index
         showCollectionContent(restore = true)
         if (items.isEmpty() && hasNext) requestCollectionContent()
@@ -2481,7 +2459,7 @@ internal class CatalogBrowserDialog(
         val state = selectedFolderPages() ?: return
         if (state.selectedGenre == genre || genre !in state.genreOptions) return
         saveCollectionScroll(level)
-        stopCollectionRequest()
+        stopPageRequest()
         state.selectGenre(genre)
         showCollectionContent(restore = true)
         if (items.isEmpty() && hasNext) requestCollectionContent()

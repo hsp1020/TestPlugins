@@ -110,34 +110,36 @@ object SettingsRepository {
     const val PREF_KEY_STREAM_SUBTITLE_URLS = "stream_subtitle_addon_urls"
     const val PREF_KEY_STREAM_SUBTITLE_EXPANDED = "stream_subtitle_urls_expanded"
 
-    fun loadLinks(sharedPref: SharedPreferences): MutableList<LinkItem> {
+    internal fun decodeLink(obj: JSONObject): LinkItem {
+        val legacy = obj.optBoolean("isStreamSubtitleSyncEnabled", false)
+        return LinkItem(
+            id = obj.optLong("id", System.currentTimeMillis()),
+            name = obj.optString("name", ""),
+            link = obj.optString("link", ""),
+            type = obj.optString("type", "StremioC"),
+            isSyncEnabled = obj.optBoolean("isSyncEnabled", true),
+            isProgressSyncEnabled = obj.optBoolean("isProgressSyncEnabled", true),
+            isStreamsAddonEnabled = obj.optBoolean("isStreamsAddonEnabled", legacy),
+            isSubtitlesAddonEnabled = obj.optBoolean("isSubtitlesAddonEnabled", legacy),
+            isCineStreamIntegrationEnabled = if (obj.has("isCineStreamIntegrationEnabled")) obj.optBoolean("isCineStreamIntegrationEnabled") else null,
+            isStreamPlayIntegrationEnabled = if (obj.has("isStreamPlayIntegrationEnabled")) obj.optBoolean("isStreamPlayIntegrationEnabled") else null,
+            isVixSrcIntegrationEnabled = if (obj.has("isVixSrcIntegrationEnabled")) obj.optBoolean("isVixSrcIntegrationEnabled") else null,
+            enabled = obj.optBoolean("enabled", true)
+        )
+    }
+
+    fun loadLinks(sharedPref: SharedPreferences): MutableList<LinkItem> =
+        runCatching { readLinks(sharedPref) }.getOrElse { mutableListOf() }
+
+    internal fun readLinks(sharedPref: SharedPreferences): MutableList<LinkItem> {
         val json = sharedPref.getString(PREF_KEY_LINKS, null) ?: return mutableListOf()
-        val list = mutableListOf<LinkItem>()
-        return try {
-            val arr = JSONArray(json)
-            for (i in 0 until arr.length()) {
-                val obj = arr.getJSONObject(i)
-                list.add(
-                    LinkItem(
-                        id = obj.optLong("id", System.currentTimeMillis()),
-                        name = obj.optString("name", ""),
-                        link = obj.optString("link", ""),
-                        type = obj.optString("type", "StremioC"),
-                        isSyncEnabled = obj.optBoolean("isSyncEnabled", true),
-                        isProgressSyncEnabled = obj.optBoolean("isProgressSyncEnabled", true),
-                        isStreamsAddonEnabled = obj.optBoolean("isStreamsAddonEnabled", obj.optBoolean("isStreamSubtitleSyncEnabled", false)),
-                        isSubtitlesAddonEnabled = obj.optBoolean("isSubtitlesAddonEnabled", obj.optBoolean("isStreamSubtitleSyncEnabled", false)),
-                        isCineStreamIntegrationEnabled = if (obj.has("isCineStreamIntegrationEnabled")) obj.optBoolean("isCineStreamIntegrationEnabled") else null,
-                        isStreamPlayIntegrationEnabled = if (obj.has("isStreamPlayIntegrationEnabled")) obj.optBoolean("isStreamPlayIntegrationEnabled") else null,
-                        isVixSrcIntegrationEnabled = if (obj.has("isVixSrcIntegrationEnabled")) obj.optBoolean("isVixSrcIntegrationEnabled") else null,
-                        enabled = obj.optBoolean("enabled", true)
-                    )
-                )
-            }
-            list
-        } catch (e: Exception) {
-            mutableListOf()
+        val arr = JSONArray(json)
+        val links = mutableListOf<LinkItem>()
+        for (i in 0 until arr.length()) {
+            val obj = arr.optJSONObject(i) ?: continue
+            links.add(decodeLink(obj))
         }
+        return links
     }
 
     fun saveLinks(sharedPref: SharedPreferences, list: List<LinkItem>) {
@@ -216,31 +218,8 @@ class SettingsBottomFragment(
     private fun getDarkThemeBg() = hostContext.getDrawable(HostR.drawable.dialog__window_background)!!.mutate()
     private fun getCardBg() = hostContext.getDrawable(HostR.drawable.bg_color_both)!!.mutate()
 
-    private fun getCineStreamClassLoader(): ClassLoader? {
-        try {
-            val pmClass = Class.forName("com.lagradost.cloudstream3.plugins.PluginManager")
-            val pmInstance = pmClass.getField("INSTANCE").get(null)
-            for (field in pmClass.declaredFields) {
-                field.isAccessible = true
-                val obj = runCatching { field.get(pmInstance) }.getOrNull()
-                val items = when (obj) {
-                    is Map<*, *> -> obj.values
-                    is java.util.Collection<*> -> obj
-                    is Array<*> -> obj.toList()
-                    else -> null
-                }
-                if (items != null) {
-                    for (plugin in items) {
-                        val pName = plugin?.javaClass?.name ?: ""
-                        if (pName.contains("megix", true) || pName.contains("CineStream", true)) {
-                            return plugin!!.javaClass.classLoader
-                        }
-                    }
-                }
-            }
-        } catch (e: Exception) {}
-        return null
-    }
+    private fun getCineStreamClassLoader(): ClassLoader? =
+        StremioC.findPluginLoader("megix", "CineStream") { it }
 
     private fun getCineStreamDynamicKeys(): Set<String> {
         val keys = mutableSetOf<String>()
@@ -1093,26 +1072,28 @@ class SettingsBottomFragment(
         makeTvCompatible()
     }
 
+    private fun messagePanel(ctx: Context, title: String, message: String) = LinearLayout(ctx).apply {
+        orientation = LinearLayout.VERTICAL
+        setPadding(40, 40, 40, 40)
+        background = getDarkThemeBg()
+        addView(TextView(ctx).apply {
+            text = title
+            textSize = 18f
+            setTextColor(hostContext.colorFromAttribute(HostR.attr.textColor))
+            applyStremioCNativeFont(bold = true)
+            setPadding(0, 0, 0, 20)
+            gravity = android.view.Gravity.CENTER
+        })
+        addView(TextView(ctx).apply {
+            text = message
+            setTextColor(hostContext.colorFromAttribute(HostR.attr.grayTextColor))
+            textSize = 14f
+            setPadding(0, 0, 0, 30)
+        })
+    }
+
     private fun showSavedPopup(ctx: Context, title: String, message: String, onConfirm: () -> Unit = {}) {
-        val container = LinearLayout(ctx).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(40, 40, 40, 40)
-            background = getDarkThemeBg()
-            addView(TextView(ctx).apply {
-                text = title
-                textSize = 18f
-                setTextColor(hostContext.colorFromAttribute(HostR.attr.textColor))
-                applyStremioCNativeFont(bold = true)
-                setPadding(0, 0, 0, 20)
-                gravity = android.view.Gravity.CENTER
-            })
-            addView(TextView(ctx).apply {
-                text = message
-                setTextColor(hostContext.colorFromAttribute(HostR.attr.grayTextColor))
-                textSize = 14f
-                setPadding(0, 0, 0, 30)
-            })
-        }
+        val container = messagePanel(ctx, title, message)
         val okBtn = dialogButton(ctx, "OK", LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
         container.addView(okBtn)
 
@@ -1270,37 +1251,11 @@ class SettingsBottomFragment(
                     val clip = ClipData.newPlainText("StremioC Backup Bundle", backupStr)
                     clipboard.setPrimaryClip(clip)
 
-                    val container = LinearLayout(ctx).apply {
-                        orientation = LinearLayout.VERTICAL
-                        setPadding(40, 40, 40, 40)
-                        background = getDarkThemeBg()
-                        addView(TextView(ctx).apply {
-                            text = "Export Successful"
-                            textSize = 18f
-                            setTextColor(hostContext.colorFromAttribute(HostR.attr.textColor))
-                            applyStremioCNativeFont(bold = true)
-                            setPadding(0, 0, 0, 20)
-                            gravity = android.view.Gravity.CENTER
-                        })
-                        val descBuilder = StringBuilder("StremioC settings copied successfully.")
-                        if (isStreamPlayExportActive) descBuilder.append("\n+ StreamPlay settings included.")
-                        if (isCineStreamExportActive) descBuilder.append("\n+ CineStream settings included.")
-                        descBuilder.append("\n\nPlease paste it somewhere safe.")
-
-                        addView(TextView(ctx).apply {
-                            text = descBuilder.toString()
-                            setTextColor(hostContext.colorFromAttribute(HostR.attr.grayTextColor))
-                            textSize = 14f
-                            setPadding(0, 0, 0, 30)
-                        })
-                    }
-                    val okBtn = dialogButton(ctx, "OK", LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
-                    container.addView(okBtn)
-
-                    val dlg = AlertDialog.Builder(ctx).setView(container).create()
-                    setupCustomDialog(dlg, container)
-                    okBtn.setOnClickListener { dlg.dismiss() } 
-                    dlg.show()
+                    val descBuilder = StringBuilder("StremioC settings copied successfully.")
+                    if (isStreamPlayExportActive) descBuilder.append("\n+ StreamPlay settings included.")
+                    if (isCineStreamExportActive) descBuilder.append("\n+ CineStream settings included.")
+                    descBuilder.append("\n\nPlease paste it somewhere safe.")
+                    showSavedPopup(ctx, "Export Successful", descBuilder.toString())
                 } catch (e: Exception) {
                     com.lagradost.cloudstream3.CommonActivity.showToast("Failed to export settings", Toast.LENGTH_SHORT)
                 }
@@ -1346,36 +1301,18 @@ class SettingsBottomFragment(
                     val cancelBtn = dialogButton(ctx, "Cancel", LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { setMargins(0, 0, dp(8), 0) })
                     val restoreBtn = dialogButton(ctx, "Restore", LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { setMargins(dp(8), 0, 0, 0) })
 
-                    val container = LinearLayout(ctx).apply {
-                        orientation = LinearLayout.VERTICAL
-                        setPadding(40, 40, 40, 40)
-                        background = getDarkThemeBg()
-                        addView(TextView(ctx).apply {
-                            text = "Backup Data Detected"
-                            textSize = 18f
-                            setTextColor(hostContext.colorFromAttribute(HostR.attr.textColor))
-                            applyStremioCNativeFont(bold = true)
-                            setPadding(0, 0, 0, 20)
-                            gravity = android.view.Gravity.CENTER
-                        })
+                    val msgBuilder = StringBuilder("Valid backup data found in clipboard!\n")
+                    if (pluginName == "StremioC_Bundle") {
+                        val isSPAvailable = parsedJson.optBoolean("stream_play_enabled", false)
+                        val isCSAvailable = parsedJson.optBoolean("cine_stream_enabled", false)
+                        msgBuilder.append("\nDetected packages:")
+                        msgBuilder.append("\n• StremioC: Ready")
+                        if (isSPAvailable) msgBuilder.append("\n• StreamPlay: Ready")
+                        if (isCSAvailable) msgBuilder.append("\n• CineStream: Ready")
+                    }
+                    msgBuilder.append("\n\nRestoring will replace the included settings.\nContinue?")
 
-                        val msgBuilder = StringBuilder("Valid backup data found in clipboard!\n")
-                        if (pluginName == "StremioC_Bundle") {
-                            val isSPAvailable = parsedJson.optBoolean("stream_play_enabled", false)
-                            val isCSAvailable = parsedJson.optBoolean("cine_stream_enabled", false)
-                            msgBuilder.append("\nDetected packages:")
-                            msgBuilder.append("\n• StremioC: Ready")
-                            if (isSPAvailable) msgBuilder.append("\n• StreamPlay: Ready")
-                            if (isCSAvailable) msgBuilder.append("\n• CineStream: Ready")
-                        }
-                        msgBuilder.append("\n\nRestoring will replace the included settings.\nContinue?")
-
-                        addView(TextView(ctx).apply {
-                            text = msgBuilder.toString()
-                            setTextColor(hostContext.colorFromAttribute(HostR.attr.grayTextColor))
-                            textSize = 14f
-                            setPadding(0, 0, 0, 30)
-                        })
+                    val container = messagePanel(ctx, "Backup Data Detected", msgBuilder.toString()).apply {
                         val btnRow = LinearLayout(ctx).apply {
                             orientation = LinearLayout.HORIZONTAL
                             addView(cancelBtn)
@@ -1963,14 +1900,14 @@ class SettingsBottomFragment(
             val manifestResult = withContext(Dispatchers.IO) {
                 try {
                     val response = com.lagradost.cloudstream3.app.get(currentUrl, timeout = 10L)
-                    response.text to response.headers.toList()
+                    if (response.code in 200..299) response.text to response.headers.toList() else null
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (error: Exception) {
                     null
                 }
             }
-            val manifestText = manifestResult?.first
+            val manifestText: String? = manifestResult?.first
             if (!isActive || !alive(owner) || !progressDialog.isShowing) return@launch
             delivered = true
             progressDialog.dismiss()
@@ -1987,35 +1924,18 @@ class SettingsBottomFragment(
             try {
                 val manifest = parseJson<StremioC.Manifest>(manifestText)
                 val catalogs = manifest.catalogs
-                val key = stremioCatalogKey(item.link)
                 val cachePolicy = stremioManifestCachePolicy(
                     manifestResult?.second.orEmpty())
-                val noStore = cachePolicy.noStore
-                val ttl = cachePolicy.ttlMs
                 val version = runCatching { JSONObject(manifestText).optString("version") }
                     .getOrNull()?.takeIf { it.isNotBlank() }
-                manifestPrefs.edit().apply {
-                    if (noStore) {
-                        putBoolean("manifest_no_store_" + key, true)
-                        remove(key)
-                        remove("manifest_saved_at_" + key)
-                        remove("manifest_ttl_ms_" + key)
-                    } else {
-                        putBoolean("manifest_no_store_" + key, false)
-                        putString(key, manifestText)
-                        putLong("manifest_saved_at_" + key, System.currentTimeMillis())
-                        putLong("manifest_ttl_ms_" + key, ttl)
-                    }
-                    if (version != null) putString("manifest_version_" + key, version)
-                }.apply()
+                StremioC.saveManifest(manifestPrefs, currentUrl, manifestText, cachePolicy, version)
                 if (catalogs != null) {
                     for (cat in catalogs) {
                         val id = cat.id ?: ""
                         val type = cat.type ?: "movie"
                         val name = cat.name ?: id
                         val displayType = type.replaceFirstChar { it.uppercase() }
-                        val homeSelectable = cat.supportsHome() &&
-                            (!cat.requiresExtra("skip") || cat.supportsExtra("skip"))
+                        val homeSelectable = cat.homeSelectable()
 
                         flatTabs.add(ConfigFlatTab(
                             key = "${id}_${type}_default", 
@@ -2657,14 +2577,15 @@ class SettingsBottomFragment(
                     listOf("btnEditAddon", "btnCatalogs", "btnConfigureAddon", "btnDelete", "switchAddonEnabled")
                 else listOf("btnEditAddon", "btnConfigureAddon", "btnDelete", "switchAddonEnabled")
                 val peers = peerIds.map { holder.itemView.findView<View>(it) }
+                fun verticalStep(key: Int) = when (key) {
+                    KeyEvent.KEYCODE_DPAD_UP -> -1
+                    KeyEvent.KEYCODE_DPAD_DOWN -> 1
+                    else -> 0
+                }
                 holder.etOrder.setOnKeyListener { _, key, event ->
-                    if (imeVisible(holder.etOrder)) false
+                    if (holder.adapterPosition == RecyclerView.NO_POSITION || imeVisible(holder.etOrder)) false
                     else {
-                        val direction = when (key) {
-                            KeyEvent.KEYCODE_DPAD_UP -> -1
-                            KeyEvent.KEYCODE_DPAD_DOWN -> 1
-                            else -> 0
-                        }
+                        val direction = verticalStep(key)
                         when {
                             direction != 0 -> {
                                 val target = holder.adapterPosition + direction
@@ -2691,11 +2612,7 @@ class SettingsBottomFragment(
                 peers.forEachIndexed { column, control ->
                     control.setOnKeyListener { _, key, event ->
                         if (holder.adapterPosition == RecyclerView.NO_POSITION) return@setOnKeyListener false
-                        val direction = when (key) {
-                            KeyEvent.KEYCODE_DPAD_UP -> -1
-                            KeyEvent.KEYCODE_DPAD_DOWN -> 1
-                            else -> 0
-                        }
+                        val direction = verticalStep(key)
                         if (direction != 0) {
                             val target = holder.adapterPosition + direction
                             val recycler = holder.itemView.parent as? RecyclerView
