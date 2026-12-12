@@ -687,8 +687,8 @@ internal class ElevatePlayerPanel(
     private val syncAdapter = SubtitleOffsetItemAdapter(0L) { cue ->
         val position = fragment.player.getPosition() ?: return@SubtitleOffsetItemAdapter
         val player = fragment.playerView?.player
-        // Account for 500 ms of reaction time at the current playback speed.
-        val reactionMs = if (player?.isPlaying == true) (500L * player.playbackParameters.speed).toLong() else 0L
+        // Account for 1000 ms of reaction time at the current playback speed.
+        val reactionMs = if (player?.isPlaying == true) (1_000L * player.playbackParameters.speed).toLong() else 0L
         val heardAt = (position - reactionMs).coerceAtLeast(0L)
         offsetInput.setText((cue.startTimeMs - heardAt).toString())
     }
