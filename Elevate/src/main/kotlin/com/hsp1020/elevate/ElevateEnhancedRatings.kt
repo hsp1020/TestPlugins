@@ -42,6 +42,7 @@ import com.lagradost.cloudstream3.ui.result.ResultData
 import com.lagradost.cloudstream3.ui.result.ResultEpisode
 import com.lagradost.cloudstream3.ui.result.ResultFragmentPhone
 import com.lagradost.cloudstream3.ui.result.ResultFragmentTv
+import com.lagradost.cloudstream3.ui.player.DownloadedPlayerActivity
 import com.lagradost.cloudstream3.ui.player.GeneratorPlayer
 import com.lagradost.cloudstream3.ui.player.PlayerGeneratorViewModel
 import com.lagradost.cloudstream3.ui.result.ResultViewModel2
@@ -115,7 +116,8 @@ internal class ElevateEnhancedRatings(
     private val main = Handler(Looper.getMainLooper())
     private val io = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val semaphore = Semaphore(5)
-    private var host: FragmentActivity? = null
+    private var host: MainActivity? = null
+    private val playerHosts = mutableSetOf<DownloadedPlayerActivity>()
     private var previewModel: ResultViewModel2? = null
     private var previewObserver: Observer<Resource<ResultData>?>? = null
     private val bindings = mutableMapOf<Fragment, Binding>()
@@ -134,7 +136,10 @@ internal class ElevateEnhancedRatings(
         private val owner = player.viewLifecycleOwner.isolatedElevateOwner()
         private val renderer = ElevateEpisodeRatings(player, artwork, com.lagradost.cloudstream3.R.id.player_episode_list)
 
-        fun start() = model.loadingLinks.observe(owner) { update() }
+        fun start() {
+            model.loadingLinks.observe(owner) { update() }
+            if (model.loadingLinks.value == null) update()
+        }
 
         fun update() {
             val response = model.state.generatorState?.response
@@ -295,9 +300,11 @@ internal class ElevateEnhancedRatings(
     private fun clearEpisodeRatings() {
         episodeBindings.values.toList().forEach { it.stop() }
         episodeBindings.clear()
-        players.values.forEach { it.stop() }
-        players.clear()
-        lastScores = null
+    }
+
+    private fun releasePlayers(activity: Activity) {
+        players.keys.filter { it.activity === activity || it.activity == null }
+            .forEach { players.remove(it)?.stop() }
     }
     private var homeBinding: HomeBinding? = null
     private data class Key(val provider: String, val id: String, val movie: Boolean)
@@ -1114,60 +1121,65 @@ internal class ElevateEnhancedRatings(
         previewObserver = observer
     }
 
-    private fun use(activity: FragmentActivity) {
-        if (host === activity) return
-        host?.supportFragmentManager?.unregisterFragmentLifecycleCallbacks(fragments)
+    private fun releaseMain() {
+        val activity = host ?: return
+        activity.supportFragmentManager.unregisterFragmentLifecycleCallbacks(fragments)
         detachPreview()
+        releasePlayers(activity)
         clearEpisodeRatings()
         bindings.values.toList().forEach { it.stop() }
         bindings.clear()
-        homeBinding?.stop()
-        homeBinding = null
-        host = activity
-        activity.supportFragmentManager.registerFragmentLifecycleCallbacks(fragments, true)
-        observePreview(activity)
-        fun scan(manager: FragmentManager) {
-            for (fragment in manager.fragments) {
-                fragment.view?.let {
-                    if (fragment.javaClass.name == "com.lagradost.cloudstream3.ui.home.HomeFragment")
-                        attachHome(fragment, it)
-                    attach(fragment, it)
-                }
-                if (fragment.isAdded) scan(fragment.childFragmentManager)
-            }
-        }
-        scan(activity.supportFragmentManager)
-    }
-    fun start() {
-        application.registerActivityLifecycleCallbacks(this)
-        (CommonActivity.activity as? MainActivity)?.let(::use)
-    }
-    fun stop() {
-        application.unregisterActivityLifecycleCallbacks(this)
-        host?.supportFragmentManager?.unregisterFragmentLifecycleCallbacks(fragments)
-        detachPreview()
         homeBinding?.stop()
         homeBinding = null
         host = null
-        clearEpisodeRatings()
-        bindings.values.toList().forEach { it.stop() }
-        bindings.clear()
+    }
+
+    private fun use(activity: Activity) {
+        // Playback can open before the detail screen finishes publishing ratings.
+        // Keep its observers alive while the separate player activity is visible.
+        when (activity) {
+            is DownloadedPlayerActivity -> {
+                if (!playerHosts.add(activity)) return
+                activity.supportFragmentManager.registerFragmentLifecycleCallbacks(fragments, true)
+                activity.supportFragmentManager.visitElevatePlayers { player, view -> attach(player, view) }
+            }
+            is MainActivity -> {
+                if (host === activity) return
+                releaseMain()
+                host = activity
+                activity.supportFragmentManager.registerFragmentLifecycleCallbacks(fragments, true)
+                observePreview(activity)
+                activity.supportFragmentManager.visitElevateViews { manager, fragment, view ->
+                    fragments.onFragmentViewCreated(manager, fragment, view, null)
+                }
+            }
+        }
+    }
+
+    fun start() {
+        application.registerActivityLifecycleCallbacks(this)
+        CommonActivity.activity?.let(::use)
+    }
+
+    fun stop() {
+        application.unregisterActivityLifecycleCallbacks(this)
+        releaseMain()
+        playerHosts.forEach { it.supportFragmentManager.unregisterFragmentLifecycleCallbacks(fragments) }
+        playerHosts.clear()
+        players.values.forEach { it.stop() }
+        players.clear()
+        lastScores = null
         io.cancel()
         synchronized(cache) { cache.clear() }
     }
-    override fun onActivityResumed(activity: Activity) {
-        if (activity is MainActivity) use(activity)
-    }
+
+    override fun onActivityResumed(activity: Activity) = use(activity)
+
     override fun onActivityDestroyed(activity: Activity) {
-        if (host === activity) {
-            host?.supportFragmentManager?.unregisterFragmentLifecycleCallbacks(fragments)
-            detachPreview()
-            homeBinding?.stop()
-            homeBinding = null
-            host = null
-            clearEpisodeRatings()
-            bindings.values.toList().forEach { it.stop() }
-            bindings.clear()
+        if (host === activity) releaseMain()
+        if (activity is DownloadedPlayerActivity && playerHosts.remove(activity)) {
+            activity.supportFragmentManager.unregisterFragmentLifecycleCallbacks(fragments)
+            releasePlayers(activity)
         }
     }
     override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) = Unit
