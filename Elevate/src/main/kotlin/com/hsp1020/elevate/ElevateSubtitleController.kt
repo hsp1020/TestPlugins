@@ -12,7 +12,6 @@ import com.lagradost.cloudstream3.R
 import org.json.JSONArray
 import org.json.JSONObject
 import com.lagradost.cloudstream3.utils.getQualityFromName
-import com.lagradost.cloudstream3.utils.SubtitleHelper
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -61,7 +60,6 @@ import android.os.Handler
 import android.os.Looper
 import android.text.Editable
 import android.text.SpannableStringBuilder
-import android.text.Spanned
 import android.text.TextWatcher
 import android.text.style.ImageSpan
 import android.view.View
@@ -381,11 +379,14 @@ internal class ElevateSubtitleController(
                 pendingDialog = null
                 if (popup.isShowing && fragment === f) {
                     val ctx = f.requireContext()
-                    if (ElevateSubMaker.translationEnabled(ctx)) {
-                        if (sortPopup(popup)) installRefreshIcons(popup)
-                    } else if (ElevateSubMaker.searchEnabled(ctx) &&
-                        model?.state?.subtitles?.any { ElevateSubMaker.searchLabel(it.url) != null } == true) {
-                        installRefreshIcons(popup, labelsOnly = true)
+                    val vm = model ?: return@post
+                    if (SubtitleLanguageNormalizer.sortPopup(popup, vm, f.playerView?.player?.currentTracks)) {
+                        if (ElevateSubMaker.translationEnabled(ctx)) {
+                            installRefreshIcons(popup)
+                        } else if (ElevateSubMaker.searchEnabled(ctx) &&
+                            vm.state.subtitles.any { ElevateSubMaker.searchLabel(it.url) != null }) {
+                            installRefreshIcons(popup, labelsOnly = true)
+                        }
                     }
                     sortedDialog = popup
                 }
@@ -424,60 +425,6 @@ internal class ElevateSubtitleController(
         // Also cover a player that was already loaded when the feature was enabled.
         startAutomaticSearch(candidate)
     }
-
-    private fun sortPopup(dialog: Dialog): Boolean {
-        val state = model?.state ?: return false
-        val list = dialog.findViewById<ListView>(R.id.sort_subtitles) ?: return false
-        val wrapper = list.adapter
-        val adapter = (if (wrapper is HeaderViewListAdapter) wrapper.wrappedAdapter else wrapper)
-            as? ArrayAdapter<*> ?: return false
-
-        val grouped = sortSubs(state.subtitles).groupBy { it.originalName }.values.toList()
-        if (adapter.count != grouped.size + 1) return false
-        val texts = (0 until adapter.count).map { adapter.getItem(it) as? Spanned ?: return false }
-        // Prefer the native language code for embedded tracks; online labels may contain filenames.
-        val langs = grouped.map { group ->
-            val label = group.first().originalName.substringBefore(" · ").substringBefore(" — ").trim()
-            group.firstOrNull { it.origin == SubtitleOrigin.EMBEDDED_IN_VIDEO }?.getIETF_tag()
-                ?: SubtitleHelper.fromLanguageToTagIETF(label)
-                ?: SubtitleHelper.fromLanguageToTagIETF(label, halfMatch = true)
-                ?: label
-        }
-        val starts = langs.withIndex().groupBy({ it.value }, { it.index })
-            .mapValues { (_, positions) -> positions.first() }
-        val activeRanks = model?.let { SubtitleLanguageNormalizer.activeStremioRanks(it) }
-        val mediaTracks = fragment?.playerView?.player?.currentTracks
-        val ranks = grouped.map { sameName ->
-            sameName.minOf { sub ->
-                SubtitleLanguageNormalizer.subtitlePriority(sub, mediaTracks, activeRanks)
-            }
-        }
-        val order = grouped.indices.sortedWith(
-            compareBy<Int> { starts[langs[it]] ?: it }.thenBy { ranks[it] }.thenBy { it }
-        )
-
-        if (order.indices.all { order[it] == it }) return true
-        val originalClick = list.onItemClickListener ?: return false
-        val previouslySelected = list.checkedItemPosition
-        @Suppress("UNCHECKED_CAST")
-        val editable = adapter as ArrayAdapter<Spanned>
-        editable.clear()
-        editable.addAll(listOf(texts.first()) + order.map { texts[it + 1] })
-        list.setTag(R.id.sort_subtitles, order.toIntArray())
-        list.onItemClickListener = AdapterView.OnItemClickListener { parent, view, position, id ->
-            val originalPosition = if (position in 1..order.size) order[position - 1] + 1 else position
-            originalClick.onItemClick(parent, view, originalPosition, id)
-            list.setItemChecked(position, true)
-        }
-        val selected = if (previouslySelected in 1..order.size)
-            order.indexOf(previouslySelected - 1) + 1 else previouslySelected
-        if (selected >= 0) {
-            list.setItemChecked(selected, true)
-            list.setSelection(selected)
-        }
-        return true
-    }
-
 
     /**
      * Decorates only the native rows. Underlying ArrayAdapters, indices, selection

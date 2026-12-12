@@ -1565,8 +1565,9 @@ internal class ElevatePlayerPanel(
         val ranks = SubtitleLanguageNormalizer.activeStremioRanks(vm)
         val browsedGroup = if (browsingSubtitleGroup)
             subtitleGroups.getOrNull(selectedGroup - 1)?.first else null
-        subtitleGroups = all.groupBy(::subtitleDisplayName)
+        val groups = all.groupBy(::subtitleDisplayName)
             .map { (name, subtitles) -> name to orderedOptions(subtitles, ranks) }
+        subtitleGroups = SubtitleLanguageNormalizer.appLanguageFirst(ctx, groups) { it.second }
         if (pendingSubtitleInstance != vm.state.instance ||
             pendingSubtitleUrl == current?.url) pendingSubtitleUrl = null
         if (browsingSubtitleGroup) {

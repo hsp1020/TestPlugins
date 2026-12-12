@@ -169,6 +169,78 @@ internal class SubtitleLanguageNormalizer(private val application: Application) 
             return items.indices.sortedBy { priorities[it] }
         }
 
+        private fun matchesAppLanguage(sub: SubtitleData, appLanguage: String): Boolean {
+            if (isTranslationAction(sub)) return false
+            val code = sub.languageCode?.replace('_', '-')
+            val tag = SubtitleHelper.fromCodeToLangTagIETF(code)
+                ?: SubtitleHelper.fromCodeToLangTagIETF(code?.substringBefore('-'))
+                ?: sub.getIETF_tag()
+            return tag?.substringBefore('-').equals(appLanguage, true)
+        }
+
+        internal fun <T> appLanguageFirst(
+            context: Context, groups: List<T>, subtitles: (T) -> List<SubtitleData>
+        ): List<T> {
+            val language = getCurrentLocale(context).substringBefore('-')
+            val (matching, rest) = groups.partition { group ->
+                subtitles(group).any { matchesAppLanguage(it, language) }
+            }
+            return if (matching.isEmpty()) groups else matching + rest
+        }
+
+        internal fun sortPopup(dialog: Dialog, vm: PlayerGeneratorViewModel, mediaTracks: Tracks?): Boolean {
+            val list = dialog.findViewById<ListView>(R.id.sort_subtitles) ?: return false
+            if (list.getTag(R.id.sort_subtitles) is IntArray) return true
+            val wrapper = list.adapter
+            val adapter = (if (wrapper is HeaderViewListAdapter) wrapper.wrappedAdapter else wrapper)
+                as? ArrayAdapter<*> ?: return false
+
+            val grouped = sortSubs(vm.state.subtitles).groupBy { it.originalName }.values.toList()
+            if (adapter.count != grouped.size + 1) return false
+            val texts = (0 until adapter.count).map { adapter.getItem(it) as? Spanned ?: return false }
+            // Prefer the native language code for embedded tracks; online labels may contain filenames.
+            val langs = grouped.map { group ->
+                val label = group.first().originalName.substringBefore(" · ").substringBefore(" — ").trim()
+                group.firstOrNull { it.origin == SubtitleOrigin.EMBEDDED_IN_VIDEO }?.getIETF_tag()
+                    ?: SubtitleHelper.fromLanguageToTagIETF(label)
+                    ?: SubtitleHelper.fromLanguageToTagIETF(label, halfMatch = true)
+                    ?: label
+            }
+            val starts = langs.withIndex().groupBy({ it.value }, { it.index })
+                .mapValues { (_, positions) -> positions.first() }
+            val activeRanks = activeStremioRanks(vm)
+            val ranks = grouped.map { sameName ->
+                sameName.minOf { sub ->
+                    subtitlePriority(sub, mediaTracks, activeRanks)
+                }
+            }
+            val nativeOrder = grouped.indices.sortedWith(
+                compareBy<Int> { starts[langs[it]] ?: it }.thenBy { ranks[it] }.thenBy { it }
+            )
+
+            val order = appLanguageFirst(dialog.context, nativeOrder) { grouped[it] }
+            if (order.indices.all { order[it] == it }) return true
+            val originalClick = list.onItemClickListener ?: return false
+            val previouslySelected = list.checkedItemPosition
+            @Suppress("UNCHECKED_CAST")
+            val editable = adapter as ArrayAdapter<Spanned>
+            editable.clear()
+            editable.addAll(listOf(texts.first()) + order.map { texts[it + 1] })
+            list.setTag(R.id.sort_subtitles, order.toIntArray())
+            list.onItemClickListener = AdapterView.OnItemClickListener { parent, view, position, id ->
+                val originalPosition = if (position in 1..order.size) order[position - 1] + 1 else position
+                originalClick.onItemClick(parent, view, originalPosition, id)
+                list.setItemChecked(position, true)
+            }
+            val selected = if (previouslySelected in 1..order.size)
+                order.indexOf(previouslySelected - 1) + 1 else previouslySelected
+            if (selected >= 0) {
+                list.setItemChecked(selected, true)
+                list.setSelection(selected)
+            }
+            return true
+        }
+
         private val numericEntity = Regex("&#(?:x([0-9a-fA-F]+)|([0-9]+));")
 
         internal fun displayName(raw: String): String {
@@ -194,12 +266,15 @@ internal class SubtitleLanguageNormalizer(private val application: Application) 
             val rows = subs.mapIndexedNotNull { index, sub ->
                 if (!isSelectable(sub)) return@mapIndexedNotNull null
                 val label = if (localize) localized(sub, ranks) else sub
-                val tag = SubtitleHelper.fromCodeToLangTagIETF(sub.languageCode) ?: sub.getIETF_tag()
                 val rank = subtitlePriority(sub, null, ranks)
                 val priority = when {
-                    !isTranslationAction(sub) && tag?.substringBefore('-').equals(appLanguage, true) -> 0
+                    matchesAppLanguage(sub, appLanguage) -> 0
                     rank in SUBMAKER_BASE until ADDON_BASE -> 1
-                    else -> 2
+                    // StremioC encodes the provider family before the configured addon index.
+                    rank in ADDON_BASE until ADDON_BASE + 10_000 -> 2
+                    rank in ADDON_BASE + 10_000 until ADDON_BASE + 20_000 -> 3
+                    rank in ADDON_BASE + 20_000 until ADDON_BASE + 30_000 -> 4
+                    else -> 5
                 }
                 Row(index, displayName(label.originalName), label.nameSuffix, priority, rank)
             }
@@ -318,8 +393,11 @@ internal class SubtitleLanguageNormalizer(private val application: Application) 
         val vm = model ?: return
         val list = dialog.findViewById<ListView>(R.id.sort_subtitles) ?: return
         val options = dialog.findViewById<ListView>(R.id.sort_subtitles_options) ?: return
-        val originalClick = list.onItemClickListener ?: return
         if (options.adapter == null) return
+        if (ElevateFeaturePrefs.enabled(application, ElevateFeature.SUBTITLE_LANGUAGE_NAMES)) {
+            sortPopup(dialog, vm, f.playerView?.player?.currentTracks)
+        }
+        val originalClick = list.onItemClickListener ?: return
         clearSingleOptionDialog()
         singleDialog = dialog
         singleGroups = list
@@ -388,10 +466,10 @@ internal class SubtitleLanguageNormalizer(private val application: Application) 
         val list = singleGroups ?: return
         val options = singleOptions ?: return
         val groups = sortSubs(vm.state.subtitles).groupBy { it.originalName }.values.toList()
-        localizeOfflineGroups(list, groups)
         val displayed = (list.adapter as? HeaderViewListAdapter)?.wrappedAdapter ?: list.adapter
         val order = (list.getTag(R.id.sort_subtitles) as? IntArray)
             ?.takeIf { it.size == groups.size && it.toSet().size == groups.size }
+        localizeOfflineGroups(list, if (order == null) groups else order.map { groups[it] })
         val position = list.checkedItemPosition - 1
         val index = if (order != null && position in order.indices) order[position] else position
         val group = if (displayed?.count == groups.size + 1) {
