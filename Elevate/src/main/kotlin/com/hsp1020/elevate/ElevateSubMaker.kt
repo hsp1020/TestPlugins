@@ -491,7 +491,7 @@ internal object ElevateSubMaker {
     // label separate from that short, filesystem-safe track identifier.
     private data class SearchLabel(val text: String, val rank: Int)
     private val searchLabels = android.util.LruCache<String, SearchLabel>(2400)
-    private var nextRank = Int.MIN_VALUE
+    private var nextRank = 0
     fun searchLabel(url: String): String? = searchLabels.get(url)?.text
     fun searchRank(url: String): Int? = searchLabels.get(url)?.rank
 

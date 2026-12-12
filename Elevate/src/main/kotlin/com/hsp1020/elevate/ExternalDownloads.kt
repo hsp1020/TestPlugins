@@ -371,20 +371,19 @@ internal object ExternalDownloads {
         val details = SubtitleLanguageNormalizer.stremioDetailCache()
         val localize = ElevateFeaturePrefs.enabled(context, ElevateFeature.SUBTITLE_LANGUAGE_NAMES)
         val appLanguage = getCurrentLocale(context).substringBefore('-')
-        data class Row(val index: Int, val language: String, val suffix: String, val priority: Int, val rank: Int)
+        data class Row(val index: Int, val language: String, val suffix: String, val priority: Int, val rank: Long)
 
         val rows = subs.mapIndexedNotNull { index, sub ->
             if (!SubtitleLanguageNormalizer.isSelectable(sub)) return@mapIndexedNotNull null
             val label = if (localize) SubtitleLanguageNormalizer.localized(sub, ranks) else sub
-            val makerRank = ElevateSubMaker.searchRank(sub.url)
             val tag = SubtitleHelper.fromCodeToLangTagIETF(sub.languageCode) ?: sub.getIETF_tag()
             val priority = when {
                 !isTranslationAction(sub) && tag?.substringBefore('-').equals(appLanguage, true) -> 0
-                makerRank != null -> 1
+                ElevateSubMaker.searchLabel(sub.url) != null -> 1
                 else -> 2
             }
             Row(index, displayName(label.originalName), label.nameSuffix, priority,
-                makerRank ?: (ranks?.get(sub.url) as? Number)?.toInt() ?: Int.MAX_VALUE)
+                SubtitleLanguageNormalizer.subtitlePriority(sub, null, ranks))
         }
         // A language may span several priority groups. Keep its numbering continuous.
         val counts = java.util.TreeMap<String, Int>(String.CASE_INSENSITIVE_ORDER)

@@ -711,10 +711,7 @@ internal class ElevateSubtitleController(
         val activeRanks = model?.let { SubtitleLanguageNormalizer.activeStremioRanks(it) }
         val mediaTracks = fragment?.playerView?.player?.currentTracks
         val visibleOptions = nativeOptions.map { items ->
-            if (labelsOnly) items.indices.sortedBy { ElevateSubMaker.searchRank(items[it].url) ?: 0 }
-            else items.indices.sortedWith(compareBy<Int> { index ->
-                SubtitleLanguageNormalizer.subtitlePriority(items[index], mediaTracks, activeRanks)
-            }.thenBy { it })
+            SubtitleLanguageNormalizer.subtitleOptionOrder(items, mediaTracks, activeRanks)
         }
         fun optionOrder(): List<Int> {
             val checked = list.checkedItemPosition

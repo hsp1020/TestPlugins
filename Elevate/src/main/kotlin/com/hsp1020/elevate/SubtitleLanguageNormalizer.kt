@@ -127,13 +127,15 @@ internal class SubtitleLanguageNormalizer(private val application: Application) 
         private val embeddedForcedLabel = Regex("""(?i)\bforced?\b|강제""")
         private val embeddedTrackPrefix = Regex("""^\d+:""")
 
-        /** Display-only priority. Never rewrite SubtitleData or its Media3 track ID. */
+        // Within a language: embedded (normal, forced, SDH), SubMaker in arrival
+        // order, then the addon's own rank. Reserve enough space for any Int sequence.
+        private const val ADDON_BASE = 1L shl 32
         internal fun subtitlePriority(
             sub: SubtitleData, tracks: Tracks?, stremioRanks: Map<*, *>?
-        ): Int {
+        ): Long {
             if (sub.origin != SubtitleOrigin.EMBEDDED_IN_VIDEO) {
-                return ElevateSubMaker.searchRank(sub.url)
-                    ?: (stremioRanks?.get(sub.url) as? Number)?.toInt() ?: 40_000
+                ElevateSubMaker.searchRank(sub.url)?.let { return 3L + it }
+                return ADDON_BASE + ((stremioRanks?.get(sub.url) as? Number)?.toInt() ?: 40_000)
             }
             val format = tracks?.groups?.asSequence()
                 ?.filter { it.type == C.TRACK_TYPE_TEXT }
@@ -146,10 +148,18 @@ internal class SubtitleLanguageNormalizer(private val application: Application) 
             val forced = (format?.selectionFlags?.and(C.SELECTION_FLAG_FORCED) ?: 0) != 0 ||
                 embeddedForcedLabel.containsMatchIn(description)
             return when {
-                sdh -> 2
-                forced -> 1
-                else -> 0
+                sdh -> 2L
+                forced -> 1L
+                else -> 0L
             }
+        }
+
+        /** Keep native indices for selection and preserve native order on ties. */
+        internal fun subtitleOptionOrder(
+            items: List<SubtitleData>, tracks: Tracks?, ranks: Map<*, *>?
+        ): List<Int> {
+            val priorities = LongArray(items.size) { subtitlePriority(items[it], tracks, ranks) }
+            return items.indices.sortedBy { priorities[it] }
         }
 
         /** StremioC's saved URL ranks are meaningful only for its playback. */
@@ -655,7 +665,7 @@ internal class SubtitleLanguageNormalizer(private val application: Application) 
                     group.filter {
                         it.origin == SubtitleOrigin.URL && it.nameSuffix.toIntOrNull() == null
                     }.sortedWith(compareBy<SubtitleData> {
-                        (ranks?.get(it.url) as? Number)?.toInt() ?: Int.MAX_VALUE
+                        subtitlePriority(it, null, ranks)
                     }.thenBy { it.url }).forEach { sub ->
                         while (nextNumber in used) nextNumber++
                         replacements[sub] = sub.copy(nameSuffix = nextNumber.toString())

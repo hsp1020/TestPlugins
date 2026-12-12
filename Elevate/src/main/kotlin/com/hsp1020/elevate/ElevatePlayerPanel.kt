@@ -1508,12 +1508,8 @@ internal class ElevatePlayerPanel(
         group: List<SubtitleData>, ranks: Map<*, *>?
     ): List<SubtitleData> {
         val tracks = fragment.playerView?.player?.currentTracks
-        return group.sortedBy { it.nameSuffix.toIntOrNull() ?: 0 }
-            .withIndex().sortedWith(
-                compareBy<IndexedValue<SubtitleData>> {
-                    SubtitleLanguageNormalizer.subtitlePriority(it.value, tracks, ranks)
-                }.thenBy { it.index }
-            ).map { it.value }
+        val items = group.sortedBy { it.nameSuffix.toIntOrNull() ?: 0 }
+        return SubtitleLanguageNormalizer.subtitleOptionOrder(items, tracks, ranks).map { items[it] }
     }
 
     private val trackLanguageWord = Regex("""[\p{L}\p{M}]+""")
