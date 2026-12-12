@@ -21,7 +21,9 @@ import com.lagradost.cloudstream3.ui.player.PlayerSubtitleHelper.Companion.toSub
 import com.lagradost.cloudstream3.utils.downloader.DownloadFileManagement
 import com.lagradost.safefile.SafeFile
 import android.app.Dialog
+import android.os.Build
 import android.os.Bundle
+import android.util.LruCache
 import android.text.Spanned
 import android.view.View
 import android.view.ViewTreeObserver
@@ -49,6 +51,8 @@ import com.lagradost.cloudstream3.ui.player.VideoLive
 import com.lagradost.cloudstream3.utils.SubtitleHelper
 import com.lagradost.cloudstream3.ui.settings.getCurrentLocale
 import com.lagradost.cloudstream3.ui.subtitles.SubtitlesFragment.Companion.getAutoSelectLanguageTagIETF
+import java.text.Collator
+import java.util.Locale
 
 /**
  * Localize plugin subtitle groups before the native picker builds its originalName groups.
@@ -243,8 +247,19 @@ internal class SubtitleLanguageNormalizer(private val application: Application) 
             return if (exact) uniqueMatch(true) else if (word.length >= 3) uniqueMatch(false) else null
         }
 
-        private fun codeOf(sub: SubtitleData) =
-            if (sub.languageCode.equals("ms-ind", true)) "id" else sub.languageCode
+        // Some containers expose a macrolanguage followed by an ISO 639-3
+        // language. Never interpret a region, script or arbitrary suffix as a language.
+        private val compoundCode = Regex("""[a-zA-Z]{2,3}[-_][a-zA-Z]{3}""")
+        private val iso3 by lazy {
+            SubtitleHelper.languages.filter { it.ISO_639_3.isNotBlank() }
+                .associate { it.ISO_639_3.lowercase() to it.IETF_tag }
+        }
+
+        private fun codeOf(sub: SubtitleData): String? {
+            val code = sub.languageCode ?: return null
+            if (!compoundCode.matches(code)) return code
+            return SubtitleHelper.fromCodeToLangTagIETF(code) ?: iso3[code.takeLast(3).lowercase()] ?: code
+        }
 
         internal fun languageTag(sub: SubtitleData): String? {
             val code = codeOf(sub)
@@ -277,15 +292,138 @@ internal class SubtitleLanguageNormalizer(private val application: Application) 
         ): SubtitleData? = candidates.filter { matchesPreference(it, preferred) }
             .minByOrNull { subtitlePriority(it, ranks, tracks) }
 
-        internal fun <T> appLanguageFirst(
-            context: Context, groups: List<T>, subtitles: (T) -> List<SubtitleData>
-        ): List<T> {
-            val language = appLanguage(context)
-            val (matching, rest) = groups.partition { group ->
-                subtitles(group).any { matchesPreference(it, language) }
+        // Build only unambiguous variants advertised by CloudStream. A country
+        // on its own is not a general-purpose language detector.
+        private val variants by lazy {
+            val names = mutableMapOf<String, String?>()
+            fun register(name: String, tag: String) {
+                if (name.isBlank()) return
+                val key = name.lowercase()
+                names[key] = if (key in names && names[key] != tag) null else tag
             }
-            return if (matching.isEmpty()) groups else matching + rest
+            for (lang in SubtitleHelper.languages) {
+                for (tag in listOf(lang.IETF_tag, lang.openSubtitles).distinct()) {
+                    if ('-' !in tag || !baseLanguage(tag).equals(baseLanguage(lang.IETF_tag), true)) continue
+                    val locale = Locale.forLanguageTag(tag)
+                    if (locale.country.isNotEmpty()) {
+                        val regional = if ('-' in lang.IETF_tag) lang.IETF_tag else tag
+                        register(locale.getDisplayCountry(Locale.ENGLISH), regional)
+                    }
+                    if (tag == lang.IETF_tag && (locale.script.isNotEmpty() || locale.country.length == 3)) {
+                        register(lang.languageName.substringAfter("(", "").substringBefore(")"), tag)
+                    }
+                }
+            }
+            names
         }
+
+        private fun variant(raw: String): String? {
+            val label = raw.substringBefore(" · ").substringBefore(" — ")
+                .substringBefore('|').trim().lowercase()
+            variants[label]?.let { return it }
+            if ('(' !in label && " - " !in label) return null
+            val prefix = label.substringBefore('(').substringBefore(" - ").trim()
+            val base = SubtitleHelper.fromLanguageToTagIETF(prefix) ?: return null
+            val part = if (" - " in label) label.substringAfter(" - ").substringBefore('(').trim()
+                else label.substringAfter('(').substringBefore(')').trim()
+            // Only accept adjective forms when the parent language also matches.
+            return variants[part]?.takeIf { baseLanguage(it) == base } ?: variants.entries.singleOrNull { (name, tag) ->
+                tag != null && baseLanguage(tag) == base && name.length >= 5 &&
+                    part.startsWith(name) && part.length - name.length in 1..3 &&
+                    part.substring(name.length).all { it.isLetter() }
+            }?.value
+        }
+
+        private data class LabelKey(val locale: String, val code: String?, val name: String, val suffix: String)
+        private data class LanguageLabel(
+            val name: String, val tag: String?, val manual: Boolean = false, val variant: Boolean = false
+        )
+        private val labels = LruCache<LabelKey, LanguageLabel>(512)
+
+        // Presentation hints never replace a track ID, a saved preference or an
+        // automatic language match. Cache misses too, without retaining URLs or players.
+        private fun resolveLabel(key: LabelKey, sub: SubtitleData): LanguageLabel {
+            val raw = displayName(key.name)
+            val code = key.code?.trim()?.lowercase()?.takeIf { it.isNotBlank() } ?: raw.trim().lowercase()
+            val base = knownSubtitleTag(code) ?: if (Build.VERSION.SDK_INT >= 24 &&
+                code.length == 3 && code.all { it in 'a'..'z' }) {
+                SubtitleHelper.fromCodeToLangTagIETF(android.icu.util.ULocale.createCanonical(code).language)
+            } else null
+            val hint = variant(raw) ?: key.suffix.takeIf { it.isNotBlank() }?.let(::variant)
+            val tag = when {
+                base != null && '-' in base -> base
+                // A full region label outranks the host's partial language-name guess.
+                hint != null && (base == null || baseLanguage(hint) == base ||
+                    SubtitleHelper.fromLanguageToTagIETF(raw, true) == base) -> hint
+                else -> base ?: languageTag(sub)
+            } ?: return LanguageLabel(raw, null)
+            val name = if ('-' in tag && SubtitleHelper.fromCodeToLangTagIETF(tag) != tag)
+                Locale.forLanguageTag(tag).getDisplayName(Locale.forLanguageTag(key.locale))
+            else SubtitleHelper.fromTagToLanguageName(tag, key.locale)
+            return LanguageLabel(name ?: raw, tag, variant = hint != null)
+        }
+
+        private class PickerLanguages(context: Context) {
+            val enabled = ElevateFeaturePrefs.enabled(context, ElevateFeature.SUBTITLE_LANGUAGE_NAMES)
+            private val locale = getCurrentLocale(context).replace('_', '-')
+            private val app = baseLanguage(locale)
+
+            fun label(sub: SubtitleData): LanguageLabel {
+                val manual = ElevateSubMaker.isTranslationAction(sub)
+                if (manual || !enabled) return LanguageLabel(displayName(sub.originalName),
+                    if (manual) null else languageTag(sub), manual)
+                val key = LabelKey(locale, codeOf(sub), sub.originalName,
+                    if (sub.origin == SubtitleOrigin.EMBEDDED_IN_VIDEO) sub.nameSuffix else "")
+                return labels.get(key) ?: resolveLabel(key, sub).also { labels.put(key, it) }
+            }
+
+            fun order(rows: List<LanguageLabel>, ranks: List<Long>? = null): List<Int> {
+                fun tier(row: LanguageLabel) = when {
+                    row.tag != null && baseLanguage(row.tag).equals(app, true) -> 0
+                    !enabled || row.manual -> 1
+                    row.tag != null -> 2
+                    else -> 3
+                }
+                if (!enabled && ranks != null) {
+                    // Keep the native popup's language clusters and source order when names are off.
+                    val keys = rows.map { it.tag ?: it.name }
+                    val starts = HashMap<String, Int>()
+                    keys.forEachIndexed { i, key -> starts.getOrPut(key) { i } }
+                    return rows.indices.sortedWith(compareBy<Int> { tier(rows[it]) }
+                        .thenBy { starts[keys[it]] }.thenBy { ranks[it] })
+                }
+                val collator = if (enabled) Collator.getInstance(Locale.forLanguageTag(locale)) else null
+                return rows.indices.sortedWith { a, b ->
+                    val first = rows[a]
+                    val second = rows[b]
+                    val level = tier(first).compareTo(tier(second))
+                    if (level != 0 || collator == null) level
+                    else {
+                        val byName = collator.compare(first.name, second.name)
+                        if (byName != 0 || ranks == null) byName else ranks[a].compareTo(ranks[b])
+                    }
+                }
+            }
+        }
+
+        internal fun playerGroups(
+            context: Context, subs: Set<SubtitleData>, tracks: Map<String, Pair<Tracks.Group, Int>>,
+            ranks: Map<*, *>?
+        ): List<Pair<String, List<SubtitleData>>> {
+            val picker = PickerLanguages(context)
+            val groups = sortSubs(subs).filter { selectableInPlayer(it, picker.enabled) }
+                .groupBy { picker.label(it).name }.values.toList()
+            val rows = groups.map { picker.label(it.first()) }
+            return picker.order(rows).map { index ->
+                val label = rows[index]
+                val group = groups[index]
+                val items = nativeOptions(group)
+                label.name to subtitleOptionOrder(items, tracks, ranks).map { items[it] }
+            }
+        }
+
+        private fun selectableInPlayer(sub: SubtitleData, enabled: Boolean) =
+            if (enabled) sub.originalName.isNotBlank() else isSelectable(sub)
 
         internal class PopupGroups(val groups: List<List<SubtitleData>>, val order: IntArray)
 
@@ -308,30 +446,24 @@ internal class SubtitleLanguageNormalizer(private val application: Application) 
             val grouped = popupGroups(list, vm.state.subtitles).groups
             if (adapter.count != grouped.size + 1) return false
             val texts = (0 until adapter.count).map { adapter.getItem(it) as? Spanned ?: return false }
-            // Prefer the native language code for embedded tracks; online labels may contain filenames.
-            val langs = grouped.map { group ->
-                val label = group.first().originalName.substringBefore(" · ").substringBefore(" — ").trim()
-                group.firstOrNull { it.origin == SubtitleOrigin.EMBEDDED_IN_VIDEO }?.getIETF_tag()
-                    ?: SubtitleHelper.fromLanguageToTagIETF(label)
-                    ?: SubtitleHelper.fromLanguageToTagIETF(label, halfMatch = true)
-                    ?: label
+            val picker = PickerLanguages(dialog.context)
+            // A native group has one fixed callback index. Keep a shared base label
+            // when its tracks have distinct regions instead of naming it after one.
+            val rows = grouped.map { group ->
+                val first = picker.label(group.first())
+                if (group.size == 1 || first.tag == null || !picker.enabled ||
+                    group.all { picker.label(it).name == first.name }) first
+                else picker.label(group.first().copy(nameSuffix = ""))
             }
-            val starts = langs.withIndex().groupBy({ it.value }, { it.index })
-                .mapValues { (_, positions) -> positions.first() }
             val activeRanks = activeStremioRanks(vm)
             val trackIndex = textTracks(mediaTracks)
-
-            val ranks = grouped.map { sameName ->
-                sameName.minOf { sub ->
-                    subtitlePriority(sub, activeRanks, trackIndex)
-                }
+            val ranks = grouped.map { group -> group.minOf { subtitlePriority(it, activeRanks, trackIndex) } }
+            val order = picker.order(rows, ranks)
+            val titles = order.map { index ->
+                val old = texts[index + 1]
+                if (!picker.enabled || rows[index].name == old.toString()) old else rows[index].name.html()
             }
-            val nativeOrder = grouped.indices.sortedWith(
-                compareBy<Int> { starts[langs[it]] ?: it }.thenBy { ranks[it] }.thenBy { it }
-            )
-
-            val order = appLanguageFirst(dialog.context, nativeOrder) { grouped[it] }
-            if (order.indices.all { order[it] == it }) {
+            if (order.indices.all { order[it] == it && titles[it] === texts[it + 1] }) {
                 list.setTag(R.id.sort_subtitles, PopupGroups(grouped, order.toIntArray()))
                 return true
             }
@@ -340,7 +472,7 @@ internal class SubtitleLanguageNormalizer(private val application: Application) 
             @Suppress("UNCHECKED_CAST")
             val editable = adapter as ArrayAdapter<Spanned>
             editable.clear()
-            editable.addAll(listOf(texts.first()) + order.map { texts[it + 1] })
+            editable.addAll(listOf(texts.first()) + titles)
             list.setTag(R.id.sort_subtitles, PopupGroups(grouped, order.toIntArray()))
             list.onItemClickListener = AdapterView.OnItemClickListener { parent, view, position, id ->
                 val originalPosition = if (position in 1..order.size) order[position - 1] + 1 else position
@@ -431,8 +563,6 @@ internal class SubtitleLanguageNormalizer(private val application: Application) 
         // Keep the player's original embedded track object (including its language code).
         // Media3 reports the same track again after reload; copied data is not equal to it.
         if (sub.origin == SubtitleOrigin.EMBEDDED_IN_VIDEO) return sub
-        // ms-ind is used for Indonesian next to a separate ms (Malay) track.
-        // Do not treat unrecognized language tags as generic Malay.
         val code = codeOf(sub)
         if (sub.origin != SubtitleOrigin.URL) return sub
 
@@ -504,35 +634,6 @@ internal class SubtitleLanguageNormalizer(private val application: Application) 
         updateSingleOption(vm)
     }
 
-    /** Change only picker text: preserve embedded and downloaded SubtitleData identities. */
-    private fun localizeOfflineGroups(list: ListView, groups: List<List<SubtitleData>>) {
-        if (!ElevateFeaturePrefs.enabled(application, ElevateFeature.SUBTITLE_LANGUAGE_NAMES)) return
-        @Suppress("UNCHECKED_CAST")
-        val adapter = ((list.adapter as? HeaderViewListAdapter)?.wrappedAdapter
-            ?: list.adapter) as? ArrayAdapter<Spanned> ?: return
-        if (adapter.count != groups.size + 1) return // First row: No subtitles.
-        val current = (0 until adapter.count).map { adapter.getItem(it) ?: return }
-        val labels = groups.mapIndexed { index, group ->
-            val subtitle = group.firstOrNull() ?: return@mapIndexed current[index + 1]
-            if (group.none { it.origin == SubtitleOrigin.EMBEDDED_IN_VIDEO ||
-                        it.origin == SubtitleOrigin.DOWNLOADED_FILE }) {
-                return@mapIndexed current[index + 1]
-            }
-            val tag = languageTag(subtitle)
-            val localized = tag?.let { SubtitleHelper.fromTagToLanguageName(it) }
-                ?.takeIf { it.isNotBlank() } ?: return@mapIndexed current[index + 1]
-            if (localized == subtitle.originalName ||
-                current[index + 1].toString() == localized) current[index + 1]
-            else localized.html()
-        }
-        if (labels.indices.all { labels[it] == current[it + 1] }) return
-        adapter.setNotifyOnChange(false)
-        adapter.clear()
-        adapter.add(current[0])
-        adapter.addAll(labels)
-        adapter.notifyDataSetChanged()
-    }
-
     private fun updateSingleOption(vm: PlayerGeneratorViewModel) {
         val dialog = singleDialog?.takeIf { it.isShowing } ?: return
         val list = singleGroups ?: return
@@ -541,7 +642,6 @@ internal class SubtitleLanguageNormalizer(private val application: Application) 
         val groups = popup.groups
         val displayed = (list.adapter as? HeaderViewListAdapter)?.wrappedAdapter ?: list.adapter
         val order = popup.order
-        localizeOfflineGroups(list, order.map { groups[it] })
         val position = list.checkedItemPosition - 1
         val index = order.getOrNull(position) ?: position
         val group = if (displayed?.count == groups.size + 1) {
@@ -903,12 +1003,16 @@ internal class SubtitleLanguageNormalizer(private val application: Application) 
 
         // modifyState is synchronized in CloudStream. Normalize the latest collection
         // inside the atomic update to avoid overwriting newly received subtitle URLs.
+        val picker = PickerLanguages(application)
         vm.modifyState {
             if (instance != state.instance || subtitles.isEmpty()) return@modifyState this
             val before = subtitles
             val normalized = before.map { sub ->
-                val localized = if (ElevateFeaturePrefs.enabled(application,
-                        ElevateFeature.SUBTITLE_LANGUAGE_NAMES)) localized(sub) else sub
+                // Do not collapse region hints to the base language before grouping.
+                val localized = if (picker.enabled && sub.origin == SubtitleOrigin.URL) {
+                    val label = picker.label(sub)
+                    if (label.variant || label.tag == null) sub else localized(sub)
+                } else sub
                 if (details != null && sub.origin == SubtitleOrigin.URL &&
                     localized.originalName != sub.originalName) {
                     val original = sub.originalName.trim()
@@ -920,7 +1024,7 @@ internal class SubtitleLanguageNormalizer(private val application: Application) 
                     }
                 }
                 localized
-            }.filter { isSelectable(it) }.distinctBy {
+            }.filter { selectableInPlayer(it, picker.enabled) }.distinctBy {
                 if (it.origin == SubtitleOrigin.EMBEDDED_IN_VIDEO) it.origin to it.url else it
             }
 

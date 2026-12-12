@@ -76,7 +76,6 @@ import com.lagradost.cloudstream3.ui.player.SubtitleData
 import com.lagradost.cloudstream3.ui.player.SubtitleOrigin
 import com.lagradost.cloudstream3.ui.player.SubtitleOffsetItemAdapter
 import com.lagradost.cloudstream3.ui.player.source_priority.QualityDataHelper
-import com.lagradost.cloudstream3.utils.AppContextUtils.sortSubs
 import java.text.Normalizer
 
 /** Context-aware tabs in the existing native right-side episode overlay. */
@@ -1490,28 +1489,14 @@ internal class ElevatePlayerPanel(
         pendingSubtitleUrl?.takeIf { pendingSubtitleInstance == vm.state.instance }
             ?: fragment.player.getCurrentPreferredSubtitle()?.url
 
-    /** Use the same language localization for grouped and downloaded subtitle rows. */
-    private fun subtitleDisplayName(sub: SubtitleData): String {
-        if (!ElevateFeaturePrefs.enabled(ctx, ElevateFeature.SUBTITLE_LANGUAGE_NAMES) ||
-            ElevateSubMaker.isTranslationAction(sub)) return SubtitleLanguageNormalizer.displayName(sub.originalName)
-        return fromTagToLanguageName(SubtitleLanguageNormalizer.languageTag(sub))
-            ?: SubtitleLanguageNormalizer.displayName(sub.originalName)
-    }
-
     private fun renderSubtitles() {
         syncImportInstance()
         val current = fragment.player.getCurrentPreferredSubtitle()
-        val all = sortSubs(vm.state.subtitles)
-            .filter { SubtitleLanguageNormalizer.isSelectable(it) }
         val ranks = SubtitleLanguageNormalizer.activeStremioRanks(vm)
         val browsedGroup = if (browsingSubtitleGroup)
             subtitleGroups.getOrNull(selectedGroup - 1)?.first else null
         val tracks = SubtitleLanguageNormalizer.textTracks(fragment.playerView?.player?.currentTracks)
-        val groups = all.groupBy(::subtitleDisplayName).map { (name, subtitles) ->
-            val items = SubtitleLanguageNormalizer.nativeOptions(subtitles)
-            name to SubtitleLanguageNormalizer.subtitleOptionOrder(items, tracks, ranks).map { items[it] }
-        }
-        subtitleGroups = SubtitleLanguageNormalizer.appLanguageFirst(ctx, groups) { it.second }
+        subtitleGroups = SubtitleLanguageNormalizer.playerGroups(ctx, vm.state.subtitles, tracks, ranks)
         if (pendingSubtitleInstance != vm.state.instance ||
             pendingSubtitleUrl == current?.url) pendingSubtitleUrl = null
         if (browsingSubtitleGroup) {
