@@ -30,6 +30,7 @@ import com.lagradost.cloudstream3.utils.Qualities
 import com.lagradost.cloudstream3.ui.player.SubtitleData
 import com.lagradost.cloudstream3.ui.result.ResultEpisode
 import com.lagradost.cloudstream3.ui.subtitles.SubtitlesFragment
+import com.lagradost.cloudstream3.ui.settings.getCurrentLocale
 import com.lagradost.cloudstream3.utils.SubtitleHelper
 import com.lagradost.cloudstream3.utils.downloader.DownloadObjects
 import com.lagradost.cloudstream3.utils.downloader.DownloadFileManagement
@@ -372,11 +373,12 @@ internal object ExternalDownloads {
         val localized = subs.map { sub ->
             if (localize) SubtitleLanguageNormalizer.localized(sub, ranks) else sub
         }
-        return subs.indices.filter { SubtitleLanguageNormalizer.isSelectable(subs[it]) }
+        val choices = subs.indices.filter { SubtitleLanguageNormalizer.isSelectable(subs[it]) }
             .groupBy { displayName(localized[it].originalName) }
             .toSortedMap(String.CASE_INSENSITIVE_ORDER).flatMap { (language, indices) ->
                 indices.sortedWith(compareBy<Int> {
-                    (ranks?.get(subs[it].url) as? Number)?.toInt() ?: Int.MAX_VALUE
+                    ElevateSubMaker.searchRank(subs[it].url)
+                        ?: (ranks?.get(subs[it].url) as? Number)?.toInt() ?: Int.MAX_VALUE
                 }.thenBy { it }).mapIndexed { position, index ->
                     val suffix = displayName(localized[index].nameSuffix)
                     val detail = ElevateSubMaker.searchLabel(subs[index].url)
@@ -387,6 +389,20 @@ internal object ExternalDownloads {
                     SubtitleChoice(subs[index], title, index)
                 }
             }
+        if (!localize) return choices
+        val appLanguage = getCurrentLocale(context).substringBefore('-')
+        // Keep numbering within each language. Make actions are not actual app-language tracks.
+        val priority = localized.map { sub ->
+            val make = sub.originalName.startsWith("Make ", true) ||
+                sub.originalName.startsWith("Translate ", true)
+            val tag = sub.languageCode?.takeIf { it.isNotBlank() } ?: sub.getIETF_tag()
+            when {
+                !make && tag?.substringBefore('-').equals(appLanguage, true) -> 0
+                ElevateSubMaker.searchRank(sub.url) != null -> 1
+                else -> 2
+            }
+        }
+        return choices.sortedBy { priority[it.originalIndex] }
     }
 
     private fun matchingSubtitles(context: Context, subs: List<SubtitleData>): List<SubtitleChoice> {

@@ -143,46 +143,45 @@ internal object ElevateSubMakerHook {
             // A new async child no longer has the original coroutine caller chain.
             val gen = runCatching { generator() }.getOrNull()
                 ?: return@coroutineScope source.loadLinks(data, isCasting, subtitleCallback, callback)
-            val extra = async(Dispatchers.IO) {
+            launch(Dispatchers.IO) {
                 try {
                     val fields = subtitleCallback.javaClass.declaredFields
                     val captured = fields.singleOrNull { it.type == Cache::class.java }
                         ?.apply { isAccessible = true }?.get(subtitleCallback) as? Cache
                     val ep = gen.videos.singleOrNull { it.data == data && it.apiName == source.name }
                         ?: gen.videos.singleOrNull { captured != null && it.data == data &&
-                            cache(it.apiName to it.id) === captured } ?: return@async null
+                            cache(it.apiName to it.id) === captured } ?: return@launch
                     val key = ep.apiName to ep.id
                     val output = fields.singleOrNull { it.type == Function1::class.java }
                         ?.apply { isAccessible = true }?.get(subtitleCallback) as? ((SubtitleData) -> Unit)
-                    val rows = mutableListOf<SubtitleData>()
-                    if (ElevateSubMaker.translationEnabled(ctx)) rows.addAll(translations(ctx, key))
-                    if (ElevateSubMaker.searchEnabled(ctx)) collect(ctx, ep, gen.page) { rows.addAll(it) }
-                    Triple(captured, output, rows)
-                } catch (e: CancellationException) { throw e }
-                catch (e: Exception) { Log.w("SM_SEARCH", "Collection skipped: ${e.javaClass.simpleName}"); null }
-            }
-            val result = source.loadLinks(data, isCasting, subtitleCallback, callback)
-            // The host's result sets are not concurrent. Finish the provider before delivering extras.
-            val (current, output, rows) = extra.await() ?: return@coroutineScope result
-            if (context !== ctx || rows.isEmpty()) return@coroutineScope result
-            val selected = rows.distinctBy { it.url }.filter {
-                if (isLocal(it.url)) !isCasting && ElevateSubMaker.translationEnabled(ctx)
-                else ElevateSubMaker.searchEnabled(ctx)
-            }
-            if (current != null && output != null) {
-                synchronized(current) {
-                    val existing = current.subtitleCache.associateBy { it.url }
-                    for (row in selected) {
-                        ensureActive()
-                        val prior = existing[row.url]
-                        if (prior == null) current.subtitleCache.add(row)
-                        if (prior == null || prior == row) output(row)
+                    // RepoLinkGenerator serializes both native callbacks on this cache.
+                    // Publish each route before a skip can cancel the remaining requests.
+                    val seen = HashSet<String>()
+                    suspend fun publish(rows: List<SubtitleData>) {
+                        if (context !== ctx) return
+                        if (captured != null && output != null) {
+                            synchronized(captured) {
+                                val existing = captured.subtitleCache.associateBy { it.url }
+                                for (row in rows) {
+                                    ensureActive()
+                                    if (!seen.add(row.url)) continue
+                                    val prior = existing[row.url]
+                                    if (prior == null) captured.subtitleCache.add(row)
+                                    if (prior == null || prior == row) output(row)
+                                }
+                            }
+                        } else for (row in rows) {
+                            ensureActive()
+                            if (seen.add(row.url))
+                                subtitleCallback(newSubtitleFile(row.originalName, row.url) { headers = row.headers })
+                        }
                     }
-                }
-            } else for (row in selected) {
-                subtitleCallback(newSubtitleFile(row.name, row.url) { headers = row.headers })
+                    if (!isCasting && ElevateSubMaker.translationEnabled(ctx)) publish(translations(ctx, key))
+                    if (ElevateSubMaker.searchEnabled(ctx)) collect(ctx, ep, gen.page) { publish(it) }
+                } catch (e: CancellationException) { throw e }
+                catch (e: Exception) { Log.w("SM_SEARCH", "Collection skipped: ${e.javaClass.simpleName}") }
             }
-            result
+            source.loadLinks(data, isCasting, subtitleCallback, callback)
         }
     }
 
@@ -193,6 +192,9 @@ internal object ElevateSubMakerHook {
         var users = 0
     }
     private val flights = mutableMapOf<Triple<String, Int, String>, Flight>()
+
+    // A skipped search can leave usable rows in the host cache without finishing all routes.
+    private val completed = android.util.LruCache<Triple<String, Int, String>, Int>(256)
 
     // Both the player and the wrapper can start first. Replay each completed route to late joiners.
     suspend fun collect(ctx: Context, ep: ResultEpisode, page: LoadResponse?,
@@ -205,7 +207,7 @@ internal object ElevateSubMakerHook {
                 if (APIHolder.unixTime - c.lastCachedTimestamp > 1200) emptyList()
                 else c.subtitleCache.filter { ElevateSubMaker.searchLabel(it.url) != null }
             } }.orEmpty()
-            if (cached.isNotEmpty()) { emit(cached); return }
+            if (cached.isNotEmpty() && completed.get(key) == cached.size) { emit(cached); return }
         }
         val flight = synchronized(flights) {
             flights.getOrPut(key) {
@@ -217,6 +219,7 @@ internal object ElevateSubMakerHook {
                                 if (ElevateSubMaker.searchEnabled(ctx) && config == ElevateSubMaker.configId(ctx))
                                     f.state.update { (it.first + rows).distinctBy { sub -> sub.url } to false }
                             }
+                            completed.put(key, f.state.value.first.size)
                         } catch (e: CancellationException) { throw e }
                         catch (e: Exception) { Log.w("SM_SEARCH", "Search skipped: ${e.javaClass.simpleName}") }
                     }

@@ -489,8 +489,11 @@ internal object ElevateSubMaker {
 
     // CloudStream also uses nameSuffix as a filename. Keep the complete picker
     // label separate from that short, filesystem-safe track identifier.
-    private val searchLabels = android.util.LruCache<String, String>(2400)
-    fun searchLabel(url: String): String? = searchLabels.get(url)
+    private data class SearchLabel(val text: String, val rank: Int)
+    private val searchLabels = android.util.LruCache<String, SearchLabel>(2400)
+    private var nextRank = Int.MIN_VALUE
+    fun searchLabel(url: String): String? = searchLabels.get(url)?.text
+    fun searchRank(url: String): Int? = searchLabels.get(url)?.rank
 
     fun optionLabel(url: String, number: Int): String? = searchLabel(url)?.let {
         if (it.isBlank()) number.toString() else "$number($it)"
@@ -558,7 +561,11 @@ internal object ElevateSubMaker {
                 val detail = if (label.substringBefore(" • ").equals(baseName, true))
                     label.substringAfter(" • ", "").trim() else label
                 val suffix = safeLabel(detail).take(40).trimEnd { it.isWhitespace() || it.isHighSurrogate() } + " " + (i + 1)
-                searchLabels.put(parsed.toString(), detail)
+                // Native sortSubs sorts by filename. Retain provider order across late batches.
+                synchronized(searchLabels) {
+                    val rank = searchRank(parsed.toString()) ?: nextRank++
+                    searchLabels.put(parsed.toString(), SearchLabel(detail, rank))
+                }
                 val subtitle = SubtitleData(safeLabel(group), suffix.trim(), parsed.toString(),
                     SubtitleOrigin.URL, parsed.encodedPath.toSubtitleMimeType(), headers,
                     if (make) languageTag(targetCode) ?: targetCode else code ?: lang)

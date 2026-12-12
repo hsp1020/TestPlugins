@@ -711,7 +711,8 @@ internal class ElevateSubtitleController(
         val activeRanks = model?.let { SubtitleLanguageNormalizer.activeStremioRanks(it) }
         val mediaTracks = fragment?.playerView?.player?.currentTracks
         val visibleOptions = nativeOptions.map { items ->
-            if (labelsOnly) items.indices.toList() else items.indices.sortedWith(compareBy<Int> { index ->
+            if (labelsOnly) items.indices.sortedBy { ElevateSubMaker.searchRank(items[it].url) ?: 0 }
+            else items.indices.sortedWith(compareBy<Int> { index ->
                 SubtitleLanguageNormalizer.subtitlePriority(items[index], mediaTracks, activeRanks)
             }.thenBy { it })
         }
@@ -764,7 +765,6 @@ internal class ElevateSubtitleController(
             val displayIndex = optionOrder().indexOf(optionSelected)
             options.setItemChecked(if (displayIndex >= 0) displayIndex else optionSelected, true)
         }
-        if (labelsOnly) return
         iconSelectionUrl = fragment?.player?.getCurrentPreferredSubtitle()?.url
 
         fun checkedEntry(): ElevateSubtitleRefreshRegistry.Entry? {

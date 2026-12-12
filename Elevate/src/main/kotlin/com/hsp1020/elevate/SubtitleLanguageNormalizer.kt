@@ -132,7 +132,8 @@ internal class SubtitleLanguageNormalizer(private val application: Application) 
             sub: SubtitleData, tracks: Tracks?, stremioRanks: Map<*, *>?
         ): Int {
             if (sub.origin != SubtitleOrigin.EMBEDDED_IN_VIDEO) {
-                return (stremioRanks?.get(sub.url) as? Number)?.toInt() ?: 40_000
+                return ElevateSubMaker.searchRank(sub.url)
+                    ?: (stremioRanks?.get(sub.url) as? Number)?.toInt() ?: 40_000
             }
             val format = tracks?.groups?.asSequence()
                 ?.filter { it.type == C.TRACK_TYPE_TEXT }
