@@ -2565,6 +2565,16 @@ open class StremioC(
     private suspend fun loadInternal(url: String, forceRefresh: Boolean = false): LoadResponse = coroutineScope {
         if (!isAddonEnabled()) throw IllegalStateException("This addon is disabled.")
         if (mainUrl.isBlank()) {
+            // Library recommendation cards carry their source addon in LoadData, not in the registered API.
+            if (url.startsWith("{")) {
+                val origin = runCatching { parseJson<LoadData>(url) }.getOrNull()
+                    ?.addonUrl?.cleanBaseUrl()?.takeIf { it.toHttpUrlOrNull() != null }
+                if (origin != null) {
+                    return@coroutineScope StremioC(origin, name).loadInternal(url, forceRefresh).also {
+                        it.syncData["metadata_swap_allowed"] = "true"
+                    }
+                }
+            }
             val libraryService = when {
                 libraryItemId(url, "myanimelist.net", "anime") != null -> SyncIdName.MyAnimeList
                 libraryItemId(url, "kitsu.app", "anime") != null -> SyncIdName.Kitsu
