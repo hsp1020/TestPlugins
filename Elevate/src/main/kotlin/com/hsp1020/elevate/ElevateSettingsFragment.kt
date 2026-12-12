@@ -273,6 +273,10 @@ class ElevateSettingsFragment(private val host: FragmentActivity) {
         }, "ElevateJavaAllocExport").start()
     }
 
+    private fun subtitleSettings() = listOf(ElevateSubMaker.searchEnabled(host),
+        ElevateSubMaker.translationEnabled(host), ElevateSubMaker.configId(host))
+    private val initialSubtitles = subtitleSettings()
+
     fun show(onDismiss: () -> Unit) {
         if (host.isFinishing || host.isDestroyed || host.lifecycle.currentState == Lifecycle.State.DESTROYED) {
             onDismiss()
@@ -312,6 +316,12 @@ class ElevateSettingsFragment(private val host: FragmentActivity) {
         val callback = onClosed
         onClosed = null
         callback?.invoke()
+        if (!host.isFinishing && !host.isDestroyed && host.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED) &&
+            initialSubtitles != subtitleSettings()) {
+            AlertDialog.Builder(host).setTitle("SubMaker")
+                .setMessage("Restart CloudStream completely to refresh cached subtitles after changing SubMaker settings.")
+                .setPositiveButton(android.R.string.ok, null).show()
+        }
     }
 
     private fun showChild(child: AlertDialog) {

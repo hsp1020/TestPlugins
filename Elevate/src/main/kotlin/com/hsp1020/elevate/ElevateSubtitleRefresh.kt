@@ -297,16 +297,7 @@ internal object ElevateSubtitleRefreshRegistry {
         }
         check(prepared.cues.isNotEmpty()) { "No valid subtitle cues" }
         ensureActive()
-        if (entry.bridge) {
-            val file = java.io.File(java.net.URI(entry.originalUrl))
-            val temp = java.io.File.createTempFile("subtitle-", ".tmp", file.parentFile)
-            try {
-                temp.writeBytes(bytes)
-                ensureActive()
-                check(temp.renameTo(file)) { "Could not update translated subtitle" }
-            } finally { temp.delete() }
-            if (prepared.complete) ElevateSubMaker.markComplete(entry.originalUrl)
-        }
+        if (entry.bridge) ElevateSubMaker.writeBridge(entry.originalUrl, bytes, prepared.complete)
         update(entry, url)
         prepared
     }

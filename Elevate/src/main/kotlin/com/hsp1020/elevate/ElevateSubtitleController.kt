@@ -25,6 +25,10 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlin.coroutines.resume
+import com.lagradost.cloudstream3.ui.player.ExtractorUri
+import com.lagradost.cloudstream3.ui.result.ResultEpisode
 import com.lagradost.cloudstream3.Score
 import com.lagradost.cloudstream3.syncproviders.providers.SimklApi
 import com.lagradost.cloudstream3.CloudStreamApp.Companion.removeKey
@@ -43,6 +47,9 @@ import android.os.SystemClock
 import android.view.animation.LinearInterpolator
 import android.os.Build
 import android.content.Context
+import com.lagradost.cloudstream3.utils.DOWNLOAD_HEADER_CACHE
+import com.lagradost.cloudstream3.utils.downloader.DownloadObjects
+import com.lagradost.cloudstream3.utils.DataStore.getKey
 import android.content.res.Resources
 import android.content.res.ColorStateList
 import android.graphics.drawable.Drawable
@@ -516,6 +523,9 @@ internal class ElevateSubtitleController(
                 ElevateSubMaker.search(context, vm, trace) { rows ->
                     withContext(Dispatchers.Main.immediate) {
                         if (!current()) throw CancellationException("Subtitle search context changed")
+                        (generatorState.meta as? ResultEpisode)?.let {
+                            ElevateSubMakerHook.addToCache(it.apiName to it.id, rows)
+                        }
                         val before = vm.state.subtitles.size
                         val selected = target.player.getCurrentPreferredSubtitle()?.url
                         val player = target.playerView?.player
@@ -579,6 +589,22 @@ internal class ElevateSubtitleController(
         method.invoke(target, arrayOf(selected) as Any)
     }
 
+    private suspend fun chooseTarget(context: Context, languages: List<String>): String? {
+        if (languages.size == 1) return languages.first()
+        return suspendCancellableCoroutine { continuation ->
+            val dialog = AlertDialog.Builder(context)
+                .setTitle("Translation language")
+                .setItems(languages.map(ElevateSubMaker::targetName).toTypedArray()) { _, which ->
+                    if (continuation.isActive) continuation.resume(languages[which])
+                }.setNegativeButton(android.R.string.cancel, null).create()
+            dialog.setOnDismissListener {
+                if (continuation.isActive) continuation.resume(null)
+            }
+            continuation.invokeOnCancellation { Handler(Looper.getMainLooper()).post { dialog.dismiss() } }
+            dialog.show()
+        }
+    }
+
     private fun startTranslation(entry: ElevateSubtitleRefreshRegistry.Entry,
                                  button: ImageButton?, automatic: Boolean): Boolean {
         val target = fragment ?: return false
@@ -618,8 +644,21 @@ internal class ElevateSubtitleController(
                 target.player.getCurrentPreferredSubtitle()?.url == entry.originalUrl &&
                 ElevateSubMaker.translationEnabled(context)
             try {
-                val result = ElevateSubMaker.translate(context, sub,
-                    protectedUrls = vm.state.subtitles.map { it.url }.toSet())
+                val languages = ElevateSubMaker.targets(context)
+                if (!current()) return@launch
+                val language = chooseTarget(context, languages) ?: return@launch
+                if (!current()) return@launch
+                val media = vm.state.generatorState
+                val episode = media?.meta as? ResultEpisode
+                val offline = media?.meta as? ExtractorUri
+                val key = episode?.let { it.apiName to it.id } ?: offline?.parentId?.let { parent ->
+                    val header = context.getKey<DownloadObjects.DownloadHeaderCached>(
+                        DOWNLOAD_HEADER_CACHE, parent.toString())
+                    val id = media?.id
+                    if (header != null && id != null) header.apiName to id else null
+                }
+                val result = ElevateSubMaker.translate(context, sub, language,
+                    protectedUrls = vm.state.subtitles.map { it.url }.toSet(), media = key)
                 if (!current()) return@launch
                 val translated = result.subtitle
                 val next = if (automatic && result.progressive)
@@ -1247,8 +1286,9 @@ internal class ElevateSubtitleRefreshHook(
     private val lifecycle = object : FragmentManager.FragmentLifecycleCallbacks() {
         override fun onFragmentViewCreated(
             fm: FragmentManager, fragment: Fragment, view: View, savedInstanceState: Bundle?
-        ) { controller.watch(fragment) }
+        ) { ElevateSubMakerHook.watch(fragment); controller.watch(fragment) }
         override fun onFragmentResumed(fm: FragmentManager, fragment: Fragment) {
+            ElevateSubMakerHook.watch(fragment)
             controller.watch(fragment)
         }
         override fun onFragmentViewDestroyed(fm: FragmentManager, fragment: Fragment) {
@@ -1263,6 +1303,7 @@ internal class ElevateSubtitleRefreshHook(
         next.supportFragmentManager.registerFragmentLifecycleCallbacks(lifecycle, true)
         fun scan(manager: FragmentManager) {
             manager.fragments.forEach { fragment ->
+                if (fragment.view != null) ElevateSubMakerHook.watch(fragment)
                 if (fragment is GeneratorPlayer && fragment.view != null) controller.watch(fragment)
                 if (fragment.isAdded) scan(fragment.childFragmentManager)
             }
@@ -1277,11 +1318,13 @@ internal class ElevateSubtitleRefreshHook(
     }
     fun start() {
         current = this
+        ElevateSubMakerHook.start(application)
         application.registerActivityLifecycleCallbacks(this)
         PipLibraryNavigation.currentPlayerHost()?.let(::bind)
     }
     fun stop() {
         if (current === this) current = null
+        ElevateSubMakerHook.stop()
         application.unregisterActivityLifecycleCallbacks(this)
         unbind()
     }
@@ -1305,6 +1348,7 @@ internal class ElevateSubtitleRefreshHook(
         PipLibraryNavigation.playerHost(activity)?.let(::bind)
     }
     override fun onActivityResumed(activity: Activity) {
+        ElevateSubMakerHook.install()
         PipLibraryNavigation.playerHost(activity)?.let(::bind)
     }
     override fun onActivityDestroyed(activity: Activity) {

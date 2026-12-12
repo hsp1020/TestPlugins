@@ -11,7 +11,9 @@ import com.lagradost.cloudstream3.ui.player.PlayerSubtitleHelper.Companion.toSub
 import com.lagradost.cloudstream3.ui.player.SubtitleData
 import com.lagradost.cloudstream3.ui.player.SubtitleOrigin
 import com.lagradost.cloudstream3.ui.result.ResultEpisode
-import com.lagradost.cloudstream3.ui.settings.getCurrentLocale
+import com.lagradost.cloudstream3.LoadResponse
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withTimeout
 import com.lagradost.cloudstream3.utils.DataStore.getKey
 import com.lagradost.cloudstream3.utils.DOWNLOAD_HEADER_CACHE
 import com.lagradost.cloudstream3.utils.SubtitleHelper
@@ -69,6 +71,8 @@ internal object ElevateSubMaker {
     private var shortClient: okhttp3.OkHttpClient? = null
     private var animeClient: okhttp3.OkHttpClient? = null
     private var longClient: okhttp3.OkHttpClient? = null
+    // Native subtitle downloads can occupy all of the host dispatcher’s per-host slots.
+    private val translationDispatcher by lazy { okhttp3.Dispatcher() }
     @Synchronized
     private fun client(long: Boolean, animeSearch: Boolean): okhttp3.OkHttpClient {
         val base = app.baseClient
@@ -83,7 +87,7 @@ internal object ElevateSubMaker {
             animeSearch -> animeClient
             else -> shortClient
         })?.let { return it }
-        return base.newBuilder().cache(null).followRedirects(false).followSslRedirects(false)
+        return base.newBuilder().apply { if (long) dispatcher(translationDispatcher) }.cache(null).followRedirects(false).followSslRedirects(false)
             .readTimeout(when {
                 long -> 480L
                 animeSearch -> 60L
@@ -100,6 +104,21 @@ internal object ElevateSubMaker {
                     else -> shortClient = it
                 }
             }
+    }
+
+    // A download and a long-click refresh can finish out of order.
+    suspend fun writeBridge(url: String, bytes: ByteArray, complete: Boolean) {
+        val file = File(java.net.URI(url))
+        val temp = File.createTempFile("subtitle-", ".tmp", file.parentFile)
+        try {
+            temp.writeBytes(bytes)
+            kotlinx.coroutines.currentCoroutineContext().ensureActive()
+            synchronized(translatedCache) {
+                if (!complete && File(file.path + ".complete").isFile) return
+                check(temp.renameTo(file)) { "Could not update translated subtitle" }
+                if (complete) markComplete(url)
+            }
+        } finally { temp.delete() }
     }
 
     fun markComplete(url: String) {
@@ -179,6 +198,7 @@ internal object ElevateSubMaker {
     fun canTranslate(context: Context, sub: SubtitleData): Boolean {
         if (!translationEnabled(context) || config(context) == null ||
             sub.origin == SubtitleOrigin.EMBEDDED_IN_VIDEO) return false
+        if (ElevateSubMakerHook.isLocal(sub.url)) return false
         if (isLocalResult(context, sub)) return ElevateSubtitleRefreshRegistry.find(sub.url)?.bridge == true
         return sub.url.startsWith("http://", true) || sub.url.startsWith("https://", true) ||
             sub.url.startsWith("content://", true) || sub.url.startsWith("file://", true)
@@ -188,11 +208,27 @@ internal object ElevateSubMaker {
         .digest(value).joinToString("") { "%02x".format(it.toInt() and 0xff) }
     private fun digest(value: String) = digest(value.toByteArray(Charsets.UTF_8))
 
-    private fun target(context: Context): String {
-        val locale = Locale.forLanguageTag(getCurrentLocale(context).replace('_', '-'))
-        return locale.toLanguageTag().takeIf { locale.language.isNotBlank() && locale.language != "und" }
-            ?: Locale.getDefault().toLanguageTag()
+    private val targetGate = Mutex()
+    private var targetCache: Triple<Config, Long, List<String>>? = null
+
+    suspend fun targets(context: Context): List<String> = targetGate.withLock {
+        val cfg = config(context) ?: error("Invalid SubMaker manifest URL")
+        targetCache?.takeIf { it.first == cfg && SystemClock.elapsedRealtime() - it.second < 60_000L }
+            ?.let { return@withLock it.third }
+        val url = cfg.api("validate-session").newBuilder().addPathSegment(cfg.token).build()
+        val result = JSONObject(request(url, max = 64 * 1024).bytes.toString(Charsets.UTF_8))
+        check(result.optBoolean("valid")) { "Invalid SubMaker session" }
+        val array = result.optJSONArray("targetLanguages") ?: error("Missing target languages")
+        val values = (0 until array.length()).mapNotNull { index ->
+            array.optString(index).trim().takeIf { it.isNotBlank() && it != "null" }
+        }.distinct()
+        check(values.isNotEmpty()) { "No SubMaker target languages configured" }
+        targetCache = Triple(cfg, SystemClock.elapsedRealtime(), values)
+        values
     }
+
+    fun targetName(code: String): String =
+        languageTag(code)?.let(::name) ?: code
 
     private suspend fun request(url: HttpUrl, body: JSONObject? = null, max: Int = MAX_BYTES,
                                 long: Boolean = false, animeSearch: Boolean = false): Payload {
@@ -245,10 +281,15 @@ internal object ElevateSubMaker {
         return text
     }
 
-    suspend fun fetchTranslation(raw: String): TranslationBody {
+    private class PendingTranslation : IOException("Translation still in progress")
+
+    suspend fun fetchTranslation(raw: String, full: Boolean = false): TranslationBody {
         check(isMakeUrl(raw)) { "Not a configured SubMaker translation" }
         val url = raw.toHttpUrlOrNull() ?: error("Invalid translation URL")
-        val key = url.newBuilder().query(null).fragment(null).build().toString()
+        val context = CloudStreamApp.context ?: error("Missing application context")
+        val cfg = config(context) ?: error("Missing SubMaker configuration")
+        val route = makeRoute(cfg, url) ?: error("Invalid translation route")
+        val key = cfg.addon.toString() + route.sourceId + "|" + route.targetCode
         // SubMaker's triple click within 5 seconds resets its final cache. Space
         // out our explicit requests even when a manual click follows polling.
         val wait = synchronized(lastFetch) {
@@ -258,13 +299,23 @@ internal object ElevateSubMaker {
             next - now
         }
         if (wait > 0) kotlinx.coroutines.delay(wait)
-        val response = request(url, long = true)
-        val text = checkedText(response.bytes)
+        val requestUrl = if (full) url.newBuilder().setQueryParameter("mobileMode", "true").build() else url
+        val response = request(requestUrl, long = true)
+        val text = try {
+            checkedText(response.bytes)
+        } catch (e: IllegalStateException) {
+            // A duplicate mobile-mode request can return a plain status message
+            // without a subtitle filename while the primary request completes.
+            if (full && response.disposition.isBlank()) throw PendingTranslation()
+            throw e
+        }
         // The route's loading and partial replies normally use translating_.
         // Localized loading tails can look final; four-hour sentinel is not a
         // completion indicator. Never stop on a bare cache-control header.
         val complete = response.disposition.contains("filename=\"translated_", true) &&
             !text.contains("04:00:00,000") && !text.contains("TRANSLATION IN PROGRESS", true)
+        if (full && !complete && response.disposition.contains("filename=\"translated_", true))
+            throw IOException("SubMaker returned an incomplete or error subtitle")
         return TranslationBody(text.toByteArray(Charsets.UTF_8), complete)
     }
 
@@ -291,15 +342,26 @@ internal object ElevateSubMaker {
 
     private fun name(lang: String) = SubtitleHelper.fromTagToEnglishLanguageName(lang) ?: lang
     private fun fileTrack(file: File, lang: String, suffix: String) = SubtitleData(
-        name(lang), suffix, Uri.fromFile(file).toString(), SubtitleOrigin.DOWNLOADED_FILE,
-        "application/x-subrip", emptyMap(), lang
+        targetName(lang), suffix, Uri.fromFile(file).toString(), SubtitleOrigin.DOWNLOADED_FILE,
+        runCatching {
+            val head = file.inputStream().use { input ->
+                val buffer = ByteArray(2048)
+                val n = input.read(buffer)
+                if (n > 0) buffer.copyOf(n).toString(Charsets.UTF_8) else ""
+            }
+            when {
+                head.contains("[Script Info]", true) || head.contains("[Events]", true) -> "text/x-ssa"
+                head.trimStart('\uFEFF', ' ', '\r', '\n').startsWith("WEBVTT", true) -> "text/vtt"
+                else -> "application/x-subrip"
+            }
+        }.getOrDefault("application/x-subrip"), emptyMap(), languageTag(lang) ?: lang
     )
 
-    suspend fun translate(context: Context, sub: SubtitleData,
-                          protectedUrls: Set<String> = emptySet()): Result = withContext(Dispatchers.IO) {
+    suspend fun translate(context: Context, sub: SubtitleData, lang: String,
+                          protectedUrls: Set<String> = emptySet(), media: Pair<String, Int>? = null): Result = withContext(Dispatchers.IO) {
         translationGate.withLock {
             val cfg = config(context) ?: error("Invalid SubMaker manifest URL")
-            val lang = target(context)
+            check(lang in targets(context)) { "SubMaker target language changed" }
             val sourceLang = sub.getIETF_tag() ?: "und"
             val bytes = ElevateSubtitleRefreshRegistry.readBytes(sub.getFixedUrl(), sub.headers, MAX_BYTES)
             val original = withContext(Dispatchers.Default) { readSourceText(context, bytes) }
@@ -309,15 +371,22 @@ internal object ElevateSubMaker {
             val path = File(dir, key + ".srt")
             val marker = File(dir, path.name + ".complete")
             val suffix = "SubMaker · " + name(sourceLang)
+            fun remember(track: SubtitleData, progressive: Boolean): Result {
+                synchronized(translatedCache) { translatedCache[key] = track to progressive }
+                if (media != null) runCatching {
+                    ElevateSubMakerHook.bindTranslation(context, media, track, digest(cfg.addon.toString()))
+                }.onFailure { Log.w("SM_DOWNLOAD", "Unable to index translation") }
+                return Result(track, progressive)
+            }
             val cached = synchronized(translatedCache) { translatedCache[key] }
             if (path.isFile && marker.isFile &&
                 System.currentTimeMillis() - marker.lastModified() < 7L * 86_400_000L) {
                 path.setLastModified(System.currentTimeMillis())
-                return@withLock Result(cached?.first ?: fileTrack(path, lang, suffix), false)
+                return@withLock remember(cached?.first ?: fileTrack(path, lang, suffix), false)
             }
             if (cached != null && cached.second && path.isFile &&
                 ElevateSubtitleRefreshRegistry.find(cached.first.url)?.bridge == true) {
-                return@withLock Result(cached.first, true)
+                return@withLock remember(cached.first, true)
             }
             marker.delete()
             // Use a private namespace derived from the config and subtitle content,
@@ -343,8 +412,9 @@ internal object ElevateSubMaker {
                 val body = JSONObject().put("configStr", cfg.token).put("content", original)
                     .put("targetLanguage", lang)
                 if (sourceLang != "und") body.put("sourceLanguage", sourceLang)
-                TranslationBody(checkedText(request(cfg.api("translate-file"), body, long = true).bytes)
-                    .toByteArray(Charsets.UTF_8), true)
+                val text = checkedText(request(cfg.api("translate-file"), body, long = true).bytes)
+                check(!text.contains("04:00:00,000") && !text.contains("TRANSLATION IN PROGRESS", true))
+                TranslationBody(text.toByteArray(Charsets.UTF_8), true)
             }
             val file = withContext(Dispatchers.IO) {
                 val tmp = File.createTempFile("subtitle-", ".tmp", dir)
@@ -358,7 +428,6 @@ internal object ElevateSubMaker {
             val track = fileTrack(file, lang, suffix)
             if (remote != null) ElevateSubtitleRefreshRegistry.registerBridge(track.url, remote, lang)
             val progressive = remote != null && !result.complete
-            synchronized(translatedCache) { translatedCache[key] = track to progressive }
             if (!progressive) markComplete(track.url)
             // Never remove files registered with the current video.
             val protected = protectedUrls + track.url
@@ -372,11 +441,43 @@ internal object ElevateSubMaker {
                 val size = candidate.length()
                 if (candidate.delete()) {
                     File(dir, candidate.name + ".complete").delete()
+                    ElevateSubMakerHook.forgetTranslation(context, candidate.name)
                     total -= size
                     count--
                 }
             }
-            Result(track, progressive)
+            remember(track, progressive)
+        }
+    }
+
+    fun configId(context: Context) = config(context)?.let { digest(it.addon.toString()) }
+
+    // Never write a loading/error response to permanent storage. A local completed
+    // result is copied without making a new network request.
+    suspend fun completedBytes(context: Context, sub: SubtitleData): ByteArray = withContext(Dispatchers.IO) {
+        val local = isLocalResult(context, sub)
+        val file = if (local) File(java.net.URI(sub.url)) else null
+        if (file != null && file.isFile && File(file.parentFile, file.name + ".complete").isFile) {
+            val bytes = file.readBytes()
+            val text = checkedText(bytes)
+            if (!text.contains("04:00:00,000") && !text.contains("TRANSLATION IN PROGRESS", true))
+                return@withContext bytes
+        }
+        val remote = if (local) ElevateSubtitleRefreshRegistry.find(sub.url)?.latestUrl else sub.url
+        check(remote != null && isMakeUrl(remote)) { "Translation is not complete" }
+        withTimeout(600_000L) {
+            // First try the full-result endpoint. If another request is already
+            // translating, it may return a loading response instead of holding.
+            var result: TranslationBody? = null
+            while (result?.complete != true) {
+                ensureActive()
+                result = try { fetchTranslation(remote, full = true) }
+                catch (e: CancellationException) { throw e }
+                catch (_: PendingTranslation) { null }
+                if (result?.complete != true) delay(10_000L)
+            }
+            if (local) writeBridge(sub.url, result.bytes, true)
+            result.bytes
         }
     }
 
@@ -385,6 +486,9 @@ internal object ElevateSubMaker {
     private fun languageTag(raw: String?): String? = raw?.takeIf { it.isNotBlank() }
         ?.let { SubtitleHelper.fromCodeToLangTagIETF(it)
             ?: SubtitleHelper.fromLanguageToTagIETF(it, halfMatch = true) }
+
+    private val unsafeName = Regex("""[\\/:*?"<>|\p{Cntrl}]""")
+    private fun safeLabel(value: String) = value.replace(unsafeName, " ").trim()
 
     private fun sourceLanguage(row: JSONObject, route: MakeRoute, originals: Map<String, String>): String? {
         // The actual sourceFileId is part of the verified translate route. It
@@ -434,16 +538,16 @@ internal object ElevateSubMaker {
                     if (lang.startsWith("Make ", true)) lang
                     else "Make " + (languageTag(targetCode)?.let(::name) ?: targetCode ?: lang)
                 } else code?.let(::name) ?: lang
-                val display = if (source != null && !baseName.endsWith(" ($source)", true))
-                    "$baseName ($source)" else baseName
                 if (make || lang.startsWith("Make ", true) || row.optString("id").startsWith("translate_")) {
                     Log.i("SM_MAKE", "trace=$trace route=${route.type} row=$i recognized=$make " +
                         "versioned=${make && parsed.pathSegments.dropLast(3).lastOrNull()?.let(versionSegment::matches) == true} " +
                         "target=${languageTag(targetCode) ?: "unknown"} source=${source ?: "unknown"}")
                 }
                 val detail = row.optString("label").takeIf { it.isNotBlank() && it != "null" }
-                    ?.substringAfter(" • ", row.optString("label")) ?: "SubMaker"
-                val subtitle = SubtitleData(display, "$detail — SubMaker", parsed.toString(),
+                    ?.substringAfter(" • ", row.optString("label"))?.take(40)
+                // The host also uses the name as a filename and matches originalName against download languages.
+                val suffix = listOfNotNull(source?.let { "($it)" }, detail, (i + 1).toString()).joinToString(" ")
+                val subtitle = SubtitleData(safeLabel(baseName), safeLabel(suffix) + " — SubMaker", parsed.toString(),
                     SubtitleOrigin.URL, parsed.encodedPath.toSubtitleMimeType(), headers,
                     if (make) languageTag(targetCode) ?: targetCode else code ?: lang)
                 if (make) ElevateSubtitleRefreshRegistry.remember(
@@ -466,20 +570,32 @@ internal object ElevateSubMaker {
         }
     }
 
-    /** One automatic search per player instance. Responses are emitted as each route finishes;
-     * no completed-result cache, periodic polling or dependency on another plugin. */
     @Suppress("DEPRECATION_ERROR")
     suspend fun search(context: Context, vm: PlayerGeneratorViewModel, trace: Long,
                        onRows: suspend (List<SubtitleData>) -> Unit) {
         val state = vm.state.generatorState ?: error("Missing video metadata")
+        val episode = state.meta as? ResultEpisode
+        if (episode != null) {
+            ElevateSubMakerHook.collect(context, episode, state.response, onRows)
+        } else search(context, state.response, null, trace, state.meta as? ExtractorUri, onRows)
+    }
+
+    @Suppress("DEPRECATION_ERROR")
+    suspend fun search(context: Context, response: LoadResponse?, episode: ResultEpisode?,
+                       trace: Long, offline: ExtractorUri? = null,
+                       onRows: suspend (List<SubtitleData>) -> Unit) {
         withContext(Dispatchers.IO) {
             val cfg = config(context) ?: error("Invalid SubMaker manifest URL")
-            val response = state.response
-            val episode = state.meta as? ResultEpisode
-            val offline = state.meta as? ExtractorUri
             val type = episode?.tvType ?: offline?.tvType ?: response?.type
             var movie = type?.isMovieType() == true
             var ids = ElevateMediaIdentity.collect(response, episode?.data, episodeFirst = true)
+            if (episode != null && response == null) {
+                val saved = ElevateOfflineMedia.episodeIdentity(context, episode.parentId, episode.id)
+                    ?: ElevateOfflineMedia.titleIdentity(context, episode.parentId)
+                if (saved != null) ids = ids.merge(ElevateMediaIdentity.Ids(imdb = saved.imdb,
+                    tmdb = saved.tmdb, mal = saved.mal, anilist = saved.anilist, kitsu = saved.kitsu,
+                    original = saved.original, imdbSeason = saved.imdbSeason, imdbEpisode = saved.imdbEpisode))
+            }
             if (offline?.parentId != null) {
                 val saved = context.getKey<DownloadObjects.DownloadHeaderCached>(
                     DOWNLOAD_HEADER_CACHE, offline.parentId.toString())

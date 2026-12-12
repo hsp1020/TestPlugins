@@ -83,10 +83,13 @@ internal object ElevateOfflineMedia {
         }.getOrNull()
     }
     // Legacy parent records may contain another episode. Only reuse exact matches.
+    fun episodeIdentity(ctx: Context, parent: Int, id: Int) =
+        readIdentity(ctx, "identity_episode:$parent:$id")
+
     fun identity(ctx: Context, file: ExtractorUri): ElevateSkipRepository.Identity? {
         val parent = file.parentId ?: return null
         val id = file.id ?: return null
-        return readIdentity(ctx, "identity_episode:$parent:$id")
+        return episodeIdentity(ctx, parent, id)
             ?: readIdentity(ctx, "identity:$parent")?.takeIf {
                 (it.movie && file.episode == null) ||
                     (file.episode != null && it.season == file.season && it.episode == file.episode)

@@ -1,0 +1,290 @@
+package com.hsp1020.elevate
+
+import android.content.Context
+import android.net.Uri
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
+import android.util.Log
+import androidx.fragment.app.Fragment
+import androidx.lifecycle.ViewModelProvider
+import com.lagradost.cloudstream3.APIHolder
+import com.lagradost.cloudstream3.LoadResponse
+import com.lagradost.cloudstream3.MainAPI
+import com.lagradost.cloudstream3.MainActivity
+import com.lagradost.cloudstream3.SubtitleFile
+import com.lagradost.cloudstream3.newSubtitleFile
+import com.lagradost.cloudstream3.ui.APIRepository
+import com.lagradost.cloudstream3.ui.player.Cache
+import com.lagradost.cloudstream3.ui.player.RepoLinkGenerator
+import com.lagradost.cloudstream3.ui.player.SubtitleData
+import com.lagradost.cloudstream3.ui.player.SubtitleOrigin
+import com.lagradost.cloudstream3.ui.result.ResultEpisode
+import com.lagradost.cloudstream3.ui.result.getId
+import com.lagradost.cloudstream3.ui.result.ResultFragmentPhone
+import com.lagradost.cloudstream3.ui.result.ResultFragmentTv
+import com.lagradost.cloudstream3.ui.result.ResultViewModel2
+import com.lagradost.cloudstream3.utils.AtomicList
+import com.lagradost.cloudstream3.utils.ExtractorLink
+import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.update
+import org.json.JSONObject
+import java.io.File
+import java.lang.ref.WeakReference
+import kotlin.coroutines.intrinsics.suspendCoroutineUninterceptedOrReturn
+import kotlin.coroutines.jvm.internal.CoroutineStackFrame
+
+internal object ElevateSubMakerHook {
+    @Volatile private var context: Context? = null
+    private val main = Handler(Looper.getMainLooper())
+    private val plugins: (Boolean) -> Unit = { main.post { install() } }
+    private val responseField by lazy {
+        runCatching { ResultViewModel2::class.java.getDeclaredField("currentResponse").apply { isAccessible = true } }.getOrNull()
+    }
+    @Volatile private var detail = WeakReference<ResultViewModel2>(null)
+
+    // Download generators omit page. The detail screen may already be showing another title.
+    private val pageCache by lazy {
+        runCatching { APIRepository::class.java.getDeclaredField("cache").apply { isAccessible = true } }.getOrNull()
+    }
+
+    private fun pageFor(ep: ResultEpisode): LoadResponse? {
+        fun matches(r: LoadResponse) = r.apiName == ep.apiName && r.getId() == ep.parentId
+        val current = runCatching { responseField?.get(detail.get()) as? LoadResponse }.getOrNull()
+        if (current != null && matches(current)) return current
+        return runCatching {
+            val list = pageCache?.get(null) as? AtomicList<*> ?: return@runCatching null
+            list.withLock { list.toList() }.filterIsInstance<APIRepository.Companion.SavedLoadResponse>()
+                .filter { APIHolder.unixTime - it.unixTime < 600 && matches(it.response) }
+                .maxByOrNull { it.unixTime }?.response
+        }.getOrNull()
+    }
+
+    fun watch(fragment: Fragment) {
+        install()
+        if (fragment is ResultFragmentPhone || fragment is ResultFragmentTv) {
+            ElevateHttpCallHooks.ensureInstalled()
+            detail = WeakReference(ViewModelProvider(fragment)[ResultViewModel2::class.java])
+        }
+    }
+
+    fun start(app: Context) {
+        context = app.applicationContext
+        MainActivity.afterPluginsLoadedEvent += plugins
+        install()
+        ElevateSubMakerDownloads.start(app.applicationContext)
+    }
+
+    fun install() {
+        if (context == null) return
+        if (APIHolder.apis is Lookup) return
+        APIHolder.allProviders.withLock {
+            val current = APIHolder.apis
+            current.withLock {
+                if (context != null && current === APIHolder.apis && current !is Lookup)
+                    APIHolder.apis = Lookup(current)
+            }
+        }
+    }
+
+    fun stop() {
+        context = null
+        MainActivity.afterPluginsLoadedEvent -= plugins
+        APIHolder.allProviders.withLock {
+            val current = APIHolder.apis
+            current.withLock {
+                if (current is Lookup && current === APIHolder.apis) APIHolder.apis = current.original
+            }
+        }
+        detail.clear()
+        scope.coroutineContext.cancelChildren()
+        ElevateSubMakerDownloads.stop()
+    }
+
+    // Keep iteration, provider settings, searches and nested provider lookups on the original objects.
+    private class Lookup(val original: AtomicList<MainAPI>) : AtomicList<MainAPI>(original.toList()) {
+        override fun get(index: Int): MainAPI {
+            val api = super.get(index)
+            val ctx = context ?: return api
+            val stack = Thread.currentThread().stackTrace
+            val i = stack.indexOfFirst { it.className == APIHolder::class.java.name && it.methodName == "getApiFromNameNull" }
+            val caller = if (i >= 0) stack.getOrNull(i + 1) else null
+            return if (caller?.className == RepoLinkGenerator::class.java.name && caller.methodName == "generateLinks")
+                Wrapper(api, ctx) else api
+        }
+    }
+
+    private suspend fun generator(): RepoLinkGenerator? = suspendCoroutineUninterceptedOrReturn { k ->
+        var cursor = k as? CoroutineStackFrame
+        repeat(12) {
+            val frame = cursor ?: return@suspendCoroutineUninterceptedOrReturn null
+            if (frame.javaClass.name.startsWith(RepoLinkGenerator::class.java.name + "$")) {
+                val field = frame.javaClass.declaredFields.singleOrNull { it.type == RepoLinkGenerator::class.java }
+                field?.isAccessible = true
+                return@suspendCoroutineUninterceptedOrReturn field?.get(frame) as? RepoLinkGenerator
+            }
+            cursor = frame.callerFrame
+        }
+        null
+    }
+
+    private fun cache(key: Pair<String, Int>) = synchronized(RepoLinkGenerator.cache) { RepoLinkGenerator.cache[key] }
+
+    private class Wrapper(val source: MainAPI, val ctx: Context) : MainAPI() {
+        override val loadLinksTimeoutMs get() = source.loadLinksTimeoutMs
+
+        @Suppress("UNCHECKED_CAST")
+        override suspend fun loadLinks(data: String, isCasting: Boolean,
+            subtitleCallback: (SubtitleFile) -> Unit, callback: (ExtractorLink) -> Unit
+        ): Boolean = coroutineScope {
+            // No provider-specific parsing. A cache identity disambiguates repeated episode payloads.
+            // A new async child no longer has the original coroutine caller chain.
+            val gen = runCatching { generator() }.getOrNull()
+                ?: return@coroutineScope source.loadLinks(data, isCasting, subtitleCallback, callback)
+            val extra = async(Dispatchers.IO) {
+                try {
+                    val fields = subtitleCallback.javaClass.declaredFields
+                    val captured = fields.singleOrNull { it.type == Cache::class.java }
+                        ?.apply { isAccessible = true }?.get(subtitleCallback) as? Cache
+                    val ep = gen.videos.singleOrNull { it.data == data && it.apiName == source.name }
+                        ?: gen.videos.singleOrNull { captured != null && it.data == data &&
+                            cache(it.apiName to it.id) === captured } ?: return@async null
+                    val key = ep.apiName to ep.id
+                    val output = fields.singleOrNull { it.type == Function1::class.java }
+                        ?.apply { isAccessible = true }?.get(subtitleCallback) as? ((SubtitleData) -> Unit)
+                    val rows = mutableListOf<SubtitleData>()
+                    if (ElevateSubMaker.translationEnabled(ctx)) rows.addAll(translations(ctx, key))
+                    if (ElevateSubMaker.searchEnabled(ctx)) collect(ctx, ep, gen.page) { rows.addAll(it) }
+                    Triple(captured, output, rows)
+                } catch (e: CancellationException) { throw e }
+                catch (e: Exception) { Log.w("SM_SEARCH", "Collection skipped: ${e.javaClass.simpleName}"); null }
+            }
+            val result = source.loadLinks(data, isCasting, subtitleCallback, callback)
+            // The host's result sets are not concurrent. Finish the provider before delivering extras.
+            val (current, output, rows) = extra.await() ?: return@coroutineScope result
+            if (context !== ctx || rows.isEmpty()) return@coroutineScope result
+            val selected = rows.distinctBy { it.url }.filter {
+                if (isLocal(it.url)) !isCasting && ElevateSubMaker.translationEnabled(ctx)
+                else ElevateSubMaker.searchEnabled(ctx)
+            }
+            if (current != null && output != null) {
+                synchronized(current) {
+                    val existing = current.subtitleCache.associateBy { it.url }
+                    for (row in selected) {
+                        ensureActive()
+                        val prior = existing[row.url]
+                        if (prior == null) current.subtitleCache.add(row)
+                        if (prior == null || prior == row) output(row)
+                    }
+                }
+            } else for (row in selected) {
+                subtitleCallback(newSubtitleFile(row.name, row.url) { headers = row.headers })
+            }
+            result
+        }
+    }
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private class Flight {
+        val state = MutableStateFlow(emptyList<SubtitleData>() to false)
+        lateinit var job: Job
+        var users = 0
+    }
+    private val flights = mutableMapOf<Triple<String, Int, String>, Flight>()
+
+    // Both the player and the wrapper can start first. Replay each completed route to late joiners.
+    suspend fun collect(ctx: Context, ep: ResultEpisode, page: LoadResponse?,
+                        emit: suspend (List<SubtitleData>) -> Unit) {
+        val config = ElevateSubMaker.configId(ctx) ?: return
+        val media = ep.apiName to ep.id
+        val key = Triple(ep.apiName, ep.id, config)
+        if (synchronized(flights) { key !in flights }) {
+            val cached = cache(media)?.let { c -> synchronized(c) {
+                if (APIHolder.unixTime - c.lastCachedTimestamp > 1200) emptyList()
+                else c.subtitleCache.filter { it.nameSuffix.endsWith("— SubMaker") && !isLocal(it.url) }
+            } }.orEmpty()
+            if (cached.isNotEmpty()) { emit(cached); return }
+        }
+        val flight = synchronized(flights) {
+            flights.getOrPut(key) {
+                Flight().also { f ->
+                    f.job = scope.launch(start = CoroutineStart.LAZY) {
+                        try {
+                            val response = page ?: pageFor(ep)
+                            ElevateSubMaker.search(ctx.applicationContext, response, ep, SystemClock.elapsedRealtime()) { rows ->
+                                if (ElevateSubMaker.searchEnabled(ctx) && config == ElevateSubMaker.configId(ctx))
+                                    f.state.update { (it.first + rows).distinctBy { sub -> sub.url } to false }
+                            }
+                        } catch (e: CancellationException) { throw e }
+                        catch (e: Exception) { Log.w("SM_SEARCH", "Search skipped: ${e.javaClass.simpleName}") }
+                    }
+                    f.job.invokeOnCompletion { f.state.update { it.first to true } }
+                }
+            }.also { it.users++ }
+        }
+        try {
+            flight.job.start()
+            var count = 0
+            flight.state.first { (rows, done) ->
+                if (rows.size > count && config == ElevateSubMaker.configId(ctx) && ElevateSubMaker.searchEnabled(ctx)) {
+                    emit(rows.drop(count))
+                    count = rows.size
+                }
+                done
+            }
+        } finally {
+            synchronized(flights) {
+                if (--flight.users == 0) { flights.remove(key); flight.job.cancel() }
+            }
+        }
+    }
+
+    fun addToCache(key: Pair<String, Int>, rows: List<SubtitleData>) {
+        val current = cache(key) ?: return
+        synchronized(current) {
+            val seen = current.subtitleCache.mapTo(HashSet()) { it.url }
+            for (row in rows) if (seen.add(row.url)) current.subtitleCache.add(row)
+        }
+    }
+
+    private const val LOCAL = "https://elevate-submaker.invalid/"
+    fun isLocal(url: String) = url.startsWith(LOCAL)
+    private fun index(ctx: Context) = ctx.getSharedPreferences("ElevateSubMakerIndex", Context.MODE_PRIVATE)
+
+    fun forgetTranslation(ctx: Context, name: String) = index(ctx).edit().remove(name).apply()
+
+    fun bindTranslation(ctx: Context, key: Pair<String, Int>, track: SubtitleData, config: String) {
+        val name = File(java.net.URI(track.url)).name
+        val meta = JSONObject(index(ctx).getString(name, null) ?: "{}")
+            .put("config", config).put("target", track.originalName).put("suffix", track.nameSuffix)
+            .put("lang", track.languageCode).put(key.toString(), true)
+        index(ctx).edit().putString(name, meta.toString()).apply()
+        addToCache(key, listOf(track.copy(url = LOCAL + name, origin = SubtitleOrigin.URL)))
+    }
+
+    private fun translations(ctx: Context, key: Pair<String, Int>): List<SubtitleData> {
+        val config = ElevateSubMaker.configId(ctx) ?: return emptyList()
+        return index(ctx).all.mapNotNull { (name, raw) ->
+            val meta = runCatching { JSONObject(raw as String) }.getOrNull() ?: return@mapNotNull null
+            if (!meta.optBoolean(key.toString()) || meta.optString("config") != config) return@mapNotNull null
+            localTrack(ctx, LOCAL + name, meta)?.copy(url = LOCAL + name, origin = SubtitleOrigin.URL)
+        }
+    }
+
+    fun localTrack(ctx: Context, url: String, saved: JSONObject? = null): SubtitleData? {
+        if (!isLocal(url) || !ElevateSubMaker.translationEnabled(ctx)) return null
+        val name = url.removePrefix(LOCAL)
+        if (!name.matches(Regex("[a-f0-9]{64}\\.srt"))) return null
+        val meta = saved ?: index(ctx).getString(name, null)?.let { JSONObject(it) } ?: return null
+        if (meta.optString("config") != ElevateSubMaker.configId(ctx)) return null
+        val file = File(ctx.cacheDir, "elevate-submaker/$name")
+        val local = Uri.fromFile(file).toString()
+        val marker = File(file.path + ".complete")
+        if (!file.isFile || (!marker.isFile || System.currentTimeMillis() - marker.lastModified() >= 7L * 86_400_000L)
+            && ElevateSubtitleRefreshRegistry.find(local)?.bridge != true) return null
+        return SubtitleData(meta.getString("target"), meta.getString("suffix"), local,
+            SubtitleOrigin.DOWNLOADED_FILE, "application/x-subrip", emptyMap(), meta.optString("lang"))
+    }
+}

@@ -29,6 +29,7 @@ import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lagradost.cloudstream3.utils.Qualities
 import com.lagradost.cloudstream3.ui.player.SubtitleData
 import com.lagradost.cloudstream3.ui.result.ResultEpisode
+import com.lagradost.cloudstream3.ui.result.ExtractorSubtitleLink
 import com.lagradost.cloudstream3.ui.subtitles.SubtitlesFragment
 import com.lagradost.cloudstream3.utils.SubtitleHelper
 import com.lagradost.cloudstream3.utils.downloader.DownloadObjects
@@ -393,8 +394,9 @@ internal object ExternalDownloads {
         val ranks = SubtitleLanguageNormalizer.stremioRanks()
         return subtitleChoices(context, subs).filter { choice ->
             val sub = choice.subtitle
-            !sub.originalName.startsWith("Make ", true) &&
-                !sub.originalName.startsWith("Translate ", true) &&
+            (ElevateSubMakerDownloads.handles(sub.url) ||
+                (!sub.originalName.startsWith("Make ", true) &&
+                    !sub.originalName.startsWith("Translate ", true))) &&
                 languages.any { language ->
                     sub.getIETF_tag()?.equals(language, true) == true ||
                         sub.originalName.contains(
@@ -423,7 +425,27 @@ internal object ExternalDownloads {
             }?.displayName
         val stem = existing?.let { subtitleStemFromVideo(episode.id, it) }
             ?: episodeStem(episode.id, title, episode.season, episode.episode)
-        return dispatch(context, app, listOf(subtitleTransfer(stem, subtitle, shownTitle)))
+        val transfer = subtitleTransfer(stem, subtitle, shownTitle)
+        if (ElevateSubMakerDownloads.handles(transfer.url)) {
+            saveTranslation(context.applicationContext, transfer)
+            return true
+        }
+        return dispatch(context, app, listOf(transfer))
+    }
+
+    // External apps cannot access the in-process completion guard. Keep their existing
+    // filename and root folder, but let CloudStream download the translated sidecar.
+    private fun saveTranslation(ctx: Context, item: Transfer) {
+        scanner.launch {
+            val success = try {
+                VideoDownloadManager.downloadThing(ctx,
+                    ExtractorSubtitleLink(item.filename, item.url, "", item.headers),
+                    item.filename.substringBeforeLast('.'), "", item.filename.substringAfterLast('.'),
+                    false, null, createNotificationCallback = {}).success
+            } catch (e: kotlinx.coroutines.CancellationException) { throw e }
+            catch (_: Exception) { false }
+            if (!success) toast(ctx, "SubMaker subtitle download failed")
+        }
     }
 
     private fun headersFor(link: ExtractorLink): Map<String, String> {
@@ -544,7 +566,12 @@ internal object ExternalDownloads {
                 subtitleTransfer(stem, choice.subtitle, choice.title)
             }
         }
-        dispatch(context, app, transfers)
+        val (translated, external) = transfers.partition {
+            it.queued == null && ElevateSubMakerDownloads.handles(it.url)
+        }
+        if (dispatch(context, app, external)) {
+            translated.forEach { saveTranslation(context.applicationContext, it) }
+        }
     }
 
     fun handoff(activity: Activity, queued: DownloadObjects.DownloadQueueWrapper, link: ExtractorLink) =
