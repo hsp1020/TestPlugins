@@ -2,6 +2,7 @@ package com.hsp1020.elevate
 
 import android.app.Activity
 import android.app.Application
+import android.content.Context
 import android.net.Uri
 import androidx.media3.common.C
 import androidx.media3.common.Tracks
@@ -44,6 +45,7 @@ import com.lagradost.cloudstream3.ui.player.SubtitleData
 import com.lagradost.cloudstream3.ui.player.SubtitleOrigin
 import com.lagradost.cloudstream3.ui.player.VideoLive
 import com.lagradost.cloudstream3.utils.SubtitleHelper
+import com.lagradost.cloudstream3.ui.settings.getCurrentLocale
 import com.lagradost.cloudstream3.ui.subtitles.SubtitlesFragment.Companion.getAutoSelectLanguageTagIETF
 
 /**
@@ -113,6 +115,10 @@ internal class SubtitleLanguageNormalizer(private val application: Application) 
         singleGroupClick = null
     }
 
+    internal data class SubtitleChoice(
+        val subtitle: SubtitleData, val title: String, val originalIndex: Int
+    )
+
     // Share original extractor descriptions through the existing URL metadata cache,
     // without modifying nameSuffix, which is part of the native track identity.
     companion object {
@@ -129,12 +135,13 @@ internal class SubtitleLanguageNormalizer(private val application: Application) 
 
         // Within a language: embedded (normal, forced, SDH), SubMaker in arrival
         // order, then the addon's own rank. Reserve enough space for any Int sequence.
+        private const val SUBMAKER_BASE = 3L
         private const val ADDON_BASE = 1L shl 32
         internal fun subtitlePriority(
             sub: SubtitleData, tracks: Tracks?, stremioRanks: Map<*, *>?
         ): Long {
             if (sub.origin != SubtitleOrigin.EMBEDDED_IN_VIDEO) {
-                ElevateSubMaker.searchRank(sub.url)?.let { return 3L + it }
+                ElevateSubMaker.searchRank(sub.url)?.let { return SUBMAKER_BASE + it }
                 return ADDON_BASE + ((stremioRanks?.get(sub.url) as? Number)?.toInt() ?: 40_000)
             }
             val format = tracks?.groups?.asSequence()
@@ -161,6 +168,59 @@ internal class SubtitleLanguageNormalizer(private val application: Application) 
             val priorities = LongArray(items.size) { subtitlePriority(items[it], tracks, ranks) }
             return items.indices.sortedBy { priorities[it] }
         }
+
+        private val numericEntity = Regex("&#(?:x([0-9a-fA-F]+)|([0-9]+));")
+
+        internal fun displayName(raw: String): String {
+            val input = raw.replace("&amp;#", "&#", ignoreCase = true)
+            if (!input.contains("&#")) return raw
+            return numericEntity.replace(input) { match ->
+                val hex = match.groupValues[1]
+                val cp = (if (hex.isNotEmpty()) hex.toIntOrNull(16)
+                    else match.groupValues[2].toIntOrNull())
+                if (cp == null || !Character.isValidCodePoint(cp) || cp in 0xD800..0xDFFF)
+                    match.value else String(Character.toChars(cp))
+            }
+        }
+
+        /** Use exactly the same display title for manual and automatic subtitle downloads. */
+        internal fun subtitleChoices(context: Context, subs: List<SubtitleData>): List<SubtitleChoice> {
+            val ranks = stremioRanks()
+            val details = stremioDetailCache()
+            val localize = ElevateFeaturePrefs.enabled(context, ElevateFeature.SUBTITLE_LANGUAGE_NAMES)
+            val appLanguage = getCurrentLocale(context).substringBefore('-')
+            data class Row(val index: Int, val language: String, val suffix: String, val priority: Int, val rank: Long)
+
+            val rows = subs.mapIndexedNotNull { index, sub ->
+                if (!isSelectable(sub)) return@mapIndexedNotNull null
+                val label = if (localize) localized(sub, ranks) else sub
+                val tag = SubtitleHelper.fromCodeToLangTagIETF(sub.languageCode) ?: sub.getIETF_tag()
+                val rank = subtitlePriority(sub, null, ranks)
+                val priority = when {
+                    !isTranslationAction(sub) && tag?.substringBefore('-').equals(appLanguage, true) -> 0
+                    rank in SUBMAKER_BASE until ADDON_BASE -> 1
+                    else -> 2
+                }
+                Row(index, displayName(label.originalName), label.nameSuffix, priority, rank)
+            }
+            // A language may span several priority groups. Keep its numbering continuous.
+            val counts = java.util.TreeMap<String, Int>(String.CASE_INSENSITIVE_ORDER)
+            return rows.sortedWith(compareBy<Row> { it.priority }
+                .thenBy(String.CASE_INSENSITIVE_ORDER) { it.language }
+                .thenBy { it.rank }.thenBy { it.index }).map { row ->
+                val sub = subs[row.index]
+                val number = (counts[row.language] ?: 0) + 1
+                counts[row.language] = number
+                val detail = ElevateSubMaker.searchLabel(sub.url)
+                    ?: details?.get(sub.url)?.takeIf { it.isNotBlank() }
+                    ?: displayName(row.suffix).takeIf { it.isNotBlank() && it.toIntOrNull() == null }
+                val title = "${row.language} $number" + (detail?.takeIf { it.isNotBlank() }?.let { "($it)" } ?: "")
+                SubtitleChoice(sub, title, row.index)
+            }
+        }
+
+        internal fun isTranslationAction(sub: SubtitleData) =
+            sub.originalName.startsWith("Make ", true) || sub.originalName.startsWith("Translate ", true)
 
         /** StremioC's saved URL ranks are meaningful only for its playback. */
         internal fun activeStremioRanks(vm: PlayerGeneratorViewModel): Map<*, *>? {

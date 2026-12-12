@@ -30,7 +30,6 @@ import com.lagradost.cloudstream3.utils.Qualities
 import com.lagradost.cloudstream3.ui.player.SubtitleData
 import com.lagradost.cloudstream3.ui.result.ResultEpisode
 import com.lagradost.cloudstream3.ui.subtitles.SubtitlesFragment
-import com.lagradost.cloudstream3.ui.settings.getCurrentLocale
 import com.lagradost.cloudstream3.utils.SubtitleHelper
 import com.lagradost.cloudstream3.utils.downloader.DownloadObjects
 import com.lagradost.cloudstream3.utils.downloader.DownloadFileManagement
@@ -347,68 +346,11 @@ internal object ExternalDownloads {
         return Transfer(null, url, "$stem $suffix.$extension", subtitle.headers)
     }
 
-    internal data class SubtitleChoice(
-        val subtitle: SubtitleData, val title: String, val originalIndex: Int
-    )
-
-    private val numericEntity = Regex("&#(?:x([0-9a-fA-F]+)|([0-9]+));")
-
-    internal fun displayName(raw: String): String {
-        val input = raw.replace("&amp;#", "&#", ignoreCase = true)
-        if (!input.contains("&#")) return raw
-        return numericEntity.replace(input) { match ->
-            val hex = match.groupValues[1]
-            val cp = (if (hex.isNotEmpty()) hex.toIntOrNull(16)
-                else match.groupValues[2].toIntOrNull())
-            if (cp == null || !Character.isValidCodePoint(cp) || cp in 0xD800..0xDFFF)
-                match.value else String(Character.toChars(cp))
-        }
-    }
-
-    /** Use exactly the same display title for manual and automatic subtitle downloads. */
-    internal fun subtitleChoices(context: Context, subs: List<SubtitleData>): List<SubtitleChoice> {
-        val ranks = SubtitleLanguageNormalizer.stremioRanks()
-        val details = SubtitleLanguageNormalizer.stremioDetailCache()
-        val localize = ElevateFeaturePrefs.enabled(context, ElevateFeature.SUBTITLE_LANGUAGE_NAMES)
-        val appLanguage = getCurrentLocale(context).substringBefore('-')
-        data class Row(val index: Int, val language: String, val suffix: String, val priority: Int, val rank: Long)
-
-        val rows = subs.mapIndexedNotNull { index, sub ->
-            if (!SubtitleLanguageNormalizer.isSelectable(sub)) return@mapIndexedNotNull null
-            val label = if (localize) SubtitleLanguageNormalizer.localized(sub, ranks) else sub
-            val tag = SubtitleHelper.fromCodeToLangTagIETF(sub.languageCode) ?: sub.getIETF_tag()
-            val priority = when {
-                !isTranslationAction(sub) && tag?.substringBefore('-').equals(appLanguage, true) -> 0
-                ElevateSubMaker.searchLabel(sub.url) != null -> 1
-                else -> 2
-            }
-            Row(index, displayName(label.originalName), label.nameSuffix, priority,
-                SubtitleLanguageNormalizer.subtitlePriority(sub, null, ranks))
-        }
-        // A language may span several priority groups. Keep its numbering continuous.
-        val counts = java.util.TreeMap<String, Int>(String.CASE_INSENSITIVE_ORDER)
-        return rows.sortedWith(compareBy<Row> { it.priority }
-            .thenBy(String.CASE_INSENSITIVE_ORDER) { it.language }
-            .thenBy { it.rank }.thenBy { it.index }).map { row ->
-            val sub = subs[row.index]
-            val number = (counts[row.language] ?: 0) + 1
-            counts[row.language] = number
-            val detail = ElevateSubMaker.searchLabel(sub.url)
-                ?: details?.get(sub.url)?.takeIf { it.isNotBlank() }
-                ?: displayName(row.suffix).takeIf { it.isNotBlank() && it.toIntOrNull() == null }
-            val title = "${row.language} $number" + (detail?.takeIf { it.isNotBlank() }?.let { "($it)" } ?: "")
-            SubtitleChoice(sub, title, row.index)
-        }
-    }
-
-    private fun isTranslationAction(sub: SubtitleData) =
-        sub.originalName.startsWith("Make ", true) || sub.originalName.startsWith("Translate ", true)
-
-    private fun matchingSubtitles(context: Context, subs: List<SubtitleData>): List<SubtitleChoice> {
+    private fun matchingSubtitles(context: Context, subs: List<SubtitleData>): List<SubtitleLanguageNormalizer.SubtitleChoice> {
         val languages = SubtitlesFragment.getDownloadSubsLanguageTagIETF()
-        return subtitleChoices(context, subs).asSequence().filter { choice ->
+        return SubtitleLanguageNormalizer.subtitleChoices(context, subs).asSequence().filter { choice ->
             val sub = choice.subtitle
-            (!isTranslationAction(sub) || ElevateSubMakerDownloads.handles(sub.url)) &&
+            (!SubtitleLanguageNormalizer.isTranslationAction(sub) || ElevateSubMakerDownloads.handles(sub.url)) &&
                 languages.any { language ->
                     sub.getIETF_tag()?.equals(language, true) == true ||
                         sub.originalName.contains(

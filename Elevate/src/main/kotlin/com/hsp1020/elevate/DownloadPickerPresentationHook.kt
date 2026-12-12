@@ -143,7 +143,7 @@ internal class DownloadPickerPresentationHook(private val app: Application) :
                         val raw = label.asString(ctx)
                         if (!SubtitleLanguageNormalizer.isSelectableLabel(raw)) null
                         else {
-                            val fixed = ExternalDownloads.displayName(raw)
+                            val fixed = SubtitleLanguageNormalizer.displayName(raw)
                             (if (raw == fixed) label else txt(fixed)) to index
                         }
                     }
@@ -151,7 +151,7 @@ internal class DownloadPickerPresentationHook(private val app: Application) :
                         options.indices.all { options[it].first == popup.options[it] }) null
                     else SelectPopup.SelectArray(popup.text, options, popup.callback)
                 } else {
-                    val options = ExternalDownloads.subtitleChoices(ctx, subs)
+                    val options = SubtitleLanguageNormalizer.subtitleChoices(ctx, subs)
                     SelectPopup.SelectArray(
                         popup.text, options.map { txt(it.title) to it.originalIndex }
                     ) { originalIndex ->
