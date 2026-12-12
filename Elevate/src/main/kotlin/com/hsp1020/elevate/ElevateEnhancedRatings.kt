@@ -116,7 +116,7 @@ internal class ElevateEnhancedRatings(
     private val main = Handler(Looper.getMainLooper())
     private val io = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val semaphore = Semaphore(5)
-    private var host: MainActivity? = null
+    private var host: FragmentActivity? = null
     private val playerHosts = mutableSetOf<DownloadedPlayerActivity>()
     private var previewModel: ResultViewModel2? = null
     private var previewObserver: Observer<Resource<ResultData>?>? = null
@@ -1143,16 +1143,18 @@ internal class ElevateEnhancedRatings(
                 activity.supportFragmentManager.registerFragmentLifecycleCallbacks(fragments, true)
                 activity.supportFragmentManager.visitElevatePlayers { player, view -> attach(player, view) }
             }
-            is MainActivity -> {
-                if (host === activity) return
-                releaseMain()
-                host = activity
-                activity.supportFragmentManager.registerFragmentLifecycleCallbacks(fragments, true)
-                observePreview(activity)
-                activity.supportFragmentManager.visitElevateViews { manager, fragment, view ->
-                    fragments.onFragmentViewCreated(manager, fragment, view, null)
-                }
-            }
+            is MainActivity -> attachMain(activity)
+        }
+    }
+
+    private fun attachMain(activity: FragmentActivity) {
+        if (host === activity) return
+        releaseMain()
+        host = activity
+        activity.supportFragmentManager.registerFragmentLifecycleCallbacks(fragments, true)
+        observePreview(activity)
+        activity.supportFragmentManager.visitElevateViews { manager, fragment, view ->
+            fragments.onFragmentViewCreated(manager, fragment, view, null)
         }
     }
 
