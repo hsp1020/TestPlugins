@@ -1600,7 +1600,10 @@ internal class ElevatePlayerPanel(
         val detailCache = SubtitleLanguageNormalizer.stremioDetailCache()
         replaceRows(group.mapIndexed { index, sub ->
             val number = index + 1 // Visual option index, not nameSuffix (native picker behavior).
-            val label = if (sub.origin == SubtitleOrigin.EMBEDDED_IN_VIDEO) {
+            val searchLabel = ElevateSubMaker.optionLabel(sub.url, number)
+            val label = if (searchLabel != null) {
+                searchLabel
+            } else if (sub.origin == SubtitleOrigin.EMBEDDED_IN_VIDEO) {
                 val embedded = ctx.getString(R.string.subtitles_from_embedded)
                 val original = sub.originalName.trim().takeIf {
                     it.isNotEmpty() && it != selected?.first &&
@@ -1645,7 +1648,7 @@ internal class ElevatePlayerPanel(
                     }
                     Unit
                 }) else null,
-                richText = true, selected = sub.url == current, refreshUrl = sub.url)
+                richText = searchLabel == null, selected = sub.url == current, refreshUrl = sub.url)
         })
         // Both lists now start at the same top edge with identical 48dp rows.
     }

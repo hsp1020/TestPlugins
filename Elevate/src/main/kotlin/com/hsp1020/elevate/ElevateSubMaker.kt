@@ -487,6 +487,15 @@ internal object ElevateSubMaker {
         ?.let { SubtitleHelper.fromCodeToLangTagIETF(it)
             ?: SubtitleHelper.fromLanguageToTagIETF(it, halfMatch = true) }
 
+    // CloudStream also uses nameSuffix as a filename. Keep the complete picker
+    // label separate from that short, filesystem-safe track identifier.
+    private val searchLabels = android.util.LruCache<String, String>(2400)
+    fun searchLabel(url: String): String? = searchLabels.get(url)
+
+    fun optionLabel(url: String, number: Int): String? = searchLabel(url)?.let {
+        if (it.isBlank()) number.toString() else "$number($it)"
+    }
+
     private val unsafeName = Regex("""[\\/:*?"<>|\p{Cntrl}]""")
     private fun safeLabel(value: String) = value.replace(unsafeName, " ").trim()
 
@@ -543,11 +552,14 @@ internal object ElevateSubMaker {
                         "versioned=${make && parsed.pathSegments.dropLast(3).lastOrNull()?.let(versionSegment::matches) == true} " +
                         "target=${languageTag(targetCode) ?: "unknown"} source=${source ?: "unknown"}")
                 }
-                val detail = row.optString("label").takeIf { it.isNotBlank() && it != "null" }
-                    ?.substringAfter(" • ", row.optString("label"))?.take(40)
-                // The host also uses the name as a filename and matches originalName against download languages.
-                val suffix = listOfNotNull(source?.let { "($it)" }, detail, (i + 1).toString()).joinToString(" ")
-                val subtitle = SubtitleData(safeLabel(baseName), safeLabel(suffix) + " — SubMaker", parsed.toString(),
+                val group = if (source == null || baseName.endsWith(" ($source)", true)) baseName
+                    else "$baseName ($source)"
+                val label = row.optString("label").trim().takeUnless { it == "null" }.orEmpty()
+                val detail = if (label.substringBefore(" • ").equals(baseName, true))
+                    label.substringAfter(" • ", "").trim() else label
+                val suffix = safeLabel(detail).take(40).trimEnd { it.isWhitespace() || it.isHighSurrogate() } + " " + (i + 1)
+                searchLabels.put(parsed.toString(), detail)
+                val subtitle = SubtitleData(safeLabel(group), suffix.trim(), parsed.toString(),
                     SubtitleOrigin.URL, parsed.encodedPath.toSubtitleMimeType(), headers,
                     if (make) languageTag(targetCode) ?: targetCode else code ?: lang)
                 if (make) ElevateSubtitleRefreshRegistry.remember(

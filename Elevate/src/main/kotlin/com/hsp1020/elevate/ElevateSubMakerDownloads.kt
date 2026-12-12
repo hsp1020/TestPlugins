@@ -42,7 +42,9 @@ internal object ElevateSubMakerDownloads {
             }) downloads[call] = true
     }
 
-    private suspend fun bytes(ctx: Context, url: String): ByteArray {
+    suspend fun bytes(ctx: Context, url: String): ByteArray {
+        check(context != null && handles(url)) { "SubMaker disabled" }
+        if (ElevateSubMakerHook.isLocal(url)) check(ElevateSubMaker.translationEnabled(ctx))
         val task = synchronized(pending) {
             ready.get(url)?.takeIf { SystemClock.elapsedRealtime() - it.first < 60_000L }?.let { return it.second }
             pending.getOrPut(url) {
@@ -66,7 +68,6 @@ internal object ElevateSubMakerDownloads {
         val local = ElevateSubMakerHook.isLocal(url)
         if (!local && downloads.remove(chain.call()) != true) return@Interceptor chain.proceed(request)
         val ctx = context ?: throw IOException("SubMaker disabled")
-        if (local && !ElevateSubMaker.translationEnabled(ctx)) throw IOException("Translation disabled")
         val data = try { runBlocking { bytes(ctx, url) } }
         catch (e: Exception) { throw IOException("SubMaker translation unavailable", e) }
         if (chain.call().isCanceled()) throw IOException("Cancelled")

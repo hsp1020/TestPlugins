@@ -203,7 +203,7 @@ internal object ElevateSubMakerHook {
         if (synchronized(flights) { key !in flights }) {
             val cached = cache(media)?.let { c -> synchronized(c) {
                 if (APIHolder.unixTime - c.lastCachedTimestamp > 1200) emptyList()
-                else c.subtitleCache.filter { it.nameSuffix.endsWith("— SubMaker") && !isLocal(it.url) }
+                else c.subtitleCache.filter { ElevateSubMaker.searchLabel(it.url) != null }
             } }.orEmpty()
             if (cached.isNotEmpty()) { emit(cached); return }
         }

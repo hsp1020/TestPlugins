@@ -29,7 +29,6 @@ import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lagradost.cloudstream3.utils.Qualities
 import com.lagradost.cloudstream3.ui.player.SubtitleData
 import com.lagradost.cloudstream3.ui.result.ResultEpisode
-import com.lagradost.cloudstream3.ui.result.ExtractorSubtitleLink
 import com.lagradost.cloudstream3.ui.subtitles.SubtitlesFragment
 import com.lagradost.cloudstream3.utils.SubtitleHelper
 import com.lagradost.cloudstream3.utils.downloader.DownloadObjects
@@ -380,10 +379,11 @@ internal object ExternalDownloads {
                     (ranks?.get(subs[it].url) as? Number)?.toInt() ?: Int.MAX_VALUE
                 }.thenBy { it }).mapIndexed { position, index ->
                     val suffix = displayName(localized[index].nameSuffix)
-                    val detail = details?.get(subs[index].url)?.takeIf { it.isNotBlank() }
+                    val detail = ElevateSubMaker.searchLabel(subs[index].url)
+                        ?: details?.get(subs[index].url)?.takeIf { it.isNotBlank() }
                         ?: suffix.takeIf { it.isNotBlank() && it.toIntOrNull() == null }
                     val title = language + " " + (position + 1) +
-                        (detail?.let { "($it)" } ?: "")
+                        (detail?.takeIf { it.isNotBlank() }?.let { "($it)" } ?: "")
                     SubtitleChoice(subs[index], title, index)
                 }
             }
@@ -433,18 +433,18 @@ internal object ExternalDownloads {
         return dispatch(context, app, listOf(transfer))
     }
 
-    // External apps cannot access the in-process completion guard. Keep their existing
-    // filename and root folder, but let CloudStream download the translated sidecar.
+    // Get the finished translation before opening the file. The host may strip
+    // DownloadStatus, so do not call downloadThing or inspect its return type.
     private fun saveTranslation(ctx: Context, item: Transfer) {
         scanner.launch {
-            val success = try {
-                VideoDownloadManager.downloadThing(ctx,
-                    ExtractorSubtitleLink(item.filename, item.url, "", item.headers),
-                    item.filename.substringBeforeLast('.'), "", item.filename.substringAfterLast('.'),
-                    false, null, createNotificationCallback = {}).success
+            try {
+                val data = ElevateSubMakerDownloads.bytes(ctx, item.url)
+                val dir = checkNotNull(directory(ctx, basePath(ctx)))
+                val file = dir.findFile(item.filename) ?: dir.createFileOrThrow(item.filename)
+                file.openOutputStreamOrThrow(false).use { it.write(data) }
             } catch (e: kotlinx.coroutines.CancellationException) { throw e }
-            catch (_: Exception) { false }
-            if (!success) toast(ctx, "SubMaker subtitle download failed")
+            catch (_: Exception) { toast(ctx, "SubMaker subtitle download failed") }
+            catch (_: LinkageError) { toast(ctx, "SubMaker subtitle download failed") }
         }
     }
 

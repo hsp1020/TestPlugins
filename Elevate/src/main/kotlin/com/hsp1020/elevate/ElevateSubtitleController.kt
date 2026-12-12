@@ -380,8 +380,12 @@ internal class ElevateSubtitleController(
             f.view?.post {
                 pendingDialog = null
                 if (popup.isShowing && fragment === f) {
-                    if (ElevateSubMaker.translationEnabled(f.requireContext()) && sortPopup(popup)) {
-                        installRefreshIcons(popup)
+                    val ctx = f.requireContext()
+                    if (ElevateSubMaker.translationEnabled(ctx)) {
+                        if (sortPopup(popup)) installRefreshIcons(popup)
+                    } else if (ElevateSubMaker.searchEnabled(ctx) &&
+                        model?.state?.subtitles?.any { ElevateSubMaker.searchLabel(it.url) != null } == true) {
+                        installRefreshIcons(popup, labelsOnly = true)
                     }
                     sortedDialog = popup
                 }
@@ -687,7 +691,7 @@ internal class ElevateSubtitleController(
         return true
     }
 
-    private fun installRefreshIcons(dialog: Dialog) {
+    private fun installRefreshIcons(dialog: Dialog, labelsOnly: Boolean = false) {
         val current = model?.state ?: return
         val list = dialog.findViewById<ListView>(R.id.sort_subtitles) ?: return
         val options = dialog.findViewById<ListView>(R.id.sort_subtitles_options) ?: return
@@ -707,7 +711,7 @@ internal class ElevateSubtitleController(
         val activeRanks = model?.let { SubtitleLanguageNormalizer.activeStremioRanks(it) }
         val mediaTracks = fragment?.playerView?.player?.currentTracks
         val visibleOptions = nativeOptions.map { items ->
-            items.indices.sortedWith(compareBy<Int> { index ->
+            if (labelsOnly) items.indices.toList() else items.indices.sortedWith(compareBy<Int> { index ->
                 SubtitleLanguageNormalizer.subtitlePriority(items[index], mediaTracks, activeRanks)
             }.thenBy { it })
         }
@@ -727,12 +731,12 @@ internal class ElevateSubtitleController(
         val adapter = parent as? ArrayAdapter<*> ?: return
         if (adapter.count != groups.size + 1) return
         val selected = list.checkedItemPosition
-        list.adapter = RefreshRowAdapter(adapter, sourceAt = { position ->
+        if (!labelsOnly) list.adapter = RefreshRowAdapter(adapter, sourceAt = { position ->
             groupAt(position)?.singleOrNull()
                 ?.takeUnless { options.visibility == View.VISIBLE && options.adapter?.count == 1 }
                 ?.let { translationEntry(it) }
         })
-        if (selected >= 0) list.setItemChecked(selected, true)
+        if (!labelsOnly && selected >= 0) list.setItemChecked(selected, true)
 
         val optionsParent = (options.adapter as? HeaderViewListAdapter)?.wrappedAdapter
             ?: options.adapter
@@ -742,6 +746,8 @@ internal class ElevateSubtitleController(
         fun optionLabel(position: Int): String? {
             val sub = optionAt(position) ?: return null
             val number = position + 1
+            ElevateSubMaker.optionLabel(sub.url, number)?.let { return it }
+            if (labelsOnly) return null
             if (sub.origin == SubtitleOrigin.EMBEDDED_IN_VIDEO) {
                 val embedded = dialog.context.getString(R.string.subtitles_from_embedded)
                 return "$number ($embedded" +
@@ -758,6 +764,7 @@ internal class ElevateSubtitleController(
             val displayIndex = optionOrder().indexOf(optionSelected)
             options.setItemChecked(if (displayIndex >= 0) displayIndex else optionSelected, true)
         }
+        if (labelsOnly) return
         iconSelectionUrl = fragment?.player?.getCurrentPreferredSubtitle()?.url
 
         fun checkedEntry(): ElevateSubtitleRefreshRegistry.Entry? {
