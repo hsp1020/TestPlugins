@@ -6,7 +6,6 @@ import android.content.Context
 import android.content.SharedPreferences
 import android.net.Uri
 import android.os.Bundle
-import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.view.View
@@ -263,8 +262,7 @@ internal class RecommendationPosterHook(private val application: Application) :
                 config.image(selected, movie, version, originalAnimeId),
                 if (originalAnimeId != null && selected.imdb != null)
                     config.image(selected, movie, version) else null,
-                if (selected.imdb != null && selected.tmdb != null)
-                    config.image(selected.copy(imdb = null), movie, version) else null
+                config.fallback(selected, movie, version)
             ).distinct()
         }
 

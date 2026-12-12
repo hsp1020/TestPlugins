@@ -53,7 +53,7 @@ internal class ElevateWatchHistoryTvUi(
     )
 
     private val density get() = root.resources.displayMetrics.density
-    private fun dp(value: Int) = (value * density + 0.5f).toInt()
+    private fun dp(value: Int) = elevateDp(value, density)
     private var actionHolder: LinearLayout? = null
     private var action: MaterialButton? = null
     private var overlay: FrameLayout? = null

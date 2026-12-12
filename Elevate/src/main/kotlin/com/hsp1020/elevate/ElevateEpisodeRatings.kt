@@ -230,10 +230,7 @@ internal class ElevateEpisodeRatings(private val fragment: Fragment, private val
                 indexes.putAll(fetched)
             }
             fun validTmdb(id: String) = id.toLongOrNull()?.let { it > 0 } == true
-            val format = java.text.SimpleDateFormat("yyyy-MM-dd", Locale.ROOT).apply {
-                isLenient = false
-                timeZone = java.util.TimeZone.getTimeZone("UTC")
-            }
+            val format = EpisodeDates()
             fun accept(input: Input, row: GraphRow, route: String) {
                 val score = row.rating ?: run {
                     diag("GRAPH_REJECT", "${episodeKey(input)} route=$route reason=UNRATED row=$row")
@@ -241,14 +238,10 @@ internal class ElevateEpisodeRatings(private val fragment: Fragment, private val
                 }
                 val expected = input.date?.take(10)
                 val actual = row.date?.take(10)
-                if (expected != null && actual != null) {
-                    val days = runCatching {
-                        kotlin.math.abs(format.parse(expected)!!.time - format.parse(actual)!!.time) / 86_400_000L
-                    }.getOrNull()
-                    if (days != null && days >= 30) {
-                        diag("GRAPH_REJECT", "${episodeKey(input)} route=$route reason=DATE days=$days expected=$expected actual=$actual row=$row")
-                        return
-                    }
+                val days = format.mismatch(expected, actual)
+                if (days != null) {
+                    diag("GRAPH_REJECT", "${episodeKey(input)} route=$route reason=DATE days=$days expected=$expected actual=$actual row=$row")
+                    return
                 }
                 diag("GRAPH_ACCEPT", "${episodeKey(input)} route=$route rating=$score row=$row")
                 result[input.data] = score
@@ -471,14 +464,11 @@ internal class ElevateEpisodeRatings(private val fragment: Fragment, private val
             catch (e: Exception) { diag("GRAPH_ERROR", "tmdb=${ids.tmdb} type=${e.javaClass.simpleName}") }
             // A source date strictly beyond the next UTC day is unambiguously
             // future across time zones. Missing or contradictory dates retain the legacy lookup.
-            val format = java.text.SimpleDateFormat("yyyy-MM-dd", Locale.ROOT).apply {
-                isLenient = false
-                timeZone = java.util.TimeZone.getTimeZone("UTC")
-            }
+            val format = EpisodeDates()
             val tomorrow = System.currentTimeMillis() / 86_400_000L + 1
             fun day(raw: String?): Long? = raw?.take(10)?.takeIf {
                 it.matches(Regex("[0-9]{4}-[0-9]{2}-[0-9]{2}"))
-            }?.let { runCatching { format.parse(it)?.time?.div(86_400_000L) }.getOrNull() }
+            }?.let(format::day)
             if (inputs.all { input ->
                     validScore(primary[input.data]) ||
                         (day(input.sourceDate)?.let { it > tomorrow } == true &&
@@ -819,16 +809,12 @@ internal class ElevateEpisodeRatings(private val fragment: Fragment, private val
             }.groupBy { it.second.tvdb to it.second.imdb }
             val result = mutableMapOf<String, Double?>()
             val dates = lookups.associate { it.input.data to it.input.date }
-            val format = java.text.SimpleDateFormat("yyyy-MM-dd", Locale.ROOT).apply {
-                isLenient = false
-                timeZone = java.util.TimeZone.getTimeZone("UTC")
-            }
+            val format = EpisodeDates()
             val parsedDays = mutableMapOf<String, Long?>()
             fun day(raw: String?): Long? {
                 val value = raw?.take(10) ?: return null
                 if (value in parsedDays) return parsedDays[value]
-                return runCatching { format.parse(value)?.time?.div(86_400_000L) }
-                    .getOrNull().also { parsedDays[value] = it }
+                return format.day(value).also { parsedDays[value] = it }
             }
             for ((parent, items) in pending) {
                 val wanted = items.map { it.second.season to it.second.episode }.toSet()
@@ -854,10 +840,7 @@ internal class ElevateEpisodeRatings(private val fragment: Fragment, private val
             val groups = inputs.filter { it.target != null && it.target.second > 0 }
                 .groupBy { it.target!!.first }
             val result = mutableMapOf<String, Double?>()
-            val format = java.text.SimpleDateFormat("yyyy-MM-dd", Locale.ROOT).apply {
-                isLenient = false
-                timeZone = java.util.TimeZone.getTimeZone("UTC")
-            }
+            val format = EpisodeDates()
             for ((tmdb, items) in groups) {
                 val imdb = ids.imdb.takeIf { ids.tmdb == null || ids.tmdb == tmdb }
                 val known = ids.simkl.takeIf { ids.tmdb == tmdb }
@@ -872,14 +855,7 @@ internal class ElevateEpisodeRatings(private val fragment: Fragment, private val
                         val target = input.target ?: continue
                         val row = rows[target.second to target.third]?.singleOrNull() ?: continue
                         // Dates catch obvious differences in provider season ordering.
-                        val expected = input.date?.take(10)
-                        val actual = row.date?.take(10)
-                        if (expected != null && actual != null) {
-                            val days = runCatching {
-                                kotlin.math.abs(format.parse(expected)!!.time - format.parse(actual)!!.time) / 86_400_000L
-                            }.getOrNull()
-                            if (days != null && days >= 30) continue
-                        }
+                        if (format.mismatch(input.date, row.date) != null) continue
                         matched[input.data] = row.rating
                     }
                     MetaTrace.log("RATINGS_TV_MATCH", "tmdb=$tmdb simkl=$simkl requested=${items.size} matched=${matched.size} rated=${matched.values.count { it != null }}")
@@ -935,9 +911,7 @@ internal class ElevateEpisodeRatings(private val fragment: Fragment, private val
                 if (id != 0) artwork?.getDrawable(id, null)?.mutate() else null
             }.getOrNull()
             if (drawable != null) {
-                val width = (height.toFloat() * drawable.intrinsicWidth.coerceAtLeast(1) /
-                    drawable.intrinsicHeight.coerceAtLeast(1)).roundToInt().coerceIn(height / 2, height * 3)
-                drawable.setBounds(0, 0, width, height)
+                ElevateRatingStyle.sizeIcon(drawable, height)
                 text.setSpan(ImageSpan(drawable, ImageSpan.ALIGN_BOTTOM), start, text.length,
                     Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
             }
@@ -952,14 +926,7 @@ internal class ElevateEpisodeRatings(private val fragment: Fragment, private val
         return text
     }
 
-    private val observer = object : RecyclerView.AdapterDataObserver() {
-        override fun onChanged() = schedule()
-        override fun onItemRangeChanged(positionStart: Int, itemCount: Int) = schedule()
-        override fun onItemRangeChanged(positionStart: Int, itemCount: Int, payload: Any?) = schedule()
-        override fun onItemRangeInserted(positionStart: Int, itemCount: Int) = schedule()
-        override fun onItemRangeRemoved(positionStart: Int, itemCount: Int) = schedule()
-        override fun onItemRangeMoved(fromPosition: Int, toPosition: Int, itemCount: Int) = schedule()
-    }
+    private val observer = episodeChanges(::schedule)
     private val globalLayout = ViewTreeObserver.OnGlobalLayoutListener { syncList() }
 
     private fun syncList() {
@@ -998,9 +965,7 @@ internal class ElevateEpisodeRatings(private val fragment: Fragment, private val
             for (i in 0 until target.childCount) {
                 val row = target.getChildAt(i)
                 val view = row.findViewById<TextView>(R.id.episode_rating) ?: continue
-                val position = target.getChildViewHolder(row).bindingAdapterPosition
-                val item = if (position == RecyclerView.NO_POSITION) null
-                    else adapter.getItemOrNull(position - adapter.headers)
+                val item = adapter.episodeAt(target, row)
                 if (item == null || (item.data !in scores && item.data !in tmdbScores)) {
                     restore(view); continue
                 }

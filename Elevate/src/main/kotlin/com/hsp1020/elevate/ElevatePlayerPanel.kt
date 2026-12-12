@@ -60,11 +60,8 @@ import com.lagradost.cloudstream3.utils.Qualities
 import com.lagradost.cloudstream3.utils.SingleSelectionHelper.showDialog
 import com.lagradost.cloudstream3.utils.SubtitleHelper
 import com.lagradost.cloudstream3.utils.SubtitleHelper.fromTagToLanguageName
-import com.lagradost.cloudstream3.utils.SubtitleHelper.fromCodeToLangTagIETF
-import com.lagradost.cloudstream3.utils.SubtitleHelper.fromLanguageToTagIETF
 import com.lagradost.cloudstream3.utils.AppContextUtils.html
 import com.lagradost.cloudstream3.ui.player.CSPlayerEvent
-import com.lagradost.cloudstream3.ui.player.FullScreenPlayer
 import com.lagradost.cloudstream3.ui.player.GeneratorPlayer
 import com.lagradost.cloudstream3.ui.player.CustomDecoder.Companion.updateForcedEncoding
 import com.lagradost.cloudstream3.ui.player.source_priority.LinkSource
@@ -91,7 +88,7 @@ internal class ElevatePlayerPanel(
     private val episodeList: RecyclerView?,
     private val seasonSelector: () -> View?,
     private val openNative: () -> Boolean,
-    private val onManualSubtitle: (SubtitleData?) -> Unit
+    private val onManualSubtitle: (Int, SubtitleData?) -> Unit
 ) {
     enum class Tab { SOURCES, AUDIO, SUBTITLES, EPISODES }
     private data class Row(val label: String, val action: () -> Unit,
@@ -917,7 +914,7 @@ internal class ElevatePlayerPanel(
             }
             if (added.isNotEmpty()) {
                 // Native import selects the first new subtitle; protect it before player reload.
-                onManualSubtitle(added.first())
+                onManualSubtitle(vm.state.instance, added.first())
                 beforeImport = null
                 browsingSubtitleGroup = false
                 val resume = resumeAfterFileImport &&
@@ -1221,12 +1218,8 @@ internal class ElevatePlayerPanel(
     }
 
     private fun qualityProfile(): Int {
-        val field = runCatching { FullScreenPlayer::class.java.getDeclaredField("currentQualityProfile") }
-            .getOrNull()
-        return runCatching {
-            field?.isAccessible = true
-            field?.get(fragment) as? Int
-        }.getOrNull() ?: QualityDataHelper.getProfiles().firstOrNull()?.id ?: 0
+        return runCatching { ElevateHostAccess.quality?.get(fragment) as? Int }
+            .getOrNull() ?: QualityDataHelper.getProfiles().firstOrNull()?.id ?: 0
     }
 
     private fun showQualityProfiles() {
@@ -1236,9 +1229,7 @@ internal class ElevatePlayerPanel(
             vm.state.links.mapNotNull { it.first?.let(::LinkSource) }, qualityProfile()
         ) { profile ->
             runCatching {
-                FullScreenPlayer::class.java.getDeclaredField("currentQualityProfile").apply {
-                    isAccessible = true
-                }.setInt(fragment, profile.id)
+                checkNotNull(ElevateHostAccess.quality).setInt(fragment, profile.id)
             }.onFailure { android.util.Log.w("Elevate", "Quality profile selection failed", it) }
             sourceProfileButton.text = QualityDataHelper.getProfileName(qualityProfile()).asString(ctx)
         }
@@ -1283,7 +1274,7 @@ internal class ElevatePlayerPanel(
         val providerClass = APIHolder.allProviders.firstOrNull { it.name == api }
             ?.javaClass?.name.orEmpty()
         val aggregate = when {
-            providerClass.contains("StremioC", true) || api.contains("StremioC", true) -> "StremioC"
+            ElevateHostAccess.isStremio(api, providerClass) || api.contains("StremioC", true) -> "StremioC"
             providerClass.contains("StreamPlayAnime", true) -> "StreamPlay-Anime"
             providerClass.contains("StreamPlay", true) || api.contains("StreamPlay", true) -> "StreamPlay"
             providerClass.contains("CineStream", true) || api.contains("CineStream", true) -> "CineStream"
@@ -1398,9 +1389,7 @@ internal class ElevatePlayerPanel(
             Row(title, {
                 if (link != selected) runCatching {
                     val wasPlaying = fragment.playerView?.player?.playWhenReady == true
-                    val loadLink = GeneratorPlayer::class.java.getDeclaredMethod(
-                        "loadLink", Pair::class.java, Boolean::class.javaPrimitiveType!!
-                    ).apply { isAccessible = true }
+                    val loadLink = ElevateHostAccess.loadLink
                     if (link != currentLink()) EmbeddedSubtitleController.beforeSourceChange(fragment, link)
                     loadLink.invoke(fragment, link, true)
                     EmbeddedSubtitleController.afterSourceChange(fragment)
@@ -1500,26 +1489,21 @@ internal class ElevatePlayerPanel(
 
     private fun setSubtitle(sub: SubtitleData?) {
         syncImportInstance()
-        SubtitleLanguageNormalizer.markManualSubtitle(fragment, vm.state.instance)
         browsingSubtitleGroup = false
         beforeImport = null
         resumeAfterFileImport = false
         resumeAfterSubtitleReloadInstance = null
         val wasPlaying = fragment.player.getIsPlaying()
-        onManualSubtitle(sub)
+        onManualSubtitle(vm.state.instance, sub)
         pendingSubtitleUrl = sub?.url
         pendingSubtitleInstance = vm.state.instance
         runCatching {
-            val requiresReload = GeneratorPlayer::class.java.getDeclaredMethod(
-                "setSubtitles", SubtitleData::class.java, Boolean::class.javaPrimitiveType!!
-            ).apply { isAccessible = true }.invoke(fragment, sub, false) as? Boolean == true
+            val requiresReload = ElevateHostAccess.select(fragment, sub) == true
             suspendAutoLanguage()
             if (requiresReload) {
                 currentLink()?.let { link ->
                     if (wasPlaying) resumeAfterSubtitleReloadInstance = vm.state.instance
-                    GeneratorPlayer::class.java.getDeclaredMethod(
-                        "loadLink", Pair::class.java, Boolean::class.javaPrimitiveType!!
-                    ).apply { isAccessible = true }.invoke(fragment, link, true)
+                    ElevateHostAccess.loadLink.invoke(fragment, link, true)
                     // Native reload replaces Media3 Player; transfer our existing listener.
                     observeCuePlayer(tab == Tab.SUBTITLES)
                 }
@@ -1536,56 +1520,11 @@ internal class ElevatePlayerPanel(
         pendingSubtitleUrl?.takeIf { pendingSubtitleInstance == vm.state.instance }
             ?: fragment.player.getCurrentPreferredSubtitle()?.url
 
-    private fun orderedOptions(
-        group: List<SubtitleData>, ranks: Map<*, *>?
-    ): List<SubtitleData> {
-        val tracks = fragment.playerView?.player?.currentTracks
-        val items = group.sortedBy { it.nameSuffix.toIntOrNull() ?: 0 }
-        return SubtitleLanguageNormalizer.subtitleOptionOrder(items, tracks, ranks).map { items[it] }
-    }
-
-    private val trackLanguageWord = Regex("""[\p{L}\p{M}]+""")
-    private val languageAliases by lazy(LazyThreadSafetyMode.NONE) {
-        SubtitleHelper.languages.flatMap { language ->
-            (listOf(language.languageName) + language.nativeName.split(',')).map {
-                it.trim().lowercase() to language.IETF_tag
-            }
-        }
-    }
-
-    private fun knownSubtitleTag(value: String?): String? {
-        var code = value?.trim()?.replace('_', '-').orEmpty()
-        while (code.isNotEmpty()) {
-            fromCodeToLangTagIETF(code)?.let { return it }
-            code = code.substringBeforeLast('-', "")
-        }
-        return null
-    }
-
-    private fun trackLanguageTag(title: String): String? {
-        fromCodeToLangTagIETF(title)?.let { return it }
-        fromLanguageToTagIETF(title)?.let { return it }
-        val first = trackLanguageWord.find(title) ?: return null
-        val prefix = title.substring(first.range.first)
-            .takeWhile { it.isLetterOrDigit() || it == '-' || it == '_' }
-        knownSubtitleTag(prefix)?.let { return it }
-        val word = first.value.lowercase()
-        fromLanguageToTagIETF(word)?.let { return it }
-        fun uniqueMatch(exact: Boolean): String? = languageAliases.asSequence()
-            .filter { (alias, _) -> if (exact) alias == word else alias.startsWith(word) }
-            .map { it.second }.distinct().take(2).toList().singleOrNull()
-        val exact = languageAliases.any { it.first == word }
-        return if (exact) uniqueMatch(true) else if (word.length >= 3) uniqueMatch(false) else null
-    }
-
     /** Use the same language localization for grouped and downloaded subtitle rows. */
     private fun subtitleDisplayName(sub: SubtitleData): String {
         if (!ElevateFeaturePrefs.enabled(ctx, ElevateFeature.SUBTITLE_LANGUAGE_NAMES) ||
             ElevateSubMaker.isTranslationAction(sub)) return sub.originalName
-        val code = if (sub.languageCode.equals("ms-ind", true)) "id" else sub.languageCode
-        return fromTagToLanguageName(
-            knownSubtitleTag(code) ?: trackLanguageTag(sub.originalName)
-        ) ?: sub.originalName
+        return fromTagToLanguageName(SubtitleLanguageNormalizer.languageTag(sub)) ?: sub.originalName
     }
 
     private fun renderSubtitles() {
@@ -1596,8 +1535,11 @@ internal class ElevatePlayerPanel(
         val ranks = SubtitleLanguageNormalizer.activeStremioRanks(vm)
         val browsedGroup = if (browsingSubtitleGroup)
             subtitleGroups.getOrNull(selectedGroup - 1)?.first else null
-        val groups = all.groupBy(::subtitleDisplayName)
-            .map { (name, subtitles) -> name to orderedOptions(subtitles, ranks) }
+        val tracks = SubtitleLanguageNormalizer.textTracks(fragment.playerView?.player?.currentTracks)
+        val groups = all.groupBy(::subtitleDisplayName).map { (name, subtitles) ->
+            val items = SubtitleLanguageNormalizer.nativeOptions(subtitles)
+            name to SubtitleLanguageNormalizer.subtitleOptionOrder(items, tracks, ranks).map { items[it] }
+        }
         subtitleGroups = SubtitleLanguageNormalizer.appLanguageFirst(ctx, groups) { it.second }
         if (pendingSubtitleInstance != vm.state.instance ||
             pendingSubtitleUrl == current?.url) pendingSubtitleUrl = null

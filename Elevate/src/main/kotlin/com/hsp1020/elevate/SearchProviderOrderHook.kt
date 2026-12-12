@@ -3,10 +3,8 @@ package com.hsp1020.elevate
 import android.app.Activity
 import android.app.Application
 import android.content.Context
-import android.content.ContextWrapper
 import android.content.SharedPreferences
 import android.database.DataSetObserver
-import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -17,7 +15,6 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.ViewTreeObserver
-import android.view.inspector.WindowInspector
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
 import android.widget.EditText
@@ -199,7 +196,7 @@ internal class SearchProviderOrderHook(private val app: Application) :
             fm: FragmentManager, fragment: Fragment, view: View, saved: Bundle?
         ) {
             when (fragment.javaClass.name) {
-                HOME_CLASS -> attachHome(fragment, view)
+                ELEVATE_HOME_FRAGMENT -> attachHome(fragment, view)
                 SEARCH_CLASS -> attachSearch(fragment, view)
             }
         }
@@ -221,18 +218,12 @@ internal class SearchProviderOrderHook(private val app: Application) :
         detachActivity()
         activity = next
         next.supportFragmentManager.registerFragmentLifecycleCallbacks(fragments, true)
-        fun scan(fm: FragmentManager) {
-            fm.fragments.forEach { fragment ->
-                fragment.view?.let { view ->
-                    when (fragment.javaClass.name) {
-                        HOME_CLASS -> attachHome(fragment, view)
-                        SEARCH_CLASS -> attachSearch(fragment, view)
-                    }
-                }
-                if (fragment.isAdded) scan(fragment.childFragmentManager)
+        next.supportFragmentManager.visitElevateViews { _, fragment, view ->
+            when (fragment.javaClass.name) {
+                ELEVATE_HOME_FRAGMENT -> attachHome(fragment, view)
+                SEARCH_CLASS -> attachSearch(fragment, view)
             }
         }
-        scan(next.supportFragmentManager)
     }
 
     private fun detachActivity() {
@@ -451,19 +442,9 @@ internal class SearchProviderOrderHook(private val app: Application) :
         private fun findPopup() {
             if (home !== this || fragment.view !== root || !fragment.isVisible) return
             val host = fragment.activity ?: return
-            val windows: List<View> = if (Build.VERSION.SDK_INT >= 29) {
-                WindowInspector.getGlobalWindowViews()
-            } else {
-                runCatching {
-                    val clazz = Class.forName("android.view.WindowManagerGlobal")
-                    val instance = clazz.getMethod("getInstance").invoke(null)
-                    @Suppress("UNCHECKED_CAST")
-                    clazz.getDeclaredField("mViews").apply { isAccessible = true }
-                        .get(instance) as List<View>
-                }.getOrDefault(emptyList())
-            }
+            val windows = elevateWindows()
             val native = windows.asSequence()
-                .filter { owner(it.context) === host }
+                .filter { elevateWindowOwner(it.context, Int.MAX_VALUE) === host }
                 .mapNotNull { window -> window.findViewById<ListView>(R.id.listview1) }
                 .firstOrNull { list ->
                     val adapter = list.adapter ?: return@firstOrNull false
@@ -745,18 +726,10 @@ internal class SearchProviderOrderHook(private val app: Application) :
                 }
             }
 
-            private fun dp(dp: Int) = (dp * context.resources.displayMetrics.density + 0.5f).toInt()
+            private fun dp(dp: Int) = elevateDp(dp, context.resources.displayMetrics.density)
         }
     }
 
-    private fun owner(context: Context?): Activity? {
-        var ctx = context
-        while (ctx is ContextWrapper) {
-            if (ctx is Activity) return ctx
-            ctx = ctx.baseContext
-        }
-        return ctx as? Activity
-    }
 
     override fun onActivityResumed(activity: Activity) {
         if (activity is MainActivity) attachActivity(activity)
@@ -771,7 +744,6 @@ internal class SearchProviderOrderHook(private val app: Application) :
     override fun onActivitySaveInstanceState(activity: Activity, state: Bundle) = Unit
 
     private companion object {
-        const val HOME_CLASS = "com.lagradost.cloudstream3.ui.home.HomeFragment"
         const val SEARCH_CLASS = "com.lagradost.cloudstream3.ui.search.SearchFragment"
     }
 }

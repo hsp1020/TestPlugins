@@ -708,13 +708,9 @@ internal class ElevatePlotTranslationHook(
         if (activity !is MainActivity && activity !is DownloadedPlayerActivity) return
         if (!hosts.add(activity)) return
         activity.supportFragmentManager.registerFragmentLifecycleCallbacks(callbacks, true)
-        fun scan(manager: FragmentManager) {
-            manager.fragments.forEach { fragment ->
-                fragment.view?.let { callbacks.onFragmentViewCreated(manager, fragment, it, null) }
-                if (fragment.isAdded) scan(fragment.childFragmentManager)
-            }
+        activity.supportFragmentManager.visitElevateViews { manager, fragment, view ->
+            callbacks.onFragmentViewCreated(manager, fragment, view, null)
         }
-        scan(activity.supportFragmentManager)
     }
 
     private fun detach() {

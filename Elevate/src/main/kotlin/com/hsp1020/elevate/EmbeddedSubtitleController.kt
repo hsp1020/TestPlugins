@@ -26,7 +26,6 @@ import androidx.media3.ui.SubtitleView
 import com.lagradost.cloudstream3.CommonActivity
 import com.lagradost.cloudstream3.MainActivity
 import com.lagradost.cloudstream3.ui.player.CS3IPlayer
-import com.lagradost.cloudstream3.ui.player.FullScreenPlayer
 import com.lagradost.cloudstream3.ui.player.GeneratorPlayer
 import com.lagradost.cloudstream3.ui.player.PlayerGeneratorViewModel
 import com.lagradost.cloudstream3.ui.player.PlayerSubtitleHelper
@@ -124,14 +123,8 @@ internal class EmbeddedSubtitleController(private val application: Application) 
         }
     }
 
-    private val dialogField = runCatching {
-        FullScreenPlayer::class.java.getDeclaredField("selectSourceDialog")
-            .apply { isAccessible = true }
-    }.getOrNull()
-    private val selectedField = runCatching {
-        GeneratorPlayer::class.java.getDeclaredField("currentSelectedSubtitles")
-            .apply { isAccessible = true }
-    }.getOrNull()
+    private val dialogField get() = ElevateHostAccess.sourceDialog
+    private val selectedField get() = ElevateHostAccess.selected
     private val helperField = runCatching {
         CS3IPlayer::class.java.getDeclaredField("subtitleHelper")
             .apply { isAccessible = true }
@@ -204,6 +197,8 @@ internal class EmbeddedSubtitleController(private val application: Application) 
     private fun rememberDialogSelection(f: GeneratorPlayer) {
         val selected = selectedByHost(f)
         if (selected == selectionBeforeDialog) return
+        instance?.let { SubtitleLanguageNormalizer.markManualSubtitle(f, it) }
+
         manualOverride = true
         manualSubtitleUrl = selected?.url
         manualSubtitleOrigin = selected?.origin
@@ -528,14 +523,7 @@ internal class EmbeddedSubtitleController(private val application: Application) 
         restoreManualSubtitle(tracks)
         val subtitles = model?.state?.subtitles ?: return
 
-        val available = LinkedHashMap<String, Pair<Tracks.Group, Int>>()
-        for (group in tracks.groups) {
-            if (group.type != C.TRACK_TYPE_TEXT) continue
-            for (i in 0 until group.length) {
-                val id = group.getTrackFormat(i).id?.replace(trackIdPrefix, "") ?: continue
-                available.putIfAbsent(id, group to i)
-            }
-        }
+        val available = SubtitleLanguageNormalizer.textTracks(tracks)
         if (available.isEmpty()) return
         val embedded = subtitles.filter {
             it.origin == SubtitleOrigin.EMBEDDED_IN_VIDEO && it.url in available
@@ -550,7 +538,7 @@ internal class EmbeddedSubtitleController(private val application: Application) 
             .mapNotNull { subtitle ->
                 val (group, index) = available[subtitle.url] ?: return@mapNotNull null
                 if (!group.isTrackSupported(index)) return@mapNotNull null
-                Triple(SubtitleLanguageNormalizer.subtitlePriority(subtitle, tracks, null), group, index)
+                Triple(SubtitleLanguageNormalizer.subtitlePriority(subtitle, null, available), group, index)
             }.minByOrNull { it.first } ?: return
         val (_, group, index) = match
         if (group.isTrackSelected(index)) return
@@ -593,13 +581,7 @@ internal class EmbeddedSubtitleController(private val application: Application) 
         detach()
         host = activity
         activity.supportFragmentManager.registerFragmentLifecycleCallbacks(callbacks, true)
-        fun scan(fm: FragmentManager) {
-            fm.fragments.forEach { f ->
-                if (f.view != null) watch(f)
-                if (f.isAdded) scan(f.childFragmentManager)
-            }
-        }
-        scan(activity.supportFragmentManager)
+        activity.supportFragmentManager.visitElevatePlayers { player, _ -> watch(player) }
     }
 
     private fun watch(candidate: Fragment) {

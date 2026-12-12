@@ -3,14 +3,11 @@ package com.hsp1020.elevate
 import android.app.Activity
 import android.app.Application
 import android.content.Context
-import android.content.ContextWrapper
-import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.view.View
 import android.view.ViewTreeObserver
-import android.view.inspector.WindowInspector
 import android.widget.ImageView
 import android.widget.TextView
 import androidx.appcompat.widget.SearchView
@@ -258,8 +255,7 @@ internal class OriginalThumbnailRatioHook(private val app: Application) :
                     else adapter.getItemOrNull(position) as? SearchResponse
                 // StremioC owns its catalog/search sizing; leave continue watching independent.
                 if (role != Role.RESUME && item != null &&
-                    (item.apiName == "StremioC" || com.lagradost.cloudstream3.APIHolder.getApiFromNameNull(item.apiName)
-                        ?.javaClass?.name == "com.hsp1020.StremioC")) return restore(view)
+                    ElevateHostAccess.isStremio(item.apiName)) return restore(view)
                 // YouTube's own hook owns expanded catalog sizing; keep search ratios unchanged.
                 if (role == Role.EXPANDED && item?.apiName == "YouTube") return restore(view)
                 if (item == null || item.posterUrl.isNullOrBlank()) {
@@ -462,19 +458,9 @@ internal class OriginalThumbnailRatioHook(private val app: Application) :
 
     private fun discoverDialogs() {
         val activity = host ?: return
-        val windows: List<View> = if (Build.VERSION.SDK_INT >= 29) {
-            WindowInspector.getGlobalWindowViews()
-        } else {
-            runCatching {
-                val type = Class.forName("android.view.WindowManagerGlobal")
-                val manager = type.getMethod("getInstance").invoke(null)
-                @Suppress("UNCHECKED_CAST")
-                type.getDeclaredField("mViews").apply { isAccessible = true }
-                    .get(manager) as List<View>
-            }.getOrDefault(emptyList())
-        }
+        val windows = elevateWindows()
         val active = windows.filter { window ->
-            owner(window.context) === activity &&
+            elevateWindowOwner(window.context) === activity &&
                 window.isAttachedToWindow &&
                 window.findViewById<RecyclerView>(R.id.home_expanded_recycler)
                     ?.adapter is SearchAdapter
@@ -506,14 +492,6 @@ internal class OriginalThumbnailRatioHook(private val app: Application) :
         }
     }
 
-    private fun owner(context: Context): Activity? {
-        var current = context
-        repeat(12) {
-            if (current is Activity) return current
-            current = (current as? ContextWrapper)?.baseContext ?: return null
-        }
-        return null
-    }
 
     fun start() {
         app.registerActivityLifecycleCallbacks(this)

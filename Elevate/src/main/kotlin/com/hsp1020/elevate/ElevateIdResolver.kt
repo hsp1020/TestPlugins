@@ -64,12 +64,7 @@ internal object ElevateIdResolver {
 
     private suspend fun publicSimklMapping(id: String, segment: String, movie: Boolean,
         strictMovie: Boolean = true): Mapping? {
-        val key = SimklCatalog.clientId()
-        val response = app.get("https://api.simkl.com/$segment/$id",
-            params = key?.let { mapOf("client_id" to it) } ?: emptyMap(),
-            headers = key?.let { mapOf("simkl-api-key" to it) } ?: emptyMap(), timeout = 7L)
-        if (response.code != 200) return null
-        val detail = JSONObject(response.text)
+        val detail = JSONObject(SimklCatalog.publicBody("$segment/$id") ?: return null)
         val ids = detail.optJSONObject("ids") ?: return null
         val kind = detail.optString("type")
         val valid = when (segment) {
@@ -95,14 +90,7 @@ internal object ElevateIdResolver {
         val response = app.get("https://api.simkl.com/redirect",
             params = mapOf("to" to "simkl", field to value, "type" to if (movie) "movie" else "show"),
             timeout = 4L, allowRedirects = false)
-        val uri = (response.headers["Location"] ?: response.headers["location"])?.let(Uri::parse)
-        if (response.code !in 300..399 || uri?.host?.lowercase() !in setOf("simkl.com", "www.simkl.com"))
-            return null
-        val path = uri?.pathSegments ?: return null
-        val segment = path.getOrNull(0) ?: return null
-        if (segment !in (if (movie) setOf("movies", "anime") else setOf("tv", "anime"))) return null
-        val id = path.getOrNull(1)?.toLongOrNull()?.takeIf { it > 0L }?.toString() ?: return null
-        return id to segment
+        return SimklCatalog.redirectTarget(response.code, response.headers["Location"] ?: response.headers["location"], movie)
     }
 
     /** Resolve a TMDB credit ID through Simkl's exact-ID redirect. */
@@ -135,29 +123,9 @@ internal object ElevateIdResolver {
                             timeout = 8L, allowRedirects = false)
                         http = response.code
                         val location = response.headers["Location"] ?: response.headers["location"]
-                        val destination = location?.let(Uri::parse)
-                        reason = when {
-                            http !in 300..399 -> "HTTP_$http"
-                            location.isNullOrBlank() -> "MISSING_LOCATION"
-                            destination?.host?.lowercase() !in setOf("simkl.com", "www.simkl.com") ->
-                                "UNEXPECTED_HOST"
-                            else -> "INVALID_PATH"
-                        }
-                        if (reason != "INVALID_PATH" || destination == null)
-                            return@withTimeoutOrNull null
-                        if (http == 301 && destination.encodedPath.isNullOrEmpty()) {
-                            reason = "NO_MAPPING"
-                            return@withTimeoutOrNull null
-                        }
-                        val path = destination.pathSegments
-                        val segment = path.getOrNull(0) ?: return@withTimeoutOrNull null
-                        if (segment !in (if (movie) setOf("movies", "anime") else setOf("tv", "anime"))) {
-                            reason = "UNEXPECTED_SEGMENT"
-                            return@withTimeoutOrNull null
-                        }
-                        reason = "INVALID_ID"
-                        val id = path.getOrNull(1)?.toLongOrNull()
-                            ?.takeIf { it > 0L }?.toString() ?: return@withTimeoutOrNull null
+                        val (id, segment) = SimklCatalog.redirectTarget(http, location, movie) {
+                            reason = it
+                        } ?: return@withTimeoutOrNull null
                         if (segment == "anime" && movie &&
                             publicSimklMapping(id, segment, movie)?.tmdb != tmdbId.toString()) {
                             reason = "UNVERIFIED_ANIME_MOVIE"

@@ -115,9 +115,7 @@ internal object ElevateActorInformation {
     }
     // Keep only active detail handoffs, isolated by Activity and original back-stack entry.
     private val retained = WeakHashMap<FragmentActivity, MutableMap<String, Controller>>()
-    private val responseField = runCatching {
-        ResultViewModel2::class.java.getDeclaredField("currentResponse").apply { isAccessible = true }
-    }.getOrNull()
+    private val responseField get() = ElevateHostAccess.response
 
     internal fun controllerFor(fragment: Fragment): Controller {
         val activity = fragment.activity as? FragmentActivity
@@ -912,9 +910,7 @@ internal object ElevateActorInformation {
                         if (direct != null && display(direct)) return@launch
                         val ids = withContext(Dispatchers.IO) { posterIds(credit) }
                         val primary = config.image(ids, movie, version)
-                        val fallback = if (ids.imdb != null)
-                            config.image(ids.copy(imdb = null), movie, version)
-                        else null
+                        val fallback = config.fallback(ids, movie, version, allowAnime = true)
                         for (poster in listOfNotNull(primary, fallback).distinct()) {
                             if (poster != direct && display(poster)) break
                         }
@@ -1518,7 +1514,7 @@ internal object ElevateActorInformation {
                                 nativePosterScope.launch {
                                     val movie = credit.media == "movie"
                                     val ids = withContext(Dispatchers.IO) {
-                                        PosterIds(tmdb = credit.id.toString()).preferImdb(movie, "ACTOR_CREDIT_POSTER")
+                                        posterIds(credit)
                                     }
                                     val version = if (config.service == PosterService.XRDB)
                                         withContext(Dispatchers.IO) { ElevateXrdbVersion.resolve(config) }

@@ -512,6 +512,10 @@ internal class ElevateTranslation(
             if (value.trim() != plain.trim())
                 results[source] = TextUtils.htmlEncode(value).replace("\n", "<br>")
         }
+        suspend fun cachedTranslation(key: String, plain: String) =
+            ElevateMetadataDiskCache.read("plot_translation", key)?.body
+                ?.takeIf { it.isNotBlank() && preservesDescriptionTokens(plain, it) }
+
         for (source in sources) {
             val plain = plainText(source.text)
             if (plain.isBlank()) continue
@@ -521,8 +525,7 @@ internal class ElevateTranslation(
             val papago = engine == TranslationEngine.Papago ||
                 (auto && language in eastAsian && targetBase in eastAsian)
             val key = translationKey(source, target, papago)
-            val cached = ElevateMetadataDiskCache.read("plot_translation", key)?.body
-                ?.takeIf { it.isNotBlank() && preservesDescriptionTokens(plain, it) }
+            val cached = cachedTranslation(key, plain)
             if (cached != null) {
                 publish(source, plain, cached, true, key)
                 continue
@@ -536,8 +539,7 @@ internal class ElevateTranslation(
             // Reuse it before attempting another network request from a different UI.
             if (auto) {
                 val alternateKey = translationKey(source, target, !papago)
-                val alternate = ElevateMetadataDiskCache.read("plot_translation", alternateKey)?.body
-                    ?.takeIf { it.isNotBlank() && preservesDescriptionTokens(plain, it) }
+                val alternate = cachedTranslation(alternateKey, plain)
                 if (alternate != null) {
                     publish(source, plain, alternate, true, alternateKey)
                     continue
@@ -559,8 +561,7 @@ internal class ElevateTranslation(
             while (iterator.hasNext()) {
                 val (source, item) = iterator.next()
                 val key = translationKey(source, target, !item.papago)
-                val cached = ElevateMetadataDiskCache.read("plot_translation", key)?.body
-                    ?.takeIf { it.isNotBlank() && preservesDescriptionTokens(item.plain, it) }
+                val cached = cachedTranslation(key, item.plain)
                 if (cached != null) {
                     publish(source, item.plain, cached, true, key)
                     iterator.remove()

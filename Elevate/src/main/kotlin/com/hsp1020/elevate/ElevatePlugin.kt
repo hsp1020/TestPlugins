@@ -149,9 +149,7 @@ class ElevatePlugin : Plugin() {
                 featurePrefs = preferences
                 featureListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
                     if (ElevateFeature.entries.any { it.name == key } ||
-                        key == ElevateFeaturePrefs.SUBMAKER_SEARCH ||
-                        key == ElevateFeaturePrefs.SUBMAKER_TRANSLATION ||
-                        key == ElevateFeaturePrefs.SUBMAKER_URL ||
+                        ElevateFeaturePrefs.isSubtitleKey(key) ||
                         key == ElevateFeaturePrefs.METADATA_SWAP_PROVIDER ||
                         key == ElevateFeaturePrefs.METADATA_SWAP_ADDON_URL ||
                         key == ElevateFeaturePrefs.PLOT_TRANSLATION_ENGINE ||
@@ -243,6 +241,11 @@ class ElevatePlugin : Plugin() {
         ElevateActorInformation.setDescriptionTranslator(null)
         actorTranslation?.stop()
         actorTranslation = null
+    }
+
+    private fun manualSubtitle(player: GeneratorPlayer, instance: Int, subtitle: SubtitleData?) {
+        SubtitleLanguageNormalizer.markManualSubtitle(player, instance)
+        embeddedSubtitles?.onPanelSubtitleSelected(player, subtitle)
     }
 
     private fun syncFeatures() {
@@ -478,9 +481,8 @@ class ElevatePlugin : Plugin() {
         nativePanelEnabled = panelEnabled
         if (enabled(ElevateFeature.EPISODE_OVERLAY) || panelEnabled) {
             if (nativeEpisodeOverlay == null) {
-                nativeEpisodeOverlay = NativeEpisodeOverlayHook(application, panelEnabled) { player, subtitle ->
-                    embeddedSubtitles?.onPanelSubtitleSelected(player, subtitle)
-                }.also { it.start() }
+                nativeEpisodeOverlay = NativeEpisodeOverlayHook(application, panelEnabled, ::manualSubtitle)
+                    .also { it.start() }
             }
         } else {
             nativeEpisodeOverlay?.stop()
@@ -497,9 +499,7 @@ class ElevatePlugin : Plugin() {
             }
             if (subtitleRefresh == null) {
                 subtitleRefresh = ElevateSubtitleRefreshHook(application,
-                    resources ?: application.resources) { player, subtitle ->
-                    embeddedSubtitles?.onPanelSubtitleSelected(player, subtitle)
-                }.also { it.start() }
+                    resources ?: application.resources, ::manualSubtitle).also { it.start() }
             }
         } else {
             subtitleRefresh?.stop()
@@ -946,7 +946,7 @@ private class NativeDetailSearchHook(private val app: Application) : Application
 internal class NativeEpisodeOverlayHook(
     private val application: Application,
     private val playerPanelEnabled: Boolean = false,
-    private val onManualSubtitle: (GeneratorPlayer, SubtitleData?) -> Unit
+    private val onManualSubtitle: (GeneratorPlayer, Int, SubtitleData?) -> Unit
 ) :
     Application.ActivityLifecycleCallbacks {
     private val main = Handler(Looper.getMainLooper())
@@ -1079,7 +1079,7 @@ internal class NativeEpisodeOverlayHook(
         private val playerPanel: ElevatePlayerPanel? =
             if (playerPanelEnabled && overlay != null) ElevatePlayerPanel(
                 fragment, root, overlay, title, list, { selector }, { openWithoutPause() },
-                { subtitle -> onManualSubtitle(fragment, subtitle) }
+                { instance, subtitle -> onManualSubtitle(fragment, instance, subtitle) }
             ) else null
         private val nativePanelButtons = if (playerPanel != null) listOf(
             R.id.player_subtitle_offset_btt, R.id.player_sources_btt, R.id.player_tracks_btt
@@ -1431,9 +1431,7 @@ internal class NativeEpisodeOverlayHook(
             spinner.adapter = object : ArrayAdapter<String>(
                 context, android.R.layout.simple_spinner_item, labels
             ) {
-                override fun getView(
-                    position: Int, convertView: View?, parent: ViewGroup
-                ): View = TextView(context).apply {
+                private fun seasonText(position: Int) = TextView(context).apply {
                     text = labels[position]
                     setTextColor(normalTextColor)
                     setTextSize(TypedValue.COMPLEX_UNIT_PX, title?.textSize ?: context.dp(15).toFloat())
@@ -1442,6 +1440,11 @@ internal class NativeEpisodeOverlayHook(
                     gravity = Gravity.CENTER_VERTICAL
                     isSingleLine = true
                     ellipsize = TextUtils.TruncateAt.END
+                }
+
+                override fun getView(
+                    position: Int, convertView: View?, parent: ViewGroup
+                ): View = seasonText(position).apply {
                     setPadding(context.dp(10), 0, context.dp(10), 0)
                     minimumHeight = context.dp(44)
                     val arrow = AppCompatResources.getDrawable(
@@ -1468,16 +1471,7 @@ internal class NativeEpisodeOverlayHook(
                             foreground = AppCompatResources.getDrawable(context, ripple.resourceId)
                         }
                     }
-                    addView(TextView(context).apply {
-                        text = labels[position]
-                        setTextColor(normalTextColor)
-                        setTextSize(TypedValue.COMPLEX_UNIT_PX, title?.textSize ?: context.dp(15).toFloat())
-                        applyElevateNativeFont(reference = title?.typeface ?: typeface,
-                        bold = title?.typeface?.isBold ?: true)
-                        gravity = Gravity.CENTER_VERTICAL
-                        isSingleLine = true
-                        ellipsize = TextUtils.TruncateAt.END
-                    }, LinearLayout.LayoutParams(0, context.dp(48), 1f))
+                    addView(seasonText(position), LinearLayout.LayoutParams(0, context.dp(48), 1f))
                     addView(ImageView(context).apply {
                         if (position == spinner.selectedItemPosition) {
                             setImageResource(R.drawable.ic_baseline_check_24)
@@ -1623,13 +1617,7 @@ internal class NativeEpisodeOverlayHook(
         unbind()
         activity = next
         next.supportFragmentManager.registerFragmentLifecycleCallbacks(callbacks, true)
-        fun scan(manager: FragmentManager) {
-            manager.fragments.forEach { fragment ->
-                if (fragment is GeneratorPlayer) fragment.view?.let { watch(fragment, it) }
-                if (fragment.isAdded) scan(fragment.childFragmentManager)
-            }
-        }
-        scan(next.supportFragmentManager)
+        next.supportFragmentManager.visitElevatePlayers(::watch)
     }
 
     fun start() {

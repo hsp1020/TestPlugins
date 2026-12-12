@@ -140,8 +140,11 @@ internal object ElevateSubMaker {
     // Match SubMaker's optional cache-buster alias, not a particular release number.
     private val versionSegment = Regex("""v[0-9]+(?:\.[0-9]+)*""")
 
+    fun manifest(context: Context): String? =
+        prefs(context).getString(ElevateFeaturePrefs.SUBMAKER_URL, null)?.takeIf { it.isNotBlank() }
+
     private fun config(context: Context): Config? {
-        val url = prefs(context).getString(ElevateFeaturePrefs.SUBMAKER_URL, null)?.toHttpUrlOrNull() ?: return null
+        val url = manifest(context)?.toHttpUrlOrNull() ?: return null
         val parts = url.pathSegments
         if (url.username.isNotEmpty() || url.password.isNotEmpty() ||
             parts.size < 3 || parts.last() != "manifest.json") return null

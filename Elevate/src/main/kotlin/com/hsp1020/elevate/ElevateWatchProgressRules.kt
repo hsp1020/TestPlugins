@@ -12,6 +12,20 @@ internal object ElevateWatchProgressRules {
         else -> null
     }
 
+    const val COMPLETION_PERCENT = 80L
+
+    // First whole millisecond at or beyond the threshold. Avoid position * 100 overflow.
+    fun completionMs(duration: Long): Long = duration / 100 * COMPLETION_PERCENT +
+        (duration % 100 * COMPLETION_PERCENT + 99) / 100
+
+    fun completed(position: Long, duration: Long) = duration > 0 && position >= completionMs(duration)
+
+    fun playbackDuration(context: android.content.Context,
+        file: com.lagradost.cloudstream3.ui.player.ExtractorUri?,
+        response: LoadResponse?, episode: ResultEpisode?): Long? =
+        if (file != null) ElevateOfflineMedia.expectedDurationMs(context, file.id)
+        else expectedDurationMs(response, episode)
+
     fun expectedDurationMs(minutes: Int?): Long? =
         minutes?.takeIf { it in 1 until 1_440 }?.toLong()?.times(60_000L)
 

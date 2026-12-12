@@ -17,6 +17,9 @@ import org.json.JSONArray
 
 /** Shared AIOStreams title ID mapping; no dependency on the StremioC plugin. */
 internal object ElevateAnimeIdResolver {
+    val kitsuHosts = listOf("https://kitsu.io/api/edge", "https://kitsu.app/api/edge")
+    private val crosswalkHosts = kitsuHosts.asReversed()
+
     internal data class TmdbRange(val season: Int, val start: Int, val end: Int?)
     internal data class TvdbRange(val season: Int, val start: Int, val end: Int?, val offset: Int)
     internal data class Mapping(
@@ -204,7 +207,7 @@ internal object ElevateAnimeIdResolver {
                     withTimeoutOrNull(10_000L) {
                         kitsuLimiter.withPermit {
                             var found: Map<String, Set<String>>? = null
-                            for (host in listOf("https://kitsu.app/api/edge", "https://kitsu.io/api/edge")) {
+                            for (host in crosswalkHosts) {
                                 try {
                                     val response = app.get("$host/$path", params = params, timeout = 4L)
                                     if (response.code !in 200..299) {

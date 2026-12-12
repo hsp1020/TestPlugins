@@ -40,7 +40,7 @@ internal class HomeHeroToggle(private val app: Application) :
         override fun onFragmentViewCreated(
             fm: FragmentManager, f: Fragment, view: View, saved: Bundle?
         ) {
-            if (f.javaClass.name == HOME_CLASS) bindHome(f, view)
+            if (f.javaClass.name == ELEVATE_HOME_FRAGMENT) bindHome(f, view)
         }
         override fun onFragmentViewDestroyed(fm: FragmentManager, f: Fragment) {
             if (f === home) unbindHome()
@@ -73,13 +73,7 @@ internal class HomeHeroToggle(private val app: Application) :
         unbindHome()
         host = activity
         activity.supportFragmentManager.registerFragmentLifecycleCallbacks(callbacks, true)
-        fun scanFragments(fm: FragmentManager) {
-            fm.fragments.forEach { f ->
-                if (f.javaClass.name == HOME_CLASS) f.view?.let { bindHome(f, it) }
-                if (f.isAdded) scanFragments(f.childFragmentManager)
-            }
-        }
-        scanFragments(activity.supportFragmentManager)
+        activity.supportFragmentManager.visitElevateHome(::bindHome)
     }
 
     private fun bindHome(fragment: Fragment, root: View) {
@@ -268,7 +262,4 @@ internal class HomeHeroToggle(private val app: Application) :
     override fun onActivityStopped(activity: Activity) = Unit
     override fun onActivitySaveInstanceState(activity: Activity, outState: Bundle) = Unit
 
-    private companion object {
-        const val HOME_CLASS = "com.lagradost.cloudstream3.ui.home.HomeFragment"
-    }
 }

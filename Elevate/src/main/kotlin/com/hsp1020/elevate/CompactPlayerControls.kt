@@ -86,13 +86,7 @@ internal class CompactPlayerControls(private val application: Application) :
         unbind()
         host = activity
         activity.supportFragmentManager.registerFragmentLifecycleCallbacks(fragments, true)
-        fun scan(manager: FragmentManager) {
-            manager.fragments.forEach { fragment ->
-                if (fragment is GeneratorPlayer) fragment.view?.let { watch(fragment, it) }
-                if (fragment.isAdded) scan(fragment.childFragmentManager)
-            }
-        }
-        scan(activity.supportFragmentManager)
+        activity.supportFragmentManager.visitElevatePlayers(::watch)
     }
 
     private fun unbind() {
@@ -134,7 +128,7 @@ internal class CompactPlayerControls(private val application: Application) :
         private val layoutListener = View.OnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
             apply()
         }
-        private fun dp(n: Int) = (n * strip.resources.displayMetrics.density + 0.5f).toInt()
+        private fun dp(n: Int) = elevateDp(n, strip.resources.displayMetrics.density)
 
         fun attach() {
             strip.addOnLayoutChangeListener(layoutListener)

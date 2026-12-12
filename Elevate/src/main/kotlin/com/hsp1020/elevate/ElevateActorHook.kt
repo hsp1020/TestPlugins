@@ -70,10 +70,7 @@ internal class ElevateActorHook(
     private val io = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val bindings = mutableMapOf<Fragment, Binding>()
     private var host: FragmentActivity? = null
-    private val responseField = runCatching {
-        ResultViewModel2::class.java.getDeclaredField("currentResponse")
-            .apply { isAccessible = true }
-    }.getOrNull()
+    private val responseField get() = ElevateHostAccess.response
     private data class CastResult(val actors: List<ActorData>,
         val people: List<ElevateActorPersonRef>?)
     private data class Cached(val at: Long, val result: CastResult)

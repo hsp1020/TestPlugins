@@ -531,9 +531,7 @@ internal class ElevateSkipController(private val application: Application) :
         // A previously watched duration or metadata is not proof that the
         // current mirror contains the full episode. Wait for actual Media3 duration.
         val duration = nextPlayer?.duration?.takeIf { it > 0L } ?: 0L
-        val expected = if (offline != null)
-            ElevateOfflineMedia.expectedDurationMs(application, offline.id)
-        else ElevateWatchProgressRules.expectedDurationMs(response, episode)
+        val expected = ElevateWatchProgressRules.playbackDuration(application, offline, response, episode)
         val trace = "${state.instance}:$nextEpisode"
         val identity = if (episode != null && response != null)
             ElevateSkipRepository.identity(response, episode, duration,
@@ -649,9 +647,6 @@ internal class ElevateSkipController(private val application: Application) :
             scheduleAutoSkip()
         }
     }
-
-    private fun stampKey(stamp: VideoSkipStamp): String =
-        "${stamp.source}:${stamp.timestamp.type}:${stamp.timestamp.startMs}:${stamp.timestamp.endMs}"
 
     private fun protectManualSeek(from: Long, to: Long) {
         for (stamp in published) {
@@ -913,9 +908,6 @@ internal class ElevateSkipButtonTimer(
     private var completedManualKey: String? = null
     private var manualPendingKey: String? = null
     private var manualPendingAtMs = 0L
-
-    private fun stampKey(stamp: VideoSkipStamp): String =
-        "${stamp.source}:${stamp.timestamp.type}:${stamp.timestamp.startMs}:${stamp.timestamp.endMs}"
 
     // Preserve CloudStream's existing click handler; this runs immediately
     // before the native SkipCurrentChapter seek starts.
@@ -1196,6 +1188,9 @@ internal class ElevateSkipButtonTimer(
     }
 }
 
+private fun stampKey(stamp: VideoSkipStamp): String =
+    "${stamp.source}:${stamp.timestamp.type}:${stamp.timestamp.startMs}:${stamp.timestamp.endMs}"
+
 /** Independent from StremioC; all identifiers originate in CloudStream response metadata. */
 internal object ElevateSkipRepository {
     private const val DAY = 86_400_000L
@@ -1261,7 +1256,8 @@ internal object ElevateSkipRepository {
 
     suspend fun identityDownloaded(
         header: DownloadObjects.DownloadHeaderCached, file: ExtractorUri, duration: Long,
-        trace: String? = null, loadedResponse: LoadResponse? = null
+        trace: String? = null, loadedResponse: LoadResponse? = null,
+        detailAttempted: Boolean = false
     ): Identity? {
         val type = file.tvType ?: header.type
         val ctx = CloudStreamApp.context
@@ -1279,7 +1275,7 @@ internal object ElevateSkipRepository {
             if (cached != null) return cached.data?.copy(duration = duration)
         }
         val directImdb = header.url.substringBefore(':').takeIf { imdbPattern.matches(it) }
-        val response = loadedResponse ?: if (directImdb != null || header.url.isBlank()) null else {
+        val response = loadedResponse ?: if (detailAttempted || directImdb != null || header.url.isBlank()) null else {
             val provider = APIHolder.getApiFromNameNull(header.apiName)
             try {
                 if (provider == null) null else withContext(Dispatchers.IO) {

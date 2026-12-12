@@ -132,6 +132,9 @@ internal object ElevateFeaturePrefs {
     const val SUBMAKER_SEARCH = "SUBMAKER_SEARCH"
     const val SUBMAKER_TRANSLATION = "SUBMAKER_TRANSLATION"
     const val METADATA_SWAP_ADDON_URL = "METADATA_SWAP_ADDON_URL"
+    fun isSubtitleKey(key: String?) = key == SUBMAKER_SEARCH ||
+        key == SUBMAKER_TRANSLATION || key == SUBMAKER_URL
+
     fun defaultEnabled(@Suppress("UNUSED_PARAMETER") feature: ElevateFeature): Boolean = false
     fun enabled(context: Context, feature: ElevateFeature): Boolean =
         context.getSharedPreferences(FILE, Context.MODE_PRIVATE)
@@ -153,7 +156,7 @@ internal fun TextView.applyElevateSettingsText(sizeSp: Float, weight: Int = 400,
 }
 
 private fun View.elevateSettingsDp(value: Int): Int =
-    (value * resources.displayMetrics.density + 0.5f).toInt()
+    elevateDp(value, resources.displayMetrics.density)
 
 internal const val ELEVATE_SETTINGS_FIELD_HEIGHT_DP = 40
 internal const val ELEVATE_SETTINGS_LABEL_GAP_DP = 4
@@ -332,7 +335,7 @@ class ElevateSettingsFragment(private val host: FragmentActivity) {
 
     private fun createDialog(): AlertDialog {
         val ctx = host
-        fun dp(value: Int): Int = (value * ctx.resources.displayMetrics.density + 0.5f).toInt()
+        fun dp(value: Int): Int = elevateDp(value, ctx.resources.displayMetrics.density)
         val scroll = ScrollView(ctx).apply {
             isFillViewport = false
             clipToPadding = false
@@ -343,6 +346,21 @@ class ElevateSettingsFragment(private val host: FragmentActivity) {
         }
         scroll.addView(content)
         val preferences = ctx.applicationContext.getSharedPreferences(ElevateFeaturePrefs.FILE, Context.MODE_PRIVATE)
+        fun urlInput(key: String, label: String) = EditText(ctx).apply {
+            hint = label
+            inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_VARIATION_URI
+            isSingleLine = true
+            applyElevateSettingsField()
+            setText(preferences.getString(key, "").orEmpty())
+            addTextChangedListener(object : TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
+                    preferences.edit().putString(key, s.toString().trim()).apply()
+                }
+                override fun afterTextChanged(s: Editable?) = Unit
+            })
+        }
+
         var phoneHeroSwitch: SwitchCompat? = null
         var phoneHeroLabels: LinearLayout? = null
         fun updatePhoneHeroAvailability() {
@@ -464,21 +482,8 @@ class ElevateSettingsFragment(private val host: FragmentActivity) {
                     LinearLayout(ctx).apply {
                         orientation = LinearLayout.VERTICAL
                         setPaddingRelative(dp(24), 0, 0, dp(ELEVATE_SETTINGS_GROUP_GAP_DP))
-                        addView(EditText(ctx).apply {
-                            hint = "SubMaker manifest.json URL"
-                            inputType = android.text.InputType.TYPE_CLASS_TEXT or
-                                android.text.InputType.TYPE_TEXT_VARIATION_URI
-                            isSingleLine = true
-                            applyElevateSettingsField()
-                            setText(preferences.getString(ElevateFeaturePrefs.SUBMAKER_URL, "").orEmpty())
-                            addTextChangedListener(object : TextWatcher {
-                                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
-                                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
-                                    preferences.edit().putString(ElevateFeaturePrefs.SUBMAKER_URL, s.toString().trim()).apply()
-                                }
-                                override fun afterTextChanged(s: Editable?) = Unit
-                            })
-                        }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(ELEVATE_SETTINGS_FIELD_HEIGHT_DP)))
+                        addView(urlInput(ElevateFeaturePrefs.SUBMAKER_URL, "SubMaker manifest.json URL"),
+                            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(ELEVATE_SETTINGS_FIELD_HEIGHT_DP)))
                         addView(TextView(ctx).apply {
                             text = "Subtitle Options"
                             applyElevateSettingsText(15f, 600, 19f)
@@ -525,21 +530,8 @@ class ElevateSettingsFragment(private val host: FragmentActivity) {
                     LinearLayout(ctx).apply {
                         orientation = LinearLayout.VERTICAL
                         setPaddingRelative(dp(24), 0, 0, dp(ELEVATE_SETTINGS_GROUP_GAP_DP))
-                        addView(EditText(ctx).apply {
-                            hint = "AIOMetadata Addon URL"
-                            inputType = android.text.InputType.TYPE_CLASS_TEXT or
-                                android.text.InputType.TYPE_TEXT_VARIATION_URI
-                            isSingleLine = true
-                            applyElevateSettingsField()
-                            setText(preferences.getString(ElevateFeaturePrefs.WATCH_PROGRESS_SYNC_URL, "").orEmpty())
-                            addTextChangedListener(object : TextWatcher {
-                                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
-                                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
-                                    preferences.edit().putString(ElevateFeaturePrefs.WATCH_PROGRESS_SYNC_URL, s.toString().trim()).apply()
-                                }
-                                override fun afterTextChanged(s: Editable?) = Unit
-                            })
-                        }, LinearLayout.LayoutParams(
+                        addView(urlInput(ElevateFeaturePrefs.WATCH_PROGRESS_SYNC_URL, "AIOMetadata Addon URL"),
+                            LinearLayout.LayoutParams(
                             ViewGroup.LayoutParams.MATCH_PARENT, dp(ELEVATE_SETTINGS_FIELD_HEIGHT_DP)
                         ))
                     }
@@ -548,22 +540,7 @@ class ElevateSettingsFragment(private val host: FragmentActivity) {
                     LinearLayout(ctx).apply {
                         orientation = LinearLayout.VERTICAL
                         setPaddingRelative(dp(24), 0, 0, dp(ELEVATE_SETTINGS_GROUP_GAP_DP))
-                        val addonInput = EditText(ctx).apply {
-                            hint = "AIOMetadata manifest.json URL"
-                            inputType = android.text.InputType.TYPE_CLASS_TEXT or
-                                android.text.InputType.TYPE_TEXT_VARIATION_URI
-                            isSingleLine = true
-                            applyElevateSettingsField()
-                            setText(preferences.getString(ElevateFeaturePrefs.METADATA_SWAP_ADDON_URL, "").orEmpty())
-                            addTextChangedListener(object : TextWatcher {
-                                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
-                                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
-                                    preferences.edit().putString(ElevateFeaturePrefs.METADATA_SWAP_ADDON_URL,
-                                        s.toString().trim()).apply()
-                                }
-                                override fun afterTextChanged(s: Editable?) = Unit
-                            })
-                        }
+                        val addonInput = urlInput(ElevateFeaturePrefs.METADATA_SWAP_ADDON_URL, "AIOMetadata manifest.json URL")
                         addView(Spinner(ctx).apply {
                             useElevateSettingsDropdown(ctx, listOf("TMDB", "Aiometadata Addon"), settingsStyle = true)
                             val selected = preferences.getString(ElevateFeaturePrefs.METADATA_SWAP_PROVIDER, "TMDB")

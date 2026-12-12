@@ -68,15 +68,7 @@ internal class ElevateSearchSuggestionsHook(private val application: Application
             }
         }.getOrNull()
     }
-    private val tmdbApiKey: String? by lazy {
-        runCatching {
-            SearchViewModel::class.java.classLoader
-                ?.loadClass("com.lagradost.cloudstream3.ui.search.SearchSuggestionApi")
-                ?.getDeclaredField("TMDB_API_KEY")
-                ?.apply { isAccessible = true }
-                ?.get(null) as? String
-        }.getOrNull()?.takeIf { it.isNotBlank() }
-    }
+    private val tmdbApiKey: String? by lazy { ElevateIdResolver.tmdbApiKey() }
 
     private val fragments = object : FragmentManager.FragmentLifecycleCallbacks() {
         override fun onFragmentViewCreated(

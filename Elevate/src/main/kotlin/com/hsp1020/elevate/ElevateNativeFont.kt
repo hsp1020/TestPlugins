@@ -19,3 +19,5 @@ internal fun TextView.applyElevateNativeFont(
         Typeface.create(family, italic or if (bold) Typeface.BOLD else Typeface.NORMAL)
     }
 }
+
+internal fun elevateDp(value: Int, density: Float) = (value * density + 0.5f).toInt()

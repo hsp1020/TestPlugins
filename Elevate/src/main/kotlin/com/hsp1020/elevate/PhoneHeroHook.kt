@@ -39,7 +39,7 @@ internal class PhoneHeroHook(
     private var recycler: RecyclerView? = null
     private val pages = HashMap<View, Page>()
     private var refreshQueued = false
-    private fun dp(value: Int) = (value * activity.resources.displayMetrics.density + 0.5f).toInt()
+    private fun dp(value: Int) = elevateDp(value, activity.resources.displayMetrics.density)
 
     private fun scheduleRefresh() {
         val list = recycler ?: return

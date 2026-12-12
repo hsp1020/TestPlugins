@@ -11,15 +11,19 @@ import com.lagradost.cloudstream3.LoadResponse
 import com.lagradost.cloudstream3.TvType
 import com.lagradost.cloudstream3.services.DownloadQueueService
 import com.lagradost.cloudstream3.ui.result.ResultEpisode
+import com.lagradost.cloudstream3.utils.DataStoreHelper
 import com.lagradost.cloudstream3.utils.downloader.DownloadObjects
 import com.lagradost.cloudstream3.utils.downloader.DownloadQueueManager
 import com.lagradost.cloudstream3.utils.videoskip.SkipStamp
 import com.lagradost.cloudstream3.utils.videoskip.SkipType
 import com.lagradost.cloudstream3.utils.videoskip.VideoSkipStamp
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.launch
@@ -205,11 +209,35 @@ internal object ElevateOfflineMedia {
 /** Record confirmed metadata while CloudStream queues a native download. */
 internal class ElevateDownloadMetadataCapture(private val application: Application) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val seen = LinkedHashSet<Int>()
+    private val seen = LinkedHashSet<Pair<String, Int>>()
+    // Only overlap live loads. A later queue event must see fresh provider data.
+    private data class LoadKey(val account: String, val api: String, val url: String, val id: Int)
+    private val loads = mutableMapOf<LoadKey, Deferred<LoadResponse?>>()
+
+    private suspend fun loadDetail(item: DownloadObjects.DownloadQueueItem): LoadResponse? {
+        val key = LoadKey(DataStoreHelper.currentAccount, item.apiName, item.resultUrl, item.resultId)
+        val task = synchronized(loads) {
+            loads[key] ?: scope.async(start = CoroutineStart.LAZY) {
+                try {
+                    withTimeoutOrNull(8_000L) {
+                        APIHolder.getApiFromNameNull(item.apiName)?.load(item.resultUrl)
+                    }
+                } catch (e: CancellationException) { throw e }
+                catch (_: Exception) { null }
+            }.also { pending ->
+                loads[key] = pending
+                pending.invokeOnCompletion {
+                    synchronized(loads) { if (loads[key] === pending) loads.remove(key) }
+                }
+            }
+        }
+        return task.await()
+    }
+
     private fun schedule(item: DownloadObjects.DownloadQueueWrapper) {
         val task = item.downloadItem ?: return
         synchronized(seen) {
-            if (!seen.add(task.episode.id)) return
+            if (!seen.add(DataStoreHelper.currentAccount to task.episode.id)) return
             if (seen.size > 200) seen.remove(seen.first())
         }
         scope.launch { capture(task) }
@@ -246,13 +274,7 @@ internal class ElevateDownloadMetadataCapture(private val application: Applicati
             direct ?: if (item.resultType in animeTypes || episode.tvType in animeTypes) true else null
         } else null
         if (needSkip && knownAnime != null) ElevateOfflineMedia.putAnime(application, parent, knownAnime)
-        val response = try {
-            withTimeoutOrNull(8_000L) {
-                APIHolder.getApiFromNameNull(item.apiName)?.load(item.resultUrl)
-            }
-        } catch (e: CancellationException) {
-            throw e
-        } catch (_: Exception) { null } ?: return
+        val response = loadDetail(item) ?: return
         // Saved playback duration is milliseconds; episode metadata is minutes.
         val expected = ElevateWatchProgressRules.expectedDurationMs(response, episode)
         ElevateOfflineMedia.putExpectedDuration(application, episode.id, expected)

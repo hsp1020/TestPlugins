@@ -66,6 +66,12 @@ import kotlin.math.roundToInt
 
 /** Shared source colors for title and episode scores, preserving the host font family. */
 internal object ElevateRatingStyle {
+    fun sizeIcon(drawable: android.graphics.drawable.Drawable, height: Int) {
+        val width = (height.toFloat() * drawable.intrinsicWidth.coerceAtLeast(1) /
+            drawable.intrinsicHeight.coerceAtLeast(1)).roundToInt().coerceIn(height / 2, height * 3)
+        drawable.setBounds(0, 0, width, height)
+    }
+
     private fun color(asset: String?): Int? = when (asset) {
         "rating_imdb" -> 0xFFF5C518.toInt()
         "rating_tmdb" -> 0xFF01B4E4.toInt()
@@ -278,9 +284,7 @@ internal class ElevateEnhancedRatings(
         ImageSpan(drawable, ImageSpan.ALIGN_BOTTOM)
     private val number = Regex("^\\s+(\\d+(?:\\.\\d+)?)(?:\\s|$)")
     private val imdbPattern = Regex("^tt[0-9]+$")
-    private val responseField = runCatching {
-        ResultViewModel2::class.java.getDeclaredField("currentResponse").apply { isAccessible = true }
-    }.getOrNull()
+    private val responseField get() = ElevateHostAccess.response
     private fun sourceText(text: CharSequence): CharSequence =
         if (text.startsWith('\u2063')) {
             val end = text.indexOf('\n')
@@ -308,9 +312,7 @@ internal class ElevateEnhancedRatings(
                     if (id != 0) {
                         val drawable = runCatching { artwork?.getDrawable(id, null)?.mutate() }.getOrNull()
                         if (drawable != null) {
-                            val width = (height.toFloat() * drawable.intrinsicWidth.coerceAtLeast(1) /
-                                drawable.intrinsicHeight.coerceAtLeast(1)).roundToInt().coerceIn(height / 2, height * 3)
-                            drawable.setBounds(0, 0, width, height)
+                            ElevateRatingStyle.sizeIcon(drawable, height)
                             result.setSpan(RatingSpan(drawable), at, at + symbol.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
                         }
                     }
@@ -440,17 +442,12 @@ internal class ElevateEnhancedRatings(
     }
 
     /** Keep all native anime ID candidates; never guess by title. */
-    private fun otherIds(page: ResultData, model: ResultViewModel2): List<Pair<String, String>> {
-        val response = runCatching { responseField?.get(model) as? LoadResponse }.getOrNull()
-            ?.takeIf { it.url == page.url }
-        val found = ElevateMediaIdentity.collect(
-            response, extraSync = page.syncData, urls = listOf(page.url)
-        )
-        return listOfNotNull(
-            found.mal?.let { "mal" to it }, found.kitsu?.let { "kitsu" to it },
-            found.anilist?.let { "anilist" to it }, found.simkl?.let { "simkl" to it }
-        )
-    }
+    private data class RatingIds(val key: Key?, val candidates: List<Pair<String, String>>, val movie: Boolean)
+
+    private fun candidates(found: ElevateMediaIdentity.Ids) = listOfNotNull(
+        found.mal?.let { "mal" to it }, found.kitsu?.let { "kitsu" to it },
+        found.anilist?.let { "anilist" to it }, found.simkl?.let { "simkl" to it }
+    )
 
     private suspend fun resolveOther(
         candidates: List<Pair<String, String>>, movie: Boolean
@@ -464,7 +461,7 @@ internal class ElevateEnhancedRatings(
     }
 
 
-    private fun ids(page: ResultData, model: ResultViewModel2): Key? {
+    private fun ids(page: ResultData, model: ResultViewModel2): RatingIds {
         val response = runCatching { responseField?.get(model) as? LoadResponse }.getOrNull()
             ?.takeIf { it.url == page.url }
         val found = ElevateMediaIdentity.collect(
@@ -474,12 +471,21 @@ internal class ElevateEnhancedRatings(
             (response == null && page.url.contains("/meta/movie/"))
         val providedTmdb = ElevateMediaIdentity.seasonMappings(page.syncData, found)
             .values.mapNotNull { it.tmdb }.distinct().singleOrNull()
-        return when {
+        val key = when {
             found.tmdb != null -> Key("tmdb", found.tmdb, movie)
             providedTmdb != null -> Key("tmdb", providedTmdb, movie)
             found.imdb != null -> Key("imdb", found.imdb, movie)
             else -> null
         }
+        return RatingIds(key, if (key == null) candidates(found) else emptyList(), movie)
+    }
+
+    private fun showPlot(context: android.content.Context, data: ResultData,
+        render: (CharSequence) -> CharSequence = { it }) {
+        AlertDialog.Builder(context, com.lagradost.cloudstream3.R.style.AlertDialogCustom)
+            .setTitle(data.plotHeaderText.asString(context))
+            .setMessage(render(data.plotText.asString(context).html()))
+            .show()
     }
 
     private inner class Binding(val fragment: Fragment, val root: View, val view: TextView) : TextWatcher {
@@ -534,11 +540,7 @@ internal class ElevateEnhancedRatings(
         }
         fun update(data: ResultData) {
             if (!active || fragment.view !== root) return
-            val key = ids(data, model)
-            val candidates = if (key == null) otherIds(data, model) else emptyList()
-            val movie = key?.movie ?: (data.url.contains("/meta/movie/") ||
-                runCatching { responseField?.get(model) as? LoadResponse }.getOrNull()
-                    ?.type in setOf(TvType.Movie, TvType.AnimeMovie))
+            val (key, candidates, movie) = ids(data, model)
             val selected = key?.toString() ?: if (candidates.isNotEmpty())
                 listOf(candidates.joinToString("|"), movie).joinToString(":") else ""
             if (selected == identity) { render(); return }
@@ -572,13 +574,10 @@ internal class ElevateEnhancedRatings(
                 view.setOnClickListener {
                     val data = (model.page.value as? Resource.Success<ResultData>)?.value
                         ?: return@setOnClickListener
-                    val raw = data.plotText.asString(view.context).html()
-                    AlertDialog.Builder(view.context, com.lagradost.cloudstream3.R.style.AlertDialogCustom)
-                        .setTitle(data.plotHeaderText.asString(view.context))
-                        .setMessage(decorate(
-                            SpannableStringBuilder("\u2063" + values!!.joinToString("  ") + "\n").append(raw),
-                            view.textSize))
-                        .show()
+                    showPlot(view.context, data) { plot ->
+                        decorate(SpannableStringBuilder("\u2063" + values!!.joinToString("  ") + "\n").append(plot),
+                            view.textSize)
+                    }
                 }
                 popupBound = true
             }
@@ -627,10 +626,7 @@ internal class ElevateEnhancedRatings(
             if (popupBound && fragment.view === root) {
                 view.setOnClickListener {
                     val data = (model.page.value as? Resource.Success<ResultData>)?.value ?: return@setOnClickListener
-                    AlertDialog.Builder(view.context, com.lagradost.cloudstream3.R.style.AlertDialogCustom)
-                        .setTitle(data.plotHeaderText.asString(view.context))
-                        .setMessage(data.plotText.asString(view.context).html())
-                        .show()
+                    showPlot(view.context, data)
                 }
             }
         }
@@ -652,10 +648,7 @@ internal class ElevateEnhancedRatings(
             else -> null
         }
         if (direct != null) return direct to emptyList()
-        return null to listOfNotNull(
-            found.mal?.let { "mal" to it }, found.kitsu?.let { "kitsu" to it },
-            found.anilist?.let { "anilist" to it }, found.simkl?.let { "simkl" to it }
-        )
+        return null to candidates(found)
     }
 
     /** UI-only home binding: no changes to native LoadResponses or StremioC. */
@@ -1041,12 +1034,8 @@ internal class ElevateEnhancedRatings(
         if (id == 0) return
         val description = dialog.findViewById<TextView>(id) ?: return
         val model = previewModel ?: return
-        val key = ids(data, model)
-        val candidates = if (key == null) otherIds(data, model) else emptyList()
+        val (key, candidates, movie) = ids(data, model)
         if (key == null && candidates.isEmpty()) return
-        val movie = data.url.contains("/meta/movie/") ||
-            runCatching { responseField?.get(model) as? LoadResponse }.getOrNull()
-                ?.type in setOf(TvType.Movie, TvType.AnimeMovie)
         io.launch {
             val target = key ?: resolveOther(candidates, movie)
                 ?: return@launch
@@ -1061,12 +1050,10 @@ internal class ElevateEnhancedRatings(
                     SpannableStringBuilder("\u2063" + values.joinToString("  ") + "\n").append(raw),
                     description.textSize), TextView.BufferType.SPANNABLE)
                 description.setOnClickListener {
-                    val plot = data.plotText.asString(activity).html()
-                    AlertDialog.Builder(activity, com.lagradost.cloudstream3.R.style.AlertDialogCustom)
-                        .setMessage(decorate(
-                            SpannableStringBuilder("\u2063" + values.joinToString("  ") + "\n").append(plot),
-                            description.textSize))
-                        .setTitle(data.plotHeaderText.asString(activity)).show()
+                    showPlot(activity, data) { plot ->
+                        decorate(SpannableStringBuilder("\u2063" + values.joinToString("  ") + "\n").append(plot),
+                                    description.textSize)
+                    }
                 }
             }
         }

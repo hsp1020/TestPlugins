@@ -40,9 +40,7 @@ internal object ElevateSubMakerHook {
     @Volatile private var context: Context? = null
     private val main = Handler(Looper.getMainLooper())
     private val plugins: (Boolean) -> Unit = { main.post { install() } }
-    private val responseField by lazy {
-        runCatching { ResultViewModel2::class.java.getDeclaredField("currentResponse").apply { isAccessible = true } }.getOrNull()
-    }
+    private val responseField get() = ElevateHostAccess.response
     @Volatile private var detail = WeakReference<ResultViewModel2>(null)
 
     // Download generators omit page. The detail screen may already be showing another title.

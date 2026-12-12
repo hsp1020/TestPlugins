@@ -20,7 +20,6 @@ import com.lagradost.cloudstream3.CommonActivity
 import com.lagradost.cloudstream3.MainActivity
 import com.lagradost.cloudstream3.R
 import com.lagradost.cloudstream3.ui.player.CustomSubtitleDecoderFactory
-import com.lagradost.cloudstream3.ui.player.FullScreenPlayer
 import com.lagradost.cloudstream3.ui.player.GeneratorPlayer
 import com.lagradost.cloudstream3.ui.player.SubtitleCue
 import com.lagradost.cloudstream3.ui.player.SubtitleOffsetItemAdapter
@@ -35,10 +34,7 @@ internal class SubtitleSyncCueRepair(private val application: Application) : App
     private var offsetDialog: Dialog? = null
     private var repairedDialog: Dialog? = null
 
-    private val dialogField = runCatching {
-        FullScreenPlayer::class.java.getDeclaredField("selectSubtitlesDialog")
-            .apply { isAccessible = true }
-    }.getOrNull()
+    private val dialogField get() = ElevateHostAccess.subtitleDialog
 
 
     private val focusListener = ViewTreeObserver.OnWindowFocusChangeListener {
@@ -85,13 +81,7 @@ internal class SubtitleSyncCueRepair(private val application: Application) : App
         detach()
         host = activity
         activity.supportFragmentManager.registerFragmentLifecycleCallbacks(callbacks, true)
-        fun scan(manager: FragmentManager) {
-            manager.fragments.forEach { candidate ->
-                if (candidate.view != null) watch(candidate)
-                if (candidate.isAdded) scan(candidate.childFragmentManager)
-            }
-        }
-        scan(activity.supportFragmentManager)
+        activity.supportFragmentManager.visitElevatePlayers { player, _ -> watch(player) }
     }
 
     private fun watch(candidate: Fragment) {

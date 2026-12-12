@@ -338,7 +338,7 @@ internal object ElevateJavaAllocationProfile {
     /** Keep complete paired sessions rather than deleting one half of a pair. */
     private fun pruneOldSessions(context: Context) {
         val dir = File(context.filesDir, "elevate-java-allocation-profiles")
-        val ids = dir.listFiles()?.mapNotNull { file ->
+        val sessions = dir.listFiles()?.groupBy { file ->
             when {
                 file.name.startsWith(PREFIX) -> file.name.removePrefix(PREFIX).substringBefore('.')
                 file.name.startsWith(DUMP_PREFIX) -> file.name.removePrefix(DUMP_PREFIX).substringBefore('.')
@@ -346,18 +346,9 @@ internal object ElevateJavaAllocationProfile {
                     file.name.removePrefix("elevate-java-timing-").substringBefore('.')
                 else -> null
             }
-        }?.distinct()?.sortedDescending() ?: return
-        val discarded = ids.drop(4).toSet()
-        if (discarded.isEmpty()) return
-        dir.listFiles()?.forEach { file ->
-            val id = when {
-                file.name.startsWith(PREFIX) -> file.name.removePrefix(PREFIX).substringBefore('.')
-                file.name.startsWith(DUMP_PREFIX) -> file.name.removePrefix(DUMP_PREFIX).substringBefore('.')
-                file.name.startsWith("elevate-java-timing-") ->
-                    file.name.removePrefix("elevate-java-timing-").substringBefore('.')
-                else -> null
-            }
-            if (id in discarded) file.delete()
+        } ?: return
+        sessions.keys.filterNotNull().sortedDescending().drop(4).forEach { id ->
+            sessions[id]?.forEach { it.delete() }
         }
     }
 

@@ -83,6 +83,13 @@ internal class PipLibraryNavigation(private val app: Application) : Application.
     private var playerNavigation: NavController? = null
     private var exitBackBound = false
 
+    private fun playerIntent(origin: android.content.Context, uuid: String?) =
+        Intent(origin, DownloadedPlayerActivity::class.java).apply {
+            action = Intent.ACTION_SEND
+            putExtra(Intent.EXTRA_TEXT, "https://127.0.0.1/__elevate_pip/$uuid")
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+
     private fun Activity.inPip(): Boolean =
         Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && isInPictureInPictureMode
 
@@ -127,11 +134,7 @@ internal class PipLibraryNavigation(private val app: Application) : Application.
             val uuid = args.getString("uuid")!!
             pending = Bundle(args).apply { remove("youtube_direct_launch") }
             try {
-                origin!!.startActivity(Intent(origin, DownloadedPlayerActivity::class.java).apply {
-                    action = Intent.ACTION_SEND
-                    putExtra(Intent.EXTRA_TEXT, "https://127.0.0.1/__elevate_pip/$uuid")
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                })
+                origin!!.startActivity(playerIntent(origin, uuid))
                 true
             } catch (error: Exception) {
                 pending = null
@@ -177,11 +180,7 @@ internal class PipLibraryNavigation(private val app: Application) : Application.
                 pending = Bundle(bundle)
                 val uuid = bundle.getString("uuid")
                 // A non-network stub creates the native player destination.
-                origin.startActivity(Intent(origin, DownloadedPlayerActivity::class.java).apply {
-                    action = Intent.ACTION_SEND
-                    putExtra(Intent.EXTRA_TEXT, "https://127.0.0.1/__elevate_pip/$uuid")
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                })
+                origin.startActivity(playerIntent(origin, uuid))
             }
         } catch (error: Exception) {
             pending = null

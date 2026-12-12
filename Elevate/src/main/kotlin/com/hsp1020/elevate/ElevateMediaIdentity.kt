@@ -239,27 +239,25 @@ internal object ElevateMediaIdentity {
                     MetaTrace.log("SOURCE_MAPPING", "payload=${raw.hashCode()} season=$season result=NO_ANIME_IDS")
                     continue
                 }
-                val tmdbRanges = row.optJSONArray("tmdbRanges")?.let { array ->
-                    (0 until array.length()).mapNotNull { i ->
-                        val r = array.optJSONObject(i) ?: return@mapNotNull null
-                        val sn = r.optInt("season").takeIf { it > 0 } ?: return@mapNotNull null
-                        val start = r.optInt("start").takeIf { it > 0 } ?: return@mapNotNull null
-                        val end = r.optInt("end").takeIf { it >= start }
-                        if (r.has("end") && !r.isNull("end") && end == null) return@mapNotNull null
-                        ElevateAnimeIdResolver.TmdbRange(sn, start, end)
-                    }
-                }.orEmpty()
-                val tvdbRanges = row.optJSONArray("tvdbRanges")?.let { array ->
-                    (0 until array.length()).mapNotNull { i ->
-                        val r = array.optJSONObject(i) ?: return@mapNotNull null
-                        val sn = r.optInt("season").takeIf { it > 0 } ?: return@mapNotNull null
-                        val start = r.optInt("start").takeIf { it > 0 } ?: return@mapNotNull null
-                        val end = r.optInt("end").takeIf { it >= start }
-                        if (r.has("end") && !r.isNull("end") && end == null) return@mapNotNull null
-                        val offset = r.opt("offset")?.toString()?.toIntOrNull() ?: return@mapNotNull null
+                fun <T> ranges(key: String, make: (JSONObject, Int, Int, Int?) -> T?): List<T> =
+                    row.optJSONArray(key)?.let { array ->
+                        (0 until array.length()).mapNotNull { i ->
+                            val r = array.optJSONObject(i) ?: return@mapNotNull null
+                            val sn = r.optInt("season").takeIf { it > 0 } ?: return@mapNotNull null
+                            val start = r.optInt("start").takeIf { it > 0 } ?: return@mapNotNull null
+                            val end = r.optInt("end").takeIf { it >= start }
+                            if (r.has("end") && !r.isNull("end") && end == null) return@mapNotNull null
+                            make(r, sn, start, end)
+                        }
+                    }.orEmpty()
+                val tmdbRanges = ranges("tmdbRanges") { _, sn, start, end ->
+                    ElevateAnimeIdResolver.TmdbRange(sn, start, end)
+                }
+                val tvdbRanges = ranges("tvdbRanges") { r, sn, start, end ->
+                    r.opt("offset")?.toString()?.toIntOrNull()?.let { offset ->
                         ElevateAnimeIdResolver.TvdbRange(sn, start, end, offset)
                     }
-                }.orEmpty()
+                }
                 // Reject malformed ranges rather than treating them as absent.
                 if (row.optJSONArray("tmdbRanges")?.length()?.let { it != tmdbRanges.size } == true ||
                     row.optJSONArray("tvdbRanges")?.length()?.let { it != tvdbRanges.size } == true) {

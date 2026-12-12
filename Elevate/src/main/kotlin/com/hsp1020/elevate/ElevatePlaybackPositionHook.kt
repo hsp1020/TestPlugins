@@ -171,8 +171,7 @@ internal class ElevatePlaybackPositionHook(private val application: Application)
             val supported = type == TvType.Movie || type == TvType.AnimeMovie ||
                 type?.isEpisodeBased() == true
             val expected = if (!detached && (progressSyncEnabled || autoMarkEnabled)) {
-                if (file != null) ElevateOfflineMedia.expectedDurationMs(application, file.id)
-                else ElevateWatchProgressRules.expectedDurationMs(generator?.response, episode)
+                ElevateWatchProgressRules.playbackDuration(application, file, generator?.response, episode)
             } else null
             val approved = ElevateWatchProgressRules.approvedRuntime(duration, expected)
             // Only Progress Sync owns native progress protection. The native
@@ -240,7 +239,7 @@ internal class ElevatePlaybackPositionHook(private val application: Application)
             }
 
             percentage = position * 100L / duration
-            if (!reached && percentage >= 80L) {
+            if (!reached && ElevateWatchProgressRules.completed(position, duration)) {
                 reached = true
                 if (DataStoreHelper.getVideoWatchState(currentId) != VideoWatchState.Watched) {
                     DataStoreHelper.setVideoWatchState(currentId, VideoWatchState.Watched)
@@ -270,14 +269,12 @@ internal class ElevatePlaybackPositionHook(private val application: Application)
         // Native's 90% resume logic may overwrite the 80% switch while playing.
         // Restore the final resume target on pause/exit, not every position event.
         fun finish() {
-            if (!detached && autoMarkEnabled && reached && percentage in 80L..89L &&
+            if (!detached && autoMarkEnabled && reached && percentage in ElevateWatchProgressRules.COMPLETION_PERCENT..89L &&
                 model.state.instance == instance && model.state.generatorState?.id == id) {
                 val generator = model.state.generatorState
                 val episode = generator?.meta as? ResultEpisode
                 val file = generator?.meta as? ExtractorUri
-                val expected = if (file != null)
-                    ElevateOfflineMedia.expectedDurationMs(application, file.id)
-                else ElevateWatchProgressRules.expectedDurationMs(generator?.response, episode)
+                val expected = ElevateWatchProgressRules.playbackDuration(application, file, generator?.response, episode)
                 val duration = fragment.playerView?.player?.duration
                 if (duration == null || ElevateWatchProgressRules.approvedRuntime(duration, expected))
                     saveNext()

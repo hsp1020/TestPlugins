@@ -241,7 +241,7 @@ internal class ElevateWatchProgressReporter(private val application: Application
         lastPosition = pos
         lastDuration = duration
         lastEvent = event
-        if (openingSession && duration > 0L && pos.toDouble() / duration >= 0.80) {
+        if (openingSession && ElevateWatchProgressRules.completed(pos, duration)) {
 
             seekCompletionPending = true
             seekPlaybackStartedAtMs = SystemClock.elapsedRealtime()
@@ -315,7 +315,7 @@ internal class ElevateWatchProgressReporter(private val application: Application
         if (!approvedRuntime(item, current)) return
         val (position, duration) = playbackPosition(current)
         if (duration <= 0L) return
-        val threshold = (duration * 0.80).toLong()
+        val threshold = ElevateWatchProgressRules.completionMs(duration)
         val remaining = (threshold - position).coerceAtLeast(0L)
         val speed = current.playbackParameters.speed.toDouble().coerceAtLeast(0.1)
         val timeToThreshold = (remaining / speed).toLong().coerceAtLeast(1000L)
@@ -335,7 +335,7 @@ internal class ElevateWatchProgressReporter(private val application: Application
             val (position, duration) = playbackPosition(current)
             val seekWaitSatisfied = seekPlaybackStartedAtMs != 0L &&
                 SystemClock.elapsedRealtime() - seekPlaybackStartedAtMs >= 60_000L
-            if (duration > 0L && position.toDouble() / duration >= 0.80 &&
+            if (ElevateWatchProgressRules.completed(position, duration) &&
                 (!seekCompletionPending || seekWaitSatisfied)) {
                 emit("stop", item, current, played = true)
             } else scheduleCompletion()
@@ -461,8 +461,7 @@ internal class ElevateWatchProgressReporter(private val application: Application
                     if (item != null && current != null && lastEvent != "stop" &&
                         approvedRuntime(item, current)) {
                         val (position, duration) = playbackPosition(current)
-                        seekCompletionPending = duration > 0L &&
-                            position.toDouble() / duration >= 0.80
+                        seekCompletionPending = ElevateWatchProgressRules.completed(position, duration)
                         seekPlaybackStartedAtMs = if (seekCompletionPending && current.isPlaying)
                             SystemClock.elapsedRealtime() else 0L
                         scheduleCompletion()
@@ -680,7 +679,7 @@ internal class ElevateWatchProgressReporter(private val application: Application
         var recoveredOriginal: String? = null
         if (episodeData == null || ids.isEmpty()) {
             val mapped = ElevateSkipRepository.identityDownloaded(header, file, 0L,
-                loadedResponse = detail)
+                loadedResponse = detail, detailAttempted = true)
             if (mapped == null && (ElevateOfflineMedia.episodes(detail).isNotEmpty() ||
                     ElevateOfflineMedia.needsLegacyEpisodeMapping(application, file))) return null
             mapped?.let {
@@ -840,8 +839,7 @@ internal class ElevateWatchProgressReporter(private val application: Application
             body.put("episode", episode)
         }
         if (report.event == "stop")
-            body.put("played", report.played ?: (report.duration > 0L &&
-                report.position.toDouble() / report.duration >= 0.80))
+            body.put("played", report.played ?: ElevateWatchProgressRules.completed(report.position, report.duration))
         val type = if (item.movie) "movie" else "series"
         val response = app.post(
             report.target + "/playback/" + type + "/" + Uri.encode(videoId) + ".json",

@@ -44,7 +44,6 @@ import android.animation.ObjectAnimator
 import android.animation.ValueAnimator
 import android.os.SystemClock
 import android.view.animation.LinearInterpolator
-import android.os.Build
 import android.content.Context
 import com.lagradost.cloudstream3.utils.DOWNLOAD_HEADER_CACHE
 import com.lagradost.cloudstream3.utils.downloader.DownloadObjects
@@ -85,12 +84,10 @@ import androidx.lifecycle.ViewModelProvider
 import com.lagradost.cloudstream3.mvvm.Resource
 import com.lagradost.cloudstream3.ui.home.HomeViewModel
 import com.lagradost.cloudstream3.ui.result.ResultData
-import com.lagradost.cloudstream3.ui.result.ResultViewModel2
 import com.lagradost.cloudstream3.ui.result.SyncViewModel
 import com.lagradost.cloudstream3.ui.result.ActorAdaptor
 import com.lagradost.cloudstream3.ui.ViewHolderState
 import com.lagradost.cloudstream3.utils.AppContextUtils.html
-import com.lagradost.cloudstream3.APIHolder
 import com.lagradost.cloudstream3.CommonActivity
 import com.lagradost.cloudstream3.MainActivity
 import com.lagradost.cloudstream3.ui.settings.Globals.PHONE
@@ -109,16 +106,14 @@ import android.widget.ImageButton
 import android.database.DataSetObserver
 import android.view.MotionEvent
 import java.util.WeakHashMap
-import com.lagradost.cloudstream3.ui.player.FullScreenPlayer
 import com.lagradost.cloudstream3.ui.player.SubtitleCue
 import com.lagradost.cloudstream3.ui.player.SubtitleOffsetItemAdapter
 import com.lagradost.cloudstream3.ui.player.SubtitleData
 import com.lagradost.cloudstream3.ui.player.SubtitleOrigin
-import com.lagradost.cloudstream3.utils.AppContextUtils.sortSubs
 
 internal class ElevateSubtitleController(
     private val pluginResources: Resources,
-    private val onManualSubtitle: (GeneratorPlayer, SubtitleData?) -> Unit
+    private val onManualSubtitle: (GeneratorPlayer, Int, SubtitleData?) -> Unit
 ) {
     private companion object {
         const val AUTO_REFRESH_INTERVAL_MS = 10_000L
@@ -137,7 +132,6 @@ internal class ElevateSubtitleController(
     private var searchInstance: Int? = null
     private var searchVideoId: Int? = null
     private var pendingDialog: Dialog? = null
-    private var isStremio = false
     private val refreshedOverlay = ElevateRefreshedSubtitleOverlay()
     private val refreshedCues = linkedMapOf<String, ElevateSubtitleRefreshRegistry.Prepared>()
     private val refreshScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -294,18 +288,9 @@ internal class ElevateSubtitleController(
         refreshedOverlay.onPlayerEvent()
         runAppliedRefresh()
     }
-    private val nativeSelectedSubtitleField = runCatching {
-        GeneratorPlayer::class.java.getDeclaredField("currentSelectedSubtitles")
-            .apply { isAccessible = true }
-    }.getOrNull()
-    private val dialogField = runCatching {
-        FullScreenPlayer::class.java.getDeclaredField("selectSourceDialog")
-            .apply { isAccessible = true }
-    }.getOrNull()
-    private val offsetDialogField = runCatching {
-        FullScreenPlayer::class.java.getDeclaredField("selectSubtitlesDialog")
-            .apply { isAccessible = true }
-    }.getOrNull()
+    private val nativeSelectedSubtitleField get() = ElevateHostAccess.selected
+    private val dialogField get() = ElevateHostAccess.sourceDialog
+    private val offsetDialogField get() = ElevateHostAccess.subtitleDialog
 
     // Reuse the native offset adapter so its seek/offset and progress behavior stays intact.
     private fun showRefreshedCuesInOffsetDialog(dialog: Dialog) {
@@ -329,23 +314,12 @@ internal class ElevateSubtitleController(
         list.post { if (dialog.isShowing && list.adapter === adapter) list.scrollToPosition(index) }
     }
 
-    private fun checkStremio(): Boolean = true
-
-    private fun syncProviderObservers() {
+    private fun syncPlayerObservers() {
         val f = fragment ?: return
         val vm = model ?: return
-        if (!isStremio) {
-            removeLinksObserver?.invoke()
-            removeLinksObserver = null
-            focusTree?.takeIf { it.isAlive }?.removeOnWindowFocusChangeListener(focusListener)
-            focusTree = null
-            observedPlayer?.removeListener(playerListener)
-            observedPlayer = null
-            return
-        }
         if (removeLinksObserver == null) {
             val observer = Observer<com.lagradost.cloudstream3.ui.player.VideoLive<Set<com.lagradost.cloudstream3.ui.player.VideoLink>>> {
-                if (isStremio && vm.state.instance == lastInstance) bindPlayer()
+                if (model === vm && vm.state.instance == lastInstance) bindPlayer()
             }
             vm.currentLinks.observe(f.viewLifecycleOwner.isolatedElevateOwner(), observer)
             removeLinksObserver = { vm.currentLinks.removeObserver(observer) }
@@ -366,10 +340,8 @@ internal class ElevateSubtitleController(
             lastInstance = state.instance
             sortedDialog = null
             clearRefreshState()
-            isStremio = checkStremio()
-            syncProviderObservers()
+            syncPlayerObservers()
         }
-        if (!isStremio) return
         bindPlayer()
         val popup = runCatching { dialogField?.get(f) as? Dialog }.getOrNull()
         if (popup != null && popup.isShowing &&
@@ -412,11 +384,10 @@ internal class ElevateSubtitleController(
             if (lastInstance != currentModel.state.instance) {
                 clearRefreshState()
                 lastInstance = currentModel.state.instance
-                isStremio = checkStremio()
                 sortedDialog = null
-                syncProviderObservers()
+                syncPlayerObservers()
             }
-            if (isStremio) bindPlayer()
+            bindPlayer()
             startAutomaticSearch(candidate)
         }
         currentModel.loadingLinks.observe(candidate.viewLifecycleOwner.isolatedElevateOwner(), observer)
@@ -450,8 +421,7 @@ internal class ElevateSubtitleController(
         val root = target.view ?: return
         val state = vm.state
         val generatorState = state.generatorState ?: return
-        val manifest = context.getSharedPreferences(ElevateFeaturePrefs.FILE, Context.MODE_PRIVATE)
-            .getString(ElevateFeaturePrefs.SUBMAKER_URL, null)?.takeIf { it.isNotBlank() } ?: return
+        val manifest = ElevateSubMaker.manifest(context) ?: return
         val instance = state.instance
         val videoId = generatorState.id
         // Loading and success both notify the same observer. A completed or empty
@@ -465,8 +435,7 @@ internal class ElevateSubtitleController(
         fun current(): Boolean = fragment === target && target.view === root &&
             vm.state.instance == instance && vm.state.generatorState?.id == videoId &&
             ElevateSubMaker.searchEnabled(context) &&
-            context.getSharedPreferences(ElevateFeaturePrefs.FILE, Context.MODE_PRIVATE)
-                .getString(ElevateFeaturePrefs.SUBMAKER_URL, null) == manifest
+            ElevateSubMaker.manifest(context) == manifest
         searchJob = refreshScope.launch {
             var total = 0
             var received = 0
@@ -532,8 +501,7 @@ internal class ElevateSubtitleController(
         val method = GeneratorPlayer::class.java.getDeclaredMethod("addAndSelectSubtitles", Array<SubtitleData>::class.java)
             .apply { isAccessible = true }
         val selected = vm.state.subtitles.firstOrNull { it.url == sub.url } ?: sub
-        SubtitleLanguageNormalizer.markManualSubtitle(target, vm.state.instance)
-        onManualSubtitle(target, selected)
+        onManualSubtitle(target, vm.state.instance, selected)
         // An explicit user choice may bypass the native online-language discovery filter.
         // Do not change the filter or add unselected search results.
         if (selected !in vm.state.subtitles) vm.modifyState { add(selected) }
@@ -642,10 +610,9 @@ internal class ElevateSubtitleController(
         val current = model?.state ?: return
         val list = dialog.findViewById<ListView>(R.id.sort_subtitles) ?: return
         val options = dialog.findViewById<ListView>(R.id.sort_subtitles_options) ?: return
-        val groups = sortSubs(current.subtitles).groupBy { it.originalName }.values.toList()
-        val order = (list.getTag(R.id.sort_subtitles) as? IntArray)
-            ?.takeIf { it.size == groups.size && it.toSet().size == groups.size }
-            ?: groups.indices.toList().toIntArray()
+        val popup = SubtitleLanguageNormalizer.popupGroups(list, current.subtitles)
+        val groups = popup.groups
+        val order = popup.order
 
         fun groupAt(position: Int): List<SubtitleData>? {
             if (position !in 1..groups.size) return null
@@ -654,9 +621,9 @@ internal class ElevateSubtitleController(
 
         // Keep the native adapter and Apply button's option indices unchanged.
         // Only reorder visible rows, and translate interactions back to native indices.
-        val nativeOptions = groups.map { it.sortedBy { sub -> sub.nameSuffix.toIntOrNull() ?: 0 } }
+        val nativeOptions = groups.map { SubtitleLanguageNormalizer.nativeOptions(it) }
         val activeRanks = model?.let { SubtitleLanguageNormalizer.activeStremioRanks(it) }
-        val mediaTracks = fragment?.playerView?.player?.currentTracks
+        val mediaTracks = SubtitleLanguageNormalizer.textTracks(fragment?.playerView?.player?.currentTracks)
         val visibleOptions = nativeOptions.map { items ->
             SubtitleLanguageNormalizer.subtitleOptionOrder(items, mediaTracks, activeRanks)
         }
@@ -1222,7 +1189,6 @@ internal class ElevateSubtitleController(
         lastInstance = -1
         sortedDialog = null
         pendingDialog = null
-        isStremio = false
     }
 }
 
@@ -1230,7 +1196,7 @@ internal class ElevateSubtitleController(
 internal class ElevateSubtitleRefreshHook(
     private val application: Application,
     pluginResources: Resources,
-    onManualSubtitle: (GeneratorPlayer, SubtitleData?) -> Unit
+    onManualSubtitle: (GeneratorPlayer, Int, SubtitleData?) -> Unit
 ) : Application.ActivityLifecycleCallbacks {
     private val controller = ElevateSubtitleController(pluginResources, onManualSubtitle)
     private var activity: FragmentActivity? = null

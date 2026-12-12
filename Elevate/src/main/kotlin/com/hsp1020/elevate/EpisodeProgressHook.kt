@@ -143,16 +143,7 @@ internal class EpisodeProgressHook(
         private val rowHeight by lazy {
             (3f * root.resources.displayMetrics.density + 0.5f).toInt().coerceAtLeast(1)
         }
-        private val dataObserver = object : RecyclerView.AdapterDataObserver() {
-            override fun onChanged() = scheduleRefresh()
-            override fun onItemRangeChanged(positionStart: Int, itemCount: Int) =
-                scheduleRange(positionStart, itemCount)
-            override fun onItemRangeChanged(positionStart: Int, itemCount: Int, payload: Any?) =
-                scheduleRange(positionStart, itemCount)
-            override fun onItemRangeInserted(positionStart: Int, itemCount: Int) = scheduleRefresh()
-            override fun onItemRangeRemoved(positionStart: Int, itemCount: Int) = scheduleRefresh()
-            override fun onItemRangeMoved(fromPosition: Int, toPosition: Int, itemCount: Int) = scheduleRefresh()
-        }
+        private val dataObserver = episodeChanges(::scheduleRefresh, ::scheduleRange)
 
         private val children = object : RecyclerView.OnChildAttachStateChangeListener {
             override fun onChildViewAttachedToWindow(view: View) {
@@ -303,24 +294,18 @@ internal class EpisodeProgressHook(
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) poster.setRenderEffect(null)
         }
 
-        private fun updateBlur(row: View, poster: ImageView?) {
+        private fun updateBlur(row: View, poster: ImageView?,
+            episode: com.lagradost.cloudstream3.ui.result.ResultEpisode?, marked: Boolean) {
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S || !blurEnabled || poster == null) {
                 clearBlur(row)
                 return
             }
-            val recycler = list
-            val adapter = recycler?.adapter as? EpisodeAdapter
-            val adapterPosition = recycler?.getChildViewHolder(row)?.bindingAdapterPosition
-                ?: RecyclerView.NO_POSITION
-            val episode = if (adapter == null || adapterPosition == RecyclerView.NO_POSITION) null
-                else adapter.getItemOrNull(adapterPosition - adapter.headers)
             val shouldBlur = episode != null && !episode.poster.isNullOrBlank() &&
                 !isYoutubeProvider(episode.apiName) && run {
                 val saved = getViewPos(episode.id)
                 val duration = saved?.duration?.takeIf { it > 0L } ?: episode.duration
                 val position = saved?.position ?: episode.position
-                val watched = getVideoWatchState(episode.id) == VideoWatchState.Watched ||
-                    episode.videoWatchState == VideoWatchState.Watched ||
+                val watched = marked ||
                     (duration > 0L && position.toDouble() / duration >=
                         NEXT_WATCH_EPISODE_PERCENTAGE / 100.0)
                 !watched
@@ -337,7 +322,10 @@ internal class EpisodeProgressHook(
         private fun refreshRow(row: View) {
             val nativeProgress = row.findViewById<ProgressBar>(R.id.episode_progress)
             val poster = row.findViewById<ImageView>(R.id.episode_poster)
-            updateBlur(row, poster)
+            val episode = list?.let { (it.adapter as? EpisodeAdapter)?.episodeAt(it, row) }
+            val marked = episode != null && (episode.videoWatchState == VideoWatchState.Watched ||
+                getVideoWatchState(episode.id) == VideoWatchState.Watched)
+            updateBlur(row, poster, episode, marked)
             if (!progressEnabled) {
                 rows.remove(row)?.restore()
                 return
@@ -366,16 +354,8 @@ internal class EpisodeProgressHook(
             // Keep the latest horizontal thumbnail progress design.
             // Without update() the newly created SlimProgressView remains GONE
             // and CloudStream's original circular overlay stays visible.
-            val episodeAdapter = adapter as? EpisodeAdapter
-            val adapterPosition = list?.getChildViewHolder(row)?.bindingAdapterPosition
-                ?: RecyclerView.NO_POSITION
-            val episode = if (episodeAdapter != null && adapterPosition != RecyclerView.NO_POSITION)
-                episodeAdapter.getItemOrNull(adapterPosition - episodeAdapter.headers) else null
-            val completed = episode?.let {
-                it.videoWatchState == VideoWatchState.Watched ||
-                    getVideoWatchState(it.id) == VideoWatchState.Watched ||
-                    (it.duration > 0 && it.getDisplayPosition() >= it.duration)
-            } == true
+            val completed = marked || (episode != null && episode.duration > 0 &&
+                episode.getDisplayPosition() >= episode.duration)
             state.update(completed)
 
         }
@@ -461,3 +441,21 @@ internal class EpisodeProgressHook(
         )
     }
 }
+
+internal fun EpisodeAdapter.episodeAt(recycler: RecyclerView, row: View): com.lagradost.cloudstream3.ui.result.ResultEpisode? {
+    val position = recycler.getChildViewHolder(row).bindingAdapterPosition
+    return if (position == RecyclerView.NO_POSITION || position < headers) null
+        else getItemOrNull(position - headers)
+}
+
+internal fun episodeChanges(refresh: () -> Unit, range: ((Int, Int) -> Unit)? = null) =
+    object : RecyclerView.AdapterDataObserver() {
+        override fun onChanged() = refresh()
+        override fun onItemRangeChanged(positionStart: Int, itemCount: Int) =
+            range?.invoke(positionStart, itemCount) ?: refresh()
+        override fun onItemRangeChanged(positionStart: Int, itemCount: Int, payload: Any?) =
+            onItemRangeChanged(positionStart, itemCount)
+        override fun onItemRangeInserted(positionStart: Int, itemCount: Int) = refresh()
+        override fun onItemRangeRemoved(positionStart: Int, itemCount: Int) = refresh()
+        override fun onItemRangeMoved(fromPosition: Int, toPosition: Int, itemCount: Int) = refresh()
+    }

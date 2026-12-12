@@ -217,6 +217,25 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
             return ids.takeIf { it.length() > 0 }
         }
 
+        private fun JSONObject.showIds() = optJSONObject("show")?.optJSONObject("ids") ?: optJSONObject("ids")
+
+        private fun JSONObject.matchesAnyId(other: JSONObject) = keys().asSequence().any { key ->
+            val value = optString(key)
+            value.isNotBlank() && value == other.optString(key)
+        }
+
+        private suspend fun watchedRows(headers: Map<String, String>, payload: JSONArray): JSONArray? {
+            return try {
+                val response = app.post("https://api.simkl.com/sync/watched?extended=episodes",
+                    headers = headers, requestBody = payload.toString().toRequestBody())
+                if (response.code in 200..299) JSONArray(response.text) else {
+                    response.okhttpResponse.close()
+                    null
+                }
+            } catch (e: CancellationException) { throw e }
+            catch (_: Exception) { null }
+        }
+
         private suspend fun simklSeasonRead(
             repo: com.lagradost.cloudstream3.syncproviders.SyncRepo,
             id: String, requested: Int, initialStatus: SimklApi.SimklSyncStatus? = null
@@ -229,19 +248,10 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
             }
             return try {
                 val payload = JSONArray().put(ids)
-                val response = app.post("https://api.simkl.com/sync/watched?extended=episodes",
-                    headers=headers, requestBody=payload.toString().toRequestBody())
-                if (response.code !in 200..299) {
-                    response.okhttpResponse.close()
-                    return null
-                }
-                val records = JSONArray(response.text)
+                val records = watchedRows(headers, payload) ?: return null
                 val record = (0 until records.length()).mapNotNull { records.optJSONObject(it) }
                     .singleOrNull { row ->
-                        ids.keys().asSequence().any { key ->
-                            row.optString(key).isNotBlank() &&
-                                row.optString(key) == ids.optString(key)
-                        }
+                        ids.matchesAnyId(row)
                     }
                 val rows = record?.optJSONArray("seasons")
                 val seasons = (0 until (rows?.length() ?: 0)).mapNotNull { rows?.optJSONObject(it) }
@@ -380,12 +390,8 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
                 var found: JSONObject?=null
                 for(i in 0 until rows.length()) {
                     val item=rows.optJSONObject(i) ?: return null
-                    val rowIds=item.optJSONObject("show")?.optJSONObject("ids")
-                        ?: item.optJSONObject("ids") ?: return null
-                    if(ids.keys().asSequence().any { key ->
-                        ids.optString(key).isNotBlank() &&
-                            ids.optString(key)==rowIds.optString(key)
-                    }) {
+                    val rowIds = item.showIds() ?: return null
+                    if (ids.matchesAnyId(rowIds)) {
                         if(found!=null)return null
                         found=item
                     }
@@ -453,13 +459,8 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
             var found: SyncWatchType? = null
             for (i in 0 until rows.length()) {
                 val entry = rows.optJSONObject(i) ?: return null
-                val keys = entry.optJSONObject("show")?.optJSONObject("ids")
-                    ?: entry.optJSONObject("ids") ?: return null
-                val matches = ids.keys().asSequence().any { key ->
-                    ids.optString(key).isNotBlank() &&
-                        ids.optString(key) == keys.optString(key)
-                }
-                if (matches) {
+                val keys = entry.showIds() ?: return null
+                if (ids.matchesAnyId(keys)) {
                     if (found != null || !entry.has("status")) return null
                     found = simklWatchlistStatus(entry.opt("status")) ?: return null
                 }
@@ -477,11 +478,8 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
             } else return null
             for(i in 0 until rows.length()) {
                 val entry=rows.optJSONObject(i) ?: return null
-                val rowIds=entry.optJSONObject("show")?.optJSONObject("ids")
-                    ?: entry.optJSONObject("ids") ?: return null
-                if(ids.keys().asSequence().any { k ->
-                    ids.optString(k).isNotBlank() && ids.optString(k)==rowIds.optString(k)
-                })return true
+                val rowIds = entry.showIds() ?: return null
+                if (ids.matchesAnyId(rowIds)) return true
             }
             return false
         }
@@ -722,14 +720,7 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
                     array.put(JSONObject().put("ids",JSONObject().put("simkl",id)))
                 }
             }
-            val response=try {
-                app.post("https://api.simkl.com/sync/watched?extended=episodes",
-                    headers=headers,requestBody=request.toString().toRequestBody())
-            }catch(e: CancellationException){throw e}
-             catch(e: Exception){
-                  return null}
-            if(response.code !in 200..299) { response.okhttpResponse.close(); return null }
-            val rows=runCatching { JSONArray(response.text) }.getOrNull() ?: return null
+            val rows = watchedRows(headers, request) ?: return null
             if(rows.length()!=ids.size)return null
             val watched=linkedSetOf<String>()
             val observed=linkedSetOf<String>()
@@ -1245,10 +1236,7 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
         private var generation = 0L
         private var pageUrl: String? = null
         private val resultModel by lazy { ViewModelProvider(fragment)[ResultViewModel2::class.java] }
-        private val responseField = runCatching {
-            ResultViewModel2::class.java.getDeclaredField("currentResponse")
-                .apply { isAccessible = true }
-        }.getOrNull()
+        private val responseField get() = ElevateHostAccess.response
         private var mediaIds = ElevateMediaIdentity.Ids()
         private var animePage = false
         private var speculativeAnimeIds = false
@@ -2598,7 +2586,7 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
                     when (repo.idPrefix) {
                         "kitsu" -> {
                             var episodes: Int? = null
-                            for (host in listOf("https://kitsu.io/api/edge", "https://kitsu.app/api/edge")) {
+                            for (host in ElevateAnimeIdResolver.kitsuHosts) {
                                 try {
                                     val response = app.get("$host/anime/$id?fields[anime]=episodeCount", cacheTime = 0)
                                     if (response.code !in 200..299) {
@@ -3311,7 +3299,7 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
             val payload = JSONObject().put("status", status)
                 .put("progress", expected.watchedEpisodes ?: 0)
             expected.score?.let { payload.put("ratingTwenty", it.toInt(20)) }
-            for (host in listOf("https://kitsu.io/api/edge", "https://kitsu.app/api/edge")) {
+            for (host in ElevateAnimeIdResolver.kitsuHosts) {
                 try {
                     val find = app.get(
                         "$host/library-entries?filter[userId]=${user.user.id}&filter[animeId]=$id",

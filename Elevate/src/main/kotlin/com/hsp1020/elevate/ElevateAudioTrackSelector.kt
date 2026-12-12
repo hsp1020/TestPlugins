@@ -164,13 +164,7 @@ internal class ElevateAudioTrackSelector(private val application: Application) :
             activity = next
             next.supportFragmentManager.registerFragmentLifecycleCallbacks(callbacks, true)
         }
-        fun scan(manager: FragmentManager) {
-            manager.fragments.forEach { f ->
-                if (f.view != null) watch(f)
-                if (f.isAdded) scan(f.childFragmentManager)
-            }
-        }
-        scan(next.supportFragmentManager)
+        next.supportFragmentManager.visitElevatePlayers { player, _ -> watch(player) }
     }
 
     private fun normalizedLanguage(value: String?): String? {

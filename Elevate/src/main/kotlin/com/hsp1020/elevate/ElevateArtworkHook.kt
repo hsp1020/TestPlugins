@@ -100,10 +100,7 @@ internal class ElevateArtworkHook(private val app: Application) : Application.Ac
                     (fragment as? ResultFragmentPhone)?.player?.onPause()
                 }
             }
-        private fun find(name: String): View? {
-            val id = root.resources.getIdentifier(name, "id", root.context.packageName)
-            return if (id == 0) null else root.findViewById(id)
-        }
+        private fun find(name: String) = root.elevateChild(name)
         private fun restoreNativeArtwork() {
             if (fragment.view !== root || !isLayout(PHONE)) return
             val data = page() ?: return
@@ -159,16 +156,16 @@ internal class ElevateArtworkHook(private val app: Application) : Application.Ac
             fm: FragmentManager, fragment: Fragment, view: View, savedInstanceState: Bundle?
         ) {
             when (fragment.javaClass.name) {
-                HOME -> if (phoneHeroEnabled) bindHome(view)
+                ELEVATE_HOME_FRAGMENT -> if (phoneHeroEnabled) bindHome(view)
                 in DETAIL_CLASSES -> if (detailsEnabled) bindDetail(fragment, view)
             }
         }
         override fun onFragmentViewDestroyed(fm: FragmentManager, fragment: Fragment) {
-            if (homeRoot === fragment.view || fragment.javaClass.name == HOME && homeRoot != null) unbindHome()
+            if (homeRoot === fragment.view || fragment.javaClass.name == ELEVATE_HOME_FRAGMENT && homeRoot != null) unbindHome()
             details.remove(fragment)?.stop()
         }
         override fun onFragmentResumed(fm: FragmentManager, fragment: Fragment) {
-            if (phoneHeroEnabled && fragment.javaClass.name == HOME)
+            if (phoneHeroEnabled && fragment.javaClass.name == ELEVATE_HOME_FRAGMENT)
                 fragment.view?.let(::bindHome)
         }
     }
@@ -178,13 +175,10 @@ internal class ElevateArtworkHook(private val app: Application) : Application.Ac
             .onSuccess { details[fragment] = it }
     }
     private fun scan(fm: FragmentManager) {
-        fm.fragments.forEach { fragment ->
-            fragment.view?.let { view ->
-                if (phoneHeroEnabled && fragment.javaClass.name == HOME) bindHome(view)
-                else if (detailsEnabled && fragment.javaClass.name in DETAIL_CLASSES)
-                    bindDetail(fragment, view)
-            }
-            if (fragment.isAdded) scan(fragment.childFragmentManager)
+        fm.visitElevateViews { _, fragment, view ->
+            if (phoneHeroEnabled && fragment.javaClass.name == ELEVATE_HOME_FRAGMENT) bindHome(view)
+            else if (detailsEnabled && fragment.javaClass.name in DETAIL_CLASSES)
+                bindDetail(fragment, view)
         }
     }
 
@@ -237,7 +231,6 @@ internal class ElevateArtworkHook(private val app: Application) : Application.Ac
     override fun onActivitySaveInstanceState(activity: Activity, outState: Bundle) = Unit
 
     private companion object {
-        const val HOME = "com.lagradost.cloudstream3.ui.home.HomeFragment"
         val DETAIL_CLASSES = setOf(
             "com.lagradost.cloudstream3.ui.result.ResultTrailerPlayer",
             "com.lagradost.cloudstream3.ui.result.ResultFragmentPhone",

@@ -44,10 +44,7 @@ internal class DetailBackdropLayout(
     private val hasExpectedLogo: () -> Boolean,
     private val currentLogoUrl: () -> String?
 ) {
-    private fun find(name: String): View? {
-        val id = root.resources.getIdentifier(name, "id", root.context.packageName)
-        return if (id == 0) null else root.findViewById(id)
-    }
+    private fun find(name: String) = root.elevateChild(name)
     private val phoneHero = find("result_top_holder")
     private val nativePreview = find("result_smallscreen_holder")
     private val tv = phoneHero == null

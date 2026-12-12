@@ -136,14 +136,7 @@ internal class ElevatePlayerResizeControl(
             else width to (width / ratio).roundToInt()
         }
         // Keep the full player frame for native pinch zoom, resizing only the video surface.
-        val frameParams = content.layoutParams as? FrameLayout.LayoutParams ?: return
-        if (frameParams.width != ViewGroup.LayoutParams.MATCH_PARENT ||
-            frameParams.height != ViewGroup.LayoutParams.MATCH_PARENT || frameParams.gravity != Gravity.CENTER
-        ) {
-            content.layoutParams = FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT, Gravity.CENTER
-            )
-        }
+        if (!fillFrame(content)) return
         val surface = view.videoSurfaceView ?: return
         val params = surface.layoutParams as? FrameLayout.LayoutParams ?: return
         val boundsChanged = params.width != targetW || params.height != targetH ||
@@ -167,20 +160,21 @@ internal class ElevatePlayerResizeControl(
         }
     }
 
+    private fun fillFrame(content: AspectRatioFrameLayout): Boolean {
+        val params = content.layoutParams as? FrameLayout.LayoutParams ?: return false
+        val match = ViewGroup.LayoutParams.MATCH_PARENT
+        if (params.width != match || params.height != match || params.gravity != Gravity.CENTER)
+            content.layoutParams = FrameLayout.LayoutParams(match, match, Gravity.CENTER)
+        return true
+    }
+
     private fun restoreNative() {
         val view = videoView ?: return
         host()?.gestureHelper?.clearZoomState()
         val content = view.findViewById<AspectRatioFrameLayout>(
             androidx.media3.ui.R.id.exo_content_frame
         ) ?: return
-        val frameParams = content.layoutParams as? FrameLayout.LayoutParams ?: return
-        if (frameParams.width != ViewGroup.LayoutParams.MATCH_PARENT ||
-            frameParams.height != ViewGroup.LayoutParams.MATCH_PARENT || frameParams.gravity != Gravity.CENTER
-        ) {
-            content.layoutParams = FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT, Gravity.CENTER
-            )
-        }
+        if (!fillFrame(content)) return
         view.videoSurfaceView?.let { surface ->
             val params = surface.layoutParams as? FrameLayout.LayoutParams
             if (params != null && (params.width != ViewGroup.LayoutParams.MATCH_PARENT ||

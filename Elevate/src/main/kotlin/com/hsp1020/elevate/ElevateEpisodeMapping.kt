@@ -19,20 +19,45 @@ import org.json.JSONObject
 import java.util.Locale
 import java.util.TimeZone
 
+internal fun JSONObject.string(vararg names: String): String? =
+    names.firstNotNullOfOrNull { key ->
+        optString(key).trim().takeIf { it.isNotEmpty() && it != "null" }
+    }
+
+internal class EpisodeDates {
+    private val parser = java.text.SimpleDateFormat("yyyy-MM-dd", Locale.ROOT).apply {
+        isLenient = false
+        timeZone = TimeZone.getTimeZone("UTC")
+    }
+
+    fun day(raw: String?): Long? = raw?.take(10)?.let {
+        runCatching { parser.parse(it)?.time?.div(86_400_000L) }.getOrNull()
+    }
+
+    fun mismatch(expected: String?, actual: String?): Long? {
+        val first = day(expected) ?: return null
+        val second = day(actual) ?: return null
+        return kotlin.math.abs(first - second).takeIf { it >= 30 }
+    }
+}
+
 /** Shared episode resolution. Consumers choose presentation independently. */
 internal object ElevateEpisodeMapping {
     private val seasonRequests = Semaphore(10)
-    private fun JSONObject.string(vararg names: String): String? =
-        names.firstNotNullOfOrNull { key ->
-            optString(key).trim().takeIf { it.isNotEmpty() && it != "null" }
-        }
-
     data class EpisodeMeta(
         val name: String?, val description: String?, val poster: String?,
         val date: String?, val runTime: Int?, val rating: Double?,
         val realName: String? = name,
         val tmdbNumber: Int? = null
     ) {
+        fun displayTitle(original: String?, episode: Int, mapped: Int?): String? =
+            realName ?: original?.takeIf(String::isNotBlank)?.takeUnless {
+                TmdbEpisodeName.isDefault(it, episode) ||
+                    (mapped != null && TmdbEpisodeName.isDefault(it, mapped))
+            } ?: name ?: original
+
+        fun displayPlot(original: String?): String? = description?.takeIf(String::isNotBlank) ?: original
+
         fun withoutDefaultAt(number: Int?): EpisodeMeta =
             if (number != null && realName?.let { TmdbEpisodeName.isDefault(it, number) } == true)
                 copy(realName = null) else this
@@ -136,8 +161,13 @@ internal object ElevateEpisodeMapping {
             episodes.isNotEmpty() && episodes.all { (season to it) in targets }
         }.keys
 
-    fun sourceFallbackSkips(syncData: Map<String, String>?): Set<Pair<Int, Int>> =
-        sourceEpisodeStatuses(syncData).filterValues { it.unavailable }.keys
+    fun sourceAbsolutes(statuses: Map<Pair<Int, Int>, SourceEpisodeStatus>) =
+        mutableMapOf<Pair<Int, Int>, Int>().apply {
+            statuses.forEach { (key, status) -> status.absolute?.let { put(key, it) } }
+        }
+
+    fun sourceFallbackSkips(statuses: Map<Pair<Int, Int>, SourceEpisodeStatus>) =
+        statuses.filterValues { it.unavailable }.keys
 
     fun titleScopedAnimeId(raw: String?): String? = raw?.takeIf {
         it.substringBefore(':') in ElevateMediaIdentity.animePrefixes &&
@@ -183,6 +213,12 @@ internal object ElevateEpisodeMapping {
         val provided: Map<Int, ElevateAnimeIdResolver.Mapping> = emptyMap(),
         val exactSeasons: Set<Int> = emptySet()
     )
+
+    fun seasonPlan(imdb: String, regular: List<Int>, numbers: Map<Int, List<Int>>,
+        absolute: Map<Pair<Int, Int>, Int>, skipped: Set<Int>, sync: Map<String, String>,
+        ids: ElevateMediaIdentity.Ids, exact: Set<Int>) =
+        SeasonMappingPlan(imdb, regular, numbers, absolute.toMap(), skipped,
+            ElevateMediaIdentity.seasonMappings(sync, ids), exact)
 
     suspend fun initialMappings(plan: SeasonMappingPlan, origin: String = "SWAP_PREFETCH"): Map<Int, ElevateAnimeIdResolver.Mapping?> =
         withContext(Dispatchers.IO) {
@@ -287,13 +323,8 @@ internal object ElevateEpisodeMapping {
         val byAbsolute = videos.filter {
             it.value.absoluteEpisode != null
         }.groupBy { it.value.absoluteEpisode!! }
-        val dateParser = java.text.SimpleDateFormat("yyyy-MM-dd", Locale.ROOT).apply {
-            isLenient = false
-            timeZone = TimeZone.getTimeZone("UTC")
-        }
-        fun day(raw: String?): Long? = raw?.take(10)?.let {
-            runCatching { dateParser.parse(it)?.time?.div(86_400_000L) }.getOrNull()
-        }
+        val dateParser = EpisodeDates()
+        fun day(raw: String?) = dateParser.day(raw)
         val dates = videos.associate { it.index to day(it.value.meta.date) }
         val byDay = videos.filter { dates[it.index] != null }
             .groupBy { dates[it.index]!! }
@@ -439,9 +470,7 @@ internal object ElevateEpisodeMapping {
             published[model]?.takeIf { it.response === response && it.covers(visible) }
         }
 
-    private val hostEpisodesField = runCatching {
-        ResultViewModel2::class.java.getDeclaredField("currentEpisodes").apply { isAccessible = true }
-    }.getOrNull()
+    private val hostEpisodesField get() = ElevateHostAccess.episodes
 
     fun hostEpisodes(model: ResultViewModel2, visible: List<ResultEpisode>): List<ResultEpisode> {
         if (visible.isEmpty()) return visible
@@ -601,15 +630,13 @@ internal object ElevateEpisodeMapping {
             }
             return ElevateTmdbMetadata.season(id, season, locale, requestOrigin)
         }
-        val explicitAbsolutes = mutableMapOf<Pair<Int, Int>, Int>()
+        val explicitAbsolutes = if (completeAio) mutableMapOf<Pair<Int, Int>, Int>() else sourceAbsolutes(sourceStatuses)
         if (completeAio) source.videos.forEach { video ->
             val season = video.season
             val number = video.number
             val absolute = video.absoluteEpisode
             if (season != null && number != null && absolute != null && absolute > 0)
                 explicitAbsolutes[season to number] = absolute
-        } else sourceStatuses.forEach { (key, status) ->
-            status.absolute?.let { explicitAbsolutes[key] = it }
         }
         val absoluteByEpisode = explicitAbsolutes.toMutableMap()
         if (!titleScoped) fillAbsoluteNumbers(numbersBySeason, absoluteByEpisode)
@@ -618,7 +645,7 @@ internal object ElevateEpisodeMapping {
                 if (video.available != false && video.meta.date != null) null
                 else video.season?.let { s -> video.number?.let { n -> s to n } }
             }.toSet()
-        else sourceStatuses.filterValues { it.unavailable }.keys
+        else sourceFallbackSkips(sourceStatuses)
         val skipSeasons = unavailableSeasons(seasons, numbersBySeason, skipFallback)
         // Specials always request the work's exact TMDB season 0, independent of anime mappings.
         // Use the same request filter as the final batch and never query a known empty skipped season.
@@ -645,9 +672,8 @@ internal object ElevateEpisodeMapping {
         val regularSeasons = seasons.filter { it > 0 }
         val initialSeasonMappings = if (titleScoped) mapOf(1 to directMapping)
             else if (imdb != null && regularSeasons.isNotEmpty()) {
-            val plan = SeasonMappingPlan(imdb, regularSeasons, numbersBySeason,
-                absoluteByEpisode.toMap(), skipSeasons,
-                ElevateMediaIdentity.seasonMappings(syncData, ids), exactSeasons)
+            val plan = seasonPlan(imdb, regularSeasons, numbersBySeason, absoluteByEpisode,
+                skipSeasons, syncData, ids, exactSeasons)
             val prefetched = seasonPrefetch?.takeIf { it.first == plan }?.second
             MetaTrace.log("EPISODE_MAPPING", "key=$traceKey origin=$origin step=SEASON_PLAN route=${if (prefetched != null) "PREFETCH" else "NEW"} prefetchExists=${seasonPrefetch != null} provided=${plan.provided.keys} seasons=$regularSeasons")
             if (prefetched != null) prefetched.await() else initialMappings(plan, origin)
@@ -710,17 +736,13 @@ internal object ElevateEpisodeMapping {
         else emptyMap()
         val targetsByEpisode = previous?.matches?.toMutableMap() ?: mutableMapOf<Pair<Int, Int>, Match>()
         val tmdbEpisodes = withContext(Dispatchers.IO) {
-            val dateParser = java.text.SimpleDateFormat("yyyy-MM-dd", Locale.ROOT).apply {
-                isLenient = false
-                timeZone = TimeZone.getTimeZone("UTC")
-            }
+            val dateParser = EpisodeDates()
             val nativeDate = java.text.SimpleDateFormat("yyyy-MM-dd", Locale.ROOT)
             val parsedDays = HashMap<String, Long?>()
             fun dayOf(raw: String?): Long? {
                 val date = raw?.take(10) ?: return null
                 if (parsedDays.containsKey(date)) return parsedDays[date]
-                return runCatching { dateParser.parse(date)?.time?.div(86_400_000L) }
-                    .getOrNull().also { parsedDays[date] = it }
+                return dateParser.day(date).also { parsedDays[date] = it }
             }
             fun EpisodeMeta.hasNonText() = poster != null && date != null &&
                 runTime != null && rating != null

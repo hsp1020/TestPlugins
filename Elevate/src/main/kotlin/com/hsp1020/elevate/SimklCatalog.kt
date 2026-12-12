@@ -83,17 +83,46 @@ internal object SimklCatalog {
             ?.let { SimklApi.getHeaders(it.token)["simkl-api-key"] }
     }.getOrNull()?.takeIf(String::isNotBlank)
 
-    private suspend fun body(path: String): String? {
+    fun redirectTarget(code: Int, location: String?, movie: Boolean,
+        allowAnime: Boolean = true, failure: (String) -> Unit = {}): Pair<String, String>? {
+        fun reject(reason: String): Pair<String, String>? {
+            failure(reason)
+            return null
+        }
+        if (code !in 300..399) return reject("HTTP_$code")
+        if (location.isNullOrBlank()) return reject("MISSING_LOCATION")
+        val uri = android.net.Uri.parse(location)
+        if (uri.host?.lowercase() !in setOf("simkl.com", "www.simkl.com")) return reject("UNEXPECTED_HOST")
+        if (code == 301 && uri.encodedPath.isNullOrEmpty()) return reject("NO_MAPPING")
+        val path = uri.pathSegments
+        val segment = path.firstOrNull() ?: return reject("INVALID_PATH")
+        val expected = if (movie) "movies" else "tv"
+        if (segment != expected && !(allowAnime && segment == "anime")) return reject("UNEXPECTED_SEGMENT")
+        val id = positive(path.getOrNull(1)) ?: return reject("INVALID_ID")
+        return id to segment
+    }
+
+    // Share only in-flight public bodies. Callers own validation and parsed caches.
+    private val publicBodies = Cache<String>(0) { 0 }
+    suspend fun publicBody(path: String): String? {
         val key = clientId()
+        return publicBodies.get("$path|$key", retain = false) {
+            val response = app.get("https://api.simkl.com/$path",
+                params = key?.let { mapOf("client_id" to it) } ?: emptyMap(),
+                headers = key?.let { mapOf("simkl-api-key" to it) } ?: emptyMap(), timeout = 7L)
+            MetaTrace.log("ER_DIAG", "step=SIMKL_HTTP path=$path code=${response.code}")
+            if (response.code == 200) response.text else {
+                response.okhttpResponse.close()
+                null
+            }
+        }
+    }
+
+    private suspend fun body(path: String): String? {
         return try {
             withTimeoutOrNull(6_000L) {
                 gate.withPermit {
-                    val response = app.get("https://api.simkl.com/$path",
-                        params = key?.let { mapOf("client_id" to it) } ?: emptyMap(),
-                        headers = key?.let { mapOf("simkl-api-key" to it) } ?: emptyMap(), timeout = 5L)
-                    MetaTrace.log("ER_DIAG", "step=SIMKL_HTTP path=$path code=${response.code}")
-                    if (response.code == 200) response.text.takeIf { it.length <= 2 * 1024 * 1024 }
-                    else null
+                    withTimeoutOrNull(5_000L) { publicBody(path) }?.takeIf { it.length <= 2 * 1024 * 1024 }
                 }
             }
         } catch (e: CancellationException) { throw e }
@@ -175,12 +204,8 @@ internal object SimklCatalog {
                         val response = app.get("https://api.simkl.com/redirect",
                             params = mapOf("to" to "simkl", kind to value, "type" to "show"),
                             allowRedirects = false, timeout = 4L)
-                        val uri = (response.headers["Location"] ?: response.headers["location"])
-                            ?.let(android.net.Uri::parse)
-                        if (response.code in 300..399 &&
-                            uri != null && uri.host in setOf("simkl.com", "www.simkl.com") &&
-                            uri.pathSegments.firstOrNull() == "tv")
-                            positive(uri.pathSegments.getOrNull(1)) else null
+                        redirectTarget(response.code, response.headers["Location"] ?: response.headers["location"],
+                            movie = false, allowAnime = false)?.first
                     }
                 }
             } catch (e: CancellationException) { throw e }

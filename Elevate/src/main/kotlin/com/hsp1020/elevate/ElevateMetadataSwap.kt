@@ -165,11 +165,6 @@ internal class ElevateMetadataSwap(
         }
     }
 
-    private fun JSONObject.string(vararg names: String): String? =
-        names.firstNotNullOfOrNull { key ->
-            optString(key).trim().takeIf { it.isNotEmpty() && it != "null" }
-        }
-
     private fun JSONObject.names(key: String): List<String> =
         optJSONArray(key)?.let { array ->
             (0 until array.length()).mapNotNull { index ->
@@ -541,9 +536,7 @@ internal class ElevateMetadataSwap(
     }?.text
 
     private var host: FragmentActivity? = null
-    private val responseField = runCatching {
-        ResultViewModel2::class.java.getDeclaredField("currentResponse").apply { isAccessible = true }
-    }.getOrNull()
+    private val responseField = ElevateHostAccess.response
     private val currentIdField = runCatching {
         ResultViewModel2::class.java.getDeclaredField("currentId").apply { isAccessible = true }
     }.getOrNull()
@@ -554,9 +547,7 @@ internal class ElevateMetadataSwap(
     private val trailerField = runCatching {
         ResultViewModel2::class.java.getDeclaredField("_trailers").apply { isAccessible = true }
     }.getOrNull()
-    private val hostEpisodesField = runCatching {
-        ResultViewModel2::class.java.getDeclaredField("currentEpisodes").apply { isAccessible = true }
-    }.getOrNull()
+    private val hostEpisodesField get() = ElevateHostAccess.episodes
     private val generatorField = runCatching {
         ResultViewModel2::class.java.getDeclaredField("generator").apply { isAccessible = true }
     }.getOrNull()
@@ -734,12 +725,12 @@ internal class ElevateMetadataSwap(
                 ?.takeIf { page.syncData["metadata_swap_allowed"] == "true" }
             val sourceTargets = ElevateEpisodeMapping.sourceTmdbTargets(page.syncData, ids.tmdb, special, statuses)
             val exactSeasons = ElevateEpisodeMapping.exactSourceSeasons(numbers, sourceTargets)
-            val skipped = unavailableSeasons(seasons, numbers, sourceFallbackSkips(page.syncData))
+            val skipped = unavailableSeasons(seasons, numbers, sourceFallbackSkips(statuses))
             if (regular.all { it in skipped || it in exactSeasons }) return
-            val absolutes = statuses.mapNotNull { (key, value) -> value.absolute?.let { key to it } }.toMap().toMutableMap()
+            val absolutes = ElevateEpisodeMapping.sourceAbsolutes(statuses)
             fillAbsoluteNumbers(numbers, absolutes)
-            val plan = SeasonMappingPlan(imdb, regular, numbers, absolutes.toMap(), skipped,
-                ElevateMediaIdentity.seasonMappings(page.syncData, ids), exactSeasons)
+            val plan = ElevateEpisodeMapping.seasonPlan(imdb, regular, numbers, absolutes,
+                skipped, page.syncData, ids, exactSeasons)
             seasonPrefetch = plan to scope.async(Dispatchers.IO) {
                 initialMappings(plan, "SWAP_PREFETCH")
             }
@@ -1045,7 +1036,9 @@ internal class ElevateMetadataSwap(
                 // For native episode presentation, the first verified IMDb season
                 // mapping is independent of work-level metadata. The resolver's
                 // existing flight/cache joins the later episode mapping request.
-                val unavailable = if (provider == "TMDB") sourceFallbackSkips(page.syncData) else emptySet()
+                val statuses = if (provider == "TMDB") ElevateEpisodeMapping.sourceEpisodeStatuses(page.syncData)
+                    else emptyMap()
+                val unavailable = sourceFallbackSkips(statuses)
                 val nativeNumbers = (response as? TvSeriesLoadResponse)?.episodes.orEmpty()
                     .mapNotNull { ep ->
                         val season = ep.season ?: return@mapNotNull null
@@ -1053,7 +1046,6 @@ internal class ElevateMetadataSwap(
                         season to number
                     }.groupBy({ it.first }, { it.second })
                 val exactNativeSeasons = if (provider == "TMDB") {
-                    val statuses = ElevateEpisodeMapping.sourceEpisodeStatuses(page.syncData)
                     val special = if (0 in nativeNumbers) 0 else
                         (response as? TvSeriesLoadResponse)?.seasonNames?.singleOrNull()?.season
                             ?.takeIf { page.syncData["metadata_swap_allowed"] == "true" }
@@ -1256,14 +1248,8 @@ internal class ElevateMetadataSwap(
                 val info = video.meta.withoutDefaultAt(target?.tmdbNumber).withFallback(target)
                 val fallback = originalText[index]
                 val originalName = fallback?.name?.takeIf(String::isNotBlank)
-                val name = info.realName
-                    ?: originalName?.takeUnless {
-                        TmdbEpisodeName.isDefault(it, fallback?.episode ?: -1) ||
-                            target?.tmdbNumber?.let { number -> TmdbEpisodeName.isDefault(it, number) } == true
-                    }
-                    ?: info.name ?: originalName
-                val description = info.description?.takeIf(String::isNotBlank)
-                    ?: fallback?.description?.takeIf(String::isNotBlank)
+                val name = info.displayTitle(originalName, fallback?.episode ?: -1, target?.tmdbNumber)
+                val description = info.displayPlot(fallback?.description?.takeIf(String::isNotBlank))
                 info.name?.let { payload.put("embeddedStreamTitle", it) }
                 @Suppress("DEPRECATION_ERROR")
                 val episode = Episode(payload.toString())
@@ -1396,13 +1382,8 @@ internal class ElevateMetadataSwap(
                         if (info == null) return@map episode
                         // Keep the original field whenever the TMDB value is missing.
                         episode.copy(
-                            name = info.realName
-                                ?: episode.name?.takeIf(String::isNotBlank)?.takeUnless {
-                                    TmdbEpisodeName.isDefault(it, episode.episode) ||
-                                        tmdb?.tmdbNumber?.let { n -> TmdbEpisodeName.isDefault(it, n) } == true
-                                }
-                                ?: info.name ?: episode.name,
-                            description = info.description ?: episode.description,
+                            name = info.displayTitle(episode.name, episode.episode, tmdb?.tmdbNumber),
+                            description = info.displayPlot(episode.description),
                             poster = info.poster ?: episode.poster,
                             score = if (preserveSourceRating) episode.score
                                 else info.rating?.let { Score.from10(it) } ?: episode.score,
@@ -1490,13 +1471,9 @@ internal class ElevateMetadataSwap(
         detach()
         host = activity
         activity.supportFragmentManager.registerFragmentLifecycleCallbacks(callbacks, true)
-        fun scan(manager: FragmentManager) {
-            manager.fragments.forEach { fragment ->
-                fragment.view?.let { callbacks.onFragmentViewCreated(manager, fragment, it, null) }
-                if (fragment.isAdded) scan(fragment.childFragmentManager)
-            }
+        activity.supportFragmentManager.visitElevateViews { manager, fragment, view ->
+            callbacks.onFragmentViewCreated(manager, fragment, view, null)
         }
-        scan(activity.supportFragmentManager)
     }
 
     private fun detach(restoreOriginal: Boolean = false) {

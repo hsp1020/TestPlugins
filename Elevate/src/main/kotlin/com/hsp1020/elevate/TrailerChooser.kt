@@ -153,10 +153,7 @@ internal class TrailerChooser(
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private val model by lazy { ViewModelProvider(fragment)[ResultViewModel2::class.java] }
-    private val responseField by lazy {
-        runCatching { ResultViewModel2::class.java.getDeclaredField("currentResponse")
-            .apply { isAccessible = true } }.getOrNull()
-    }
+    private val responseField get() = ElevateHostAccess.response
     private val pageObserver = Observer<Resource<ResultData>?> { refresh() }
     private val nativeObserver = Observer<List<com.lagradost.cloudstream3.ui.result.ExtractedTrailerData>> { refresh() }
     private fun choices(): List<TrailerChoice> {
@@ -228,10 +225,7 @@ internal class TrailerChooser(
         }
     }
 
-    private fun find(name: String): View? {
-        val id = root.resources.getIdentifier(name, "id", root.context.packageName)
-        return if (id == 0) null else root.findViewById(id)
-    }
+    private fun find(name: String) = root.elevateChild(name)
     private val title: TextView? = root.resources.getIdentifier("result_title", "id", root.context.packageName)
         .takeIf { it != 0 }?.let { root.findViewById(it) }
     private val titleWatcher = object : android.text.TextWatcher {
@@ -240,7 +234,7 @@ internal class TrailerChooser(
         override fun afterTextChanged(s: android.text.Editable?) = refresh()
     }
 
-    private fun dp(value: Int): Int = (value * root.resources.displayMetrics.density + 0.5f).toInt()
+    private fun dp(value: Int): Int = elevateDp(value, root.resources.displayMetrics.density)
 
     private fun localizedLanguage(raw: String?): String? {
         val code = raw?.trim()?.takeIf { it.isNotEmpty() } ?: return null

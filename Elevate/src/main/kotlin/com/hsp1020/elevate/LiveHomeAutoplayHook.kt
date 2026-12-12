@@ -3,13 +3,10 @@ package com.hsp1020.elevate
 import android.app.Activity
 import android.app.Application
 import android.content.Context
-import android.content.ContextWrapper
 import android.content.res.Configuration
-import android.os.Build
 import android.os.Bundle
 import android.view.View
 import android.view.ViewTreeObserver
-import android.view.inspector.WindowInspector
 import android.widget.ImageView
 import androidx.fragment.app.Fragment
 import androidx.fragment.app.FragmentActivity
@@ -162,20 +159,9 @@ internal class LiveHomeAutoplayHook(private val app: Application) :
     // HomeFragment.bottomSheetDialog or SearchAdapter.clickCallback.
     private fun discoverPopup() {
         val activity = host ?: return
-        val windows: List<View> = if (Build.VERSION.SDK_INT >= 29) {
-            WindowInspector.getGlobalWindowViews()
-        } else {
-            // Match the existing YouTube compatibility path on Android 9 and below.
-            runCatching {
-                val type = Class.forName("android.view.WindowManagerGlobal")
-                val manager = type.getMethod("getInstance").invoke(null)
-                @Suppress("UNCHECKED_CAST")
-                type.getDeclaredField("mViews").apply { isAccessible = true }
-                    .get(manager) as List<View>
-            }.getOrDefault(emptyList())
-        }
+        val windows = elevateWindows()
         for (window in windows) {
-            if (!window.isAttachedToWindow || windowOwner(window.context) !== activity) continue
+            if (!window.isAttachedToWindow || elevateWindowOwner(window.context) !== activity) continue
             val recycler = window.findViewById<RecyclerView>(R.id.home_expanded_recycler)
                 ?: continue
             if (recycler.adapter !is SearchAdapter) continue
@@ -185,14 +171,6 @@ internal class LiveHomeAutoplayHook(private val app: Application) :
         unbindPopup()
     }
 
-    private fun windowOwner(context: Context): Activity? {
-        var current = context
-        repeat(12) {
-            if (current is Activity) return current
-            current = (current as? ContextWrapper)?.baseContext ?: return null
-        }
-        return null
-    }
 
     private fun attachPopup(recycler: RecyclerView) {
         unbindPopup()
@@ -376,7 +354,7 @@ internal class LiveHomeAutoplayHook(private val app: Application) :
         override fun onFragmentViewCreated(
             fm: FragmentManager, fragment: Fragment, view: View, savedInstanceState: Bundle?
         ) {
-            if (fragment.javaClass.name == HOME_CLASS) {
+            if (fragment.javaClass.name == ELEVATE_HOME_FRAGMENT) {
                 bindHome(fragment, view)
                 repairReturningPopup()
             }
@@ -401,13 +379,7 @@ internal class LiveHomeAutoplayHook(private val app: Application) :
             focusTree = tree
             if (tree.isAlive) tree.addOnWindowFocusChangeListener(focusListener)
         }
-        fun scanFragments(fm: FragmentManager) {
-            for (fragment in fm.fragments) {
-                if (fragment.javaClass.name == HOME_CLASS) fragment.view?.let { bindHome(fragment, it) }
-                if (fragment.isAdded) scanFragments(fragment.childFragmentManager)
-            }
-        }
-        scanFragments(activity.supportFragmentManager)
+        activity.supportFragmentManager.visitElevateHome(::bindHome)
         activity.window.decorView.post { if (host === activity) discoverPopup() }
     }
 
@@ -451,7 +423,4 @@ internal class LiveHomeAutoplayHook(private val app: Application) :
     override fun onActivityStopped(activity: Activity) = Unit
     override fun onActivitySaveInstanceState(activity: Activity, state: Bundle) = Unit
 
-    private companion object {
-        const val HOME_CLASS = "com.lagradost.cloudstream3.ui.home.HomeFragment"
-    }
 }

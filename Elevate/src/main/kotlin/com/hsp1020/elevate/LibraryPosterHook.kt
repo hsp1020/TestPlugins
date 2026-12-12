@@ -418,9 +418,11 @@ internal class LibraryPosterHook(private val appContext: Application) :
                 val sourceAnimeId = if (setting.service == PosterService.XRDB)
                     xrdbOriginalAnimeId(item.url, item.syncId) else null
                 val version = if (setting.service == PosterService.XRDB) xrdbVersion else null
+                val cachedSections = lazy { simklSections(item) }
+
                 val simklAnime = if (setting.service == PosterService.XRDB &&
                     sourceAnimeId == null) withContext(Dispatchers.IO) {
-                    simklAnimeIds(item)
+                    simklAnimeIds(item, cachedSections)
                 } else null
                 val animeSources = listOfNotNull(
                     sourceAnimeId,
@@ -429,7 +431,7 @@ internal class LibraryPosterHook(private val appContext: Application) :
                     simklAnime?.kitsu?.let { "kitsu:$it" }
                 ).distinct()
                 val ids = if (animeSources.isEmpty()) withContext(Dispatchers.IO) {
-                    resolve(item, setting.service == PosterService.XRDB)?.preferImdb(movie, "LIBRARY_POSTER")
+                    resolve(item, cachedSections, setting.service == PosterService.XRDB)?.preferImdb(movie, "LIBRARY_POSTER")
                 } else null
                 if (revision != token || bound[image] !== marker ||
                     !image.isAttachedToWindow) return@launch
@@ -463,7 +465,7 @@ internal class LibraryPosterHook(private val appContext: Application) :
                 // Fetch remaining Simkl anime IDs only after the first cached artwork fails.
                 val expandedAnime = if (simklAnime != null &&
                     (simklAnime.anilist == null || simklAnime.kitsu == null))
-                    withContext(Dispatchers.IO) { simklAnimeIds(item, fillMissing = true) }
+                    withContext(Dispatchers.IO) { simklAnimeIds(item, cachedSections, fillMissing = true) }
                 else simklAnime
                 val moreAnimeSources = if (simklAnime != null) listOfNotNull(
                     expandedAnime?.mal?.let { "mal:$it" },
@@ -471,7 +473,7 @@ internal class LibraryPosterHook(private val appContext: Application) :
                     expandedAnime?.kitsu?.let { "kitsu:$it" }
                 ).distinct() else animeSources
                 val resolved = if (animeSources.isNotEmpty()) withContext(Dispatchers.IO) {
-                    resolve(item, true)
+                    resolve(item, cachedSections, true)
                 } else ids
                 val combined = if (expandedAnime != null) PosterIds(
                     resolved?.imdb ?: expandedAnime.imdb,
@@ -487,9 +489,7 @@ internal class LibraryPosterHook(private val appContext: Application) :
                         if (animeSources.isNotEmpty()) fallbackIds?.let {
                             setting.image(it, movie, version)
                         } else null,
-                        fallbackIds?.takeIf { it.imdb != null && it.tmdb != null }?.let {
-                            setting.image(it.copy(imdb = null), movie, version)
-                        }
+                        fallbackIds?.let { setting.fallback(it, movie, version) }
                     )
                 ).distinct()
                 for (poster in alternatives) {
@@ -575,7 +575,7 @@ internal class LibraryPosterHook(private val appContext: Application) :
         }
     }
 
-    private suspend fun resolve(item: SyncAPI.LibraryItem, forXrdb: Boolean): PosterIds? {
+    private suspend fun resolve(item: SyncAPI.LibraryItem, sections: Lazy<Map<String, PosterIds>>, forXrdb: Boolean): PosterIds? {
         fun positive(value: String?): String? = value?.trim()
             ?.takeIf { it.toLongOrNull()?.let { n -> n > 0 } == true }
         fun ids(
@@ -604,44 +604,18 @@ internal class LibraryPosterHook(private val appContext: Application) :
             ?.let { return it }
 
         val host = runCatching { URI(item.url).host?.lowercase()?.removePrefix("www.") }.getOrNull()
-        val provider = when (host) {
-            "simkl.com" -> "simkl"
-            "anilist.co" -> "anilist"
-            "myanimelist.net" -> "mal"
-            "kitsu.app" -> "kitsu"
-            else -> return if (forXrdb) saved else null
-        }
+        val provider = if (host == "simkl.com") "simkl"
+            else animePosterProvider(host) ?: return if (forXrdb) saved else null
         // CloudStream's Simkl anime cards store the Simkl ID in syncId
         // (and may use a /tv/ URL even for anime). It is never an IMDb/TMDB ID.
         val numeric = positive(item.syncId) ?: return null
 
         var alternate = saved
         if (provider == "simkl") {
-            val cached = runCatching {
-                val account = AccountManager.syncApis.firstOrNull { it.idPrefix == "simkl" }
-                val userId = account?.authData()?.user?.id?.toString()
-                val list = userId?.let {
-                    getKey<com.fasterxml.jackson.databind.JsonNode>(SimklApi.SIMKL_CACHED_LIST, it)
-                }
-                var entryIds: PosterIds? = null
-                for (section in listOf("movies", "shows", "anime")) {
-                    val entries = list?.get(section) ?: continue
-                    for (entry in entries) {
-                        val itemIds = entry.get(if (section == "movies") "movie" else "show")
-                            ?.get("ids") ?: continue
-                        if (itemIds.get("simkl")?.asText() != numeric) continue
-                        entryIds = ids(
-                            itemIds.get("imdb")?.asText(),
-                            itemIds.get("tmdb")?.asText(),
-                            if (section == "anime") itemIds.get("mal")?.asText() else null,
-                            if (section == "anime") itemIds.get("anilist")?.asText() else null
-                        )
-                        break
-                    }
-                    if (entryIds != null) break
-                }
-                entryIds
-            }.getOrNull()
+            val cache = sections.value
+            val cached = listOf("movies", "shows", "anime").firstNotNullOfOrNull { section ->
+                cache[section]?.let { ids(it.imdb, it.tmdb, it.mal, it.anilist) }
+            }
             if (usable(cached) && canonical(cached)) return cached
             if (cached != null) alternate = cached
             val remote = ElevateIdResolver.simkl(numeric,
@@ -674,9 +648,32 @@ internal class LibraryPosterHook(private val appContext: Application) :
         return if (forXrdb) alternate ?: saved else null
     }
 
+    // Card-scoped snapshot. Keep the caller's section precedence for ambiguous IDs.
+    private fun simklSections(item: SyncAPI.LibraryItem): Map<String, PosterIds> = runCatching {
+        val id = item.syncId?.toLongOrNull()?.takeIf { it > 0L }?.toString()
+            ?: return emptyMap()
+        val account = AccountManager.syncApis.firstOrNull { it.idPrefix == "simkl" }
+        val user = account?.authData()?.user?.id?.toString() ?: return emptyMap()
+        val list = getKey<com.fasterxml.jackson.databind.JsonNode>(SimklApi.SIMKL_CACHED_LIST, user)
+            ?: return emptyMap()
+        val result = mutableMapOf<String, PosterIds>()
+        for (section in listOf("anime", "movies", "shows")) {
+            val entries = list.get(section) ?: continue
+            for (entry in entries) {
+                val found = entry.get(if (section == "movies") "movie" else "show")?.get("ids") ?: continue
+                if (found.get("simkl")?.asText() != id) continue
+                fun anime(key: String) = if (section == "anime") found.get(key)?.asText() else null
+                result[section] = PosterIds(found.get("imdb")?.asText(), found.get("tmdb")?.asText(),
+                    anime("mal"), anime("anilist"), anime("kitsu"))
+                break
+            }
+        }
+        result
+    }.getOrElse { emptyMap() }
+
     /** Trust Simkl's anime section, not incidental anime IDs on movie/TV entries. */
     private suspend fun simklAnimeIds(
-        item: SyncAPI.LibraryItem, fillMissing: Boolean = false
+        item: SyncAPI.LibraryItem, sections: Lazy<Map<String, PosterIds>>, fillMissing: Boolean = false
     ): PosterIds? {
         val host = runCatching { URI(item.url).host?.lowercase()?.removePrefix("www.") }
             .getOrNull()
@@ -684,34 +681,12 @@ internal class LibraryPosterHook(private val appContext: Application) :
         val id = item.syncId?.toLongOrNull()?.takeIf { it > 0L }?.toString() ?: return null
         fun positive(raw: String?): String? =
             raw?.toLongOrNull()?.takeIf { it > 0L }?.toString()
-        val (cacheType, cached) = runCatching {
-            val account = AccountManager.syncApis.firstOrNull { it.idPrefix == "simkl" }
-            val userId = account?.authData()?.user?.id?.toString()
-            val list = userId?.let {
-                getKey<com.fasterxml.jackson.databind.JsonNode>(SimklApi.SIMKL_CACHED_LIST, it)
-            }
-            var type: String? = null
-            var ids: PosterIds? = null
-            for (section in listOf("anime", "movies", "shows")) {
-                val entries = list?.get(section) ?: continue
-                for (entry in entries) {
-                    val found = entry.get(if (section == "movies") "movie" else "show")
-                        ?.get("ids") ?: continue
-                    if (found.get("simkl")?.asText() != id) continue
-                    type = section
-                    if (section == "anime") ids = PosterIds(
-                        found.get("imdb")?.asText()?.takeIf(IMDB::matches),
-                        positive(found.get("tmdb")?.asText()),
-                        positive(found.get("mal")?.asText()),
-                        positive(found.get("anilist")?.asText()),
-                        positive(found.get("kitsu")?.asText())
-                    )
-                    break
-                }
-                if (type != null) break
-            }
-            type to ids
-        }.getOrDefault(null to null)
+        val cache = sections.value
+        val cacheType = listOf("anime", "movies", "shows").firstOrNull { it in cache }
+        val cached = cache["anime"]?.let {
+            PosterIds(it.imdb?.takeIf(IMDB::matches), positive(it.tmdb), positive(it.mal),
+                positive(it.anilist), positive(it.kitsu))
+        }
         if (cacheType != null && cacheType != "anime") return null
         if (!fillMissing && cached?.mal != null) return cached
 
@@ -751,7 +726,7 @@ internal class LibraryPosterHook(private val appContext: Application) :
 /** Shared API-key field used by poster services and both translation settings. */
 internal fun elevateApiKeyField(field: EditText): FrameLayout {
     val context = field.context
-    fun dp(value: Int): Int = (value * field.resources.displayMetrics.density + 0.5f).toInt()
+    fun dp(value: Int): Int = elevateDp(value, field.resources.displayMetrics.density)
     field.transformationMethod = PasswordTransformationMethod.getInstance()
     val row = FrameLayout(context)
     row.addView(field, FrameLayout.LayoutParams(
@@ -835,121 +810,6 @@ private class ApiKeyEyeIcon(private val iconColor: Int, private val visible: Boo
         override fun getIntrinsicWidth(): Int = iconSize
         override fun getIntrinsicHeight(): Int = iconSize
     }
-
-internal enum class PosterService(val title: String, val host: String) {
-    RPDB("RPDB", "api.ratingposterdb.com"),
-    XRDB("XRDB", "xrdb.elfhosted.com"),
-    OPDB("OpenPosterDB", "openposterdb.com"),
-    AIORATINGS("AIORatings", "api.aioratings.com"),
-    TOP_POSTERS("TOP Posters", "api.top-posters.com"),
-    EASY_RATINGS("EasyRatingsDB", "easyratingsdb.com")
-}
-
-internal data class PosterIds(
-    val imdb: String? = null,
-    val tmdb: String? = null,
-    val mal: String? = null,
-    val anilist: String? = null,
-    val kitsu: String? = null
-) {
-    val available get() = imdb != null || tmdb != null ||
-        mal != null || anilist != null || kitsu != null
-
-    suspend fun preferImdb(movie: Boolean, origin: String): PosterIds {
-        if (imdb != null || tmdb == null) return this
-        return copy(imdb = ElevateIdResolver.imdbForTmdb(tmdb, movie, origin))
-    }
-}
-
-/** Only source identities, not incidental MAL/AniList/Kitsu metadata IDs. */
-internal fun xrdbOriginalAnimeId(url: String, syncId: String? = null): String? {
-    val pattern = Regex("^(${ElevateMediaIdentity.animePrefixPattern}):([1-9][0-9]*)$", RegexOption.IGNORE_CASE)
-    fun explicit(value: String?): String? = value?.trim()?.let(pattern::matchEntire)
-        ?.let { "${it.groupValues[1].lowercase()}:${it.groupValues[2]}" }
-
-    explicit(url)?.let { return it }
-    fun pathId(value: String?): String? {
-        if (value.isNullOrBlank()) return null
-        return runCatching { Uri.parse(value).pathSegments }.getOrNull()
-            ?.asReversed()?.firstNotNullOfOrNull { segment ->
-                explicit(Uri.decode(segment).removeSuffix(".json"))
-            }
-    }
-    val json = runCatching { org.json.JSONObject(url) }.getOrNull()
-    for (field in listOf("id", "url", "syncId")) {
-        val value = json?.optString(field)
-        explicit(value)?.let { return it }
-        pathId(value)?.let { return it }
-    }
-    pathId(url)?.let { return it }
-    val uri = runCatching { Uri.parse(url) }.getOrNull()
-    val kind = when (uri?.host?.lowercase()?.removePrefix("www.")) {
-        "myanimelist.net" -> "mal"
-        "anilist.co" -> "anilist"
-        "kitsu.app", "kitsu.io" -> "kitsu"
-        else -> null
-    }
-    if (kind != null && uri?.pathSegments?.firstOrNull() == "anime") {
-        val numeric = uri.pathSegments.getOrNull(1)?.toLongOrNull()
-            ?: syncId?.toLongOrNull()
-        if (numeric != null && numeric > 0L) return "${kind}:${numeric}"
-    }
-    return explicit(syncId)
-}
-
-internal data class PosterConfig(
-    val service: PosterService,
-    val key: String,
-    val xrdbProfile: String,
-    val xrdbBase: String,
-    val xrdbRenderKey: String,
-    val xrdbVersionOverride: String
-) {
-    val ready get() = if (service == PosterService.XRDB) xrdbBase.isNotBlank() else key.isNotBlank()
-
-    fun image(
-        ids: PosterIds, isMovie: Boolean, version: String? = null,
-        originalAnimeId: String? = null
-    ): String? {
-        if (!ready || (!ids.available && (service != PosterService.XRDB ||
-                originalAnimeId == null))) return null
-        val kind = if (isMovie) "movie" else "series"
-        if (service == PosterService.XRDB) {
-            val base = Uri.parse(xrdbBase.trim().trimEnd('/'))
-            if (base.scheme != "https" || base.host.isNullOrBlank() ||
-                !base.userInfo.isNullOrBlank() || !base.query.isNullOrBlank() ||
-                !base.fragment.isNullOrBlank()) return null
-            val artworkId = originalAnimeId ?: ids.imdb
-                ?: ids.tmdb?.let { "tmdb:${kind}:${it}" }
-                ?: ids.mal?.let { "mal:${it}" }
-                ?: ids.anilist?.let { "anilist:${it}" }
-                ?: ids.kitsu?.let { "kitsu:${it}" }
-                ?: return null
-            return base.buildUpon().appendPath("poster").appendPath(artworkId)
-                .apply {
-                    if (xrdbProfile.isNotBlank()) appendQueryParameter("config", xrdbProfile)
-                    if (xrdbRenderKey.isNotBlank()) appendQueryParameter("key", xrdbRenderKey)
-                    if (version != null) appendQueryParameter("v", version)
-                }.build().toString()
-        }
-        if (ids.imdb == null && ids.tmdb == null) return null
-        val type = if (ids.imdb != null) "imdb" else "tmdb"
-        val id = ids.imdb ?: "${kind}-${ids.tmdb ?: return null}"
-        val url = when (service) {
-            PosterService.RPDB, PosterService.OPDB, PosterService.AIORATINGS ->
-                "https://${service.host}/${Uri.encode(key)}/${type}/poster-default/${id}.jpg"
-            PosterService.TOP_POSTERS ->
-                "https://${service.host}/${Uri.encode(key)}/${type}/poster/${id}.jpg"
-            PosterService.EASY_RATINGS -> {
-                val externalId = ids.imdb ?: "tmdb:${ids.tmdb ?: return null}"
-                "https://${service.host}/${Uri.encode(key)}/poster/${externalId}.jpg?type=${kind}"
-            }
-            PosterService.XRDB -> return null
-        }
-        val parsed = runCatching { Uri.parse(url) }.getOrNull() ?: return null
-        return url.takeIf { parsed.scheme == "https" && !parsed.host.isNullOrBlank() }
-    }
-}
 
 internal object LibraryPosterPrefs {
     const val FILE = "ElevateLibraryPosters"

@@ -16,7 +16,6 @@ import android.os.Handler
 import android.os.Looper
 import android.widget.Toast
 import androidx.preference.PreferenceManager
-import com.lagradost.cloudstream3.APIHolder
 import com.lagradost.cloudstream3.MainActivity
 import com.lagradost.cloudstream3.R
 import com.lagradost.cloudstream3.TvType
@@ -257,13 +256,7 @@ internal object ExternalDownloads {
 
     /** Look up exact selected link metadata without modifying its visible name. */
     private fun stremioFilename(link: ExtractorLink): String? = runCatching {
-        val method = APIHolder::class.java.methods.firstOrNull { it.name == "getAllProviders" }
-        val provider = (method?.invoke(APIHolder) as? Iterable<*>)?.firstOrNull {
-            it?.javaClass?.name == "com.hsp1020.StremioC"
-        } ?: return@runCatching null
-        val field = provider.javaClass.getDeclaredField("streamFilenameByLink")
-            .apply { isAccessible = true }
-        val cache = field.get(null) as? Map<*, *>
+        val cache = ElevateHostAccess.stremioMap("streamFilenameByLink")
         cache?.get(link.url + "\u0000" + link.name) as? String
     }.getOrNull()?.takeIf { it.isNotBlank() }
 
