@@ -807,9 +807,11 @@ open class StremioC(
             val response = customSession.get("https://api.simkl.com/$route/$id",
                 params = key?.let { mapOf("client_id" to it) } ?: emptyMap(),
                 headers = key?.let { mapOf("simkl-api-key" to it) } ?: emptyMap(), timeout = 5L)
-            if (response.code == 404) return null
-            if (response.code != 200) error("SIMKL_HTTP_${response.code}")
-            val detail = parseJson<JsonNode>(response.text)
+            val detail = response.okhttpResponse.use {
+                if (response.code == 404) return null
+                if (response.code != 200) error("SIMKL_HTTP_${response.code}")
+                parseJson<JsonNode>(response.text)
+            }
             val kind = detail.get("type").textOrNull()
             val valid = when (route) {
                 "movies" -> kind in setOf("movie", "movies")
@@ -911,8 +913,11 @@ open class StremioC(
                                 if (type == "movie") "movie" else "show")
                         val response = customSession.get("https://api.simkl.com/redirect",
                             params = params, timeout = 4L, allowRedirects = false)
-                        val uri = (response.headers["Location"] ?: response.headers["location"])
-                            ?.let(android.net.Uri::parse)
+                        // Redirect lookups use headers only. Release the body before
+                        // any continue, break, or follow-up detail request.
+                        val uri = response.okhttpResponse.use {
+                            (response.headers["Location"] ?: response.headers["location"])?.let(android.net.Uri::parse)
+                        }
                         if (response.code !in 300..399 || uri?.host?.lowercase() !in
                             setOf("simkl.com", "www.simkl.com")) {
                             failed = true
@@ -1208,9 +1213,11 @@ open class StremioC(
         private suspend fun fetchSharedMetadataText(url: String): String {
             val task = addonMetaScope.sharedRequest(metadataTextFlights, url, "kind=metadata origin=${MetaTrace.caller()}") {
                 val response = MetaTrace.timed("STREMIO_SHARED_HTTP", url.hashCode().toString()) { customSession.get(url) }
-                if (url.contains("/find/") && response.code != 200)
-                    throw IllegalStateException("TMDB find HTTP ${response.code}")
-                MetaTrace.timed("STREMIO_SHARED_BODY", url.hashCode().toString()) { response.text }
+                response.okhttpResponse.use {
+                    if (url.contains("/find/") && response.code != 200)
+                        throw IllegalStateException("TMDB find HTTP ${response.code}")
+                    MetaTrace.timed("STREMIO_SHARED_BODY", url.hashCode().toString()) { response.text }
+                }
             }
             return MetaTrace.timed("STREMIO_SHARED_AWAIT", url.hashCode().toString()) { task.await() }
         }
@@ -1425,10 +1432,11 @@ open class StremioC(
             val flight = addonMetaScope.sharedRequest(addonMetaFlights, flightKey) {
                 val response = MetaTrace.timed("STREMIO_ADDON_HTTP", storageKey.hashCode().toString()) { customSession.get(url, headers = if (forceRefresh)
                     mapOf("Cache-Control" to "no-cache") else emptyMap()) }
-                if (response.code !in 200..299) {
-                    throw IllegalStateException("Stremio meta HTTP " + response.code)
+                val body = response.okhttpResponse.use {
+                    if (response.code !in 200..299)
+                        throw IllegalStateException("Stremio meta HTTP " + response.code)
+                    MetaTrace.timed("STREMIO_ADDON_BODY", storageKey.hashCode().toString()) { response.text }
                 }
-                val body = MetaTrace.timed("STREMIO_ADDON_BODY", storageKey.hashCode().toString()) { response.text }
                 if (skipCache || isMetadataSwapAllowed(url.substringBefore("/meta/"))) {
                     // The caller still parses the metadata once for the LoadResponse.
                     // Avoid a second JSON tree and validation allocation just for caching.
@@ -2378,7 +2386,9 @@ open class StremioC(
         collectionExportSnapshot?.takeIf { it.first == epoch }?.let { return@withLock it.second }
         val result = try {
             val response = customSession.get(buildUrl("/aiometadata-collections.json"), timeout = 5L)
-            if (response.code in 200..299) CollectionExport.parse(response.text) else CollectionExport.EMPTY
+            response.okhttpResponse.use {
+                if (response.code in 200..299) CollectionExport.parse(response.text) else CollectionExport.EMPTY
+            }
         } catch (e: CancellationException) { throw e }
         catch (_: Exception) { CollectionExport.EMPTY }
         collectionExportSnapshot = epoch to result
@@ -2962,8 +2972,10 @@ open class StremioC(
                     ?.takeIf { it.optJSONArray("resources") != null || it.optJSONArray("catalogs") != null }
                 val manifest = cached ?: runSuspendCatching {
                     val response = customSession.get(manifestUrl, timeout = 5L)
-                    if (response.code !in 200..299) return@runSuspendCatching null
-                    val text = response.text
+                    val text = response.okhttpResponse.use {
+                        if (response.code !in 200..299) return@runSuspendCatching null
+                        response.text
+                    }
                     val parsed = org.json.JSONObject(text)
                     if (parsed.optJSONArray("resources") == null && parsed.optJSONArray("catalogs") == null)
                         return@runSuspendCatching null

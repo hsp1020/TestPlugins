@@ -362,6 +362,9 @@ internal class ElevateSubtitleController(
         bindSource()
         observedPlayer?.removeListener(playerListener)
         resetPlayerOutput()
+        SubtitleSwitchDiagnostics.log("PLAYER_BIND", "fragment=${System.identityHashCode(fragment)} " +
+            "instance=$lastInstance old=${System.identityHashCode(observedPlayer)} new=${System.identityHashCode(current)} " +
+            "lifecycle=${fragment?.lifecycle?.currentState} source=${embedded.generation}")
         observedPlayer = current
         current?.addListener(playerListener)
         if (current != null) verifySelection?.invoke()
@@ -600,20 +603,45 @@ internal class ElevateSubtitleController(
         }
     }
 
-    private fun selectImported(target: GeneratorPlayer, sub: SubtitleData, embeddedTranslation: Boolean = false) {
+    private fun translationTrack(target: GeneratorPlayer, vm: PlayerGeneratorViewModel,
+                                 result: ElevateSubMaker.Result): SubtitleData {
+        val file = result.subtitle
+        val alias = ElevateSubMakerHook.aliasFor(file)
+        val rows = vm.state.subtitles
+        val existing = rows.filter { it.url == alias || it.url == file.url }
+        if (existing.isEmpty()) return file
+        // A restored alias is a real Media3 track. Only reuse it for completed
+        // results: progressive refresh and sync are keyed to the writable file.
+        val tracks = SubtitleLanguageNormalizer.textTracks(target.playerView?.player?.currentTracks)
+        val active = existing.filter { row ->
+            val (group, index) = tracks[row.getId()] ?: return@filter false
+            group.isTrackSupported(index) && (!result.progressive || row.url == file.url)
+        }
+        val selected = active.firstOrNull { it.url == file.url } ?: active.firstOrNull()
+            ?: existing.firstOrNull { it.url == file.url } ?: file
+        SubtitleSwitchDiagnostics.log("TRANSLATION_TRACK", "id=${SubtitleSwitchDiagnostics.key(selected.url)} " +
+            "matches=${existing.size} active=${active.size} alias=${selected.url == alias}")
+        return selected
+    }
+
+    private fun registerTranslation(vm: PlayerGeneratorViewModel, file: SubtitleData, selected: SubtitleData) {
+        val alias = ElevateSubMakerHook.aliasFor(file)
+        val other = if (selected.url == alias) file.url else alias
+        if (vm.state.subtitles.any { it.url == other }) {
+            vm.modifyState { set(subtitles.filterNot { it.url == other || it.url == selected.url } + selected) }
+        } else if (vm.state.subtitles.none { it.url == selected.url }) vm.modifyState { add(selected) }
+    }
+
+    private fun selectImported(target: GeneratorPlayer, selected: SubtitleData, embeddedTranslation: Boolean = false) {
         val vm = model ?: return
-        val selected = vm.state.subtitles.firstOrNull { it.url == sub.url } ?: sub
         onManualSubtitle(target, vm.state.instance, selected)
-        // An explicit user choice may bypass the native online-language discovery filter.
-        // Do not change the filter or add unselected search results.
-        if (selected !in vm.state.subtitles) vm.modifyState { add(selected) }
-        if (embeddedTranslation) {
+        if (embeddedTranslation || ElevateSubMakerHook.isLocal(selected.url)) {
             // Set the translated file as the requested subtitle BEFORE rebuilding the
             // media sources; native import otherwise reloads with the old embedded choice.
             target.player.setActiveSubtitles(vm.state.subtitles)
             checkNotNull(target.playerView?.player)
             val before = ElevateHostAccess.captureSubtitlePlayback(target)
-            if (ElevateHostAccess.select(target, selected) == true) {
+            if (ElevateHostAccess.select(target, selected, "translation") == true) {
                 target.player.saveData()
                 target.player.reloadPlayer(target.requireContext())
                 ElevateHostAccess.restoreSubtitlePlayback(target, before)
@@ -661,7 +689,7 @@ internal class ElevateSubtitleController(
                         // the READY retry if Media3 replaces it during preparation.
                         early = true
                         retried = ready
-                        runCatching { ElevateHostAccess.select(target, sub) }
+                        runCatching { ElevateHostAccess.select(target, sub, if (ready) "readyRetry" else "verify") }
                     }
                     return@verify
                 }
@@ -748,7 +776,7 @@ internal class ElevateSubtitleController(
                 val result = ElevateSubMaker.translate(context, original, language,
                     protectedUrls = vm.state.subtitles.map { it.url }.toSet(), media = key)
                 if (!current()) return@launch
-                val translated = result.subtitle
+                val translated = translationTrack(target, vm, result)
                 SubtitleSwitchDiagnostics.log("TRANSLATE_RESULT", SubtitleSwitchDiagnostics.sub(translated) + " progressive=${result.progressive}")
                 requestedTranslation = translated.url
                 applying = true
@@ -761,7 +789,7 @@ internal class ElevateSubtitleController(
                     if (!current()) return@launch
                     translatedSource = entry.originalUrl
                     showResult(target, entry.originalUrl, prepared)
-                    if (vm.state.subtitles.none { it.url == translated.url }) vm.modifyState { add(translated) }
+                    registerTranslation(vm, result.subtitle, translated)
                     if (next != null) {
                         delay(AUTO_REFRESH_INTERVAL_MS)
                         poll(target, next, entry.originalUrl, true, ::current)
@@ -773,6 +801,7 @@ internal class ElevateSubtitleController(
                 endAutoRefresh()
                 sortedDialog?.takeIf { it.isShowing }?.dismiss()
                 if (next != null) appliedRefresh = DeferredRefresh(next, true, instance, videoId)
+                registerTranslation(vm, result.subtitle, translated)
                 selectImported(target, translated, embeddedTranslation = internalTrack)
                 applying = false
                 if (internalTrack) verifyEmbeddedTranslation(target, vm, translated, instance, epoch)
@@ -1377,6 +1406,9 @@ internal class ElevateSubtitleController(
 
     fun detach(candidate: Fragment? = null) {
         if (candidate != null && candidate !== fragment) return
+        fragment?.let { SubtitleSwitchDiagnostics.log("PLAYER_DETACH",
+            "fragment=${System.identityHashCode(it)} instance=$lastInstance player=${System.identityHashCode(observedPlayer)} " +
+                "lifecycle=${it.lifecycle.currentState} config=${it.activity?.isChangingConfigurations}") }
         switchProbe.stop()
         ElevateJavaAllocationProfile.traceHook("SubtitleController", "DETACH", fragment?.activity, fragment)
         focusTree?.takeIf { it.isAlive }?.removeOnWindowFocusChangeListener(focusListener)

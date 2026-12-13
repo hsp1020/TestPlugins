@@ -459,7 +459,8 @@ internal object ElevateSubMaker {
             var count = files.size
             for (candidate in files.asReversed()) {
                 if (count <= 32 && total <= 32L * 1024L * 1024L) break
-                if (Uri.fromFile(candidate).toString() in protected) continue
+                if (Uri.fromFile(candidate).toString() in protected ||
+                    ElevateSubMakerHook.isProtectedAlias(candidate.name, protected)) continue
                 val size = candidate.length()
                 if (candidate.delete()) {
                     File(dir, candidate.name + ".complete").delete()

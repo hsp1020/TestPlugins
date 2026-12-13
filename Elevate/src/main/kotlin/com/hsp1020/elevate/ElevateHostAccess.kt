@@ -11,6 +11,7 @@ import com.lagradost.cloudstream3.APIHolder
 import com.lagradost.cloudstream3.ui.player.FullScreenPlayer
 import com.lagradost.cloudstream3.ui.player.GeneratorPlayer
 import com.lagradost.cloudstream3.ui.player.SubtitleData
+import com.lagradost.cloudstream3.ui.player.SubtitleOrigin
 import com.lagradost.cloudstream3.ui.result.ResultViewModel2
 
 /** Cache host members only. Never hold the model, player or an optional provider. */
@@ -164,8 +165,23 @@ internal object ElevateHostAccess {
             Boolean::class.javaPrimitiveType!!).apply { isAccessible = true }
     }
 
-    fun select(player: GeneratorPlayer, sub: SubtitleData?) =
-        setSubtitles.invoke(player, sub, false) as? Boolean
+    fun select(player: GeneratorPlayer, sub: SubtitleData?, reason: String = "manual"): Boolean? {
+        val media = player.playerView?.player
+        val skip = (reason == "trackChange" || reason == "verify") &&
+            sub != null && sub.origin != SubtitleOrigin.EMBEDDED_IN_VIDEO && media != null && runCatching {
+                if (selected?.get(player) != sub) return@runCatching false
+                val params = media.trackSelectionParameters
+                val (group, index) = SubtitleLanguageNormalizer.textTracks(media.currentTracks)[sub.getId()]
+                    ?: return@runCatching false
+                // Another listener can see the same transition before Media3 applies the override.
+                androidx.media3.common.C.TRACK_TYPE_TEXT !in params.disabledTrackTypes &&
+                    params.overrides[group.mediaTrackGroup]?.trackIndices == listOf(index)
+            }.getOrDefault(false)
+        val reload = if (skip) false else setSubtitles.invoke(player, sub, false) as? Boolean
+        SubtitleSwitchDiagnostics.log("HOST_SELECT", "reason=$reason player=${System.identityHashCode(media)} " +
+            "id=${SubtitleSwitchDiagnostics.key(sub?.url)} skipped=$skip reload=$reload")
+        return reload
+    }
 
     // Capture the user's playback intent, not isPlaying (false while buffering).
     // The native HTTP/file subtitle reload attaches and prepares a new player

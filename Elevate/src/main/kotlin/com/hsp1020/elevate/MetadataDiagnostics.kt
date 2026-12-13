@@ -137,8 +137,15 @@ internal class MetadataDiagnostics(private val application: Application) :
     private class NetworkTiming(private val identity: String) : EventListener() {
         private val id = MetaTrace.next()
         private var started = MetaTrace.now()
-        private fun event(stage: String, extra: String = "") =
-            MetaTrace.log("HTTP", "id=$id $identity event=$stage ms=${MetaTrace.now() - started} $extra")
+        private var lastPhase = "START"
+        private var phaseStart = started
+        private fun event(stage: String, extra: String = "") {
+            val now = MetaTrace.now()
+            val phase = if (stage == "FAIL") " last=$lastPhase phaseMs=${now - phaseStart}" else ""
+            lastPhase = stage
+            phaseStart = now
+            MetaTrace.log("HTTP", "id=$id $identity event=$stage ms=${now - started}$phase $extra")
+        }
         override fun callStart(call: Call) { started = MetaTrace.now(); event("START") }
         override fun dnsStart(call: Call, domainName: String) = event("DNS_START")
         override fun dnsEnd(call: Call, domainName: String, inetAddressList: List<InetAddress>) =

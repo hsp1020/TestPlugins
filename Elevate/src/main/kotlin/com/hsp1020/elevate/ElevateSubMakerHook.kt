@@ -259,6 +259,9 @@ internal object ElevateSubMakerHook {
 
     private const val LOCAL = "https://elevate-submaker.invalid/"
     fun isLocal(url: String) = url.startsWith(LOCAL)
+    // Only call with a generated translation, never an arbitrary subtitle path.
+    fun aliasFor(track: SubtitleData) = LOCAL + track.url.substringAfterLast('/')
+    fun isProtectedAlias(name: String, urls: Set<String>) = LOCAL + name in urls
     private fun index(ctx: Context) = ctx.getSharedPreferences("ElevateSubMakerIndex", Context.MODE_PRIVATE)
 
     fun forgetTranslation(ctx: Context, name: String) = index(ctx).edit().remove(name).apply()
@@ -269,7 +272,7 @@ internal object ElevateSubMakerHook {
             .put("config", config).put("target", track.originalName).put("suffix", track.nameSuffix)
             .put("lang", track.languageCode).put(key.toString(), true)
         index(ctx).edit().putString(name, meta.toString()).apply()
-        addToCache(key, listOf(track.copy(url = LOCAL + name, origin = SubtitleOrigin.URL)))
+        addToCache(key, listOf(track.copy(url = aliasFor(track), origin = SubtitleOrigin.URL)))
     }
 
     private fun translations(ctx: Context, key: Pair<String, Int>): List<SubtitleData> {

@@ -203,6 +203,7 @@ internal class EmbeddedTextSession(private val onProgress: (String) -> Unit = {}
         return try {
             read()
         } catch (pending: ElevateHostAccess.IndexPending) {
+            SubtitleSwitchDiagnostics.log("MKV_INDEX_WAIT", "track=${key.track} generation=$generation")
             if (withTimeoutOrNull(10_000L) { signal.await() } == null) throw pending
             read()
         }
@@ -250,9 +251,11 @@ internal class EmbeddedTextSession(private val onProgress: (String) -> Unit = {}
         val key = Key(uri, sub.url.toInt())
         if (enabled) managingOffsets = true
         ready[key]?.let {
+            SubtitleSwitchDiagnostics.log("MKV_HIT", "track=${key.track} source=session")
             return CompletableDeferred(it)
         }
         pending[key]?.takeIf { it.isActive }?.let {
+            SubtitleSwitchDiagnostics.log("MKV_HIT", "track=${key.track} source=inflight")
             if (translationOnly === it) translationOnly = null
             return it
         }
@@ -265,8 +268,14 @@ internal class EmbeddedTextSession(private val onProgress: (String) -> Unit = {}
         val label = remote?.name ?: link.second?.name.orEmpty()
         lateinit var task: Deferred<SubtitleData>
         task = scope.async(start = CoroutineStart.LAZY) {
+            val start = System.nanoTime()
+            fun elapsed() = (System.nanoTime() - start) / 1_000_000L
+            val id = "track=${key.track} generation=$sourceGeneration"
+            var stage = "index"
             try {
                 val native = index(f, key)
+                val indexMs = elapsed()
+                stage = "queue"
                 ensureActive()
                 check(epoch == session && sourceGeneration == generation && episode == vm.state.instance &&
                     ElevateHostAccess.currentLink(f)?.location() == uri) { "source-changed-before-index" }
@@ -283,6 +292,8 @@ internal class EmbeddedTextSession(private val onProgress: (String) -> Unit = {}
                 progress[key] = 0
                 if (source == uri) notifyProgress(sub.url)
                 sourceReader.gate.withLock {
+                    val queueMs = elapsed() - indexMs
+                    stage = "disk"
                     val file = withContext(Dispatchers.IO) {
                         val report: suspend (Int) -> Unit = { percent ->
                             withContext(Dispatchers.Main.immediate) {
@@ -294,6 +305,10 @@ internal class EmbeddedTextSession(private val onProgress: (String) -> Unit = {}
                         }
                         val diskKey = sourceReader.request?.let { cacheKey(it, key.track, native) }
                         val stored = diskKey?.let { readStored(ctx, it) }
+                        val beforeRead = elapsed()
+                        SubtitleSwitchDiagnostics.log("MKV_SOURCE", "$id points=${native.points.size} indexMs=$indexMs " +
+                            "queueMs=$queueMs diskMs=${beforeRead - indexMs - queueMs} diskHit=${stored != null} remote=${remote != null}")
+                        stage = "extract"
                         val bytes = if (stored != null) {
                             report(100)
                             stored
@@ -308,6 +323,7 @@ internal class EmbeddedTextSession(private val onProgress: (String) -> Unit = {}
                             extracted
                         }
                         ensureActive()
+                        stage = "write"
                         dir.mkdirs()
                         File.createTempFile("track-", ".srt", dir).apply { writeBytes(bytes) }
                     }
@@ -318,6 +334,7 @@ internal class EmbeddedTextSession(private val onProgress: (String) -> Unit = {}
                     sub.copy(url = Uri.fromFile(file).toString(), nameSuffix = suffix,
                         origin = SubtitleOrigin.DOWNLOADED_FILE, mimeType = "application/x-subrip",
                         headers = emptyMap()).also {
+                        stage = "ready"
                         ready[key] = it
                         if (source != uri) publishPortable(f, vm)
                     }
@@ -325,6 +342,7 @@ internal class EmbeddedTextSession(private val onProgress: (String) -> Unit = {}
             } catch (e: LinkageError) {
                 throw IOException("Embedded subtitle extractor unavailable", e)
             } finally {
+                SubtitleSwitchDiagnostics.log("MKV_END", "$id stage=$stage ms=${elapsed()} cancelled=${!isActive}")
                 if (epoch == session && pending[key] === task) {
                     pending.remove(key)
                     captured.remove(key)

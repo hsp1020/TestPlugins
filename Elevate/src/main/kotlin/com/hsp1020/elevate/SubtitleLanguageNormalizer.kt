@@ -864,7 +864,7 @@ internal class SubtitleLanguageNormalizer(private val application: Application) 
                 val ctx = f.context ?: return@launch
                 val play = media.playWhenReady
                 runCatching {
-                    if (ElevateHostAccess.select(f, best) == true) {
+                    if (ElevateHostAccess.select(f, best, "auto") == true) {
                         f.player.saveData()
                         f.player.reloadPlayer(ctx)
                         if (play) f.player.handleEvent(CSPlayerEvent.Play)
@@ -921,7 +921,7 @@ internal class SubtitleLanguageNormalizer(private val application: Application) 
             return
         }
         val selected = runCatching {
-            ElevateHostAccess.select(playerFragment, chosen)
+            ElevateHostAccess.select(playerFragment, chosen, "picker")
         }.getOrNull() ?: return
         if (selected) {
             val player = playerFragment.player

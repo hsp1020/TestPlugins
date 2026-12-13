@@ -542,7 +542,7 @@ internal class EmbeddedSubtitleController(private val application: Application, 
         // Update both GeneratorPlayer and CS3IPlayer so onRenderFirst cannot
         // reapply a stale track. Never reload the video from a track callback.
         runCatching {
-            if (ElevateHostAccess.select(f, target) != false) {
+            if (ElevateHostAccess.select(f, target, "trackChange") != false) {
                 current.trackSelectionParameters = current.trackSelectionParameters.buildUpon()
                     .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
                     .setOverrideForType(TrackSelectionOverride(group.mediaTrackGroup, index))

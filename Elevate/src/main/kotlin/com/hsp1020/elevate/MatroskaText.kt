@@ -100,6 +100,18 @@ internal class MatroskaText(
         @Volatile private var batch = 0
         private var parallel = PARALLEL
         private var multipartLimit = 4
+        // The session serializes tracks per reader. Only aggregate once per extraction.
+        private class Stats {
+            val requests = AtomicInteger()
+            val inFlight = AtomicInteger()
+            val peak = AtomicLong()
+            val payload = AtomicLong()
+            val busy = AtomicInteger()
+            val timeouts = AtomicInteger()
+            val followUps = AtomicInteger()
+            val slowest = AtomicLong()
+        }
+        private var stats = Stats()
         private data class Attempt(val generation: Long, val limit: Int, val single: Boolean = true)
         private val controlLock = Any()
         @Volatile private var control = Attempt(0L, 1)
@@ -177,7 +189,16 @@ internal class MatroskaText(
                 // Capture after cooldown and retry-gate acquisition, immediately
                 // before enqueue. A retry is a new attempt, not an old response.
                 submitted = control
-                return get(group.map(::clamp))
+                val started = now()
+                val metrics = stats
+                metrics.requests.incrementAndGet()
+                recordMax(metrics.peak, metrics.inFlight.incrementAndGet().toLong())
+                try {
+                    return get(group.map(::clamp))
+                } finally {
+                    metrics.inFlight.decrementAndGet()
+                    recordMax(metrics.slowest, now() - started)
+                }
             }
             var retry = false
             while (true) {
@@ -186,8 +207,8 @@ internal class MatroskaText(
                 } catch (e: IOException) {
                     currentCoroutineContext().ensureActive()
                     val wait = when (e) {
-                        is Busy -> e.retryMs
-                        is java.io.InterruptedIOException -> 1000L
+                        is Busy -> { stats.busy.incrementAndGet(); e.retryMs }
+                        is java.io.InterruptedIOException -> { stats.timeouts.incrementAndGet(); 1000L }
                         else -> throw e
                     }
                     recordPressure(submitted)
@@ -199,8 +220,11 @@ internal class MatroskaText(
             }
         }
 
-        suspend fun single(range: LongRange): ByteArray =
-            cached(listOf(range)).firstOrNull() ?: fetch(listOf(range)).single()
+        suspend fun single(range: LongRange): ByteArray {
+            cached(listOf(range)).firstOrNull()?.let { return it }
+            stats.followUps.incrementAndGet()
+            return fetch(listOf(range)).single()
+        }
 
         private fun plan(ranges: List<LongRange>, indices: List<Int>, gap: Long): List<Span> {
             val spans = ArrayList<Span>()
@@ -225,7 +249,10 @@ internal class MatroskaText(
         // its worker slot. No global 64-cue barrier or separate header phase.
         suspend fun stream(ranges: List<LongRange>, consume: suspend (Int, ByteArray, Int) -> Unit): Unit = coroutineScope {
             resetControl(1)
+            stats = Stats()
+            val started = now()
             val hits = cached(ranges)
+            val cacheMs = now() - started
             val missing = ranges.indices.filter { hits[it] == null }
             parallel = profile(origin)?.limit ?: PARALLEL
             var limit = parallel
@@ -362,6 +389,10 @@ internal class MatroskaText(
                 results.close()
             } finally {
                 backoff()
+                SubtitleSwitchDiagnostics.log("MKV_RANGES", "reader=${System.identityHashCode(this@HttpRanges)} " +
+                    "ms=${now() - started} cacheMs=$cacheMs hits=${ranges.size - missing.size}/${ranges.size} " +
+                    "batch=$batch limit=$limit peak=${stats.peak} calls=${stats.requests} extra=${stats.followUps} " +
+                    "payloadBytes=${stats.payload} busy=${stats.busy} timeouts=${stats.timeouts} maxMs=${stats.slowest}")
             }
         }
 
@@ -436,6 +467,7 @@ internal class MatroskaText(
                 if (covered.isEmpty() || end - start >= remaining || covered.any { it.first in parts })
                     throw UnsupportedBatch("range-coverage")
                 val data = source.readByteArray(end - start + 1)
+                stats.payload.addAndGet(data.size.toLong())
                 remaining -= data.size
                 for (span in covered) parts[span.first] = data.copyOfRange(
                     (span.first - start).toInt(), minOf(data.size.toLong(), span.last - start + 1).toInt())
@@ -510,6 +542,7 @@ internal class MatroskaText(
             require(cluster.id == 0x1f43b675L && cluster.start in 5..12) { "cluster-id" }
             return cluster.start
         }
+        val headerStart = now()
         val cachedHeaders = cached?.invoke(missing.map { it..it + 11 })
         if (cachedHeaders != null) {
             for ((i, pos) in missing.withIndex()) {
@@ -519,6 +552,8 @@ internal class MatroskaText(
                 }
             }
         }
+        val headerMs = now() - headerStart
+        val tails = AtomicInteger()
         val payload = AtomicLong()
         val done = AtomicInteger()
         val pendingHeaders = ConcurrentHashMap<Long, CompletableDeferred<Int>>()
@@ -571,9 +606,10 @@ internal class MatroskaText(
             require(e.id in listOf(0xa0L, 0xa3L) && e.end - start <= 65536) { "subtitle-block-id-or-size" }
             require(payload.addAndGet((e.end - start).toLong()) <= MAX)
             val head = window.copyOfRange(start, minOf(e.end, window.size))
-            val data = if (e.end > window.size)
+            val data = if (e.end > window.size) {
+                tails.incrementAndGet()
                 head + read(listOf(span.first - from + window.size until span.first - from + e.end)).single()
-            else head
+            } else head
             val group = data.element(0)
             require(group.end == data.size)
             val block = if (group.id == 0xa0L) group.child(0xa1)!! else group
@@ -602,6 +638,8 @@ internal class MatroskaText(
             out.append(++count).append('\n').append(line)
             require(out.length <= MAX)
         }
+        SubtitleSwitchDiagnostics.log("MKV_TEXT", "track=$track cues=$count/${points.size} tails=$tails " +
+            "clusterCacheMs=$headerMs clusters=${clusters.size} blocksBytes=$payload")
         return out.toString().toByteArray().also { require(it.size in 1..MAX) { "no-valid-text-cues" } }
     }
 }
