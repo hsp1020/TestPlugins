@@ -68,6 +68,16 @@ class DaddyLiveExtractor : ExtractorApi() {
         internal fun onPlayerCreated() = DaddyLiveDembed.playerEntered()
     }
 
+    // Temporary diagnostics; no URL queries, cookies, headers or response bodies.
+    private object DLiveTrace {
+        fun now(): Long = android.os.SystemClock.elapsedRealtime()
+        fun log(stage: String, address: String, detail: String, started: Long? = null) {
+            val host = runCatching { Uri.parse(address).host }.getOrNull() ?: "-"
+            val ms = started?.let { now() - it } ?: -1L
+            android.util.Log.i("DaddyLiveTrace", "stage=$stage host=$host key=${UrlKey.pathKey(address)} ms=$ms $detail")
+        }
+    }
+
     private object UrlKey {
         private const val HEX = "0123456789abcdef"
         private fun digest(raw: String): String = try {
@@ -149,11 +159,14 @@ class DaddyLiveExtractor : ExtractorApi() {
 
         val entryUrl = "$entryOrigin/watch.php?id=${selected.streamId}"
         val episodeEpoch = DaddyLiveDembed.selectEpisode(entryUrl)
+        val extractionStarted = DLiveTrace.now()
+        DLiveTrace.log("EXTRACT", entryUrl, "event=START")
         val candidates = discoverPlayerCandidates(
             entryOrigin = entryOrigin,
             entryUrl = entryUrl,
             streamId = selected.streamId
         )
+        DLiveTrace.log("CANDIDATES", entryUrl, "count=${candidates.size} players=${candidates.joinToString(",") { it.player }}")
         if (candidates.isEmpty()) return
 
         // Start stream, player and watch in parallel; then try plus, cast and casting.
@@ -168,11 +181,14 @@ class DaddyLiveExtractor : ExtractorApi() {
                     var index = slot
                     while (index < candidates.size && DaddyLiveDembed.isEpisodeCurrent(entryUrl, episodeEpoch)) {
                         val candidate = candidates[index]
+                        val candidateStarted = DLiveTrace.now()
+                        DLiveTrace.log("PLAYER", candidate.url, "player=${candidate.player} event=START")
                         try {
                             val sourceName = "${selected.channelName} - ${candidate.player}"
                             val link = withTimeoutOrNull(35000L) {
                                 extractVideo(candidate.url, sourceName, entryUrl, sharedDembed)
                             }
+                            DLiveTrace.log("PLAYER", candidate.url, "player=${candidate.player} result=${if (link == null) "NO_LINK" else "LINK"} current=${DaddyLiveDembed.isEpisodeCurrent(entryUrl, episodeEpoch)}", candidateStarted)
                             if (link != null && DaddyLiveDembed.isEpisodeCurrent(entryUrl, episodeEpoch)) {
                                 val original = if (candidate.player == "player")
                                     DaddyLiveDembed.wrapDirectHls(link, episodeEpoch) else link
@@ -201,14 +217,17 @@ class DaddyLiveExtractor : ExtractorApi() {
                                 }
                             }
                         } catch (cancel: CancellationException) {
+                            DLiveTrace.log("PLAYER", candidate.url, "player=${candidate.player} result=CANCELLED", candidateStarted)
                             throw cancel
-                        } catch (_: Exception) {
+                        } catch (e: Exception) {
+                            DLiveTrace.log("PLAYER", candidate.url, "player=${candidate.player} result=ERROR type=${e.javaClass.simpleName}", candidateStarted)
                         }
                         index = next.getAndIncrement()
                     }
                 }
             }
         }
+        DLiveTrace.log("EXTRACT", entryUrl, "event=END", extractionStarted)
     }
 
     /*
@@ -222,6 +241,7 @@ class DaddyLiveExtractor : ExtractorApi() {
         entryUrl: String,
         streamId: String
     ): List<PlayerCandidate> {
+        val started = DLiveTrace.now()
         val discovered = linkedMapOf<String, String>()
 
         try {
@@ -235,6 +255,7 @@ class DaddyLiveExtractor : ExtractorApi() {
             )
 
 
+            DLiveTrace.log("ENTRY_HTTP", entryUrl, "http=${response.code}", started)
             if (response.isSuccessful) {
                 val html = response.text
 
@@ -302,6 +323,7 @@ class DaddyLiveExtractor : ExtractorApi() {
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
+            DLiveTrace.log("ENTRY_HTTP", entryUrl, "error=${e.javaClass.simpleName}", started)
         }
 
         /*
@@ -339,6 +361,7 @@ class DaddyLiveExtractor : ExtractorApi() {
         parentReferer: String?,
         sharedDembed: ConcurrentHashMap<String, CompletableDeferred<ExtractorLink?>> = ConcurrentHashMap()
     ): ExtractorLink? {
+        val started = DLiveTrace.now()
         try {
             currentCoroutineContext().ensureActive()
 
@@ -360,6 +383,7 @@ class DaddyLiveExtractor : ExtractorApi() {
             )
 
 
+            DLiveTrace.log("PLAYER_HTTP", url, "http=${response.code}", started)
             if (!response.isSuccessful) {
                 return null
             }
@@ -377,10 +401,13 @@ class DaddyLiveExtractor : ExtractorApi() {
         } catch (e: CancellationException) {
             throw e
         } catch (e: SocketTimeoutException) {
+            DLiveTrace.log("PLAYER_HTTP", url, "error=${e.javaClass.simpleName}", started)
             return null
         } catch (e: IOException) {
+            DLiveTrace.log("PLAYER_HTTP", url, "error=${e.javaClass.simpleName}", started)
             return null
         } catch (e: Exception) {
+            DLiveTrace.log("PLAYER_HTTP", url, "error=${e.javaClass.simpleName}", started)
             return null
         }
     }
@@ -462,6 +489,7 @@ class DaddyLiveExtractor : ExtractorApi() {
     ): Boolean {
         currentCoroutineContext().ensureActive()
 
+        val started = DLiveTrace.now()
         return try {
             val response = app.get(
                 url,
@@ -469,15 +497,18 @@ class DaddyLiveExtractor : ExtractorApi() {
                 timeout = 5
             )
 
+            DLiveTrace.log("DIRECT_MANIFEST_HTTP", url, "http=${response.code}", started)
             if (!response.isSuccessful) {
                 return false
             }
             val body = response.text.trimStart()
             val valid = body.startsWith("#EXTM3U") && probeDirectSegments(url, body, headers)
+            DLiveTrace.log("DIRECT_MANIFEST", url, "hls=${body.startsWith("#EXTM3U")} playable=$valid", started)
             valid
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
+            DLiveTrace.log("DIRECT_MANIFEST", url, "error=${e.javaClass.simpleName}", started)
             false
         }
     }
@@ -521,16 +552,26 @@ class DaddyLiveExtractor : ExtractorApi() {
                 currentCoroutineContext().ensureActive()
                 val target = resolveUrl(base, item) ?: continue
                 if (URL(target).path.endsWith(".m3u8", true)) { variant = target; continue }
+                val started = DLiveTrace.now()
                 val response = try { app.get(target, headers = headers, timeout = 4) }
-                    catch (e: CancellationException) { throw e } catch (_: Exception) { null }
+                    catch (e: CancellationException) { throw e } catch (e: Exception) {
+                        DLiveTrace.log("DIRECT_SEGMENT", target, "error=${e.javaClass.simpleName}", started)
+                        null
+                    }
                 val buf = ByteArray(576)
                 val n = try { response?.takeIf { it.isSuccessful }?.body?.byteStream()?.use { readMediaPrefix(it, buf) } ?: 0 } catch (_: Exception) { 0 }
                 val valid = validMediaPrefix(buf, n, playlist)
+                DLiveTrace.log("DIRECT_SEGMENT", target, "http=${response?.code} bytes=$n valid=$valid", started)
                 if (valid) return true
             }
             if (variant == null) return false
+            val variantStarted = DLiveTrace.now()
             val next = try { app.get(variant, headers = headers, timeout = 5) }
-                catch (e: CancellationException) { throw e } catch (_: Exception) { null }
+                catch (e: CancellationException) { throw e } catch (e: Exception) {
+                    DLiveTrace.log("DIRECT_VARIANT", variant, "error=${e.javaClass.simpleName}", variantStarted)
+                    null
+                }
+            DLiveTrace.log("DIRECT_VARIANT", variant, "http=${next?.code}", variantStarted)
             if (next?.isSuccessful != true || !next.text.trimStart().startsWith("#EXTM3U")) return false
             playlist = next.text; base = variant
         }
@@ -584,6 +625,7 @@ class DaddyLiveExtractor : ExtractorApi() {
         }
 
         val nested = collectNestedCandidates(pageUrl, payload)
+        DLiveTrace.log("PARSE", pageUrl, "depth=$depth direct=${directM3u8Candidates.size} nested=${nested.size}")
         for (candidate in nested) {
             currentCoroutineContext().ensureActive()
             crawlChild(candidate, pageUrl, sourceName, depth, visited, sharedDembed)?.let { return it }
@@ -727,6 +769,7 @@ class DaddyLiveExtractor : ExtractorApi() {
             return DaddyLiveDembed.extract(childUrl, parentUrl, sourceName, sharedDembed)
         }
 
+        val started = DLiveTrace.now()
         return try {
             currentCoroutineContext().ensureActive()
 
@@ -740,6 +783,7 @@ class DaddyLiveExtractor : ExtractorApi() {
                 timeout = 5
             )
 
+            DLiveTrace.log("CHILD_HTTP", childUrl, "depth=$depth http=${response.code}", started)
             if (!response.isSuccessful) {
                 return null
             }
@@ -754,6 +798,7 @@ class DaddyLiveExtractor : ExtractorApi() {
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
+            DLiveTrace.log("CHILD_HTTP", childUrl, "depth=$depth error=${e.javaClass.simpleName}", started)
             null
         }
     }
@@ -1020,6 +1065,7 @@ class DaddyLiveExtractor : ExtractorApi() {
         private fun fetchPlayerScript(
             url: String, requested: Map<String, String>, session: Session
         ): ByteArray? {
+            val started = DLiveTrace.now()
             var connection: HttpURLConnection? = null
             return try {
                 val active = URL(url).openConnection() as HttpURLConnection
@@ -1038,6 +1084,7 @@ class DaddyLiveExtractor : ExtractorApi() {
                     active.setRequestProperty("User-Agent", session.userAgent)
                 scriptCookie(url)?.let { active.setRequestProperty("Cookie", it) }
                 val code = active.responseCode
+                DLiveTrace.log("PLAYER_JS_HTTP", url, "http=$code", started)
                 if (code != 200 || !active.url.host.equals("dembed.st", true)) {
                     return null
                 }
@@ -1058,6 +1105,7 @@ class DaddyLiveExtractor : ExtractorApi() {
                 val bytes = out.toByteArray().takeIf { it.isNotEmpty() } ?: return null
                 bytes
             } catch (e: Exception) {
+                DLiveTrace.log("PLAYER_JS_HTTP", url, "error=${e.javaClass.simpleName}", started)
                 null
             } finally {
                 connection?.disconnect()
@@ -1367,6 +1415,7 @@ class DaddyLiveExtractor : ExtractorApi() {
                         val body = message.optString("body")
                         val status = message.optInt("http", -1)
                         val truncated = message.optBoolean("truncated", false)
+                        DLiveTrace.log("BROWSER_RESPONSE", target, "kind=$kind http=$status truncated=$truncated bytes=${body.length}")
                         responseState(kind, status, target, body, truncated)
                     }
                     "native_start" -> { jsMediaRequests.incrementAndGet() }
@@ -1579,6 +1628,8 @@ class DaddyLiveExtractor : ExtractorApi() {
         private suspend fun extractDistinct(
             embedded: String, parent: String, name: String, previousId: String? = null
         ): ExtractorLink? {
+            val started = DLiveTrace.now()
+            DLiveTrace.log("WEBVIEW", embedded, "event=START")
             val initialEpoch = sessionEpoch
             val session = Session(parent, embedded, previousId ?: UUID.randomUUID().toString().replace("-", ""))
             pendingSessions[session.id] = session
@@ -1621,12 +1672,30 @@ class DaddyLiveExtractor : ExtractorApi() {
                             view.addJavascriptInterface(session, "DaddyResponseTrace")
                             view.webChromeClient = WebChromeClient()
                             view.webViewClient = object : WebViewClient() {
+                                override fun onReceivedSslError(
+                                    view: WebView?, handler: android.webkit.SslErrorHandler?,
+                                    error: android.net.http.SslError?
+                                ) {
+                                    DLiveTrace.log("WEBVIEW_SSL", error?.url.orEmpty(),
+                                        "primary=${error?.primaryError}", started)
+                                    super.onReceivedSslError(view, handler, error)
+                                }
+
+                                override fun onReceivedError(
+                                    view: WebView?, request: WebResourceRequest?, error: android.webkit.WebResourceError?
+                                ) {
+                                    DLiveTrace.log("WEBVIEW_ERROR", request?.url?.toString().orEmpty(),
+                                        "main=${request?.isForMainFrame} code=${error?.errorCode}", started)
+                                    super.onReceivedError(view, request, error)
+                                }
+
                                 override fun onReceivedHttpError(
                                     view: WebView?, request: WebResourceRequest?, errorResponse: WebResourceResponse?
                                 ) {
                                     val target = request?.url?.toString().orEmpty()
                                     val path = request?.url?.path.orEmpty()
                                     val status = errorResponse?.statusCode ?: -1
+                                    DLiveTrace.log("WEBVIEW_HTTP", target, "http=$status main=${request?.isForMainFrame}", started)
                                     if (path == "/api/playlist-token") {
                                         session.authHttpError = status
                                     } else if (path.endsWith(".m3u8", true)) {
@@ -1675,6 +1744,7 @@ class DaddyLiveExtractor : ExtractorApi() {
                                         uri.path?.contains("/premium") == true &&
                                         uri.path?.substringAfterLast("/") == "index.m3u8"
                                     ) {
+                                        DLiveTrace.log("WEBVIEW_MANIFEST", address, "event=DETECTED", started)
                                         session.captureManifest(request)
                                         val signed = !uri.getQueryParameter("t").isNullOrBlank()
                                         // Allow the browser's own token exchange to finish before validating HLS.
@@ -1737,6 +1807,7 @@ class DaddyLiveExtractor : ExtractorApi() {
                     }
                 }
             }
+            DLiveTrace.log("WEBVIEW", embedded, "captured=${!captured.isNullOrBlank()} probe=${session.probeInstalled} authHttp=${session.authHttpError}", started)
             if (captured.isNullOrBlank()) {
                 session.close()
                 return null
@@ -1752,10 +1823,12 @@ class DaddyLiveExtractor : ExtractorApi() {
             val signed = !Uri.parse(actual).getQueryParameter("t").isNullOrBlank()
             if (signed && session.browserManifestBody == null &&
                 actual == session.rejectedSignedManifest) {
+                DLiveTrace.log("WEBVIEW_MANIFEST", actual, "result=REJECTED", started)
                 session.close()
                 return null
             }
             if (session.authHttpError == 403 && !signed) {
+                DLiveTrace.log("WEBVIEW_MANIFEST", actual, "result=AUTH_HTTP_403", started)
                 session.close()
                 return null
             }
@@ -1770,6 +1843,7 @@ class DaddyLiveExtractor : ExtractorApi() {
                 if (response != null) {
                 } else {
                 }
+                DLiveTrace.log("WEBVIEW_MANIFEST_HTTP", actual, "browserBody=${browserBody != null} http=${response?.code}", started)
                 val body = browserBody ?: response?.takeIf { it.isSuccessful }?.text
                 if (body == null) {
                     session.close()
@@ -1777,6 +1851,7 @@ class DaddyLiveExtractor : ExtractorApi() {
                 } else {
                     val playlist = decodePlaylist(body, session)
                     if (playlist == null || !playlist.trimStart().startsWith("#EXTM3U")) {
+                        DLiveTrace.log("WEBVIEW_MANIFEST", actual, "result=INVALID_HLS", started)
                         session.close()
                         null
                     } else {
@@ -1786,6 +1861,7 @@ class DaddyLiveExtractor : ExtractorApi() {
                             session.nativeRequestCount.get() == 0 && session.jsMediaRequests.get() == 0
                         if (waitForNative) delay(700)
                         if (!probePlayable(session, playlist, actual)) {
+                            DLiveTrace.log("WEBVIEW_SEGMENTS", actual, "result=NO_PLAYABLE_SEGMENT", started)
                             delay(280)
                             session.close()
                             null
@@ -1837,6 +1913,7 @@ class DaddyLiveExtractor : ExtractorApi() {
                 session.close()
                 throw cancel
             } catch (e: Exception) {
+                DLiveTrace.log("WEBVIEW_MANIFEST", actual, "error=${e.javaClass.simpleName}", started)
                 session.close()
                 null
             }
@@ -1865,16 +1942,19 @@ class DaddyLiveExtractor : ExtractorApi() {
             val targets = (verified + if (stableLive)
                 (available.drop(1).take(2) + available.take(1)) else available.take(3))
                 .distinct().take(3)
+            DLiveTrace.log("WEBVIEW_SEGMENTS", manifestUrl, "targets=${targets.size}")
             if (targets.isEmpty()) return false
             for ((index, target) in targets.withIndex()) {
                 currentCoroutineContext().ensureActive()
                 val requestUrl = session.actualSegment(target)
                 val forwarded = session.mediaHeaders(requestUrl)
+                val segmentStarted = DLiveTrace.now()
                 val client = try {
                     app.get(requestUrl, headers = forwarded, timeout = 4)
                 } catch (e: CancellationException) {
                     throw e
-                } catch (_: Exception) {
+                } catch (e: Exception) {
+                    DLiveTrace.log("WEBVIEW_SEGMENT", requestUrl, "error=${e.javaClass.simpleName}", segmentStarted)
                     null
                 }
                 val prefix = ByteArray(576)
@@ -1892,6 +1972,7 @@ class DaddyLiveExtractor : ExtractorApi() {
                     client?.takeIf { it.isSuccessful }?.body?.byteStream()
                         ?.use { readMediaPrefix(it, prefix) } ?: 0
                 } catch (_: Exception) { 0 }
+                DLiveTrace.log("WEBVIEW_SEGMENT", requestUrl, "http=${client?.code} bytes=$n", segmentStarted)
                 if (client?.isSuccessful == true && validMediaPrefix(prefix, n, playlist)) {
                     if (stableLive && index == 0 && target == available[1])
                         session.skipInitialTail = true
@@ -1924,6 +2005,7 @@ class DaddyLiveExtractor : ExtractorApi() {
                 }
                 val browser = session.browserRequest("segment", requestUrl)
                 val chunk = browser?.bytes
+                DLiveTrace.log("WEBVIEW_SEGMENT_BROWSER", requestUrl, "http=${browser?.status} bytes=${chunk?.size ?: 0}", segmentStarted)
                 if (browser?.status in 200..299 && chunk != null &&
                     validMediaPrefix(chunk, chunk.size, playlist)) {
                     session.segmentTransport = "browser"
