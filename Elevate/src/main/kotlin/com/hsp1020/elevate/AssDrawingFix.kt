@@ -84,7 +84,13 @@ internal class AssDrawingFix(private val application: Application) : Application
 
     private class Parser(
         private val original: SubtitleParser, private val gate: Gate, private val sampleColumns: Int
-    ) : SubtitleParser by original {
+    ) : SubtitleParser {
+        // Media3 is compile-only: host D8 may expose Java default methods as
+        // abstract interface methods. Emit every method on this plugin class.
+        override fun reset() = original.reset()
+
+        override fun getCueReplacementBehavior(): Int = original.getCueReplacementBehavior()
+
         private fun filtered(data: ByteArray, offset: Int, length: Int): ByteArray? =
             if (!gate.allows()) null else try {
                 AssDrawingFilter.filter(data, offset, length, sampleColumns)
@@ -109,7 +115,12 @@ internal class AssDrawingFix(private val application: Application) : Application
     }
 
     private class ParserFactory(private val original: SubtitleParser.Factory, private val gate: Gate) :
-        SubtitleParser.Factory by original {
+        SubtitleParser.Factory {
+        override fun supportsFormat(format: Format): Boolean = original.supportsFormat(format)
+
+        override fun getCueReplacementBehavior(format: Format): Int =
+            original.getCueReplacementBehavior(format)
+
         override fun create(format: Format): SubtitleParser {
             val parser = original.create(format)
             return if (gate.allows() && format.sampleMimeType == MimeTypes.TEXT_SSA)
@@ -118,7 +129,9 @@ internal class AssDrawingFix(private val application: Application) : Application
     }
 
     private class DecoderFactory(val original: SubtitleDecoderFactory, private val gate: Gate) :
-        SubtitleDecoderFactory by original {
+        SubtitleDecoderFactory {
+        override fun supportsFormat(format: Format): Boolean = original.supportsFormat(format)
+
         override fun createDecoder(format: Format): SubtitleDecoder {
             val decoder = original.createDecoder(format)
             if (gate.allows() && decoder is DelegatingSubtitleDecoder) {
