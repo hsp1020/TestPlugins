@@ -58,12 +58,18 @@ internal class EmbeddedTextSession(private val onProgress: (String) -> Unit = {}
             return digest.digest().joinToString("") { "%02x".format(it.toInt() and 255) }
         }
 
+        // Share the exact extraction cache file with the episode download index.
+        fun cachedFile(ctx: Context, key: String, extension: String): File? {
+            if (key.length != 64 || key.any { it !in '0'..'9' && it !in 'a'..'f' } ||
+                extension !in setOf("srt", "ass", "ssa")) return null
+            val file = File(ctx.cacheDir, "elevate-mkv-srt/$key.$extension")
+            return file.takeIf { it.isFile && it.length() in 1L..CACHE_MAX.toLong() &&
+                System.currentTimeMillis() - it.lastModified() in 0L..CACHE_TTL }
+        }
+
         private fun readStored(ctx: Context, key: String, extension: String): ByteArray? = synchronized(diskLock) {
             runCatching {
-                val file = File(ctx.cacheDir, "elevate-mkv-srt/$key.$extension")
-                if (file.length() !in 1L..CACHE_MAX.toLong() ||
-                    System.currentTimeMillis() - file.lastModified() !in 0L..CACHE_TTL) return@runCatching null
-                file.readBytes().takeIf { it.isNotEmpty() && it.size <= CACHE_MAX }
+                cachedFile(ctx, key, extension)?.readBytes()?.takeIf { it.isNotEmpty() && it.size <= CACHE_MAX }
             }.getOrNull()
         }
 
@@ -303,6 +309,7 @@ internal class EmbeddedTextSession(private val onProgress: (String) -> Unit = {}
         require(remote == null || remote.type == ExtractorLinkType.VIDEO) { "not-progressive-video" }
         makeRoom(f, vm)
         val label = remote?.name ?: link.second?.name.orEmpty()
+        val media = if (enabled) ElevateSubMakerHook.mediaKey(ctx, vm) else null
         lateinit var task: Deferred<SubtitleData>
         task = scope.async(start = CoroutineStart.LAZY) {
             val start = System.nanoTime()
@@ -332,6 +339,7 @@ internal class EmbeddedTextSession(private val onProgress: (String) -> Unit = {}
                     val queueMs = elapsed() - indexMs
                     stage = "disk"
                     var legacyHash: String? = null
+                    var registeredKey: String? = null
                     val file = withContext(Dispatchers.IO) {
                         val report: suspend (Int) -> Unit = { percent ->
                             withContext(Dispatchers.Main.immediate) {
@@ -368,6 +376,17 @@ internal class EmbeddedTextSession(private val onProgress: (String) -> Unit = {}
                         }
                         ensureActive()
                         stage = "write"
+                        // Offline sources have no HTTP request key. Give only their extracted
+                        // bytes a bounded disk-cache entry when an episode can be identified.
+                        if (media != null) {
+                            val savedKey = diskKey ?: java.security.MessageDigest.getInstance("SHA-256").apply {
+                                update("mkv-local-v1|$uri|${key.track}|${native.extension}|".toByteArray(Charsets.UTF_8))
+                                update(bytes)
+                            }.digest().joinToString("") { "%02x".format(it.toInt() and 255) }
+                            if (diskKey == null && cachedFile(ctx, savedKey, native.extension) == null)
+                                store(ctx, savedKey, native.extension, bytes)
+                            if (cachedFile(ctx, savedKey, native.extension) != null) registeredKey = savedKey
+                        }
                         dir.mkdirs()
                         File.createTempFile("track-", ".${native.extension}", dir).apply { writeBytes(bytes) }
                     }
@@ -380,6 +399,9 @@ internal class EmbeddedTextSession(private val onProgress: (String) -> Unit = {}
                         headers = emptyMap()).also {
                         stage = "ready"
                         ready[key] = it
+                        if (media != null) registeredKey?.let { hash ->
+                            runCatching { ElevateSubMakerHook.bindEmbedded(ctx, media, hash, native.extension, it) }
+                        }
                         legacyHash?.let { hash -> legacySourceHashes[it.url] = hash }
                         SubtitleSwitchDiagnostics.log("MKV_PORTABLE_READY",
                             "$id file=${SubtitleSwitchDiagnostics.key(it.url)} currentGeneration=$generation carried=${source != uri}")

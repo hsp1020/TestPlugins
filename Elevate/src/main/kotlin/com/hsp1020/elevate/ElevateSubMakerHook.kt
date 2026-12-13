@@ -14,6 +14,11 @@ import com.lagradost.cloudstream3.SubtitleFile
 import com.lagradost.cloudstream3.newSubtitleFile
 import com.lagradost.cloudstream3.ui.APIRepository
 import com.lagradost.cloudstream3.ui.player.Cache
+import com.lagradost.cloudstream3.ui.player.ExtractorUri
+import com.lagradost.cloudstream3.ui.player.PlayerGeneratorViewModel
+import com.lagradost.cloudstream3.utils.DOWNLOAD_HEADER_CACHE
+import com.lagradost.cloudstream3.utils.DataStore.getKey
+import com.lagradost.cloudstream3.utils.downloader.DownloadObjects
 import com.lagradost.cloudstream3.ui.player.RepoLinkGenerator
 import com.lagradost.cloudstream3.ui.player.SubtitleData
 import com.lagradost.cloudstream3.ui.player.SubtitleOrigin
@@ -63,6 +68,7 @@ internal object ElevateSubMakerHook {
         if (fragment is ResultFragmentPhone || fragment is ResultFragmentTv) {
             ElevateHttpCallHooks.ensureInstalled()
             detail = WeakReference(ViewModelProvider(fragment)[ResultViewModel2::class.java])
+            context?.let { pruneEmbedded(it) }
         }
     }
 
@@ -86,6 +92,7 @@ internal object ElevateSubMakerHook {
     }
 
     fun stop() {
+        context?.let { pruneEmbedded(it, include = false) }
         context = null
         MainActivity.afterPluginsLoadedEvent -= plugins
         APIHolder.allProviders.withLock {
@@ -177,7 +184,7 @@ internal object ElevateSubMakerHook {
                             subtitleCallback(newSubtitleFile(label, row.url) { headers = row.headers })
                         }
                     }
-                    if (!isCasting && ElevateSubMaker.translationEnabled(ctx)) publish(translations(ctx, key))
+                    if (!isCasting) publish(registered(ctx, key))
                     if (ElevateSubMaker.searchEnabled(ctx)) collect(ctx, ep, gen.page) { publish(it) }
                 } catch (e: CancellationException) { throw e }
                 catch (_: Exception) { }
@@ -270,7 +277,21 @@ internal object ElevateSubMakerHook {
     }
 
     private const val LOCAL = "https://elevate-submaker.invalid/"
+    private const val EMBEDDED = "embedded/"
     fun isLocal(url: String) = url.startsWith(LOCAL)
+    fun isEmbedded(url: String) = url.startsWith(LOCAL + EMBEDDED)
+    fun embeddedEnabled(ctx: Context) = ElevateFeaturePrefs.enabled(ctx, ElevateFeature.EMBEDDED_SUBTITLES)
+
+    fun mediaKey(ctx: Context, vm: PlayerGeneratorViewModel): Pair<String, Int>? {
+        val media = vm.state.generatorState
+        val episode = media?.meta as? ResultEpisode
+        val offline = media?.meta as? ExtractorUri
+        return episode?.let { it.apiName to it.id } ?: offline?.parentId?.let { parent ->
+            val header = ctx.getKey<DownloadObjects.DownloadHeaderCached>(DOWNLOAD_HEADER_CACHE, parent.toString())
+            val id = media?.id
+            if (header != null && id != null) header.apiName to id else null
+        }
+    }
     // Only call with a generated translation, never an arbitrary subtitle path.
     fun aliasForUrl(url: String) = LOCAL + url.substringAfterLast('/')
     fun aliasFor(track: SubtitleData) = aliasForUrl(track.url)
@@ -293,28 +314,85 @@ internal object ElevateSubMakerHook {
         }
     }
 
+    private fun bindCached(ctx: Context, key: Pair<String, Int>, name: String,
+                           track: SubtitleData, meta: JSONObject) {
+        meta.put("target", track.originalName).put("suffix", track.nameSuffix)
+            .put("lang", track.languageCode).put(key.toString(), true)
+        index(ctx).edit().putString(name, meta.toString()).apply()
+        addToCache(key, listOf(track.copy(url = LOCAL + name, origin = SubtitleOrigin.URL)))
+    }
+
     @Synchronized
     fun bindTranslation(ctx: Context, key: Pair<String, Int>, track: SubtitleData, config: String) {
         val name = File(java.net.URI(track.url)).name
-        val meta = JSONObject(index(ctx).getString(name, null) ?: "{}")
-            .put("config", config).put("target", track.originalName).put("suffix", track.nameSuffix)
-            .put("lang", track.languageCode).put(key.toString(), true)
-        index(ctx).edit().putString(name, meta.toString()).apply()
-        addToCache(key, listOf(track.copy(url = aliasFor(track), origin = SubtitleOrigin.URL)))
+        val meta = JSONObject(index(ctx).getString(name, null) ?: "{}").put("config", config)
+        bindCached(ctx, key, name, track, meta)
     }
 
-    private fun translations(ctx: Context, key: Pair<String, Int>): List<SubtitleData> {
-        val config = ElevateSubMaker.configId(ctx) ?: return emptyList()
+    @Synchronized
+    fun bindEmbedded(ctx: Context, key: Pair<String, Int>, hash: String, extension: String, track: SubtitleData) {
+        if (!embeddedEnabled(ctx) || EmbeddedTextSession.cachedFile(ctx, hash, extension) == null) return
+        // The host downloader chooses only srt/vtt from the URL. The actual
+        // cached file and HTTP payload retain the native format.
+        val name = EMBEDDED + hash + ".srt"
+        val meta = JSONObject(index(ctx).getString(name, null) ?: "{}").put("extension", extension)
+        bindCached(ctx, key, name, track, meta)
+    }
+
+    private fun embeddedFile(ctx: Context, name: String, meta: JSONObject): File? {
+        if (!name.startsWith(EMBEDDED) || !name.endsWith(".srt")) return null
+        return EmbeddedTextSession.cachedFile(ctx, name.removePrefix(EMBEDDED).removeSuffix(".srt"),
+            meta.optString("extension"))
+    }
+
+    // Remove expired/evicted originals before the native generator replays its
+    // cache. Keep valid bindings when the feature is temporarily disabled.
+    @Synchronized
+    fun pruneEmbedded(ctx: Context, include: Boolean = embeddedEnabled(ctx)) {
+        val prefs = index(ctx)
+        val valid = hashSetOf<String>()
+        val edit = prefs.edit()
+        var changed = false
+        for ((name, raw) in prefs.all) {
+            if (!name.startsWith(EMBEDDED)) continue
+            val meta = runCatching { JSONObject(raw as String) }.getOrNull()
+            if (meta == null || embeddedFile(ctx, name, meta) == null) {
+                edit.remove(name)
+                changed = true
+            } else if (include) valid.add(LOCAL + name)
+        }
+        if (changed) edit.apply()
+        val caches = synchronized(RepoLinkGenerator.cache) { RepoLinkGenerator.cache.values.toList() }
+        for (cache in caches) synchronized(cache) {
+            cache.subtitleCache.removeAll { isEmbedded(it.url) && it.url !in valid }
+        }
+    }
+
+    private fun registered(ctx: Context, key: Pair<String, Int>): List<SubtitleData> {
+        val original = embeddedEnabled(ctx)
+        val config = if (ElevateSubMaker.translationEnabled(ctx)) ElevateSubMaker.configId(ctx) else null
+        if (!original && config == null) return emptyList()
         return index(ctx).all.mapNotNull { (name, raw) ->
             val meta = runCatching { JSONObject(raw as String) }.getOrNull() ?: return@mapNotNull null
-            if (!meta.optBoolean(key.toString()) || meta.optString("config") != config) return@mapNotNull null
+            if (!meta.optBoolean(key.toString())) return@mapNotNull null
+            if (name.startsWith(EMBEDDED)) {
+                if (!original) return@mapNotNull null
+            } else if (config == null || meta.optString("config") != config) return@mapNotNull null
             localTrack(ctx, LOCAL + name, meta)?.copy(url = LOCAL + name, origin = SubtitleOrigin.URL)
         }
     }
 
     fun localTrack(ctx: Context, url: String, saved: JSONObject? = null): SubtitleData? {
-        if (!isLocal(url) || !ElevateSubMaker.translationEnabled(ctx)) return null
+        if (!isLocal(url)) return null
         val name = url.removePrefix(LOCAL)
+        if (isEmbedded(url)) {
+            if (!embeddedEnabled(ctx)) return null
+            val meta = saved ?: index(ctx).getString(name, null)?.let { JSONObject(it) } ?: return null
+            val file = embeddedFile(ctx, name, meta) ?: return null
+            return SubtitleData(meta.getString("target"), meta.getString("suffix"), Uri.fromFile(file).toString(),
+                SubtitleOrigin.DOWNLOADED_FILE, ElevateSubMaker.subtitleMime(file), emptyMap(), meta.optString("lang"))
+        }
+        if (!ElevateSubMaker.translationEnabled(ctx)) return null
         if (!name.matches(Regex("[a-f0-9]{64}\\.srt"))) return null
         val meta = saved ?: index(ctx).getString(name, null)?.let { JSONObject(it) } ?: return null
         if (meta.optString("config") != ElevateSubMaker.configId(ctx)) return null

@@ -229,6 +229,8 @@ internal object ElevateSubMaker {
         if (config(context) == null) return decision(false, "INVALID_CONFIG")
         if (sub.origin == SubtitleOrigin.EMBEDDED_IN_VIDEO)
             return decision(EmbeddedTextSession.supports(sub), "EMBEDDED_TRACK_ID_OR_MIME")
+        if (ElevateSubMakerHook.isEmbedded(sub.url))
+            return decision(ElevateSubMakerHook.embeddedEnabled(context), "EMBEDDED_CACHE")
         if (ElevateSubMakerHook.isLocal(sub.url)) return decision(false, "LOCAL_ALIAS")
         if (isLocalResult(context, sub))
             return decision(ElevateSubtitleRefreshRegistry.find(sub.url)?.bridge == true, "LOCAL_RESULT_BRIDGE")

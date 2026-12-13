@@ -428,6 +428,7 @@ internal class ElevateSubtitleController(
         val ctx = target.context ?: return false
         if (sub.origin == SubtitleOrigin.EMBEDDED_IN_VIDEO || !isSubtitleRequestUrl(sub.url)) return false
         if (sub.mimeType !in setOf("application/x-subrip", "text/vtt", "text/x-ssa", "application/x-ssa")) return false
+        if (ElevateSubMakerHook.isEmbedded(sub.url)) return ElevateSubMakerHook.embeddedEnabled(ctx)
         if (ElevateSubMaker.isTranslationAction(sub) || ElevateSubMakerHook.isLocal(sub.url) ||
             sub.origin == SubtitleOrigin.DOWNLOADED_FILE) return ElevateSubMaker.translationEnabled(ctx)
         return ElevateSubMaker.searchEnabled(ctx) || ElevateSubMaker.translationEnabled(ctx)
@@ -1244,21 +1245,17 @@ internal class ElevateSubtitleController(
                     cancelMirrorSelection()
                     foregroundTask = task
                 }
-                val media = vm.state.generatorState
-                val episode = media?.meta as? ResultEpisode
-                val offline = media?.meta as? ExtractorUri
-                val key = episode?.let { it.apiName to it.id } ?: offline?.parentId?.let { parent ->
-                    val header = context.getKey<DownloadObjects.DownloadHeaderCached>(
-                        DOWNLOAD_HEADER_CACHE, parent.toString())
-                    val id = media?.id
-                    if (header != null && id != null) header.apiName to id else null
-                }
+                val key = ElevateSubMakerHook.mediaKey(context, vm)
+                val embeddedAlias = ElevateSubMakerHook.isEmbedded(sub.url)
                 if (task != null) {
                     if (epoch != embedded.generation) return@launch
                     task.extractionStarted = true
                     SubtitleSwitchDiagnostics.log("TRANSLATION_TASK_START", "job=${task.id} instance=$instance generation=$epoch track=${SubtitleSwitchDiagnostics.key(sub.url)} automatic=${task.automatic}")
                 }
-                val original = if (internalTrack) embedded.translationSource(target, vm, sub) else sub
+                val original = if (internalTrack) embedded.translationSource(target, vm, sub)
+                    else if (embeddedAlias) ElevateSubMakerHook.localTrack(context, sub.url)
+                        ?: error("Embedded subtitle expired")
+                    else sub
                 if (!current()) return@launch
                 task?.let {
                     SubtitleSwitchDiagnostics.log("TRANSLATION_TASK_SOURCE", "job=${it.id} file=${SubtitleSwitchDiagnostics.key(original.url)} generation=${embedded.generation}")
@@ -1266,8 +1263,8 @@ internal class ElevateSubtitleController(
                 SubtitleSwitchDiagnostics.log("TRANSLATE_CALL", "selected=${SubtitleSwitchDiagnostics.key(sub.url)} source=${SubtitleSwitchDiagnostics.key(original.url)}")
                 val result = ElevateSubMaker.translate(context, original, language,
                     protectedUrls = vm.state.subtitles.map { it.url }.toSet(), media = key,
-                    sourceBytes = if (!internalTrack) refreshedCues[original.url]?.sourceBytes else null,
-                    embeddedSource = internalTrack,
+                    sourceBytes = if (!internalTrack && !embeddedAlias) refreshedCues[original.url]?.sourceBytes else null,
+                    embeddedSource = internalTrack || embeddedAlias,
                     legacySourceHash = embedded.legacySourceHash(original.url))
                 if (!current()) return@launch
                 val translated = translationTrack(target, vm, result)

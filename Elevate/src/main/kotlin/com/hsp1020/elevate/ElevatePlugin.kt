@@ -501,6 +501,7 @@ class ElevatePlugin : Plugin() {
             nativeEpisodeOverlay = null
         }
         val manageEmbedded = enabled(ElevateFeature.EMBEDDED_SUBTITLES)
+        if (!manageEmbedded && subtitleRefresh != null) ElevateSubMakerHook.pruneEmbedded(application, include = false)
         if (manageEmbedded || subMakerSearch || ElevateSubMaker.translationEnabled(application)) {
             if (ElevateSubMaker.translationEnabled(application)) {
                 if (subtitleSourceObserver == null) {
