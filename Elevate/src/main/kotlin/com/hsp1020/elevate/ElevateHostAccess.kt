@@ -60,12 +60,30 @@ internal object ElevateHostAccess {
     }
 
     fun cachedMkvRanges(location: String, ranges: List<LongRange>): List<ByteArray?> {
-        val spans = runCatching {
-            val cache = mkvCacheField?.get(null) as? androidx.media3.datasource.cache.Cache
-            cache?.getCachedSpans(location)?.toList()
-        }.getOrNull().orEmpty()
-        if (spans.isEmpty()) return List(ranges.size) { null }
-        return ranges.map { range ->
+        if (ranges.isEmpty()) return emptyList()
+        val sourceId = location.hashCode()
+        val cache = runCatching {
+            mkvCacheField?.get(null) as? androidx.media3.datasource.cache.Cache
+        }.getOrElse {
+            android.util.Log.i("ElevateMkvSub", "NATIVE_CACHE source=$sourceId reason=access-${it.javaClass.simpleName} requested=${ranges.size}")
+            null
+        }
+        if (cache == null) {
+            android.util.Log.i("ElevateMkvSub", "NATIVE_CACHE source=$sourceId reason=${if (mkvCacheField == null) "field-missing" else "cache-unavailable"} requested=${ranges.size}")
+            return List(ranges.size) { null }
+        }
+        val spans = runCatching { cache.getCachedSpans(location).toList() }.getOrElse {
+            android.util.Log.i("ElevateMkvSub", "NATIVE_CACHE source=$sourceId reason=spans-${it.javaClass.simpleName}")
+            return List(ranges.size) { null }
+        }
+        if (spans.isEmpty()) {
+            val keys = runCatching { cache.keys.size }.getOrDefault(-1)
+            android.util.Log.i("ElevateMkvSub", "NATIVE_CACHE source=$sourceId reason=no-key-spans keys=$keys requested=${ranges.size}")
+            return List(ranges.size) { null }
+        }
+        var uncovered = 0
+        var failed = 0
+        val result = ranges.map { range ->
             runCatching {
                 val length = range.last - range.first + 1
                 require(length in 1L..65536L)
@@ -75,9 +93,11 @@ internal object ElevateHostAccess {
                 while (written < bytes.size) {
                     val i = spans.binarySearch { it.position.compareTo(position) }
                     val span = spans.getOrNull(if (i >= 0) i else -i - 2)
-                        ?: return@runCatching null
-                    val offset = position - span.position
-                    if (!span.isCached || offset !in 0 until span.length) return@runCatching null
+                    val offset = if (span != null) position - span.position else -1L
+                    if (span == null || !span.isCached || offset !in 0 until span.length) {
+                        uncovered++
+                        return@runCatching null
+                    }
                     val count = minOf((bytes.size - written).toLong(), span.length - offset).toInt()
                     java.io.RandomAccessFile(span.file ?: return@runCatching null, "r").use {
                         it.seek(offset)
@@ -87,8 +107,10 @@ internal object ElevateHostAccess {
                     position += count
                 }
                 bytes
-            }.getOrNull()
+            }.onFailure { failed++ }.getOrNull()
         }
+        android.util.Log.i("ElevateMkvSub", "NATIVE_CACHE source=$sourceId spans=${spans.size} spanBytes=${spans.sumOf { it.length }} requested=${ranges.size} hits=${result.count { it != null }} uncovered=$uncovered readFailed=$failed")
+        return result
     }
 
     private fun indexMiss(track: Int, reason: String): MatroskaText.TrackIndex? {

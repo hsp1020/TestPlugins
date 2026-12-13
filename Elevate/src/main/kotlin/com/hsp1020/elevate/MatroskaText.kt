@@ -1,6 +1,12 @@
 package com.hsp1020.elevate
 
 import kotlinx.coroutines.*
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Call
@@ -16,11 +22,14 @@ import java.util.Locale
 /** Random access only. Never consume a full response from a server ignoring Range. */
 internal class MatroskaText(
     private val cached: ((List<LongRange>) -> List<ByteArray?>)? = null,
+    private val stream: (suspend (List<LongRange>, suspend (Int, ByteArray) -> Unit) -> Unit)? = null,
     private val read: suspend (List<LongRange>) -> List<ByteArray>
 ) {
     companion object {
         private const val MAX = 4 * 1024 * 1024
-        private const val PARALLEL = 16
+        private const val PARALLEL = 32
+        private const val MERGE_MAX = 1024 * 1024
+        private const val GAP_BUDGET = 24L * 1024 * 1024
         private const val TAG = "ElevateMkvSub"
         private fun now() = System.nanoTime() / 1_000_000L
 
@@ -60,60 +69,20 @@ internal class MatroskaText(
 
         fun remote(client: OkHttpClient, request: Request,
                    cached: (List<LongRange>) -> List<ByteArray?>): MatroskaText {
-            val source = HttpRanges(client, request)
-            return MatroskaText(cached) { ranges ->
-                val hits = cached(ranges)
-                val missing = ranges.indices.filter { hits[it] == null }
-                val merged = ArrayList<LongRange>()
-                val owners = IntArray(ranges.size)
-                for (i in missing.sortedBy { ranges[it].first }) {
-                    val span = ranges[i]
-                    val last = merged.lastOrNull()
-                    // Spend at most 32 KiB of gap data to save an HTTP round trip.
-                    if (last != null && (span.first <= last.last || (span.first <= last.last + 32769 &&
-                        maxOf(last.last, span.last) - last.first < 131072)))
-                        merged[merged.lastIndex] = last.first..maxOf(last.last, span.last)
-                    else merged.add(span)
-                    owners[i] = merged.lastIndex
-                }
-                val result = hits.toMutableList()
-                // Bound each response group to 4 MiB; preserve the original request order.
-                var networkBytes = 0L
-                var first = 0
-                while (first < merged.size) {
-                    var end = first
-                    var bytes = 0L
-                    while (end < merged.size && end - first < 64) {
-                        val length = merged[end].last - merged[end].first + 1
-                        if (end > first && bytes + length > MAX) break
-                        bytes += length
-                        end++
-                    }
-                    val windows = source.fetch(merged.subList(first, end))
-                    networkBytes += windows.sumOf { it.size }.toLong()
-                    for (i in missing) {
-                        val j = owners[i]
-                        if (j !in first until end) continue
-                        val span = ranges[i]
-                        val window = windows[j - first]
-                        val start = (span.first - merged[j].first).toInt()
-                        val stop = minOf(window.size.toLong(), span.last - merged[j].first + 1).toInt()
-                        check(start < stop)
-                        result[i] = window.copyOfRange(start, stop)
-                    }
-                    first = end
-                }
-                android.util.Log.i(TAG, "RANGE_PLAN source=${request.url.toString().hashCode()} requested=${ranges.size} cacheHits=${ranges.size - missing.size} merged=${merged.size} bytes=$networkBytes")
-                result.map { checkNotNull(it) }
+            val source = HttpRanges(client, request, cached)
+            return MatroskaText(cached, source::stream) { ranges ->
+                // Follow-up headers and tails use the same client/worker budget.
+                ranges.map { source.single(it) }
             }
         }
     }
 
-    private class HttpRanges(val client: OkHttpClient, val request: Request) {
+    private class HttpRanges(val client: OkHttpClient, val request: Request,
+                             val cached: (List<LongRange>) -> List<ByteArray?>) {
         private var size = Long.MAX_VALUE
-        private var batch = 8
-        private var ceiling = 64
+        @Volatile private var batch = 0
         private var parallel = 16
+        private var gap = 128 * 1024L
         private var validator: String? = null
         private val identity = Any()
         private val sourceId = request.url.toString().hashCode()
@@ -125,62 +94,214 @@ internal class MatroskaText(
             return range.first..minOf(range.last, end - 1)
         }
 
-        // Probe before parallel requests so all responses share a known file size/validator.
-        suspend fun fetch(ranges: List<LongRange>): List<ByteArray> {
-            val result = ArrayList<ByteArray>(ranges.size)
-            val started = now()
-            var calls = 0
-            var maxQueue = 0L
-            var maxCall = 0L
-            fun accept(reply: Reply) {
-                calls++
-                maxQueue = maxOf(maxQueue, reply.queueMs)
-                maxCall = maxOf(maxCall, reply.totalMs)
-                result.addAll(reply.data)
+        private data class Span(var range: LongRange, val indices: MutableList<Int>)
+        private data class Work(val spans: List<Span>)
+        private data class Done(val cues: Int, val elapsed: Long)
+        private val calls = AtomicInteger()
+        private val bytes = AtomicLong()
+        private val maxCall = AtomicLong()
+        private val maxQueue = AtomicLong()
+
+        private fun recordMax(counter: AtomicLong, value: Long) {
+            var previous = counter.get()
+            while (value > previous && !counter.compareAndSet(previous, value)) previous = counter.get()
+        }
+
+        private suspend fun measured(group: List<LongRange>): Reply {
+            calls.incrementAndGet()
+            val reply = get(group.map(::clamp))
+            bytes.addAndGet(reply.data.sumOf { it.size }.toLong())
+            recordMax(maxCall, reply.totalMs)
+            recordMax(maxQueue, reply.queueMs)
+            return reply
+        }
+
+        suspend fun single(range: LongRange): ByteArray =
+            cached(listOf(range)).firstOrNull() ?: measured(listOf(range)).data.single()
+
+        private fun plan(ranges: List<LongRange>, indices: List<Int>, gap: Long): List<Span> {
+            val spans = ArrayList<Span>()
+            var overread = 0L
+            for (i in indices.sortedBy { ranges[it].first }) {
+                val range = ranges[i]
+                val previous = spans.lastOrNull()
+                val distance = if (previous == null) Long.MAX_VALUE
+                    else (range.first - previous.range.last - 1).coerceAtLeast(0L)
+                if (previous != null && (range.first <= previous.range.last ||
+                        (distance <= gap && overread + distance <= GAP_BUDGET &&
+                            maxOf(previous.range.last, range.last) - previous.range.first < MERGE_MAX))) {
+                    overread += distance
+                    previous.range = previous.range.first..maxOf(previous.range.last, range.last)
+                    previous.indices.add(i)
+                } else spans.add(Span(range, mutableListOf(i)))
             }
+            android.util.Log.i(TAG, "RANGE_MERGE source=$sourceId input=${indices.size} output=${spans.size} gap=$gap overread=$overread")
+            return spans
+        }
+
+        // A completed block can immediately read its own header/tail before returning
+        // its worker slot. No global 64-cue barrier or separate header phase.
+        suspend fun stream(ranges: List<LongRange>, consume: suspend (Int, ByteArray) -> Unit): Unit = coroutineScope {
+            val started = now()
+            val beforeCalls = calls.get()
+            val beforeBytes = bytes.get()
+            maxCall.set(0)
+            maxQueue.set(0)
+            val hits = cached(ranges)
+            val missing = ranges.indices.filter { hits[it] == null }
+            var mergedCount = 0
+            var completed = 0
+            suspend fun deliver(span: Span, data: ByteArray) {
+                for (i in span.indices) {
+                    val range = ranges[i]
+                    val start = (range.first - span.range.first).toInt()
+                    val end = minOf(data.size.toLong(), range.last - span.range.first + 1).toInt()
+                    check(start < end)
+                    consume(i, data.copyOfRange(start, end))
+                }
+            }
+            val work = ArrayList<Work>()
+            val probes = ArrayList<Pair<Span, ByteArray>>()
             try {
-                while (result.size < ranges.size) {
-                    currentCoroutineContext().ensureActive()
-                    if (batch == 1 && sizeNow() != Long.MAX_VALUE) {
-                        val remaining = ranges.subList(result.size, ranges.size).map(::clamp)
-                        val next = java.util.concurrent.atomic.AtomicInteger()
-                        val replies = arrayOfNulls<Reply>(remaining.size)
-                        coroutineScope {
-                            List(minOf(parallel, remaining.size)) {
-                                async {
-                                    while (true) {
-                                        val i = next.getAndIncrement()
-                                        if (i >= remaining.size) break
-                                        replies[i] = get(listOf(remaining[i]))
-                                    }
-                                }
-                            }.awaitAll()
+                var remaining = missing
+                // Determine multipart support once, using actual required ranges, not
+                // an extra test request on every batch. Also sample origin latency.
+                if (batch == 0 && missing.isNotEmpty()) {
+                    var probeCount = minOf(8, missing.size)
+                    var reduced = false
+                    while (true) {
+                        val probe = plan(ranges, missing.take(probeCount), 0)
+                        try {
+                            val reply = measured(probe.map { it.range })
+                            probe.zip(reply.data).forEach { probes.add(it) }
+                            remaining = missing.drop(probeCount)
+                            mergedCount += probe.size
+                            batch = if (probe.size > 1) {
+                                if (reduced) probe.size else 32
+                            } else 1
+                            gap = if (reply.totalMs >= 700) 512 * 1024L else if (reply.totalMs >= 250) 256 * 1024L else 64 * 1024L
+                            break
+                        } catch (e: UnsupportedBatch) {
+                            if (probe.size == 1) throw e
+                            reduced = true
+                            val next = if (e.singleOnly) 1 else Integer.highestOneBit(probe.size - 1)
+                            android.util.Log.i(TAG, "RANGE_MODE source=$sourceId requested=${probe.size} next=$next reason=${e.reason}")
+                            if (next == 1) {
+                                batch = 1
+                                gap = if (now() - started >= 700) 512 * 1024L else 128 * 1024L
+                                break
+                            }
+                            probeCount = next
                         }
-                        replies.forEach { accept(checkNotNull(it)) }
-                        // Reduce contention on slow origins; recover on healthy responses.
-                        val slow = replies.count { checkNotNull(it).totalMs >= 3000 }
-                        val previous = parallel
-                        if (slow * 4 >= replies.size) parallel = maxOf(4, parallel / 2)
-                        else if (slow == 0) parallel = minOf(PARALLEL, parallel + 2)
-                        if (previous != parallel) android.util.Log.i(TAG,
-                            "RANGE_PARALLEL source=$sourceId from=$previous to=$parallel slow=$slow calls=${replies.size}")
-                        continue
-                    }
-                    val group = ranges.subList(result.size, minOf(ranges.size, result.size + batch)).map(::clamp)
-                    try {
-                        accept(get(group))
-                        if (group.size == batch && batch > 1) batch = minOf(ceiling, batch * 2)
-                    } catch (e: UnsupportedBatch) {
-                        if (group.size == 1) throw e
-                        calls++
-                        ceiling = if (e.singleOnly) 1 else Integer.highestOneBit(group.size - 1)
-                        batch = ceiling
-                        android.util.Log.i(TAG, "RANGE_MODE source=$sourceId requested=${group.size} next=$batch reason=${e.reason}")
                     }
                 }
-                return result
+                val spans = plan(ranges, remaining, if (batch == 1) gap else 32768)
+                mergedCount += spans.size
+                var group = ArrayList<Span>()
+                var groupBytes = 0L
+                for (span in spans) {
+                    val length = span.range.last - span.range.first + 1
+                    if (group.isNotEmpty() && (group.size >= maxOf(1, batch) || groupBytes + length > MAX)) {
+                        work.add(Work(group))
+                        group = ArrayList()
+                        groupBytes = 0
+                    }
+                    group.add(span)
+                    groupBytes += length
+                }
+                if (group.isNotEmpty()) work.add(Work(group))
+
+                // Cache hits and the probe result also join the pipeline. Each job
+                // holds at most a bounded merged response; follow-ups don't spawn
+                // another independent pool or wait for a global batch.
+                val jobs = ArrayList<suspend () -> Int>()
+                for (i in ranges.indices) if (hits[i] != null) jobs.add {
+                    consume(i, checkNotNull(hits[i]))
+                    1
+                }
+                for ((span, data) in probes) jobs.add {
+                    deliver(span, data)
+                    span.indices.size
+                }
+                suspend fun readWork(spans: List<Span>) {
+                    val allowed = maxOf(1, batch)
+                    if (spans.size > allowed) {
+                        for (part in spans.chunked(allowed)) readWork(part)
+                        return
+                    }
+                    val reply = try {
+                        measured(spans.map { it.range })
+                    } catch (e: UnsupportedBatch) {
+                        if (spans.size == 1) throw e
+                        val next = synchronized(identity) {
+                            batch = minOf(batch, if (e.singleOnly) 1 else Integer.highestOneBit(spans.size - 1))
+                            maxOf(1, batch)
+                        }
+                        android.util.Log.i(TAG, "RANGE_MODE source=$sourceId requested=${spans.size} next=$next reason=${e.reason}")
+                        for (part in spans.chunked(next)) readWork(part)
+                        return
+                    }
+                    for ((i, span) in spans.withIndex()) deliver(span, reply.data[i])
+                }
+                for (item in work) jobs.add {
+                    readWork(item.spans)
+                    item.spans.sumOf { it.indices.size }
+                }
+                val results = Channel<Done>(PARALLEL)
+                var next = 0
+                var active = 0
+                var limit = if (batch > 1) 4 else parallel
+                val levels = intArrayOf(16, 24, 32)
+                val rates = DoubleArray(levels.size)
+                var phase = levels.indexOf(limit).coerceAtLeast(0)
+                var sampled = 0
+                var sampleStart = now()
+                var compare = batch == 1 && jobs.size >= 192 && parallel == 16
+                fun launchNext() {
+                    val job = jobs[next++]
+                    active++
+                    launch {
+                        val t = now()
+                        results.send(Done(job(), now() - t))
+                    }
+                }
+                while (completed < ranges.size) {
+                    while (active < limit && next < jobs.size) launchNext()
+                    check(active > 0)
+                    val done = results.receive()
+                    active--
+                    completed += done.cues
+                    if (batch == 1 && limit < 16) limit = 16
+                    sampled++
+                    // Compare throughput of actual work at 16/24/32 without a
+                    // drain barrier; warm-up/overlap means these are live samples.
+                    if (compare && sampled >= 64) {
+                        val elapsed = (now() - sampleStart).coerceAtLeast(1)
+                        rates[phase] = sampled * 1000.0 / elapsed
+                        android.util.Log.i(TAG, "RANGE_PARALLEL_SAMPLE source=$sourceId limit=$limit jobs=$sampled ms=$elapsed jobsPerSec=${rates[phase]}")
+                        if (phase == levels.lastIndex) {
+                            phase = rates.indices.maxByOrNull { rates[it] } ?: 0
+                            limit = levels[phase]
+                            parallel = limit
+                            compare = false
+                            android.util.Log.i(TAG, "RANGE_PARALLEL_CHOSEN source=$sourceId limit=$limit")
+                        } else {
+                            phase++
+                            limit = levels[phase]
+                        }
+                        sampled = 0
+                        sampleStart = now()
+                    }
+                    if (done.elapsed >= 10000 && limit > 16) {
+                        limit = 16
+                        parallel = limit
+                        compare = false
+                        android.util.Log.i(TAG, "RANGE_PARALLEL_BACKOFF source=$sourceId limit=$limit slowMs=${done.elapsed}")
+                    }
+                }
+                results.close()
             } finally {
-                android.util.Log.i(TAG, "RANGE_BATCH source=$sourceId ranges=${ranges.size} done=${result.size} calls=$calls mode=$batch bytes=${result.sumOf { it.size }} elapsedMs=${now() - started} maxQueueMs=$maxQueue maxCallMs=$maxCall queued=${client.dispatcher.queuedCallsCount()} running=${client.dispatcher.runningCallsCount()}")
+                android.util.Log.i(TAG, "RANGE_PLAN source=$sourceId requested=${ranges.size} cacheHits=${ranges.size - missing.size} merged=$mergedCount done=$completed calls=${calls.get() - beforeCalls} bytes=${bytes.get() - beforeBytes} elapsedMs=${now() - started} maxQueueMs=${maxQueue.get()} maxCallMs=${maxCall.get()} mode=$batch")
             }
         }
 
@@ -287,9 +408,10 @@ internal class MatroskaText(
     }
 
     // Reader is serialized by EmbeddedTextSession; headers are reusable across tracks.
-    private val clusterHeaders = object : LinkedHashMap<Long, Int>(256, 0.75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Long, Int>?) = size > 10000
-    }
+    private val clusterHeaders = java.util.Collections.synchronizedMap(
+        object : LinkedHashMap<Long, Int>(256, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Long, Int>?) = size > 10000
+        })
 
     internal data class Point(val time: Long, val cluster: Long, val relative: Long)
     internal data class TrackIndex(val codec: String, val scale: Long, val points: List<Point>)
@@ -321,112 +443,122 @@ internal class MatroskaText(
             // Only exact headers are cached; never extrapolate from a block probe.
             val ordered = points.sortedWith(compareBy<Point> { it.cluster }.thenBy { it.relative })
             require(ordered.distinctBy { it.cluster to it.relative }.size == points.size)
-            val out = StringBuilder()
-            var count = 0
-            var payload = 0L
-            var skippedDuration = 0
-            var skippedBlank = 0
-            var done = 0
-            var headerReads = 0
-            var headerHits = 0
-            var direct = 0
+            val clusters = ordered.map { it.cluster }.distinct()
+            val missing = clusters.filter { it !in clusterHeaders }
+            val headerHits = clusters.size - missing.size
             var nativeHeaderHits = 0
-            stage = "blocks"
-            for (batch in ordered.chunked(64)) {
-                currentCoroutineContext().ensureActive()
-                val clusters = batch.map { it.cluster }.distinct()
-                val missing = clusters.filter { it !in clusterHeaders }
-                headerHits += clusters.size - missing.size
-                fun saveHeader(pos: Long, bytes: ByteArray) {
-                    val cluster = bytes.element(0)
-                    require(cluster.id == 0x1f43b675L && cluster.start in 5..12) { "cluster-id" }
-                    clusterHeaders[pos] = cluster.start
-                }
-                val cachedHeaders = cached?.invoke(missing.map { it..it + 11 })
-                if (cachedHeaders != null) {
-                    for ((i, pos) in missing.withIndex()) {
-                        val bytes = cachedHeaders[i] ?: continue
-                        if (runCatching { saveHeader(pos, bytes) }.isSuccess) nativeHeaderHits++
+            fun headerWidth(bytes: ByteArray): Int {
+                val cluster = bytes.element(0)
+                require(cluster.id == 0x1f43b675L && cluster.start in 5..12) { "cluster-id" }
+                return cluster.start
+            }
+            val cachedHeaders = cached?.invoke(missing.map { it..it + 11 })
+            if (cachedHeaders != null) {
+                for ((i, pos) in missing.withIndex()) {
+                    val bytes = cachedHeaders[i] ?: continue
+                    runCatching { headerWidth(bytes) }.getOrNull()?.let {
+                        clusterHeaders[pos] = it
+                        nativeHeaderHits++
                     }
                 }
-                // Local reads are cheap and exact. Remote misses use the 8-byte
-                // candidate window, fetching the true header only for ambiguity.
-                if (cached == null) {
-                    val unknown = clusters.filter { it !in clusterHeaders }
-                    val headers = if (unknown.isEmpty()) emptyList() else read(unknown.map { it..it + 11 })
-                    for ((i, pos) in unknown.withIndex()) saveHeader(pos, headers[i])
-                    headerReads += unknown.size
+            }
+            val headerReads = AtomicInteger()
+            val direct = AtomicInteger()
+            val skippedDuration = AtomicInteger()
+            val skippedBlank = AtomicInteger()
+            val payload = AtomicLong()
+            val done = AtomicInteger()
+            val pendingHeaders = ConcurrentHashMap<Long, CompletableDeferred<Int>>()
+            val progressLock = Mutex()
+            val lines = arrayOfNulls<String>(ordered.size)
+            suspend fun width(pos: Long): Int {
+                clusterHeaders[pos]?.let { return it }
+                val mine = CompletableDeferred<Int>()
+                val existing = pendingHeaders.putIfAbsent(pos, mine)
+                if (existing != null) return existing.await()
+                try {
+                    val value = clusterHeaders[pos] ?: headerWidth(read(listOf(pos..pos + 11)).single()).also {
+                        headerReads.incrementAndGet()
+                        clusterHeaders[pos] = it
+                    }
+                    mine.complete(value)
+                    return value
+                } catch (e: Throwable) {
+                    mine.completeExceptionally(e)
+                    throw e
+                } finally {
+                    pendingHeaders.remove(pos, mine)
                 }
-                val blockRanges = batch.map { point ->
-                    val base = point.cluster + point.relative
-                    val width = clusterHeaders[point.cluster]
-                    if (width != null) base + width..base + width + 127
-                    else base + 5..base + 12 + 127
-                }
-                val windows = read(blockRanges)
-                val candidates = IntArray(batch.size) { -1 }
-                val ambiguous = linkedSetOf<Long>()
-                for ((i, point) in batch.withIndex()) {
-                    if (point.cluster in clusterHeaders) continue
-                    val data = windows[i]
+            }
+            // Local reads use exact headers. Remote reads can resolve a unique
+            // A0/A3 marker; ambiguous positions read the exact header on demand.
+            if (cached == null) for (pos in missing) width(pos)
+            val plannedWidths = ordered.map { clusterHeaders[it.cluster] }
+            val blockRanges = ordered.mapIndexed { i, point ->
+                val base = point.cluster + point.relative
+                val width = plannedWidths[i]
+                if (width != null) base + width..base + width + 127
+                else base + 5..base + 12 + 127
+            }
+            stage = "blocks"
+            suspend fun consume(i: Int, window: ByteArray) {
+                currentCoroutineContext().ensureActive()
+                val point = ordered[i]
+                val span = blockRanges[i]
+                val base = point.cluster + point.relative
+                val exact = plannedWidths[i] ?: clusterHeaders[point.cluster]
+                val start = if (exact != null) (base + exact - span.first).toInt() else {
                     val markers = (0..7).filter { offset ->
-                        val id = data.getOrNull(offset)?.toInt()?.and(255)
+                        val id = window.getOrNull(offset)?.toInt()?.and(255)
                         id == 0xa0 || id == 0xa3
                     }
-                    if (markers.size == 1 && data.size >= 8) candidates[i] = markers[0]
-                    else ambiguous.add(point.cluster)
+                    if (markers.size == 1 && window.size >= 8) {
+                        direct.incrementAndGet()
+                        markers[0]
+                    } else (base + width(point.cluster) - span.first).toInt()
                 }
-                if (ambiguous.isNotEmpty()) {
-                    val positions = ambiguous.toList()
-                    val headers = read(positions.map { it..it + 11 })
-                    for ((i, pos) in positions.withIndex()) saveHeader(pos, headers[i])
-                    headerReads += positions.size
-                }
-                val extra = mutableListOf<LongRange>()
-                val heads = mutableListOf<Pair<Point, ByteArray>>()
-                for ((i, point) in batch.withIndex()) {
-                    val span = blockRanges[i]
-                    val data = windows[i]
-                    val width = clusterHeaders[point.cluster]
-                    val start = if (width != null)
-                        (point.cluster + point.relative + width - span.first).toInt()
-                    else candidates[i].also { require(it in 0..7); direct++ }
-                    val e = data.element(start)
-                    require(e.id in listOf(0xa0L, 0xa3L) && e.end - start <= 65536) { "subtitle-block-id-or-size" }
-                    payload += e.end - start
-                    require(payload <= MAX)
-                    heads.add(point to data.copyOfRange(start, minOf(e.end, data.size)))
-                    if (e.end > data.size) extra.add(span.first + data.size until span.first + e.end)
-                }
-                val tails = if (extra.isEmpty()) emptyList() else read(extra)
-                var next = 0
-                for ((point, head) in heads) {
-                    val data = if (head.element(0).end > head.size) head + tails[next++] else head
-                    val group = data.element(0)
-                    require(group.end == data.size)
-                    val block = if (group.id == 0xa0L) group.child(0xa1)!! else group
-                    val (id, offset) = data.vint(block.start, false)
-                    require(id == track.toLong() && offset + 3 <= block.end && data[offset + 2].toInt() and 6 == 0) { "subtitle-block-track-or-lacing" }
-                    // Match the native Matroska extractor: skip text samples without BlockDuration.
-                    val duration = if (group.id == 0xa0L) group.child(0x9b)?.number()?.let(::ms) else null
-                    if (duration == null) { skippedDuration++; continue }
+                val e = window.element(start)
+                require(e.id in listOf(0xa0L, 0xa3L) && e.end - start <= 65536) { "subtitle-block-id-or-size" }
+                require(payload.addAndGet((e.end - start).toLong()) <= MAX)
+                val head = window.copyOfRange(start, minOf(e.end, window.size))
+                val data = if (e.end > window.size)
+                    head + read(listOf(span.first + window.size until span.first + e.end)).single()
+                else head
+                val group = data.element(0)
+                require(group.end == data.size)
+                val block = if (group.id == 0xa0L) group.child(0xa1)!! else group
+                val (id, offset) = data.vint(block.start, false)
+                require(id == track.toLong() && offset + 3 <= block.end && data[offset + 2].toInt() and 6 == 0) { "subtitle-block-track-or-lacing" }
+                val duration = if (group.id == 0xa0L) group.child(0x9b)?.number()?.let(::ms) else null
+                if (duration == null) skippedDuration.incrementAndGet()
+                else {
                     var line = String(data, offset + 3, block.end - offset - 3, Charsets.UTF_8).trim()
                     if (codec == "S_TEXT/ASS" || codec == "S_TEXT/SSA") {
                         line = line.split(',', limit = 9).getOrNull(8)?.replace(tags, "")
                             ?.replace("\\N", "\n")?.replace("\\n", "\n")?.replace("\\h", " ") ?: error("ASS")
                     }
-                    if (line.isBlank()) { skippedBlank++; continue }
-                    out.append(++count).append('\n').append(stamp(point.time)).append(" --> ")
-                        .append(stamp(point.time + duration.coerceAtLeast(1))).append('\n').append(line).append("\n\n")
-                    require(out.length <= MAX)
+                    if (line.isBlank()) skippedBlank.incrementAndGet()
+                    else lines[i] = stamp(point.time) + " --> " +
+                        stamp(point.time + duration.coerceAtLeast(1)) + "\n" + line + "\n\n"
                 }
-                done += batch.size
-                android.util.Log.i(TAG, "BLOCK_BATCH track=$track done=$done total=${points.size} direct=$direct headerReads=$headerReads headerHits=$headerHits nativeHeaderHits=$nativeHeaderHits ms=${now() - started}")
-                report(done * 100 / points.size)
+                val completed = done.incrementAndGet()
+                progressLock.withLock {
+                    if (completed % 64 == 0 || completed == ordered.size)
+                        android.util.Log.i(TAG, "BLOCK_BATCH track=$track done=$completed total=${ordered.size} direct=${direct.get()} headerReads=${headerReads.get()} ms=${now() - started}")
+                    report(completed * 100 / ordered.size)
+                }
             }
-            android.util.Log.i(TAG, "BLOCK_PLAN track=$track points=${points.size} direct=$direct headerReads=$headerReads headerHits=$headerHits nativeHeaderHits=$nativeHeaderHits")
+            if (stream != null) stream.invoke(blockRanges, ::consume)
+            else for ((i, span) in blockRanges.withIndex()) consume(i, read(listOf(span)).single())
+            val out = StringBuilder()
+            var count = 0
+            for (line in lines) if (line != null) {
+                out.append(++count).append('\n').append(line)
+                require(out.length <= MAX)
+            }
+            android.util.Log.i(TAG, "BLOCK_PLAN track=$track points=${points.size} direct=${direct.get()} headerReads=${headerReads.get()} headerHits=$headerHits nativeHeaderHits=$nativeHeaderHits")
             val bytes = out.toString().toByteArray().also { require(it.size in 1..MAX) { "no-valid-text-cues" } }
-            android.util.Log.i(TAG, "BLOCKS_READY track=$track cues=$count skippedDuration=$skippedDuration skippedBlank=$skippedBlank bytes=${bytes.size} ms=${now() - started}")
+            android.util.Log.i(TAG, "BLOCKS_READY track=$track cues=$count skippedDuration=${skippedDuration.get()} skippedBlank=${skippedBlank.get()} bytes=${bytes.size} ms=${now() - started}")
             return bytes
         } catch (e: Exception) {
             android.util.Log.w(TAG, "PARSE_END track=$track stage=$stage percent=$lastProgress type=${e.javaClass.simpleName} ms=${now() - started} reason=${e.message?.takeIf { it in setOf("cluster-id", "subtitle-block-id-or-size", "subtitle-block-track-or-lacing", "no-valid-text-cues", "range-outside-file", "etag-changed", "range-size-changed") } ?: "see-origin"} origin=${e.stackTrace.firstOrNull { it.className.startsWith("com.hsp1020.elevate.") }?.let { "${it.fileName}:${it.lineNumber}" }}")
