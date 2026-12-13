@@ -311,7 +311,7 @@ internal object ElevateSubtitleRefreshRegistry {
 
     // Media3's SSA parser strips override tags but otherwise treats drawing
     // commands as text. Filter only the display copy, never upload/cache bytes.
-    private val assOverride = Regex("""\{[^}]*}""")
+    private val assOverride = Regex("""\{[^}]*\}""")
     private val drawingMode = Regex("""\\p\s*(-?\d+)""", RegexOption.IGNORE_CASE)
 
     private fun assDisplayBytes(bytes: ByteArray): ByteArray {
