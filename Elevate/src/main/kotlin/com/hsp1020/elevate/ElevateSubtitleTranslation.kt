@@ -118,6 +118,7 @@ internal object ElevateSubtitleTranslation {
                     try {
                         response.use {
                             if (!it.isSuccessful) throw IOException("Subtitle HTTP " + it.code)
+                            SubtitleSwitchDiagnostics.log("SSE_HEADERS", "id=${stream.trace} code=${it.code}")
                             val source = (it.body ?: error("Empty subtitle response")).source()
                             var remaining = MAX_BYTES.toLong()
                             val event = StringBuilder()
@@ -210,7 +211,7 @@ internal object ElevateSubtitleTranslation {
     suspend fun translate(context: Context, sub: SubtitleData, lang: String,
                           protectedUrls: Set<String> = emptySet(), media: Pair<String, Int>? = null,
                           sourceBytes: ByteArray? = null, embeddedSource: Boolean = false,
-                          preview: (String) -> Unit = {}): SubtitleData = withContext(Dispatchers.IO) {
+                          preview: (String, String) -> Unit = { _, _ -> }): SubtitleData = withContext(Dispatchers.IO) {
         SubtitleSwitchDiagnostics.log("TRANSLATE_ENGINE", SubtitleSwitchDiagnostics.sub(sub) + " target=$lang")
         val geminiKey = apiKey(context)
         check(geminiKey.isNotBlank() && lang == targetLanguage(context))
@@ -244,9 +245,10 @@ internal object ElevateSubtitleTranslation {
                 return@withTranslationKey remember(fileTrack(path, lang, suffix))
             }
             marker.delete()
-            val translated = GeminiSubtitles.translate(original, lang, preview) { payload, stream ->
+            val translated = GeminiSubtitles.translate(original, lang, sourceId, preview) { payload, stream ->
                 geminiHttpGate.withPermit { request(geminiKey, payload, stream) }
             }
+            SubtitleSwitchDiagnostics.log("SSE_TRANSLATION_COMPLETE", "source=$sourceId")
             val output = translated.toByteArray(Charsets.UTF_8)
             check(output.size <= MAX_BYTES)
             ensureActive()

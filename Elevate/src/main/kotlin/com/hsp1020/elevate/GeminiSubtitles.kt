@@ -114,7 +114,9 @@ internal object GeminiSubtitles {
     }
 
     // Transport events and JSON rows have independent boundaries. Ignore thought parts.
-    internal class Stream(private val onRows: (List<JSONObject>) -> Unit) {
+    internal class Stream(val trace: String, private val onRows: (List<JSONObject>) -> Unit) {
+        private var events = 0
+        private var rowCount = 0
         private val text = StringBuilder()
         private var reason = ""
         private var quoted = false
@@ -123,6 +125,7 @@ internal object GeminiSubtitles {
         private var start = 0
 
         fun event(data: String) {
+            if (++events == 1) SubtitleSwitchDiagnostics.log("SSE_FIRST_EVENT", "id=$trace")
             val message = JSONObject(data)
             check(!message.has("error"))
             val candidate = message.optJSONArray("candidates")?.optJSONObject(0) ?: return
@@ -144,10 +147,16 @@ internal object GeminiSubtitles {
                     }
                 }
             }
-            if (rows.isNotEmpty() && reason.isEmpty()) onRows(rows)
+            if (rows.isNotEmpty()) {
+                if (rowCount == 0) SubtitleSwitchDiagnostics.log("SSE_FIRST_ROWS",
+                    "id=$trace rows=${rows.size} terminal=${reason.isNotEmpty()}")
+                rowCount += rows.size
+                if (reason.isEmpty()) onRows(rows)
+            }
         }
 
         fun finish(): JSONArray? {
+            SubtitleSwitchDiagnostics.log("SSE_END", "id=$trace events=$events rows=$rowCount reason=$reason")
             if (reason == "MAX_TOKENS") return null
             check(reason == "STOP" && !quoted && depth == 0) { "Incomplete Gemini stream" }
             return JSONArray(text.toString())
@@ -169,7 +178,8 @@ internal object GeminiSubtitles {
         return result
     }
 
-    suspend fun translate(source: String, target: String, preview: (String) -> Unit,
+    suspend fun translate(source: String, target: String, diagnosticId: String,
+                          preview: (String, String) -> Unit,
                           request: suspend (JSONObject, Stream) -> Unit): String {
         val lines = source.lines()
         val separator = if ("\r\n" in source) "\r\n" else "\n"
@@ -190,26 +200,38 @@ internal object GeminiSubtitles {
         suspend fun generate(batch: List<Cue>): Map<Int, String>? {
             val expected = batch.associateBy { it.id }
             val seen = HashSet<Int>()
-            val stream = Stream { rows ->
+            val trace = "$diagnosticId:${batch.first().id}:${System.nanoTime()}"
+            var firstValid = false
+            val stream = Stream(trace) { rows ->
                 var changed = false
                 for (row in rows) {
                     val id = row.opt("id") as? Int ?: continue
                     val cue = expected[id] ?: continue
                     val raw = row.opt("text") as? String
                     values[id] = if (seen.add(id) && raw != null) cue.restore(raw) else null
+                    if (values[id] != null && !firstValid) {
+                        firstValid = true
+                        SubtitleSwitchDiagnostics.log("SSE_FIRST_VALID_CUE", "id=$trace cue=$id")
+                    }
                     if (values[id] != null || lastPreview != null) changed = true
                 }
                 // Limit full timeline rebuilds, never the number of cues per request.
                 val now = System.nanoTime()
                 if (changed && lastPreview?.let { now - it < 500_000_000L } != true) {
                     lastPreview = now
-                    preview(render(true))
+                    preview(render(true), source)
                 }
             }
+            SubtitleSwitchDiagnostics.log("SSE_START", "id=$trace cues=${batch.size}")
             request(payload(batch, target), stream)
             // Provisional values must never satisfy final validation or a retry.
             for (cue in batch) values[cue.id] = null
-            return stream.finish()?.let { decode(it, batch) }
+            return stream.finish()?.let {
+                decode(it, batch).also { result ->
+                    SubtitleSwitchDiagnostics.log("SSE_FINAL_VALID",
+                        "id=$trace valid=${result.size} expected=${batch.size} hadPreview=$firstValid")
+                }
+            }
         }
 
         suspend fun accept(batch: List<Cue>, result: Map<Int, String>) {

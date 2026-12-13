@@ -259,6 +259,10 @@ internal class ElevateRefreshedSubtitleOverlay {
     private var overlay: SubtitleView? = null
     private var host: FragmentActivity? = null
     private var targetUrl: String? = null
+    private var previewAllowed: (() -> Boolean)? = null
+    private var previewRendered: ((Long, List<Cue>) -> Unit)? = null
+    private fun outputAllowed(candidate: GeneratorPlayer, url: String?) =
+        previewAllowed?.invoke() ?: (candidate.player.getCurrentPreferredSubtitle()?.url == url)
     private var cues: List<ElevateSubtitleRefreshRegistry.TimedCues> = emptyList()
     private var timeline: SubtitleTimeline? = null
     private var preserveAssLayout = false
@@ -305,9 +309,8 @@ internal class ElevateRefreshedSubtitleOverlay {
 
     fun bind(candidate: GeneratorPlayer) {
         if (fragment == null) return
-        val selected = candidate.player.getCurrentPreferredSubtitle()?.url
         if (fragment !== candidate || candidate.playerView?.player !== mediaPlayer ||
-            targetUrl != selected || candidate.subView !== original) {
+            !outputAllowed(candidate, targetUrl) || candidate.subView !== original) {
             detach()
         } else if (candidate.player.getSubtitleOffset() != lastOffset) {
             // Native offset apply/reset emits a seek event, including while paused.
@@ -317,17 +320,22 @@ internal class ElevateRefreshedSubtitleOverlay {
     }
 
     fun attach(candidate: GeneratorPlayer, subtitleUrl: String,
-               prepared: ElevateSubtitleRefreshRegistry.Prepared) {
+               prepared: ElevateSubtitleRefreshRegistry.Prepared,
+               allowed: (() -> Boolean)? = null,
+               onRendered: ((Long, List<Cue>) -> Unit)? = null) {
         val parsed = prepared.cues
         val player = candidate.playerView?.player
         val native = candidate.subView
         val nativeOutput = native?.getChildAt(0)
         val selectedUrl = candidate.player.getCurrentPreferredSubtitle()?.url
-        if (player == null || native == null || nativeOutput == null || selectedUrl != subtitleUrl) {
+        if (player == null || native == null || nativeOutput == null ||
+            !(allowed?.invoke() ?: (selectedUrl == subtitleUrl))) {
             return
         }
         if (fragment === candidate && mediaPlayer === player &&
             original === native && targetUrl == subtitleUrl && overlay != null) {
+            previewAllowed = allowed
+            previewRendered = onRendered
             if (cues !== parsed) {
                 cues = parsed
                 timeline = prepared.timeline
@@ -344,6 +352,8 @@ internal class ElevateRefreshedSubtitleOverlay {
         originalOutput = nativeOutput
         originalOutputAlpha = nativeOutput.alpha
         targetUrl = subtitleUrl
+        previewAllowed = allowed
+        previewRendered = onRendered
         cues = parsed
         timeline = prepared.timeline
         preserveAssLayout = prepared.preserveAssLayout
@@ -386,7 +396,7 @@ internal class ElevateRefreshedSubtitleOverlay {
         val player = mediaPlayer ?: return
         val view = overlay ?: return
         if (candidate.playerView?.player !== player ||
-            candidate.player.getCurrentPreferredSubtitle()?.url != targetUrl) {
+            !outputAllowed(candidate, targetUrl)) {
             detach()
             return
         }
@@ -422,6 +432,7 @@ internal class ElevateRefreshedSubtitleOverlay {
             }
             view.setCues(visible)
             rendered = indexes
+            previewRendered?.invoke(time, active)
         }
         if (!player.isPlaying) return
         val next = timeline?.nextAfter(time) ?: return
@@ -457,6 +468,8 @@ internal class ElevateRefreshedSubtitleOverlay {
         mediaPlayer = null
         host = null
         targetUrl = null
+        previewAllowed = null
+        previewRendered = null
         cues = emptyList()
         timeline = null
         preserveAssLayout = false

@@ -147,9 +147,13 @@ internal class ElevateSubtitleController(
             (it.sourceGeneration == embedded.generation)))
     }
 
+    private var previewRevision = 0L
+
     private fun revokeSelection() {
         foregroundTask = null
         translations.forEach { it.maySelect = false }
+        previewRevision++
+        clearPreview()
     }
 
     private fun finishTranslation(target: GeneratorPlayer, task: Translation) {
@@ -299,9 +303,16 @@ internal class ElevateSubtitleController(
     private var selectedUrl: String? = null
     private var translatedSource: String? = null
     // In-memory preview never replaces the original sync data or a completed file.
-    private class Preview(val url: String, val cues: ElevateSubtitleRefreshRegistry.Prepared)
+    private class Preview(val url: String, val cues: ElevateSubtitleRefreshRegistry.Prepared,
+                          val allowed: () -> Boolean)
     private var preview: Preview? = null
-    private fun visibleCues(url: String) = preview?.takeIf { it.url == url }?.cues ?: refreshedCues[url]
+    private fun clearPreview() {
+        if (preview == null) return
+        preview = null
+        refreshedOverlay.detach()
+    }
+    private fun visibleCues(url: String) =
+        preview?.takeIf { it.url == url && it.allowed() }?.cues ?: refreshedCues[url]
     private var panelListener: ((GeneratorPlayer, String) -> Unit)? = null
     private var iconSelectionUrl: String? = null
     private data class DeferredRefresh(
@@ -496,6 +507,7 @@ internal class ElevateSubtitleController(
 
     fun releaseTranslationOverlay(force: Boolean = false) {
         val target = fragment ?: return
+        if (force || target.context?.let(ElevateSubtitleTranslation::translationEnabled) != true) clearPreview()
         if (force || pickerStage?.let { !externalEnabled(target, it.track) } == true) releasePickerStage()
         val projection = overlaySelection ?: return
         if (!force && projectionEnabled(target, projection.track, externalProjection)) return
@@ -517,6 +529,7 @@ internal class ElevateSubtitleController(
                 cancelLateSelection()
                 releaseOverlaySelection()
             }
+            preview = null
             refreshedOverlay.detach()
             refreshedOffsetDialog = null
         }
@@ -698,6 +711,15 @@ internal class ElevateSubtitleController(
             "instance=${model?.state?.instance} preferred=${SubtitleSwitchDiagnostics.key(currentUrl)} requested=${SubtitleSwitchDiagnostics.key(requested)} " +
                 "stored=${SubtitleSwitchDiagnostics.key(selectedUrl)} active=${SubtitleSwitchDiagnostics.key(activeRefreshUrl)}")
         changeSelection(requested)
+        preview?.let {
+            if (it.allowed() && refreshedOverlay.isAttached(target, it.url)) {
+                refreshedOverlay.bind(target)
+                refreshedOverlay.onPlayerEvent()
+                runAppliedRefresh()
+                return
+            }
+            clearPreview()
+        }
         if (currentUrl != requested) {
             refreshedOverlay.detach()
             runAppliedRefresh()
@@ -1093,25 +1115,87 @@ internal class ElevateSubtitleController(
             var applying = false
             var requestedTranslation: String? = null
             var displayed: Preview? = null
-            val updates = Channel<String>(Channel.CONFLATED)
-            fun canPreview() = current() && !mirrorTransition && selected(target) == sub.url &&
-                target.player.getCurrentPreferredSubtitle()?.url == sub.url &&
-                (task == null || (foregroundTask === task && epoch == embedded.generation))
+            val updates = Channel<Pair<String, String>>(Channel.CONFLATED)
+            val initialChoice = selected(target)
+            val initialPreferred = target.player.getCurrentPreferredSubtitle()?.url
+            val initialPlayer = target.playerView?.player
+            val revision = previewRevision
+            val diagnosticId = "${SubtitleSwitchDiagnostics.key(sub.url)}:${task?.id ?: generation}"
+            fun previewRejection(): String? = when {
+                !current() -> "stale-task"
+                mirrorTransition -> "mirror-transition"
+                initialPlayer != null && target.playerView?.player !== initialPlayer -> "player-changed"
+                task != null && (foregroundTask !== task || !task.maySelect || epoch != embedded.generation) ->
+                    "ownership-lost"
+                task == null && (revision != previewRevision || foregroundTask != null) -> "ownership-lost"
+                selected(target) != initialChoice ||
+                    target.player.getCurrentPreferredSubtitle()?.url != initialPreferred -> "selection-changed"
+                else -> null
+            }
+            val allowed = { previewRejection() == null }
             val renderer = launch {
-                for (text in updates) {
-                    if (!canPreview()) continue
+                var baseline: ElevateSubtitleRefreshRegistry.Prepared? = null
+                var baselineTried = false
+                var firstVisible = false
+                var firstChanged = false
+                var lastDecision: String? = null
+                fun decision(reason: String) {
+                    if (lastDecision == reason) return
+                    lastDecision = reason
+                    SubtitleSwitchDiagnostics.log("PREVIEW_DECISION", "id=$diagnosticId reason=$reason")
+                }
+                val rendered: (Long, List<androidx.media3.common.text.Cue>) -> Unit = { time, active ->
+                    if (!firstVisible || (!firstChanged && baseline != null)) {
+                        val visible = active.mapNotNull { it.text?.toString()?.takeIf(String::isNotBlank) }
+                        if (visible.isNotEmpty() && !firstVisible) {
+                            firstVisible = true
+                            SubtitleSwitchDiagnostics.log("PREVIEW_FIRST_CUE", "id=$diagnosticId position=$time count=${visible.size}")
+                        }
+                        val original = baseline
+                        if (!firstChanged && visible.isNotEmpty() && original != null) {
+                            val native = original.timeline.activeAt(time).flatMap { original.cues[it].cues }
+                                .mapNotNull { it.text?.toString()?.takeIf(String::isNotBlank) }
+                            if (native != visible) {
+                                firstChanged = true
+                                baseline = null
+                                SubtitleSwitchDiagnostics.log("PREVIEW_FIRST_TRANSLATED_CUE",
+                                    "id=$diagnosticId position=$time count=${visible.size}")
+                            }
+                        }
+                    }
+                }
+                for ((text, source) in updates) {
+                    val rejected = previewRejection()
+                    if (rejected != null) { decision(rejected); continue }
                     val prepared = try {
+                        if (!baselineTried) {
+                            baselineTried = true
+                            baseline = try { ElevateSubtitleRefreshRegistry.preview(source) }
+                            catch (e: CancellationException) { throw e }
+                            catch (_: Exception) {
+                                SubtitleSwitchDiagnostics.log("PREVIEW_BASELINE_UNAVAILABLE", "id=$diagnosticId")
+                                null
+                            }
+                        }
                         ElevateSubtitleRefreshRegistry.preview(text)
                     } catch (e: CancellationException) { throw e }
-                    catch (_: Exception) { continue }
-                    if (!canPreview()) continue
-                    val next = Preview(sub.url, prepared)
+                    catch (_: Exception) { decision("decode-failed"); continue }
+                    val afterDecode = previewRejection()
+                    if (afterDecode != null) { decision(afterDecode); continue }
+                    val next = Preview(sub.url, prepared, allowed)
                     try {
-                        refreshedOverlay.attach(target, sub.url, prepared)
+                        refreshedOverlay.attach(target, sub.url, prepared, allowed, rendered)
                     } catch (_: Exception) {
                         // A transient renderer failure must not abort the paid request.
+                        decision("attach-error")
+                        if (refreshedOverlay.isAttached(target, sub.url)) refreshedOverlay.detach()
                         continue
                     }
+                    if (!refreshedOverlay.isAttached(target, sub.url)) {
+                        decision("attach-unavailable")
+                        continue
+                    }
+                    decision("attached")
                     preview = next
                     displayed = next
                 }
@@ -1176,7 +1260,7 @@ internal class ElevateSubtitleController(
                     protectedUrls = vm.state.subtitles.map { it.url }.toSet(), media = key,
                     sourceBytes = if (!internalTrack && !embeddedAlias) refreshedCues[original.url]?.sourceBytes else null,
                     embeddedSource = internalTrack || embeddedAlias,
-                    preview = { updates.trySend(it) })
+                    preview = { text, source -> updates.trySend(text to source) })
                 renderer.cancel()
                 if (!current()) return@launch
                 val translated = translationTrack(target, vm, result)
@@ -1239,10 +1323,9 @@ internal class ElevateSubtitleController(
                 updates.cancel()
                 renderer.cancel()
                 if (displayed != null && preview === displayed) {
-                    preview = null
+                    clearPreview()
                     if (fragment === target && target.player.getCurrentPreferredSubtitle()?.url == sub.url) {
-                        val original = refreshedCues[sub.url]
-                        if (original == null) refreshedOverlay.detach() else applyOutput(target, sub.url, original)
+                        refreshedCues[sub.url]?.let { applyOutput(target, sub.url, it) }
                     }
                 }
                 if (task != null) {
@@ -1691,12 +1774,12 @@ internal class ElevateSubtitleController(
 
     private fun applyOutput(target: GeneratorPlayer, url: String, result: ElevateSubtitleRefreshRegistry.Prepared) {
         if (mirrorTransition) return
+        preview?.let {
+            if (it.allowed() && refreshedOverlay.isAttached(target, it.url)) return
+            clearPreview()
+        }
         val current = target.player.getCurrentPreferredSubtitle() ?: return
         if (current.url != url) return
-        preview?.takeIf { it.url == url }?.let {
-            refreshedOverlay.attach(target, url, it.cues)
-            return
-        }
         // Preserve native ASS layout when simply opening the sync list or resetting to zero.
         if (current.origin == SubtitleOrigin.EMBEDDED_IN_VIDEO && target.player.getSubtitleOffset() == 0L)
             refreshedOverlay.detach()
