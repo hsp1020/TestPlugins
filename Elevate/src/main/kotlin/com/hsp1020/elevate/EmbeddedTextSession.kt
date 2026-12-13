@@ -100,7 +100,8 @@ internal class EmbeddedTextSession(private val onProgress: (String) -> Unit = {}
     private val rangeClient by lazy { MatroskaText.rangeClient(app.baseClient) }
     private val ready = LinkedHashMap<Key, SubtitleData>(16, 0.75f, true)
     private var indexEvent: CompletableDeferred<Unit>? = null
-    private var translationOnly: Deferred<SubtitleData>? = null
+    private val translationUsers = mutableMapOf<Deferred<SubtitleData>, Int>()
+    private val translationOnly = mutableSetOf<Deferred<SubtitleData>>()
     private var managingOffsets = false
     private val pending = mutableMapOf<Key, Deferred<SubtitleData>>()
     private val captured = mutableSetOf<Key>()
@@ -130,7 +131,8 @@ internal class EmbeddedTextSession(private val onProgress: (String) -> Unit = {}
         val tasks = pending.values.toList()
         pending.clear()
         indexEvent = null
-        translationOnly = null
+        translationOnly.clear()
+        translationUsers.clear()
         managingOffsets = false
         captured.clear()
         progress.clear()
@@ -211,18 +213,21 @@ internal class EmbeddedTextSession(private val onProgress: (String) -> Unit = {}
 
     fun cancelWaitingExcept(url: String?) {
         pending.filterKeys { it.source == source && it !in captured && it.track.toString() != url }
-            .values.forEach { it.cancel() }
+            .values.filterNot { it in translationUsers }.forEach { it.cancel() }
     }
 
     suspend fun translationSource(f: GeneratorPlayer, vm: PlayerGeneratorViewModel, sub: SubtitleData): SubtitleData {
         val work = request(f, vm, sub, translation = true)
+        translationUsers[work] = (translationUsers[work] ?: 0) + 1
         try {
             return work.await()
         } finally {
             // A manual selection or sync request may have joined the same extraction.
-            if (translationOnly === work) {
-                translationOnly = null
-                if (work.isActive) work.cancel()
+            val count = translationUsers[work] ?: 0
+            if (count > 1) translationUsers[work] = count - 1
+            else {
+                translationUsers.remove(work)
+                if (translationOnly.remove(work) && work.isActive) work.cancel()
             }
         }
     }
@@ -256,7 +261,7 @@ internal class EmbeddedTextSession(private val onProgress: (String) -> Unit = {}
         }
         pending[key]?.takeIf { it.isActive }?.let {
             SubtitleSwitchDiagnostics.log("MKV_HIT", "track=${key.track} source=inflight")
-            if (translationOnly === it) translationOnly = null
+            if (!translation) translationOnly.remove(it)
             return it
         }
         val dir = directory ?: File(ctx.cacheDir, "elevate-mkv/" + java.util.UUID.randomUUID()).also { directory = it }
@@ -351,7 +356,7 @@ internal class EmbeddedTextSession(private val onProgress: (String) -> Unit = {}
                 }
             }
         }
-        if (translation) translationOnly = task
+        if (translation) translationOnly.add(task)
         pending[key] = task
         task.start()
         return task

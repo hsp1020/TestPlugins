@@ -140,15 +140,46 @@ internal class ElevateSubtitleController(
     private var activeRefreshUrl: String? = null
     private var refreshGeneration = 0L
     private var autoRefreshUrl: String? = null
-    private var autoSpinView: ImageButton? = null
-    private var autoSpinAnimator: ObjectAnimator? = null
+    private val spins = mutableMapOf<ImageButton, ObjectAnimator>()
+    // Main-thread only. A foreground choice owns selection, not the lifetime
+    // of another track's extraction, translation or bridge polling.
+    private class Translation(val source: String, var automatic: Boolean) {
+        lateinit var job: Job
+        var language: String? = null
+        var maySelect = true
+        var output: String? = null
+    }
+    private val translations = mutableSetOf<Translation>()
+    private var foregroundTask: Translation? = null
+    private fun running(url: String?) = translations.firstOrNull {
+        url != null && (it.source == url || it.output == url)
+    }
+
+    private fun revokeSelection() {
+        foregroundTask = null
+        translations.forEach { it.maySelect = false }
+    }
+
+    private fun finishTranslation(target: GeneratorPlayer, task: Translation) {
+        if (foregroundTask === task) foregroundTask = null
+        if (!translations.remove(task)) return
+        panelListener?.invoke(target, task.source)
+        task.output?.takeIf { it != task.source }?.let { panelListener?.invoke(target, it) }
+        refreshPickerIcons(selected(target), force = true)
+    }
+
+    private fun cancelTranslations() {
+        foregroundTask = null
+        val jobs = translations.toList()
+        translations.clear()
+        jobs.forEach { it.job.cancel() }
+        spins.keys.toList().forEach { stopAutoSpin(it) }
+    }
+
     private val embedded = EmbeddedTextSession { url ->
         fragment?.let { target ->
             panelListener?.invoke(target, url)
-            sortedDialog?.takeIf { it.isShowing }?.let { dialog ->
-                (dialog.findViewById<ListView>(R.id.sort_subtitles)?.adapter as? BaseAdapter)?.notifyDataSetChanged()
-                (dialog.findViewById<ListView>(R.id.sort_subtitles_options)?.adapter as? BaseAdapter)?.notifyDataSetChanged()
-            }
+            refreshPickerIcons(selected(target), force = true)
         }
     }
     private var syncJob: Job? = null
@@ -239,6 +270,7 @@ internal class ElevateSubtitleController(
             // Only the outgoing manual switch owns these cues. Never clear a new track.
             target.subView?.setCues(emptyList())
         }
+        revokeSelection()
         changeSelection(url)
         if (sub?.origin == SubtitleOrigin.EMBEDDED_IN_VIDEO && manageEmbedded(target)) {
             bindSource()
@@ -265,6 +297,7 @@ internal class ElevateSubtitleController(
 
     private fun changeSelection(url: String?) {
         if (url == selectedUrl) return
+        revokeSelection()
         stopVerification()
         embedded.cancelWaitingExcept(url)
         SubtitleSwitchDiagnostics.log("SWITCH", "old=${SubtitleSwitchDiagnostics.key(selectedUrl)} new=${SubtitleSwitchDiagnostics.key(url)} " +
@@ -295,6 +328,7 @@ internal class ElevateSubtitleController(
         syncJob?.cancel()
         syncUrl = null
         stopVerification()
+        cancelTranslations()
         embedded.reset(model)
         cancelRefresh()
         ElevateSubMakerDownloads.selectPlayback(null)
@@ -327,7 +361,7 @@ internal class ElevateSubtitleController(
         stopVerification()
         syncJob?.cancel()
         syncUrl = null
-        if (activeRefreshUrl?.toIntOrNull() != null) cancelRefresh()
+        cancelTranslations()
         refreshedCues.keys.removeAll { it.toIntOrNull() != null }
         refreshedOverlay.detach()
         refreshedOffsetDialog = null
@@ -387,8 +421,8 @@ internal class ElevateSubtitleController(
         requestSubtitleRefresh(deferred.entry, null, deferred.automatic)
     }
 
-    private fun refreshPickerIcons(url: String?) {
-        if (iconSelectionUrl == url) return
+    private fun refreshPickerIcons(url: String?, force: Boolean = false) {
+        if (!force && iconSelectionUrl == url) return
         iconSelectionUrl = url
         val dialog = sortedDialog?.takeIf { it.isShowing } ?: return
         (dialog.findViewById<ListView>(R.id.sort_subtitles)?.adapter as? BaseAdapter)
@@ -666,6 +700,7 @@ internal class ElevateSubtitleController(
         bindPlayer()
         val id = sub.getId()
         val prefix = Regex("""^\d+:""")
+        var initial = true
         var early = false
         var retried = false
         verifySelection = verify@{
@@ -688,8 +723,9 @@ internal class ElevateSubtitleController(
                         // Correct the first mismatched track list before rendering. Keep
                         // the READY retry if Media3 replaces it during preparation.
                         early = true
-                        retried = ready
-                        runCatching { ElevateHostAccess.select(target, sub, if (ready) "readyRetry" else "verify") }
+                        // The import may already have installed an override on a READY player.
+                        retried = ready && !initial
+                        runCatching { ElevateHostAccess.select(target, sub, if (retried) "readyRetry" else "verify") }
                     }
                     return@verify
                 }
@@ -700,6 +736,7 @@ internal class ElevateSubtitleController(
             stopVerification()
         }
         verifySelection?.invoke()
+        initial = false
     }
 
     private suspend fun chooseTarget(context: Context, languages: List<String>): String? {
@@ -733,25 +770,14 @@ internal class ElevateSubtitleController(
         val internalTrack = sub.origin == SubtitleOrigin.EMBEDDED_IN_VIDEO
         if (internalTrack) bindSource()
         val epoch = embedded.generation
-        val prior = selected(target)
+        val task = if (internalTrack) Translation(sub.url, automatic) else null
         val pending = !internalTrack && target.player.getCurrentPreferredSubtitle()?.url != entry.originalUrl
-        val generation = ++refreshGeneration
-        activeRefreshUrl = entry.originalUrl
-        if (automatic) {
-            autoRefreshUrl = entry.originalUrl
-            button?.let { if (it.isAttachedToWindow) startAutoSpin(it) }
-        } else {
-            button?.let {
-                it.animate().cancel()
-                it.rotation = 0f
-                it.animate().rotation(360f).setDuration(800L).withEndAction { it.rotation = 0f }.start()
-            }
-        }
-        refreshJob = refreshScope.launch {
-            fun current() = generation == refreshGeneration && fragment === target &&
+        val generation = if (internalTrack) refreshGeneration else ++refreshGeneration
+        val job = refreshScope.launch(start = kotlinx.coroutines.CoroutineStart.LAZY) {
+            fun current() = fragment === target && model === vm &&
                 vm.state.instance == instance && vm.state.generatorState?.id == videoId &&
-                (if (internalTrack) epoch == embedded.generation && selected(target) == prior
-                 else selected(target) == entry.originalUrl) &&
+                (if (task != null) epoch == embedded.generation && task in translations
+                 else generation == refreshGeneration && selected(target) == entry.originalUrl) &&
                 ElevateSubMaker.translationEnabled(context)
             var applying = false
             var requestedTranslation: String? = null
@@ -761,6 +787,27 @@ internal class ElevateSubtitleController(
                 val language = chooseTarget(context, languages) ?: return@launch
                 SubtitleSwitchDiagnostics.log("TRANSLATE_TARGET", "id=${SubtitleSwitchDiagnostics.key(sub.url)} lang=$language")
                 if (!current()) return@launch
+                if (task != null) {
+                    val existing = translations.firstOrNull { it.source == task.source && it.language == language }
+                    if (existing != null) {
+                        if (automatic && existing.automatic) {
+                            existing.job.cancel()
+                            return@launch
+                        }
+                        if (automatic) existing.automatic = true
+                        if (task.maySelect) {
+                            val output = existing.output
+                            if (output == null) foregroundTask = existing
+                            else vm.state.subtitles.firstOrNull { it.url == output }?.let {
+                                selectImported(target, it, embeddedTranslation = true)
+                                verifyEmbeddedTranslation(target, vm, it, instance, epoch)
+                            }
+                        }
+                        return@launch
+                    }
+                    task.language = language
+                }
+                if (task == null || task.maySelect) foregroundTask = task
                 val media = vm.state.generatorState
                 val episode = media?.meta as? ResultEpisode
                 val offline = media?.meta as? ExtractorUri
@@ -779,9 +826,32 @@ internal class ElevateSubtitleController(
                 val translated = translationTrack(target, vm, result)
                 SubtitleSwitchDiagnostics.log("TRANSLATE_RESULT", SubtitleSwitchDiagnostics.sub(translated) + " progressive=${result.progressive}")
                 requestedTranslation = translated.url
-                applying = true
-                val next = if (automatic && result.progressive)
+                val next = if ((task?.automatic ?: automatic) && result.progressive)
                     ElevateSubtitleRefreshRegistry.entryFor(translated) else null
+                if (task != null) {
+                    task.output = translated.url
+                    if (foregroundTask === task) {
+                        applying = true
+                        sortedDialog?.takeIf { it.isShowing }?.dismiss()
+                        registerTranslation(vm, result.subtitle, translated)
+                        selectImported(target, translated, embeddedTranslation = true)
+                        applying = false
+                        if (current() && selected(target) == translated.url)
+                            verifyEmbeddedTranslation(target, vm, translated, instance, epoch)
+                    } else {
+                        val alias = ElevateSubMakerHook.aliasFor(result.subtitle)
+                        if (vm.state.subtitles.none { it.url == translated.url || it.url == alias })
+                            vm.modifyState { add(translated) }
+                    }
+                    // Different track IDs can resolve to the same content and writable file.
+                    if (next != null && translations.none {
+                            it !== task && it.automatic && it.output == translated.url
+                        }) {
+                        delay(AUTO_REFRESH_INTERVAL_MS)
+                        poll(target, next, translated.url, true, ::current)
+                    }
+                    return@launch
+                }
                 // Native import unconditionally reloads the video. During startup
                 // use the selected source for timing and display the translated cues.
                 if (pending) {
@@ -802,9 +872,7 @@ internal class ElevateSubtitleController(
                 sortedDialog?.takeIf { it.isShowing }?.dismiss()
                 if (next != null) appliedRefresh = DeferredRefresh(next, true, instance, videoId)
                 registerTranslation(vm, result.subtitle, translated)
-                selectImported(target, translated, embeddedTranslation = internalTrack)
-                applying = false
-                if (internalTrack) verifyEmbeddedTranslation(target, vm, translated, instance, epoch)
+                selectImported(target, translated)
                 if (next != null) target.view?.post { runAppliedRefresh() }
             } catch (e: CancellationException) {
                 throw e
@@ -813,7 +881,9 @@ internal class ElevateSubtitleController(
                         vm.state.instance == instance && selected(target) == requestedTranslation))
                     CommonActivity.showToast(target.activity, "Subtitle translation failed", android.widget.Toast.LENGTH_SHORT)
             } finally {
-                if (generation == refreshGeneration) {
+                if (task != null) {
+                    finishTranslation(target, task)
+                } else if (generation == refreshGeneration) {
                     activeRefreshUrl = null
                     refreshJob = null
                     endAutoRefresh()
@@ -821,6 +891,23 @@ internal class ElevateSubtitleController(
                 }
             }
         }
+        if (task != null) {
+            task.job = job
+            translations.add(task)
+        } else {
+            refreshJob = job
+            activeRefreshUrl = entry.originalUrl
+            if (automatic) autoRefreshUrl = entry.originalUrl
+        }
+        button?.let {
+            if (automatic && it.isAttachedToWindow) startAutoSpin(it)
+            else if (!automatic) {
+                it.animate().cancel()
+                it.rotation = 0f
+                it.animate().rotation(360f).setDuration(800L).withEndAction { it.rotation = 0f }.start()
+            }
+        }
+        job.start()
         panelListener?.invoke(target, entry.originalUrl)
         return true
     }
@@ -1062,14 +1149,14 @@ internal class ElevateSubtitleController(
                 addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
                     override fun onViewAttachedToWindow(view: View) {
                         if (view.visibility == View.VISIBLE &&
-                            ((autoRefreshUrl != null && view.tag == autoRefreshUrl) ||
+                            (running(view.tag as? String)?.automatic == true || (autoRefreshUrl != null && view.tag == autoRefreshUrl) ||
                                 (queuedRefresh?.automatic == true &&
                                     view.tag == queuedRefresh?.entry?.originalUrl))) {
                             startAutoSpin(view as ImageButton)
                         }
                     }
                     override fun onViewDetachedFromWindow(view: View) {
-                        if (autoSpinView === view) stopAutoSpin()
+                        stopAutoSpin(view as ImageButton)
                     }
                 })
                 row.addView(this, FrameLayout.LayoutParams(
@@ -1080,7 +1167,7 @@ internal class ElevateSubtitleController(
             val original = originalEndPadding.getOrPut(text) { text.paddingRight }
             if (button.tag != entry?.originalUrl) {
                 button.animate().cancel()
-                if (autoSpinView === button) stopAutoSpin()
+                stopAutoSpin(button)
             }
             button.tag = entry?.originalUrl
             // ListView can update Checkable rows without rebinding the adapter.
@@ -1092,24 +1179,24 @@ internal class ElevateSubtitleController(
                         it.entry.originalUrl == entry?.originalUrl
                 }
                 val spinning = selected &&
-                    (autoRefreshUrl == entry?.originalUrl || queued?.automatic == true)
+                    (running(entry?.originalUrl)?.automatic == true || autoRefreshUrl == entry?.originalUrl || queued?.automatic == true)
                 val right = original + if (selected) (48 * text.resources.displayMetrics.density).toInt() else 0
                 if (text.paddingRight != right) {
                     text.setPadding(text.paddingLeft, text.paddingTop, right, text.paddingBottom)
                 }
                 button.visibility = if (selected) View.VISIBLE else View.GONE
                 val playing = fragment?.player?.getCurrentPreferredSubtitle()?.url == entry?.originalUrl
-                button.isEnabled = selected && (!playing ||
+                button.isEnabled = selected && (entry?.embedded == true || !playing ||
                     autoRefreshUrl == entry?.originalUrl || refreshJob?.isActive != true)
                 button.alpha = if (button.isEnabled) 1f else 0.35f
                 SubtitleSwitchDiagnostics.changed("NATIVE_BUTTON", "${System.identityHashCode(parent)}:$position",
                     "position=$position id=${SubtitleSwitchDiagnostics.key(entry?.originalUrl)} checked=${row.isChecked} embedded=${entry?.embedded} " +
                         "playing=$playing visible=${button.visibility == View.VISIBLE} enabled=${button.isEnabled} " +
                         "running=${refreshJob?.isActive} active=${SubtitleSwitchDiagnostics.key(activeRefreshUrl)} spinning=$spinning")
-                if (autoSpinView === button && !spinning) stopAutoSpin()
+                if (!spinning) stopAutoSpin(button)
                 if (spinning) {
                     if (button.isAttachedToWindow) startAutoSpin(button)
-                } else if (autoSpinView !== button) {
+                } else if (button !in spins) {
                     if (queued == null) button.rotation = 0f
                 }
             }
@@ -1137,20 +1224,16 @@ internal class ElevateSubtitleController(
         else fallback
     }
 
-    private fun stopAutoSpin() {
-        autoSpinAnimator?.cancel()
-        autoSpinAnimator = null
-        autoSpinView?.rotation = 0f
-        autoSpinView = null
+    private fun stopAutoSpin(button: ImageButton) {
+        spins.remove(button)?.cancel() ?: return
+        button.rotation = 0f
     }
 
     private fun startAutoSpin(button: ImageButton) {
-        if (autoSpinView === button && autoSpinAnimator?.isRunning == true) return
-        stopAutoSpin()
+        if (spins[button]?.isRunning == true) return
         button.animate().cancel()
         button.rotation = 0f
-        autoSpinView = button
-        autoSpinAnimator = ObjectAnimator.ofFloat(button, View.ROTATION, 0f, 360f).apply {
+        spins[button] = ObjectAnimator.ofFloat(button, View.ROTATION, 0f, 360f).apply {
             duration = 800L
             interpolator = LinearInterpolator()
             repeatCount = ValueAnimator.INFINITE
@@ -1160,7 +1243,7 @@ internal class ElevateSubtitleController(
 
     private fun endAutoRefresh() {
         autoRefreshUrl = null
-        stopAutoSpin()
+        spins.keys.toList().filterNot { running(it.tag as? String)?.automatic == true }.forEach { stopAutoSpin(it) }
     }
 
     private fun requestOrQueueRefresh(
@@ -1179,7 +1262,7 @@ internal class ElevateSubtitleController(
             queuedRefresh = if (cancel) null else DeferredRefresh(
                 entry, automatic, instance, model?.state?.generatorState?.id
             )
-            if (autoSpinView === button) stopAutoSpin()
+            stopAutoSpin(button)
             button.animate().cancel()
             button.rotation = 0f
             if (!cancel) {
@@ -1265,6 +1348,15 @@ internal class ElevateSubtitleController(
             return false
         }
         changeSelection(actual)
+        val active = running(entry.originalUrl)
+        if (entry.embedded) {
+            if (active != null && active.language == null) return false
+            return startTranslation(entry, button, automatic)
+        }
+        if (active != null) {
+            if (automatic && active.automatic) active.job.cancel()
+            return false
+        }
         if (automatic && autoRefreshUrl == entry.originalUrl) {
             cancelRefresh()
             panelListener?.invoke(target, entry.originalUrl)
@@ -1272,20 +1364,22 @@ internal class ElevateSubtitleController(
             button?.alpha = 1f
             return false
         }
-        if (refreshJob?.isActive == true) {
+        val bridgeTask = if (entry.bridge && automatic) Translation(entry.originalUrl, true) else null
+        if (bridgeTask == null && refreshJob?.isActive == true) {
             SubtitleSwitchDiagnostics.log("REFRESH_REJECT", "reason=BUSY active=${SubtitleSwitchDiagnostics.key(activeRefreshUrl)}")
             return false
         }
         if (!entry.bridge && !ElevateSubMaker.isMakeUrl(entry.originalUrl)) {
             return startTranslation(entry, button, automatic)
         }
+        revokeSelection()
         val videoId = model?.state?.generatorState?.id
-        val generation = ++refreshGeneration
-        activeRefreshUrl = entry.originalUrl
+        val generation = if (bridgeTask == null) ++refreshGeneration else refreshGeneration
+        if (bridgeTask == null) activeRefreshUrl = entry.originalUrl
         val originalTint = button?.imageTintList
         button?.imageTintList = ColorStateList.valueOf(android.graphics.Color.WHITE)
         if (automatic) {
-            autoRefreshUrl = entry.originalUrl
+            if (bridgeTask == null) autoRefreshUrl = entry.originalUrl
             button?.let {
                 if (it.isAttachedToWindow && it.visibility == View.VISIBLE) startAutoSpin(it)
             }
@@ -1298,10 +1392,11 @@ internal class ElevateSubtitleController(
                     .withEndAction { it.rotation = 0f }.start()
             }
         }
-        refreshJob = refreshScope.launch {
-            fun current(): Boolean = generation == refreshGeneration && fragment === target &&
-                model?.state?.instance == instance && model?.state?.generatorState?.id == videoId &&
-                selected(target) == entry.originalUrl
+        val job = refreshScope.launch(start = kotlinx.coroutines.CoroutineStart.LAZY) {
+            fun current(): Boolean = fragment === target && model?.state?.instance == instance &&
+                model?.state?.generatorState?.id == videoId &&
+                (if (bridgeTask == null) generation == refreshGeneration && selected(target) == entry.originalUrl
+                 else bridgeTask in translations && target.context?.let(ElevateSubMaker::translationEnabled) == true)
             try {
                 poll(target, entry, entry.originalUrl, automatic, ::current)
             } catch (e: CancellationException) {
@@ -1315,7 +1410,9 @@ internal class ElevateSubtitleController(
                     )
                 }
             } finally {
-                if (generation == refreshGeneration) {
+                if (bridgeTask != null) {
+                    finishTranslation(target, bridgeTask)
+                } else if (generation == refreshGeneration) {
                     activeRefreshUrl = null
                     if (automatic) endAutoRefresh()
                     refreshJob = null
@@ -1331,6 +1428,12 @@ internal class ElevateSubtitleController(
                 }
             }
         }
+        if (bridgeTask != null) {
+            bridgeTask.output = entry.originalUrl
+            bridgeTask.job = job
+            translations.add(bridgeTask)
+        } else refreshJob = job
+        job.start()
         panelListener?.invoke(target, entry.originalUrl)
         return true
     }
@@ -1341,15 +1444,16 @@ internal class ElevateSubtitleController(
         } ?: label
 
     fun syncPanelRefreshButton(url: String, button: ImageButton) {
-        val active = activeRefreshUrl == url && refreshJob?.isActive == true
+        val task = running(url)
+        val active = task != null || (activeRefreshUrl == url && refreshJob?.isActive == true)
         val queued = appliedRefresh?.let {
             it.entry.originalUrl == url && it.instance == model?.state?.instance
         } == true
         // A View is a disposable ListView child; the URL survives rebind/recreation.
         val running = active || queued
-        val spinning = autoRefreshUrl == url || (queued && appliedRefresh?.automatic == true)
-        if (autoSpinView === button && !spinning) stopAutoSpin()
-        button.isEnabled = !running || spinning
+        val spinning = task?.automatic == true || autoRefreshUrl == url || (queued && appliedRefresh?.automatic == true)
+        if (!spinning) stopAutoSpin(button)
+        button.isEnabled = !running || spinning || (task != null && task.source == url && task.language != null)
         SubtitleSwitchDiagnostics.changed("PANEL_BUTTON_SYNC", SubtitleSwitchDiagnostics.key(url),
             "id=${SubtitleSwitchDiagnostics.key(url)} active=$active queued=$queued spinning=$spinning enabled=${button.isEnabled} visible=${button.visibility == View.VISIBLE}")
         if (spinning && button.isAttachedToWindow && button.visibility == View.VISIBLE &&
@@ -1359,7 +1463,7 @@ internal class ElevateSubtitleController(
     }
 
     fun releasePanelRefreshButton(button: ImageButton) {
-        if (autoSpinView === button) stopAutoSpin()
+        stopAutoSpin(button)
     }
 
     fun setPanelListener(listener: ((GeneratorPlayer, String) -> Unit)?) {

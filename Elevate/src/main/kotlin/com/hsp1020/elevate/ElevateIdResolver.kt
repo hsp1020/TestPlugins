@@ -90,7 +90,7 @@ internal object ElevateIdResolver {
         val response = app.get("https://api.simkl.com/redirect",
             params = mapOf("to" to "simkl", field to value, "type" to if (movie) "movie" else "show"),
             timeout = 4L, allowRedirects = false)
-        return SimklCatalog.redirectTarget(response.code, response.headers["Location"] ?: response.headers["location"], movie)
+        return response.okhttpResponse.use { SimklCatalog.redirectTarget(it.code, it.header("Location"), movie) }
     }
 
     /** Resolve a TMDB credit ID through Simkl's exact-ID redirect. */
@@ -122,7 +122,7 @@ internal object ElevateIdResolver {
                             ),
                             timeout = 8L, allowRedirects = false)
                         http = response.code
-                        val location = response.headers["Location"] ?: response.headers["location"]
+                        val location = response.okhttpResponse.use { it.header("Location") }
                         val (id, segment) = SimklCatalog.redirectTarget(http, location, movie) {
                             reason = it
                         } ?: return@withTimeoutOrNull null

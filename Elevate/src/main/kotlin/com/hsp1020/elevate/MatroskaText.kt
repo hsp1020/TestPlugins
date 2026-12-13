@@ -110,6 +110,8 @@ internal class MatroskaText(
             val timeouts = AtomicInteger()
             val followUps = AtomicInteger()
             val slowest = AtomicLong()
+            val fallbacks = AtomicInteger()
+            val firstReason = java.util.concurrent.atomic.AtomicReference<String>()
         }
         private var stats = Stats()
         private data class Attempt(val generation: Long, val limit: Int, val single: Boolean = true)
@@ -292,6 +294,8 @@ internal class MatroskaText(
                             } else 1
                             break
                         } catch (e: UnsupportedBatch) {
+                            stats.fallbacks.incrementAndGet()
+                            stats.firstReason.compareAndSet(null, e.reason)
                             if (probe.size == 1) throw e
                             reduced = true
                             val next = if (e.singleOnly) 1 else Integer.highestOneBit(probe.size - 1)
@@ -339,6 +343,8 @@ internal class MatroskaText(
                     val reply = try {
                         fetch(spans.map { it.range })
                     } catch (e: UnsupportedBatch) {
+                        stats.fallbacks.incrementAndGet()
+                        stats.firstReason.compareAndSet(null, e.reason)
                         if (spans.size == 1) throw e
                         val next = synchronized(identity) {
                             batch = minOf(batch, if (e.singleOnly) 1 else Integer.highestOneBit(spans.size - 1))
@@ -392,6 +398,7 @@ internal class MatroskaText(
                 SubtitleSwitchDiagnostics.log("MKV_RANGES", "reader=${System.identityHashCode(this@HttpRanges)} " +
                     "ms=${now() - started} cacheMs=$cacheMs hits=${ranges.size - missing.size}/${ranges.size} " +
                     "batch=$batch limit=$limit peak=${stats.peak} calls=${stats.requests} extra=${stats.followUps} " +
+                    "fallbacks=${stats.fallbacks} first=${stats.firstReason.get() ?: "-"} " +
                     "payloadBytes=${stats.payload} busy=${stats.busy} timeouts=${stats.timeouts} maxMs=${stats.slowest}")
             }
         }
@@ -598,8 +605,21 @@ internal class MatroskaText(
                     val id = window.getOrNull(from + offset)?.toInt()?.and(255)
                     id == 0xa0 || id == 0xa3
                 }
-                if (markers.size == 1 && window.size - from >= 8) {
-                    markers[0]
+                // Reject false markers inside a complete window only. An incomplete
+                // alternative must still participate in the exact-header fallback.
+                val candidates = if (markers.size <= 1) markers else markers.filter { delta ->
+                    val pos = from + delta
+                    runCatching {
+                        val group = window.element(pos)
+                        if (group.end > window.size) return@runCatching true
+                        val block = if (group.id == 0xa0L) group.child(0xa1) ?: return@runCatching false else group
+                        val (id, offset) = window.vint(block.start, false)
+                        id == track.toLong() && offset + 3 <= block.end &&
+                            window[offset + 2].toInt() and 6 == 0
+                    }.getOrDefault(true)
+                }
+                if (candidates.size == 1 && window.size - from >= 8) {
+                    candidates.single()
                 } else (base + width(point.cluster) - span.first).toInt()
             }
             val e = window.element(start)

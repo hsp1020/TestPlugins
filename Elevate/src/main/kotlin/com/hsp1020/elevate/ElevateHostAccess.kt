@@ -62,11 +62,24 @@ internal object ElevateHostAccess {
 
     fun cachedMkvRanges(location: String, ranges: List<LongRange>): List<ByteArray?> {
         if (ranges.isEmpty()) return emptyList()
+        fun miss(reason: String): List<ByteArray?> {
+            if (ranges.size > 1) SubtitleSwitchDiagnostics.log("MKV_CACHE", "reason=$reason ranges=${ranges.size}")
+            return List(ranges.size) { null }
+        }
+        val cacheField = mkvCacheField ?: return miss("field")
         val cache = runCatching {
-            mkvCacheField?.get(null) as? androidx.media3.datasource.cache.Cache
-        }.getOrNull() ?: return List(ranges.size) { null }
-        val spans = runCatching { cache.getCachedSpans(location).toList() }.getOrNull().orEmpty()
-        if (spans.isEmpty()) return List(ranges.size) { null }
+            cacheField.get(null) as? androidx.media3.datasource.cache.Cache
+        }.getOrNull() ?: return miss("unavailable")
+        val spans = runCatching { cache.getCachedSpans(location).toList() }.getOrNull() ?: return miss("read")
+        if (spans.isEmpty()) return miss(runCatching {
+            if (ranges.size == 1) return miss("no-spans")
+            val keys = cache.keys
+            when {
+                keys.isEmpty() -> "empty"
+                location !in keys -> "key-miss"
+                else -> "no-spans"
+            }
+        }.getOrDefault("unavailable"))
         return ranges.map { range ->
             runCatching {
                 val length = range.last - range.first + 1
@@ -91,6 +104,8 @@ internal object ElevateHostAccess {
                 }
                 bytes
             }.getOrNull()
+        }.also { results ->
+            if (ranges.size > 1 && results.all { it == null }) SubtitleSwitchDiagnostics.log("MKV_CACHE", "reason=uncovered spans=${spans.size}")
         }
     }
 

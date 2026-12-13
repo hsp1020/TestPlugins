@@ -204,8 +204,9 @@ internal object SimklCatalog {
                         val response = app.get("https://api.simkl.com/redirect",
                             params = mapOf("to" to "simkl", kind to value, "type" to "show"),
                             allowRedirects = false, timeout = 4L)
-                        redirectTarget(response.code, response.headers["Location"] ?: response.headers["location"],
-                            movie = false, allowAnime = false)?.first
+                        response.okhttpResponse.use {
+                            redirectTarget(it.code, it.header("Location"), movie = false, allowAnime = false)?.first
+                        }
                     }
                 }
             } catch (e: CancellationException) { throw e }

@@ -52,7 +52,23 @@ internal object ElevateSubMaker {
     private const val MAX_BYTES = 4 * 1024 * 1024
     private const val FILE_LIMIT = 1024 * 1024
     internal const val TRANSLATE_INTERVAL = 6_000L
-    private val translationGate = Mutex()
+    // Waiters recheck the file/bridge under the same key. Keep the mutex until
+    // the last waiter leaves, including cancellation before acquiring it.
+    private class Gate(val mutex: Mutex = Mutex(), var users: Int = 0)
+    private val translationGates = mutableMapOf<String, Gate>()
+    private suspend fun <T> withTranslationKey(key: String, action: suspend () -> T): T {
+        val gate = synchronized(translationGates) {
+            translationGates.getOrPut(key) { Gate() }.also { it.users++ }
+        }
+        try {
+            return gate.mutex.withLock { action() }
+        } finally {
+            synchronized(translationGates) {
+                if (--gate.users == 0) translationGates.remove(key)
+            }
+        }
+    }
+
     private val lastFetch = object : LinkedHashMap<String, Long>(16, .75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Long>?) = size > 128
     }
@@ -376,15 +392,15 @@ internal object ElevateSubMaker {
 
     suspend fun translate(context: Context, sub: SubtitleData, lang: String,
                           protectedUrls: Set<String> = emptySet(), media: Pair<String, Int>? = null): Result = withContext(Dispatchers.IO) {
-        translationGate.withLock {
-            SubtitleSwitchDiagnostics.log("TRANSLATE_ENGINE", SubtitleSwitchDiagnostics.sub(sub) + " target=$lang")
-            val cfg = config(context) ?: error("Invalid SubMaker manifest URL")
-            check(lang in targets(context)) { "SubMaker target language changed" }
-            val sourceLang = sub.getIETF_tag() ?: "und"
-            val bytes = ElevateSubtitleRefreshRegistry.readBytes(sub.getFixedUrl(), sub.headers, MAX_BYTES)
-            val original = withContext(Dispatchers.Default) { readSourceText(context, bytes) }
-            val sourceHash = digest(original)
-            val key = digest(cfg.addon.toString() + "|" + sourceHash + "|" + sourceLang + "|" + lang)
+        SubtitleSwitchDiagnostics.log("TRANSLATE_ENGINE", SubtitleSwitchDiagnostics.sub(sub) + " target=$lang")
+        val cfg = config(context) ?: error("Invalid SubMaker manifest URL")
+        check(lang in targets(context)) { "SubMaker target language changed" }
+        val sourceLang = sub.getIETF_tag() ?: "und"
+        val bytes = ElevateSubtitleRefreshRegistry.readBytes(sub.getFixedUrl(), sub.headers, MAX_BYTES)
+        val original = withContext(Dispatchers.Default) { readSourceText(context, bytes) }
+        val sourceHash = digest(original)
+        val key = digest(cfg.addon.toString() + "|" + sourceHash + "|" + sourceLang + "|" + lang)
+        withTranslationKey(key) {
             val dir = File(context.cacheDir, "elevate-submaker").apply { mkdirs() }
             val path = File(dir, key + ".srt")
             val marker = File(dir, path.name + ".complete")
@@ -401,12 +417,12 @@ internal object ElevateSubMaker {
                 System.currentTimeMillis() - marker.lastModified() < 7L * 86_400_000L) {
                 path.setLastModified(System.currentTimeMillis())
                 SubtitleSwitchDiagnostics.log("TRANSLATE_CACHE", "id=${SubtitleSwitchDiagnostics.key(sub.url)} complete=true")
-                return@withLock remember(cached?.first ?: fileTrack(path, lang, suffix), false)
+                return@withTranslationKey remember(cached?.first ?: fileTrack(path, lang, suffix), false)
             }
             if (cached != null && cached.second && path.isFile &&
                 ElevateSubtitleRefreshRegistry.find(cached.first.url)?.bridge == true) {
                 SubtitleSwitchDiagnostics.log("TRANSLATE_CACHE", "id=${SubtitleSwitchDiagnostics.key(sub.url)} complete=false")
-                return@withLock remember(cached.first, true)
+                return@withTranslationKey remember(cached.first, true)
             }
             marker.delete()
             // Use a private namespace derived from the config and subtitle content,
@@ -451,22 +467,25 @@ internal object ElevateSubMaker {
             if (remote != null) ElevateSubtitleRefreshRegistry.registerBridge(track.url, remote, lang)
             val progressive = remote != null && !result.complete
             if (!progressive) markComplete(track.url)
-            // Never remove files registered with the current video.
-            val protected = protectedUrls + track.url
-            val files = dir.listFiles()?.filter { it.extension == "srt" }
-                ?.sortedByDescending { it.lastModified() }.orEmpty()
-            var total = files.sumOf { it.length() }
-            var count = files.size
-            for (candidate in files.asReversed()) {
-                if (count <= 32 && total <= 32L * 1024L * 1024L) break
-                if (Uri.fromFile(candidate).toString() in protected ||
-                    ElevateSubMakerHook.isProtectedAlias(candidate.name, protected)) continue
-                val size = candidate.length()
-                if (candidate.delete()) {
-                    File(dir, candidate.name + ".complete").delete()
-                    ElevateSubMakerHook.forgetTranslation(context, candidate.name)
-                    total -= size
-                    count--
+            synchronized(translationGates) {
+                // Never remove files registered with the current video.
+                val protected = protectedUrls + track.url
+                val files = dir.listFiles()?.filter { it.extension == "srt" }
+                    ?.sortedByDescending { it.lastModified() }.orEmpty()
+                var total = files.sumOf { it.length() }
+                var count = files.size
+                for (candidate in files.asReversed()) {
+                    if (count <= 32 && total <= 32L * 1024L * 1024L) break
+                    if (candidate.nameWithoutExtension in translationGates ||
+                        Uri.fromFile(candidate).toString() in protected ||
+                        ElevateSubMakerHook.isProtectedAlias(candidate.name, protected)) continue
+                    val size = candidate.length()
+                    if (candidate.delete()) {
+                        File(dir, candidate.name + ".complete").delete()
+                        ElevateSubMakerHook.forgetTranslation(context, candidate.name)
+                        total -= size
+                        count--
+                    }
                 }
             }
             remember(track, progressive)
