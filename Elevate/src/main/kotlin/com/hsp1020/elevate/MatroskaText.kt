@@ -151,7 +151,8 @@ internal class MatroskaText(private val read: suspend (List<LongRange>) -> List<
         return Element(id, start, minOf(Int.MAX_VALUE.toLong(), start + size).toInt(), this)
     }
 
-    private data class Point(val time: Long, val duration: Long?, val cluster: Long, val relative: Long)
+    internal data class Point(val time: Long, val duration: Long?, val cluster: Long, val relative: Long)
+    internal data class TrackIndex(val codec: String, val scale: Long, val points: List<Point>)
     private data class Index(val tracks: Element, val cues: Element, val scale: Long, val base: Long)
     private var index: Index? = null
 
@@ -199,11 +200,25 @@ internal class MatroskaText(private val read: suspend (List<LongRange>) -> List<
         return Index(table(0x1654ae6b), table(0x1c53bb6b), scale, base)
     }
 
-    suspend fun extract(track: Int): ByteArray {
+    suspend fun extract(track: Int, native: TrackIndex? = null): ByteArray {
+        if (native != null) {
+            try {
+                return extractTrack(track, native, nativeIndex = true)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                // Incomplete native cues or unsupported blocks: retain the independent fallback.
+                currentCoroutineContext().ensureActive()
+            }
+        }
+        return extractTrack(track, loadTrack(track), nativeIndex = false)
+    }
+
+    private suspend fun loadTrack(track: Int): TrackIndex {
         val idx = index ?: load().also { index = it }
         val info = idx.tracks.children().first { it.id == 0xaeL && it.child(0xd7)?.number() == track.toLong() }
         require(info.child(0x83)?.number() == 17L && info.child(0x6d80) == null)
-        val codec = info.child(0x86)?.text()
+        val codec = requireNotNull(info.child(0x86)?.text())
         require(codec in listOf("S_TEXT/UTF8", "S_TEXT/ASS", "S_TEXT/SSA", "S_TEXT/WEBVTT"))
         fun ms(n: Long): Long {
             require(n <= Long.MAX_VALUE / idx.scale)
@@ -221,7 +236,19 @@ internal class MatroskaText(private val read: suspend (List<LongRange>) -> List<
                 check(points.size <= 10000)
             }
         }
-        require(points.isNotEmpty())
+        return TrackIndex(codec, idx.scale, points)
+    }
+
+    private suspend fun extractTrack(track: Int, index: TrackIndex, nativeIndex: Boolean): ByteArray {
+        val (codec, scale, points) = index
+        require(codec in listOf("S_TEXT/UTF8", "S_TEXT/ASS", "S_TEXT/SSA", "S_TEXT/WEBVTT"))
+        require(scale in 1..1000000000L && points.size in 1..10000)
+        require(points.all { it.time >= 0 && it.cluster > 0 && it.cluster < Long.MAX_VALUE - MAX &&
+            it.relative >= 0 && it.relative < Long.MAX_VALUE - it.cluster - MAX })
+        fun ms(n: Long): Long {
+            require(n <= Long.MAX_VALUE / scale)
+            return n * scale / 1000000
+        }
         // Cluster sizes are EBML vints. Read their exact widths once per distinct cluster.
         val clusters = points.map { it.cluster }.distinct().sorted()
         val starts = clusters.zip(read(clusters.map { it..it + 11 })).associate { (pos, data) ->
@@ -269,7 +296,11 @@ internal class MatroskaText(private val read: suspend (List<LongRange>) -> List<
                 val (id, offset) = data.vint(block.start, false)
                 require(id == track.toLong() && offset + 3 <= block.end && data[offset + 2].toInt() and 6 == 0)
                 indexInTrack++
-                val duration = point.duration ?: (if (group.id == 0xa0L) group.child(0x9b)?.number()?.let(::ms) else null)
+                val exactDuration = point.duration ?: (if (group.id == 0xa0L) group.child(0x9b)?.number()?.let(::ms) else null)
+                // CloudStream does not retain CueDuration. Consult raw Cues instead of
+                // estimating a duration when the native index and block cannot supply one.
+                if (nativeIndex) require(exactDuration != null)
+                val duration = exactDuration
                     ?: minOf(3000L, (points.getOrNull(indexInTrack)?.time ?: Long.MAX_VALUE) - point.time)
                 var line = String(data, offset + 3, block.end - offset - 3, Charsets.UTF_8).trim()
                 if (codec == "S_TEXT/ASS" || codec == "S_TEXT/SSA") {

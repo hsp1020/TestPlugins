@@ -112,10 +112,14 @@ internal class EmbeddedTextSession {
                         }.build()
                         MatroskaText.remote(app.baseClient, request).also { reader = it }
                     }
+                    val native = ElevateHostAccess.matroskaIndex(f.playerView?.player, uri, key.track)
+                    ensureActive()
+                    check(epoch == generation && episode == vm.state.instance &&
+                        ElevateHostAccess.currentLink(f)?.location() == uri)
                     val file = withContext(Dispatchers.IO) {
                         val bytes = withTimeout(90000L) {
-                            if (extractor != null) extractor.extract(key.track)
-                            else local(ctx, uri, key.track)
+                            if (extractor != null) extractor.extract(key.track, native)
+                            else local(ctx, uri, key.track, native)
                         }
                         ensureActive()
                         dir.mkdirs()
@@ -138,11 +142,12 @@ internal class EmbeddedTextSession {
         return task
     }
 
-    private suspend fun local(ctx: Context, location: String, track: Int): ByteArray {
+    private suspend fun local(ctx: Context, location: String, track: Int,
+                              native: MatroskaText.TrackIndex?): ByteArray {
         val uri = Uri.parse(location)
         require(uri.scheme == "file" || uri.scheme == "content")
         return checkNotNull(ctx.contentResolver.openFileDescriptor(uri, "r")).use { fd ->
-            FileInputStream(fd.fileDescriptor).use { MatroskaText.local(it.channel).extract(track) }
+            FileInputStream(fd.fileDescriptor).use { MatroskaText.local(it.channel).extract(track, native) }
         }
     }
 }
