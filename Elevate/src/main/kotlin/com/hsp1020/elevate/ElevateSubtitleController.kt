@@ -285,8 +285,10 @@ internal class ElevateSubtitleController(
                     media.playbackState != Player.STATE_READY || mirrorSelection !== sub || mirrorTransition) return@launch
                 mirrorSelection = null
                 mirrorApply = null
-                if (vm.state.subtitles.none { it.url == sub.url }) vm.modifyState { add(sub) }
-                selectImported(target, sub, embeddedTranslation = true, prepared = prepared)
+                val restored = sub.copy(mimeType = prepared?.mimeType ?: file.mimeType)
+                if (vm.state.subtitles.none { it.url == restored.url && it.mimeType == restored.mimeType })
+                    vm.modifyState { set(subtitles.filterNot { it.url == restored.url } + restored) }
+                selectImported(target, restored, embeddedTranslation = true, prepared = prepared)
                 SubtitleSwitchDiagnostics.log("MIRROR_RESELECT",
                     "instance=$instance generation=$epoch file=${SubtitleSwitchDiagnostics.key(sub.url)} selected=${SubtitleSwitchDiagnostics.key(selected(target))} preferred=${SubtitleSwitchDiagnostics.key(target.player.getCurrentPreferredSubtitle()?.url)}")
             } catch (e: CancellationException) { throw e }
@@ -921,7 +923,7 @@ internal class ElevateSubtitleController(
         val file = result.subtitle
         val alias = ElevateSubMakerHook.aliasFor(file)
         val rows = vm.state.subtitles
-        val existing = rows.filter { it.url == alias || it.url == file.url }
+        val existing = rows.filter { (it.url == alias || it.url == file.url) && it.mimeType == file.mimeType }
         if (existing.isEmpty()) return file
         // A restored alias is a real Media3 track. Only reuse it for completed
         // results: progressive refresh and sync are keyed to the writable file.
@@ -942,7 +944,9 @@ internal class ElevateSubtitleController(
         val other = if (selected.url == alias) file.url else alias
         if (vm.state.subtitles.any { it.url == other }) {
             vm.modifyState { set(subtitles.filterNot { it.url == other || it.url == selected.url } + selected) }
-        } else if (vm.state.subtitles.none { it.url == selected.url }) vm.modifyState { add(selected) }
+        } else if (vm.state.subtitles.none { it.url == selected.url && it.mimeType == selected.mimeType }) {
+            vm.modifyState { set(subtitles.filterNot { it.url == selected.url } + selected) }
+        }
     }
 
     private suspend fun prepareImported(
@@ -1262,7 +1266,9 @@ internal class ElevateSubtitleController(
                 SubtitleSwitchDiagnostics.log("TRANSLATE_CALL", "selected=${SubtitleSwitchDiagnostics.key(sub.url)} source=${SubtitleSwitchDiagnostics.key(original.url)}")
                 val result = ElevateSubMaker.translate(context, original, language,
                     protectedUrls = vm.state.subtitles.map { it.url }.toSet(), media = key,
-                    sourceBytes = if (!internalTrack) refreshedCues[original.url]?.sourceBytes else null)
+                    sourceBytes = if (!internalTrack) refreshedCues[original.url]?.sourceBytes else null,
+                    embeddedSource = internalTrack,
+                    legacySourceHash = embedded.legacySourceHash(original.url))
                 if (!current()) return@launch
                 val translated = translationTrack(target, vm, result)
                 SubtitleSwitchDiagnostics.log("TRANSLATE_RESULT", SubtitleSwitchDiagnostics.sub(translated) + " progressive=${result.progressive}")
@@ -1822,6 +1828,18 @@ internal class ElevateSubtitleController(
             } else ElevateSubtitleRefreshRegistry.refresh(entry, previous, checkList = !starting)
             if (!current()) {
                 break
+            }
+            if (entry.bridge && result.mimeType != previous?.mimeType) {
+                val vm = model
+                val uri = entry.originalUrl
+                val alias = ElevateSubMakerHook.aliasForUrl(uri)
+                if (vm != null && vm.state.subtitles.any {
+                        (it.url == uri || it.url == alias) && it.mimeType != result.mimeType
+                    }) vm.modifyState {
+                    set(subtitles.map { row ->
+                        if (row.url == uri || row.url == alias) row.copy(mimeType = result.mimeType) else row
+                    }.toSet())
+                }
             }
             if (result !== previous) showResult(target, displayUrl, result)
             else panelListener?.invoke(target, displayUrl)

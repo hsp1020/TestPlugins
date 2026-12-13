@@ -27,14 +27,14 @@ internal class EmbeddedTextSession(private val onProgress: (String) -> Unit = {}
 
         // Include request identity and the complete native index, not just track number
         // or title. The hashed key contains no plaintext URL or credentials.
-        private fun cacheKey(request: Request, track: Int, native: MatroskaText.TrackIndex): String {
+        private fun cacheKey(request: Request, track: Int, native: MatroskaText.TrackIndex, legacy: Boolean = false): String {
             val digest = java.security.MessageDigest.getInstance("SHA-256")
             fun add(value: String) {
                 val bytes = value.toByteArray(Charsets.UTF_8)
                 digest.update(java.nio.ByteBuffer.allocate(4).putInt(bytes.size).array())
                 digest.update(bytes)
             }
-            add("mkv-srt-v1")
+            add(if (native.ass && !legacy) "mkv-ass-v2" else "mkv-srt-v1")
             add(request.url.toString())
             val names = request.headers.names().sorted()
             add(names.size.toString())
@@ -46,6 +46,10 @@ internal class EmbeddedTextSession(private val onProgress: (String) -> Unit = {}
             }
             add(track.toString())
             add(native.codec)
+            if (!legacy) native.codecPrivate?.let {
+                add(it.size.toString())
+                digest.update(it)
+            }
             add(native.scale.toString())
             add(native.points.size.toString())
             for (point in native.points) {
@@ -54,20 +58,20 @@ internal class EmbeddedTextSession(private val onProgress: (String) -> Unit = {}
             return digest.digest().joinToString("") { "%02x".format(it.toInt() and 255) }
         }
 
-        private fun readStored(ctx: Context, key: String): ByteArray? = synchronized(diskLock) {
+        private fun readStored(ctx: Context, key: String, extension: String): ByteArray? = synchronized(diskLock) {
             runCatching {
-                val file = File(ctx.cacheDir, "elevate-mkv-srt/$key.srt")
+                val file = File(ctx.cacheDir, "elevate-mkv-srt/$key.$extension")
                 if (file.length() !in 1L..CACHE_MAX.toLong() ||
                     System.currentTimeMillis() - file.lastModified() !in 0L..CACHE_TTL) return@runCatching null
                 file.readBytes().takeIf { it.isNotEmpty() && it.size <= CACHE_MAX }
             }.getOrNull()
         }
 
-        private fun store(ctx: Context, key: String, bytes: ByteArray) = synchronized(diskLock) {
+        private fun store(ctx: Context, key: String, extension: String, bytes: ByteArray) = synchronized(diskLock) {
             runCatching {
                 if (bytes.size !in 1..CACHE_MAX) return@runCatching
                 val dir = File(ctx.cacheDir, "elevate-mkv-srt").apply { mkdirs() }
-                val target = File(dir, "$key.srt")
+                val target = File(dir, "$key.$extension")
                 val temp = File.createTempFile("write-", ".tmp", dir)
                 try {
                     temp.writeBytes(bytes)
@@ -77,7 +81,7 @@ internal class EmbeddedTextSession(private val onProgress: (String) -> Unit = {}
                 }
                 var total = 0L
                 val now = System.currentTimeMillis()
-                for ((i, file) in dir.listFiles().orEmpty().filter { it.extension == "srt" }
+                for ((i, file) in dir.listFiles().orEmpty().filter { it.extension in setOf("srt", "ass", "ssa") }
                     .sortedByDescending { it.lastModified() }.withIndex()) {
                     total += file.length()
                     if (i >= 32 || total > 16L * 1024 * 1024 ||
@@ -99,6 +103,9 @@ internal class EmbeddedTextSession(private val onProgress: (String) -> Unit = {}
     }
     private val rangeClient by lazy { MatroskaText.rangeClient(app.baseClient) }
     private val ready = LinkedHashMap<Key, SubtitleData>(16, 0.75f, true)
+    // Only used to retire an exactly identified legacy ASS->SRT translation.
+    private val legacySourceHashes = mutableMapOf<String, String>()
+    fun legacySourceHash(url: String): String? = legacySourceHashes[url]
     private var indexEvent: CompletableDeferred<Unit>? = null
     private val translationUsers = mutableMapOf<Deferred<SubtitleData>, Int>()
     private val translationOnly = mutableSetOf<Deferred<SubtitleData>>()
@@ -142,6 +149,7 @@ internal class EmbeddedTextSession(private val onProgress: (String) -> Unit = {}
         reader = null
         val urls = ready.values.mapTo(hashSetOf()) { it.url }
         ready.clear()
+        legacySourceHashes.clear()
         offsets.clear()
         source = null
         episode = -1
@@ -265,6 +273,7 @@ internal class EmbeddedTextSession(private val onProgress: (String) -> Unit = {}
         } ?: error("track-cache-busy")
         val url = oldest.value.url
         ready.remove(oldest.key)
+        legacySourceHashes.remove(url)
         if (vm.state.subtitles.any { it.url == url })
             vm.modifyState { set(subtitles.filterNot { it.url == url }) }
         // Keep the file until session cleanup if a decoder still holds its URI.
@@ -322,6 +331,7 @@ internal class EmbeddedTextSession(private val onProgress: (String) -> Unit = {}
                 sourceReader.gate.withLock {
                     val queueMs = elapsed() - indexMs
                     stage = "disk"
+                    var legacyHash: String? = null
                     val file = withContext(Dispatchers.IO) {
                         val report: suspend (Int) -> Unit = { percent ->
                             withContext(Dispatchers.Main.immediate) {
@@ -332,7 +342,13 @@ internal class EmbeddedTextSession(private val onProgress: (String) -> Unit = {}
                             }
                         }
                         val diskKey = sourceReader.request?.let { cacheKey(it, key.track, native) }
-                        val stored = diskKey?.let { readStored(ctx, it) }
+                        val stored = diskKey?.let { readStored(ctx, it, native.extension) }
+                        if (native.ass && ElevateSubMaker.translationEnabled(ctx)) sourceReader.request?.let { request ->
+                            val legacyKey = cacheKey(request, key.track, native, legacy = true)
+                            readStored(ctx, legacyKey, "srt")?.let { old ->
+                                legacyHash = ElevateSubMaker.legacySourceHash(ctx, old)
+                            }
+                        }
                         val beforeRead = elapsed()
                         SubtitleSwitchDiagnostics.log("MKV_SOURCE", "$id points=${native.points.size} indexMs=$indexMs " +
                             "queueMs=$queueMs diskMs=${beforeRead - indexMs - queueMs} diskHit=${stored != null} remote=${remote != null}")
@@ -347,23 +363,24 @@ internal class EmbeddedTextSession(private val onProgress: (String) -> Unit = {}
                                 else local(ctx, uri, key.track, native, report)
                             } ?: throw IOException("extraction-timeout")
                             ensureActive()
-                            diskKey?.let { store(ctx, it, extracted) }
+                            diskKey?.let { store(ctx, it, native.extension, extracted) }
                             extracted
                         }
                         ensureActive()
                         stage = "write"
                         dir.mkdirs()
-                        File.createTempFile("track-", ".srt", dir).apply { writeBytes(bytes) }
+                        File.createTempFile("track-", ".${native.extension}", dir).apply { writeBytes(bytes) }
                     }
                     ensureActive()
                     check(epoch == session && episode == vm.state.instance) { "episode-changed" }
                     val suffix = listOf(ctx.getString(R.string.subtitles_from_embedded), label, sub.url)
                         .filter { it.isNotBlank() }.joinToString(" · ")
                     sub.copy(url = Uri.fromFile(file).toString(), nameSuffix = suffix,
-                        origin = SubtitleOrigin.DOWNLOADED_FILE, mimeType = "application/x-subrip",
+                        origin = SubtitleOrigin.DOWNLOADED_FILE, mimeType = native.mimeType,
                         headers = emptyMap()).also {
                         stage = "ready"
                         ready[key] = it
+                        legacyHash?.let { hash -> legacySourceHashes[it.url] = hash }
                         SubtitleSwitchDiagnostics.log("MKV_PORTABLE_READY",
                             "$id file=${SubtitleSwitchDiagnostics.key(it.url)} currentGeneration=$generation carried=${source != uri}")
                         if (source != uri) publishPortable(f, vm)

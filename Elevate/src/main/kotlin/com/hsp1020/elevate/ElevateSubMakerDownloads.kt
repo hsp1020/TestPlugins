@@ -244,6 +244,7 @@ internal object ElevateSubMakerDownloads {
         Response.Builder().request(request).protocol(Protocol.HTTP_1_1).code(200).message("OK")
             .header("Cache-Control", "no-store").header("Accept-Ranges", "none")
             .header("Content-Length", data.size.toString())
+            .header("Content-Type", ElevateSubMaker.subtitleMime(data))
             .body((if (request.method == "HEAD") ByteArray(0) else data).toResponseBody()).build()
     }
 

@@ -68,7 +68,7 @@ internal class MatroskaText(
             .build()
 
         private val contentRange = Regex("""bytes (\d+)-(\d+)/(\d+)""", RegexOption.IGNORE_CASE)
-        private val tags = Regex("""\{\\[^}]*\}""")
+
         private val clock = "%02d:%02d:%02d,%03d"
         private fun stamp(ms: Long) = String.format(Locale.ROOT, clock, ms / 3600000,
             ms / 60000 % 60, ms / 1000 % 60, ms % 1000)
@@ -517,7 +517,43 @@ internal class MatroskaText(
         })
 
     internal data class Point(val time: Long, val cluster: Long, val relative: Long)
-    internal data class TrackIndex(val codec: String, val scale: Long, val points: List<Point>)
+    internal data class TrackIndex(
+        val codec: String, val scale: Long, val points: List<Point>, val codecPrivate: ByteArray? = null
+    ) {
+        val ass: Boolean get() = codec == "S_TEXT/ASS" || codec == "S_TEXT/SSA"
+        val extension: String get() = when (codec) {
+            "S_TEXT/ASS" -> "ass"
+            "S_TEXT/SSA" -> "ssa"
+            else -> "srt"
+        }
+        val mimeType: String get() = if (ass) "text/x-ssa" else "application/x-subrip"
+    }
+
+    // Matroska stores ReadOrder/Layer separately from timing. Restore a standalone
+    // script rather than stripping the override tags or converting its dialogue.
+    private fun assStamp(cs: Long) = String.format(Locale.ROOT, "%d:%02d:%02d.%02d",
+        cs / 360000, cs / 6000 % 60, cs / 100 % 60, cs % 100)
+
+    private fun assHeader(index: TrackIndex): String {
+        val header = checkNotNull(index.codecPrivate).toString(Charsets.UTF_8)
+            .trimStart('\uFEFF').trimEnd('\u0000', '\r', '\n')
+        require(header.isNotBlank()) { "Missing ASS/SSA header" }
+        val first = if (index.codec == "S_TEXT/SSA") "Marked" else "Layer"
+        val format = "Format: $first, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text"
+        // CodecPrivate normally ends with [Events]. Keep other sections intact
+        // even if they follow it; restore the event section with canonical columns.
+        val lines = header.lines()
+        val events = lines.indexOfFirst { it.trim().equals("[Events]", true) }
+        if (events < 0) return "$header\n\n[Events]\n$format\n"
+        val end = (events + 1 until lines.size).firstOrNull { lines[it].trimStart().startsWith("[") }
+            ?: lines.size
+        val remaining = (lines.take(events) + lines.drop(end)).joinToString("\n").trimEnd()
+        val eventHeader = lines.subList(events + 1, end).filterNot { it.trimStart().startsWith("Format:", true) }
+        return buildString {
+            append(remaining).append("\n\n[Events]\n").append(format).append('\n')
+            for (line in eventHeader) if (line.isNotBlank()) append(line).append('\n')
+        }
+    }
 
     suspend fun extract(track: Int, index: TrackIndex, progress: suspend (Int) -> Unit = {}): ByteArray {
         var lastProgress = -5
@@ -528,6 +564,7 @@ internal class MatroskaText(
             }
         }
         val (codec, scale, points) = index
+        val scriptHeader = if (index.ass) assHeader(index) else null
         require(codec in listOf("S_TEXT/UTF8", "S_TEXT/ASS", "S_TEXT/SSA", "S_TEXT/WEBVTT"))
         require(scale in 1..1000000000L && points.size in 1..10000)
         require(points.all { it.time >= 0 && it.cluster > 0 && it.cluster < Long.MAX_VALUE - MAX &&
@@ -567,6 +604,7 @@ internal class MatroskaText(
         val pendingHeaders = ConcurrentHashMap<Long, CompletableDeferred<Int>>()
         val progressLock = Mutex()
         val lines = arrayOfNulls<String>(ordered.size)
+        val readOrders = if (index.ass) LongArray(ordered.size) else null
         suspend fun width(pos: Long): Int {
             clusterHeaders[pos]?.let { return it }
             val mine = CompletableDeferred<Int>()
@@ -638,13 +676,21 @@ internal class MatroskaText(
             require(id == track.toLong() && offset + 3 <= block.end && data[offset + 2].toInt() and 6 == 0) { "subtitle-block-track-or-lacing" }
             val duration = if (group.id == 0xa0L) group.child(0x9b)?.number()?.let(::ms) else null
             if (duration != null) {
-                var line = String(data, offset + 3, block.end - offset - 3, Charsets.UTF_8).trim()
-                if (codec == "S_TEXT/ASS" || codec == "S_TEXT/SSA") {
-                    line = line.split(',', limit = 9).getOrNull(8)?.replace(tags, "")
-                        ?.replace("\\N", "\n")?.replace("\\n", "\n")?.replace("\\h", " ") ?: error("ASS")
+                val raw = String(data, offset + 3, block.end - offset - 3, Charsets.UTF_8)
+                if (readOrders != null) {
+                    val fields = raw.trimEnd('\u0000', '\r', '\n').split(',', limit = 9)
+                    require(fields.size == 9) { "Invalid ASS/SSA block" }
+                    readOrders[i] = fields[0].trim().toLongOrNull() ?: i.toLong()
+                    val layer = if (codec == "S_TEXT/SSA") "Marked=0" else fields[1].ifBlank { "0" }
+                    val startCs = point.time / 10
+                    val endCs = maxOf(startCs + 1, (point.time + duration.coerceAtLeast(1)) / 10)
+                    lines[i] = "Dialogue: $layer,${assStamp(startCs)},${assStamp(endCs)}," +
+                        fields.subList(2, 9).joinToString(",") + "\n"
+                } else {
+                    val line = raw.trim()
+                    if (line.isNotBlank()) lines[i] = stamp(point.time) + " --> " +
+                        stamp(point.time + duration.coerceAtLeast(1)) + "\n" + line + "\n\n"
                 }
-                if (line.isNotBlank()) lines[i] = stamp(point.time) + " --> " +
-                    stamp(point.time + duration.coerceAtLeast(1)) + "\n" + line + "\n\n"
             }
             val completed = done.incrementAndGet()
             progressLock.withLock {
@@ -654,11 +700,17 @@ internal class MatroskaText(
         if (stream != null) stream.invoke(blockRanges, ::consume)
         else for ((i, span) in blockRanges.withIndex()) consume(i, read(listOf(span)).single(), 0)
         val out = StringBuilder()
+        if (scriptHeader != null) out.append(scriptHeader)
         var count = 0
-        for (line in lines) if (line != null) {
-            out.append(++count).append('\n').append(line)
+        val sequence: Iterable<Int> = if (readOrders != null) lines.indices.sortedBy { readOrders[it] } else lines.indices
+        for (i in sequence) {
+            val line = lines[i] ?: continue
+            count++
+            if (scriptHeader == null) out.append(count).append('\n')
+            out.append(line)
             require(out.length <= MAX)
         }
+        require(count > 0) { "no-valid-text-cues" }
         SubtitleSwitchDiagnostics.log("MKV_TEXT", "track=$track cues=$count/${points.size} tails=$tails " +
             "clusterCacheMs=$headerMs clusters=${clusters.size} blocksBytes=$payload")
         return out.toString().toByteArray().also { require(it.size in 1..MAX) { "no-valid-text-cues" } }

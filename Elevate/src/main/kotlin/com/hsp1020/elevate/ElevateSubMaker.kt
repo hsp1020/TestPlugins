@@ -131,6 +131,8 @@ internal object ElevateSubMaker {
             synchronized(translatedCache) {
                 if (!complete && File(file.path + ".complete").isFile) return
                 check(temp.renameTo(file)) { "Could not update translated subtitle" }
+                val entry = translatedCache.entries.firstOrNull { it.value.first.url == url }
+                if (entry != null) entry.setValue(entry.value.first.copy(mimeType = subtitleMime(bytes)) to !complete)
                 if (complete) markComplete(url)
             }
         } finally { temp.delete() }
@@ -352,7 +354,9 @@ internal object ElevateSubMaker {
         return TranslationBody(text.toByteArray(Charsets.UTF_8), complete)
     }
 
-    private fun readSourceText(context: Context, bytes: ByteArray): String {
+    private fun readSourceText(context: Context, bytes: ByteArray, embeddedSource: Boolean): String {
+        // Matroska text is UTF-8; do not apply the user's external-file encoding override.
+        if (embeddedSource) return checkedText(bytes)
         val forced = androidx.preference.PreferenceManager.getDefaultSharedPreferences(context)
             .getString(context.getString(com.lagradost.cloudstream3.R.string.subtitles_encoding_key), null)
             ?.takeIf { it.isNotBlank() }
@@ -373,35 +377,54 @@ internal object ElevateSubMaker {
         return content
     }
 
+    internal fun legacySourceHash(context: Context, bytes: ByteArray): String? =
+        runCatching { digest(readSourceText(context, bytes, false)) }.getOrNull()
+
     private fun name(lang: String) = SubtitleHelper.fromTagToEnglishLanguageName(lang) ?: lang
+    // The bridge keeps a stable URI while partial SRT can become final ASS.
+    // Inspect payloads, never use the cache filename to determine the MIME type.
+    internal fun subtitleMime(bytes: ByteArray): String {
+        val head = bytes.copyOfRange(0, minOf(bytes.size, 2048)).toString(Charsets.UTF_8)
+        val trimmed = head.trimStart('\uFEFF', ' ', '\r', '\n', '\t')
+        return when {
+            trimmed.startsWith("WEBVTT", true) -> "text/vtt"
+            trimmed.startsWith("Title:", true) || trimmed.lineSequence().any {
+                val line = it.trim()
+                line.equals("[Script Info]", true) || line.equals("[Events]", true) ||
+                    line.equals("[V4+ Styles]", true) || line.equals("[V4 Styles]", true)
+            } -> "text/x-ssa"
+            else -> "application/x-subrip"
+        }
+    }
+
+    internal fun subtitleMime(file: File): String = runCatching {
+        file.inputStream().use { input ->
+            val buffer = ByteArray(2048)
+            val n = input.read(buffer)
+            subtitleMime(if (n > 0) buffer.copyOf(n) else byteArrayOf())
+        }
+    }.getOrDefault("application/x-subrip")
+
     private fun fileTrack(file: File, lang: String, suffix: String) = SubtitleData(
         targetName(lang), suffix, Uri.fromFile(file).toString(), SubtitleOrigin.DOWNLOADED_FILE,
-        runCatching {
-            val head = file.inputStream().use { input ->
-                val buffer = ByteArray(2048)
-                val n = input.read(buffer)
-                if (n > 0) buffer.copyOf(n).toString(Charsets.UTF_8) else ""
-            }
-            when {
-                head.contains("[Script Info]", true) || head.contains("[Events]", true) -> "text/x-ssa"
-                head.trimStart('\uFEFF', ' ', '\r', '\n').startsWith("WEBVTT", true) -> "text/vtt"
-                else -> "application/x-subrip"
-            }
-        }.getOrDefault("application/x-subrip"), emptyMap(), languageTag(lang) ?: lang
+        subtitleMime(file), emptyMap(), languageTag(lang) ?: lang
     )
 
     suspend fun translate(context: Context, sub: SubtitleData, lang: String,
                           protectedUrls: Set<String> = emptySet(), media: Pair<String, Int>? = null,
-                          sourceBytes: ByteArray? = null): Result = withContext(Dispatchers.IO) {
+                          sourceBytes: ByteArray? = null, embeddedSource: Boolean = false,
+                          legacySourceHash: String? = null): Result = withContext(Dispatchers.IO) {
         SubtitleSwitchDiagnostics.log("TRANSLATE_ENGINE", SubtitleSwitchDiagnostics.sub(sub) + " target=$lang")
         val cfg = config(context) ?: error("Invalid SubMaker manifest URL")
         check(lang in targets(context)) { "SubMaker target language changed" }
         val sourceLang = sub.getIETF_tag() ?: "und"
         val bytes = sourceBytes?.takeIf { it.size <= MAX_BYTES }
             ?: ElevateSubtitleRefreshRegistry.readBytes(sub.getFixedUrl(), sub.headers, MAX_BYTES)
-        val original = withContext(Dispatchers.Default) { readSourceText(context, bytes) }
+        val original = withContext(Dispatchers.Default) { readSourceText(context, bytes, embeddedSource) }
         val sourceHash = digest(original)
-        val key = digest(cfg.addon.toString() + "|" + sourceHash + "|" + sourceLang + "|" + lang)
+        fun translationKey(hash: String) = digest(cfg.addon.toString() + "|" + hash + "|" + sourceLang + "|" + lang)
+        val key = translationKey(sourceHash)
+        val legacyKey = legacySourceHash?.takeIf { it != sourceHash }?.let(::translationKey)
         withTranslationKey(key) {
             val dir = File(context.cacheDir, "elevate-submaker").apply { mkdirs() }
             val path = File(dir, key + ".srt")
@@ -410,7 +433,9 @@ internal object ElevateSubMaker {
             fun remember(track: SubtitleData, progressive: Boolean): Result {
                 synchronized(translatedCache) { translatedCache[key] = track to progressive }
                 if (media != null) runCatching {
-                    ElevateSubMakerHook.bindTranslation(context, media, track, digest(cfg.addon.toString()))
+                    val configKey = digest(cfg.addon.toString())
+                    ElevateSubMakerHook.bindTranslation(context, media, track, configKey)
+                    if (legacyKey != null) ElevateSubMakerHook.forgetLegacyBinding(context, media, legacyKey + ".srt", configKey)
                 }
                 return Result(track, progressive)
             }
@@ -419,7 +444,7 @@ internal object ElevateSubMaker {
                 System.currentTimeMillis() - marker.lastModified() < 7L * 86_400_000L) {
                 path.setLastModified(System.currentTimeMillis())
                 SubtitleSwitchDiagnostics.log("TRANSLATE_CACHE", "id=${SubtitleSwitchDiagnostics.key(sub.url)} complete=true")
-                return@withTranslationKey remember(cached?.first ?: fileTrack(path, lang, suffix), false)
+                return@withTranslationKey remember(fileTrack(path, lang, suffix), false)
             }
             if (cached != null && cached.second && path.isFile &&
                 ElevateSubtitleRefreshRegistry.find(cached.first.url)?.bridge == true) {
@@ -433,6 +458,10 @@ internal object ElevateSubMaker {
             val upload = JSONObject().put("configStr", cfg.token).put("videoHash", videoHash)
                 .put("trackId", "elevate_" + sourceHash).put("languageCode", sourceLang)
                 .put("content", original)
+            if (embeddedSource && sub.mimeType == "text/x-ssa") {
+                val sourceFormat = if (sub.url.endsWith(".ssa", true)) "ssa" else "ass"
+                upload.put("metadata", JSONObject().put("sourceFormat", sourceFormat))
+            }
             SubtitleSwitchDiagnostics.log("SOURCE_UPLOAD", "id=${SubtitleSwitchDiagnostics.key(sub.url)}")
             val stored = try {
                 JSONObject(request(cfg.api("save-embedded-subtitle"), upload, 64 * 1024).bytes.toString(Charsets.UTF_8))

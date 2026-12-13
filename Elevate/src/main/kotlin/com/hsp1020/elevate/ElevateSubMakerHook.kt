@@ -162,8 +162,10 @@ internal object ElevateSubMakerHook {
                                     ensureActive()
                                     if (!seen.add(row.url)) continue
                                     val prior = existing[row.url]
-                                    if (prior == null) captured.subtitleCache.add(row)
-                                    if (prior == null || prior == row) output(row)
+                                    val changed = prior != null && isLocal(row.url) && prior.mimeType != row.mimeType
+                                    if (changed && prior != null) captured.subtitleCache.remove(prior)
+                                    if (prior == null || changed) captured.subtitleCache.add(row)
+                                    if (prior == null || prior == row || changed) output(row)
                                 }
                             }
                         } else for (row in rows) {
@@ -252,20 +254,46 @@ internal object ElevateSubMakerHook {
     fun addToCache(key: Pair<String, Int>, rows: List<SubtitleData>) {
         val current = cache(key) ?: return
         synchronized(current) {
-            val seen = current.subtitleCache.mapTo(HashSet()) { it.url }
-            for (row in rows) if (seen.add(row.url)) current.subtitleCache.add(row)
+            val existing = current.subtitleCache.associateBy { it.url }.toMutableMap()
+            for (row in rows) {
+                val prior = existing[row.url]
+                if (prior == null) {
+                    current.subtitleCache.add(row)
+                    existing[row.url] = row
+                } else if (isLocal(row.url) && prior.mimeType != row.mimeType) {
+                    current.subtitleCache.remove(prior)
+                    current.subtitleCache.add(row)
+                    existing[row.url] = row
+                }
+            }
         }
     }
 
     private const val LOCAL = "https://elevate-submaker.invalid/"
     fun isLocal(url: String) = url.startsWith(LOCAL)
     // Only call with a generated translation, never an arbitrary subtitle path.
-    fun aliasFor(track: SubtitleData) = LOCAL + track.url.substringAfterLast('/')
+    fun aliasForUrl(url: String) = LOCAL + url.substringAfterLast('/')
+    fun aliasFor(track: SubtitleData) = aliasForUrl(track.url)
     fun isProtectedAlias(name: String, urls: Set<String>) = LOCAL + name in urls
     private fun index(ctx: Context) = ctx.getSharedPreferences("ElevateSubMakerIndex", Context.MODE_PRIVATE)
 
     fun forgetTranslation(ctx: Context, name: String) = index(ctx).edit().remove(name).apply()
 
+    // Old entries have no source format. Retire only a matching legacy content
+    // key for this episode; other translations and the shared file stay intact.
+    @Synchronized
+    fun forgetLegacyBinding(ctx: Context, key: Pair<String, Int>, name: String, config: String) {
+        val prefs = index(ctx)
+        val meta = prefs.getString(name, null)?.let { JSONObject(it) } ?: return
+        if (meta.optString("config") != config || !meta.optBoolean(key.toString())) return
+        meta.remove(key.toString())
+        prefs.edit().putString(name, meta.toString()).apply()
+        cache(key)?.let { current ->
+            synchronized(current) { current.subtitleCache.removeAll { it.url == LOCAL + name } }
+        }
+    }
+
+    @Synchronized
     fun bindTranslation(ctx: Context, key: Pair<String, Int>, track: SubtitleData, config: String) {
         val name = File(java.net.URI(track.url)).name
         val meta = JSONObject(index(ctx).getString(name, null) ?: "{}")
@@ -296,6 +324,6 @@ internal object ElevateSubMakerHook {
         if (!file.isFile || (!marker.isFile || System.currentTimeMillis() - marker.lastModified() >= 7L * 86_400_000L)
             && ElevateSubtitleRefreshRegistry.find(local)?.bridge != true) return null
         return SubtitleData(meta.getString("target"), meta.getString("suffix"), local,
-            SubtitleOrigin.DOWNLOADED_FILE, "application/x-subrip", emptyMap(), meta.optString("lang"))
+            SubtitleOrigin.DOWNLOADED_FILE, ElevateSubMaker.subtitleMime(file), emptyMap(), meta.optString("lang"))
     }
 }

@@ -166,7 +166,11 @@ internal object ElevateHostAccess {
             if (us < 0 || pos <= 0 || offset < 0) return null
             points.add(MatroskaText.Point(us / 1000, pos, offset))
         }
-        return MatroskaText.TrackIndex(codec, scale, points)
+        val codecPrivate = if (codec == "S_TEXT/ASS" || codec == "S_TEXT/SSA") {
+            (get(info, "codecPrivate") as? ByteArray)?.takeIf { it.isNotEmpty() && it.size <= 4 * 1024 * 1024 }
+                ?.copyOf() ?: return null
+        } else null
+        return MatroskaText.TrackIndex(codec, scale, points, codecPrivate)
     }
 
     val selected by lazy { field(GeneratorPlayer::class.java, "currentSelectedSubtitles") }
