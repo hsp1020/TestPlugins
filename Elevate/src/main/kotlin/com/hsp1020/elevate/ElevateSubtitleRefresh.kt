@@ -65,8 +65,12 @@ internal object ElevateSubtitleRefreshRegistry {
         // Keep only small ordinary external files in the existing four-entry
         // cue cache so a following translation can reuse the exact source bytes.
         val sourceBytes: ByteArray? = null,
-        val mimeType: String = MimeTypes.APPLICATION_SUBRIP
-    )
+        val mimeType: String = MimeTypes.APPLICATION_SUBRIP,
+        val drawingFixEnabled: Boolean = false,
+        val sourceEntry: Entry? = null
+    ) {
+        fun matchesDrawingPolicy() = !preserveAssLayout || drawingFixEnabled == AssDrawingFix.enabled
+    }
 
     data class Entry(val originalUrl: String, val headers: Map<String, String>, val embedded: Boolean)
 
@@ -158,59 +162,21 @@ internal object ElevateSubtitleRefreshRegistry {
         val bytes = readBytes(entry.originalUrl, entry.headers, MAX_SUB_BYTES)
         check(bytes.isNotEmpty()) { "Empty subtitle" }
         val decoded = decode(bytes)
-        if (bytes.size <= 1024 * 1024) decoded.copy(sourceBytes = bytes) else decoded
+        decoded.copy(sourceBytes = bytes.takeIf { it.size <= 1024 * 1024 }, sourceEntry = entry)
     }
 
     suspend fun fromTranslation(fileUrl: String): Prepared = withContext(Dispatchers.IO) {
         val bytes = readBytes(fileUrl, emptyMap(), MAX_SUB_BYTES)
         SubtitleSwitchDiagnostics.trPayload("PLAYBACK_FILE", SubtitleSwitchDiagnostics.key(fileUrl), bytes)
-        decode(bytes)
+        decode(bytes).copy(sourceEntry = Entry(fileUrl, emptyMap(), false))
     }
 
-    // Media3's SSA parser strips override tags but otherwise treats drawing
-    // commands as text. Filter only the display copy, never upload/cache bytes.
-    private val assOverride = Regex("""\{[^}]*\}""")
-    private val drawingMode = Regex("""\\p\s*(-?\d+)""", RegexOption.IGNORE_CASE)
-
-    private fun assDisplayBytes(bytes: ByteArray): ByteArray {
-        // Reversible single-byte view: preserve UTF-8 and legacy codepage bytes
-        // so the host decoder still receives the original character encoding.
-        val script = bytes.toString(Charsets.ISO_8859_1)
-        if (!drawingMode.containsMatchIn(script)) return bytes
-        var events = false
-        var columns = 0
-        return script.lineSequence().joinToString("\n") { line ->
-            val trimmed = line.trimStart('\uFEFF', ' ', '\t')
-            if (trimmed.startsWith("[")) {
-                events = trimmed.trimEnd().equals("[Events]", true)
-                columns = 0
-            } else if (events && trimmed.startsWith("Format:", true)) {
-                val names = trimmed.substringAfter(':').split(',').map { it.trim() }
-                columns = if (names.lastOrNull().equals("Text", true)) names.size else 0
-            }
-            if (!events || columns < 2 || !trimmed.startsWith("Dialogue:", true)) line
-            else {
-                val fields = line.split(',', limit = columns)
-                if (fields.size != columns || !drawingMode.containsMatchIn(fields.last())) line
-                else {
-                    val raw = fields.last()
-                    val visible = buildString {
-                        var cursor = 0
-                        var drawing = false
-                        for (tag in assOverride.findAll(raw)) {
-                            if (!drawing) append(raw, cursor, tag.range.first)
-                            append(tag.value)
-                            drawingMode.findAll(tag.value).forEach { mode ->
-                                drawing = (mode.groupValues[1].toIntOrNull() ?: 0) > 0
-                            }
-                            cursor = tag.range.last + 1
-                        }
-                        if (!drawing) append(raw, cursor, raw.length)
-                    }
-                    fields.dropLast(1).joinToString(",") + "," + visible
-                }
-            }
-        }.toByteArray(Charsets.ISO_8859_1)
+    suspend fun reparse(prepared: Prepared): Prepared? {
+        val entry = prepared.sourceEntry ?: return null
+        // Preserve the original sourceBytes contract. A translated display file
+        // must not become the original-language input of a later Gemini request.
+        val bytes = prepared.sourceBytes ?: readBytes(entry.originalUrl, entry.headers, MAX_SUB_BYTES)
+        return decode(bytes).copy(sourceBytes = prepared.sourceBytes, sourceEntry = entry)
     }
 
     suspend fun preview(text: String): Prepared = withContext(Dispatchers.Default) {
@@ -222,26 +188,31 @@ internal object ElevateSubtitleRefreshRegistry {
         check(!preview.contains("<html", true)) { "Unexpected HTML" }
         val type = ElevateSubtitleTranslation.subtitleMime(bytes)
         val isAss = type == MimeTypes.TEXT_SSA
-        val prepared = withContext(Dispatchers.Default) {
-            val decoder = CustomDecoder(Format.Builder().setSampleMimeType(type).build())
-            val parsed = ArrayList<TimedCues>()
-            val displayBytes = if (isAss) assDisplayBytes(bytes) else bytes
-            decoder.parse(displayBytes, 0, displayBytes.size, SubtitleParser.OutputOptions.allCues()) { output ->
-                // CustomDecoder records unshifted timing before invoking this callback.
-                // Keep Media3's styled cues, without changing its global subtitle offset.
-                val timing = decoder.currentSubtitleCues.lastOrNull()
-                if (timing != null && timing.durationMs > 0 &&
-                    output.cues.any { !it.text.isNullOrBlank() }) {
-                    parsed.add(TimedCues(timing.startTimeMs, timing.endTimeMs, output.cues.toList()))
+        var prepared: Prepared
+        do {
+            prepared = withContext(Dispatchers.Default) {
+                val fix = AssDrawingFix.enabled
+                val decoder = CustomDecoder(Format.Builder().setSampleMimeType(type).build())
+                val parsed = ArrayList<TimedCues>()
+                val displayBytes = if (isAss && fix)
+                    AssDrawingFilter.filter(bytes, 0, bytes.size) ?: bytes else bytes
+                decoder.parse(displayBytes, 0, displayBytes.size, SubtitleParser.OutputOptions.allCues()) { output ->
+                    // CustomDecoder records unshifted timing before invoking this callback.
+                    // Keep Media3's styled cues, without changing its global subtitle offset.
+                    val timing = decoder.currentSubtitleCues.lastOrNull()
+                    if (timing != null && timing.durationMs > 0 &&
+                        output.cues.any { !it.text.isNullOrBlank() }) {
+                        parsed.add(TimedCues(timing.startTimeMs, timing.endTimeMs, output.cues.toList()))
+                    }
                 }
+                ensureActive()
+                val cues = parsed.sortedBy { it.startTimeMs }
+                val timeline = SubtitleTimeline(
+                    cues.map { it.startTimeMs }.toLongArray(), cues.map { it.endTimeMs }.toLongArray()
+                )
+                Prepared(cues, timeline, isAss, mimeType = type, drawingFixEnabled = fix)
             }
-            ensureActive()
-            val cues = parsed.sortedBy { it.startTimeMs }
-            val timeline = SubtitleTimeline(
-                cues.map { it.startTimeMs }.toLongArray(), cues.map { it.endTimeMs }.toLongArray()
-            )
-            Prepared(cues, timeline, isAss, mimeType = type)
-        }
+        } while (!prepared.matchesDrawingPolicy())
         check(prepared.cues.isNotEmpty()) { "No valid subtitle cues" }
         return prepared
     }

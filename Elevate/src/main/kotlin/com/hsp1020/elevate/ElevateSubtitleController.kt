@@ -124,6 +124,8 @@ internal class ElevateSubtitleController(
     private var pickerStageDialog: Dialog? = null
     private val switchProbe = SubtitleSwitchDiagnostics.Probe()
     private val refreshedCues = linkedMapOf<String, ElevateSubtitleRefreshRegistry.Prepared>()
+    private var drawingReparseJob: Job? = null
+    private fun cachedCues(url: String) = refreshedCues[url]?.takeIf { it.matchesDrawingPolicy() }
     private val refreshScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var refreshJob: Job? = null
     private var activeRefreshUrl: String? = null
@@ -204,6 +206,8 @@ internal class ElevateSubtitleController(
     fun prepareMirrorChange(target: GeneratorPlayer) {
         val vm = model ?: return
         if (target !== fragment || vm.state.instance != lastInstance || mirrorTransition) return
+        drawingReparseJob?.cancel()
+        drawingReparseJob = null
         preview = null
         mirrorTransition = true
         mirrorPreviousPlayer = target.playerView?.player
@@ -267,7 +271,7 @@ internal class ElevateSubtitleController(
                 val file = if (ElevateSubtitleCacheHook.isLocal(sub.url))
                     target.context?.let { ElevateSubtitleCacheHook.localTrack(it, sub.url) } ?: sub
                 else sub
-                val prepared = refreshedCues[sub.url] ?: prepareImported(file)
+                val prepared = cachedCues(sub.url) ?: prepareImported(file)
                 if (fragment !== target || model !== vm || vm.state.instance != instance ||
                     embedded.generation != epoch || target.playerView?.player !== media ||
                     media.playbackState != Player.STATE_READY || mirrorSelection !== sub || mirrorTransition) return@launch
@@ -312,7 +316,28 @@ internal class ElevateSubtitleController(
         refreshedOverlay.detach()
     }
     private fun visibleCues(url: String) =
-        preview?.takeIf { it.url == url && it.allowed() }?.cues ?: refreshedCues[url]
+        preview?.takeIf { it.url == url && it.allowed() && it.cues.matchesDrawingPolicy() }?.cues ?: cachedCues(url)
+
+    fun drawingFixChanged(force: Boolean = false) {
+        drawingReparseJob?.cancel()
+        val target = fragment ?: return
+        val url = selected(target) ?: return
+        val previous = refreshedCues[url] ?: return
+        if (previous.matchesDrawingPolicy() || preview != null || previous.sourceEntry == null ||
+            (!force && !refreshedOverlay.isAttached(target, url))) return
+        val media = target.playerView?.player ?: return
+        val instance = model?.state?.instance
+        drawingReparseJob = refreshScope.launch {
+            try {
+                val result = ElevateSubtitleRefreshRegistry.reparse(previous) ?: return@launch
+                if (fragment === target && target.playerView?.player === media &&
+                    model?.state?.instance == instance && selected(target) == url &&
+                    preview == null && refreshedCues[url] === previous && result.matchesDrawingPolicy())
+                    showResult(target, url, result)
+            } catch (e: CancellationException) { throw e }
+            catch (_: Exception) { }
+        }
+    }
     private var panelListener: ((GeneratorPlayer, String) -> Unit)? = null
     private var iconSelectionUrl: String? = null
     private data class DeferredRefresh(
@@ -523,6 +548,8 @@ internal class ElevateSubtitleController(
 
     // Player replacement during the same episode invalidates only the display.
     private fun resetPlayerOutput() {
+        drawingReparseJob?.cancel()
+        drawingReparseJob = null
         if (model?.state?.instance != lastInstance) clearRefreshState()
         else {
             if (overlaySelection?.let { projection -> fragment?.let(projection::matches) != true } == true) {
@@ -537,6 +564,8 @@ internal class ElevateSubtitleController(
 
     private fun changeSelection(url: String?) {
         if (url == selectedUrl) return
+        drawingReparseJob?.cancel()
+        drawingReparseJob = null
         preview = null
         // A host selection reset during a mirror change is not a user choice.
         // Explicit choices still revoke ownership in onSelection().
@@ -585,6 +614,8 @@ internal class ElevateSubtitleController(
         selectedUrl = null
         translatedSource = null
         preview = null
+        drawingReparseJob?.cancel()
+        drawingReparseJob = null
         refreshedCues.clear()
         releaseOverlaySelection()
         refreshedOverlay.detach()
@@ -938,7 +969,7 @@ internal class ElevateSubtitleController(
         if (SubtitleLanguageNormalizer.manualChoice(target, instance)?.subtitle?.url != sub.url)
             onManualSubtitle(target, instance, sub)
         cancelLateSelection()
-        val cached = refreshedCues[sub.url]
+        val cached = cachedCues(sub.url)
         val empty = ElevateSubtitleRefreshRegistry.Prepared(
             emptyList(), SubtitleTimeline(longArrayOf(), longArrayOf()))
         if (!attachProjected(target, sub, cached ?: empty, external = true)) return false
@@ -1225,7 +1256,7 @@ internal class ElevateSubtitleController(
                             val output = existing.output
                             if (output == null) foregroundTask = existing
                             else vm.state.subtitles.firstOrNull { it.url == output }?.let {
-                                val prepared = refreshedCues[it.url] ?: prepareImported(it)
+                                val prepared = cachedCues(it.url) ?: prepareImported(it)
                                 if (current() && task.maySelect) {
                                     selectImported(target, it, embeddedTranslation = true, prepared = prepared)
                                     verifyEmbeddedTranslation(target, vm, it, instance, epoch)
@@ -1325,7 +1356,7 @@ internal class ElevateSubtitleController(
                 if (displayed != null && preview === displayed) {
                     clearPreview()
                     if (fragment === target && target.player.getCurrentPreferredSubtitle()?.url == sub.url) {
-                        refreshedCues[sub.url]?.let { applyOutput(target, sub.url, it) }
+                        cachedCues(sub.url)?.let { applyOutput(target, sub.url, it) }
                     }
                 }
                 if (task != null) {
@@ -1773,7 +1804,7 @@ internal class ElevateSubtitleController(
     }
 
     private fun applyOutput(target: GeneratorPlayer, url: String, result: ElevateSubtitleRefreshRegistry.Prepared) {
-        if (mirrorTransition) return
+        if (mirrorTransition || !result.matchesDrawingPolicy()) return
         preview?.let {
             if (it.allowed() && refreshedOverlay.isAttached(target, it.url)) return
             clearPreview()
@@ -1791,7 +1822,8 @@ internal class ElevateSubtitleController(
             refreshedCues.keys.firstOrNull { it != selectedUrl }?.let(refreshedCues::remove)
         }
         refreshedCues[url] = result
-        applyOutput(target, url, result)
+        if (!result.matchesDrawingPolicy()) drawingFixChanged(force = true)
+        else applyOutput(target, url, result)
         panelListener?.invoke(target, url)
     }
 
@@ -1882,7 +1914,7 @@ internal class ElevateSubtitleController(
         val target = fragment ?: return
         val sub = target.player.getCurrentPreferredSubtitle()
         if (sub?.origin == SubtitleOrigin.EMBEDDED_IN_VIDEO)
-            refreshedCues[sub.url]?.let { applyOutput(target, sub.url, it) }
+            cachedCues(sub.url)?.let { applyOutput(target, sub.url, it) }
         refreshedOverlay.onSubtitleOffsetChanged()
     }
 
@@ -2020,6 +2052,7 @@ internal class ElevateSubtitleRefreshHook(
     fun releaseTranslationOverlay() = controller.releaseTranslationOverlay()
     fun refreshedCues(candidate: GeneratorPlayer? = null): List<SubtitleCue>? = controller.refreshedCues(candidate)
     fun refreshAppearance() = controller.refreshAppearance()
+    fun drawingFixChanged() = controller.drawingFixChanged()
     companion object {
         private var current: ElevateSubtitleRefreshHook? = null
         fun active(): ElevateSubtitleRefreshHook? = current

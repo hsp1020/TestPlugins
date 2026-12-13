@@ -116,7 +116,9 @@ internal enum class ElevateFeature(
     NATIVE_LISTENER_CLEANUP("Stability & Repairs", "List Scroll Listener Cleanup",
         "Prevent scrolling issues caused by duplicate listeners."),
     SUBTITLE_SYNC_REPAIR("Stability & Repairs", "Subtitle Sync List Recovery",
-        "Restore missing subtitle sync lists.")
+        "Restore missing subtitle sync lists."),
+    ASS_DRAWING_FIX("Stability & Repairs", "ASS/SSA Drawing Fix",
+        "Prevent ASS/SSA vector drawings from appearing as coordinate text.")
 }
 
 internal object ElevateFeaturePrefs {

@@ -95,6 +95,7 @@ class ElevatePlugin : Plugin() {
     private var embeddedSubtitles: EmbeddedSubtitleController? = null
     private var subtitleLanguageNormalizer: SubtitleLanguageNormalizer? = null
     private var subtitleSyncRepair: SubtitleSyncCueRepair? = null
+    private var assDrawingFix: AssDrawingFix? = null
     private var homeHero: HomeHeroToggle? = null
     private var artworkHook: ElevateArtworkHook? = null
     private var libraryPosters: LibraryPosterHook? = null
@@ -350,6 +351,14 @@ class ElevatePlugin : Plugin() {
             nativeRecyclerGuard?.stop()
             nativeRecyclerGuard = null
         }
+        val drawingWasEnabled = AssDrawingFix.enabled
+        if (enabled(ElevateFeature.ASS_DRAWING_FIX)) {
+            if (assDrawingFix == null) assDrawingFix = AssDrawingFix(application).also { it.start() }
+        } else {
+            assDrawingFix?.stop()
+            assDrawingFix = null
+        }
+        if (drawingWasEnabled != AssDrawingFix.enabled) subtitleRefresh?.drawingFixChanged()
         if (enabled(ElevateFeature.SUBTITLE_SYNC_REPAIR)) {
             if (subtitleSyncRepair == null) {
                 subtitleSyncRepair = SubtitleSyncCueRepair(application).also { it.start() }
@@ -605,6 +614,8 @@ class ElevatePlugin : Plugin() {
         subtitleLanguageNormalizer = null
         subtitleSyncRepair?.stop()
         subtitleSyncRepair = null
+        assDrawingFix?.stop()
+        assDrawingFix = null
         homeHero?.stop()
         homeHero = null
         artworkHook?.stop()

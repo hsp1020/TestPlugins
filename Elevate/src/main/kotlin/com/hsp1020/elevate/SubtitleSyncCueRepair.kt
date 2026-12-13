@@ -150,7 +150,7 @@ internal class SubtitleSyncCueRepair(private val application: Application) : App
                     val format = formatField?.get(renderer) as? Format ?: continue
                     if (format.sampleMimeType == MimeTypes.APPLICATION_MEDIA3_CUES ||
                         format.id?.replace(trackIdPrefix, "") != selectedId) continue
-                    val factory = field.get(renderer) as? CustomSubtitleDecoderFactory ?: continue
+                    val factory = AssDrawingFix.nativeDecoderFactory(field.get(renderer)) ?: continue
                     // The renderer can have switched streams before its legacy decoder is replaced.
                     val decoder = latestDecoderField?.get(factory) as? java.lang.ref.WeakReference<*>
                     val parser = decoder?.get() ?: continue
