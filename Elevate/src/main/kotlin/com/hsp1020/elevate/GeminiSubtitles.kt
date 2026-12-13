@@ -2,30 +2,44 @@ package com.hsp1020.elevate
 
 import org.json.JSONArray
 import org.json.JSONObject
+import kotlinx.coroutines.CancellationException
 
 /** Only dialogue is editable. Indices, timing, style definitions and drawing data stay local. */
 internal object GeminiSubtitles {
     const val VERSION = "subtitle-v2:$GEMINI_MODEL"
     // gemini-3.1-flash-lite. Keep the smaller plot/actor output budget independent.
     private const val OUTPUT_TOKENS = 65_536
+    private const val MAX_REPAIR_REQUESTS = 2
+    data class Result(val text: String, val translated: Int, val total: Int) {
+        val complete: Boolean get() = translated == total
+    }
     private val timing = Regex("""^\s*(?:\d+:)?\d{1,2}:\d{2}[.,]\d+\s*-->\s*(?:\d+:)?\d{1,2}:\d{2}[.,]\d+.*""")
     private val markup = Regex("""\{[^{}\r\n]*\}|<[^<>\r\n]+>|\\[Nnh]|\n|\[T\d+\]""")
     private val token = Regex("""\[T(\d+)\]""")
     private val drawing = Regex("""\\p\s*(-?\d+)""", RegexOption.IGNORE_CASE)
     private data class Cue(val id: Int, val first: Int, val last: Int, val prefix: String,
                            val text: String, val tags: List<String>) {
-        fun restore(raw: String): String? {
+        fun restore(raw: String, onReject: ((String) -> Unit)? = null): String? {
+            fun reject(reason: String): String? {
+                onReject?.invoke(reason)
+                return null
+            }
             val value = raw.trim()
-            if (value.isEmpty() || value.contains("-->") || value.any { it.isISOControl() }) return null
+            if (value.isEmpty()) return reject("empty")
+            if (value.contains("-->")) return reject("timing-in-dialogue")
+            if (value.any { it.isISOControl() }) return reject("control-character")
             val plain = token.replace(value, "")
-            if (plain.isBlank() || markup.containsMatchIn(plain) || '\\' in plain ||
-                '{' in plain || '}' in plain) return null
+            if (plain.isBlank()) return reject("empty-dialogue")
+            if (markup.containsMatchIn(plain) || '\\' in plain ||
+                '{' in plain || '}' in plain) return reject("unexpected-markup")
             var next = 0
             val restored = token.replace(value) {
                 if (it.value == "[T$next]" && next < tags.size) tags[next++] else "\u0000"
             }
-            if (next != tags.size || '\u0000' in restored || restored.count { it == '\n' } != last - first ||
-                restored.lines().any(String::isBlank)) return null
+            if ('\u0000' in restored) return reject("token-order-or-extra")
+            if (next != tags.size) return reject("missing-token")
+            if (restored.count { it == '\n' } != last - first) return reject("line-count")
+            if (restored.lines().any(String::isBlank)) return reject("blank-line")
             return text.takeWhile { it.isWhitespace() } + restored + text.takeLastWhile { it.isWhitespace() }
         }
     }
@@ -163,34 +177,42 @@ internal object GeminiSubtitles {
         }
     }
 
-    private fun decode(rows: JSONArray, batch: List<Cue>): Map<Int, String> {
+    private fun decode(rows: JSONArray, batch: List<Cue>, trace: String): Map<Int, String> {
         val expected = batch.associateBy { it.id }
         val seen = HashSet<Int>()
         val result = HashMap<Int, String>()
-        for (i in 0 until rows.length()) {
-            val row = rows.optJSONObject(i) ?: error("Invalid subtitle row")
-            val id = row.opt("id") as? Int ?: error("Invalid subtitle ID")
-            val cue = expected[id] ?: error("Unexpected subtitle ID")
-            if (!seen.add(id)) { result.remove(id); continue }
-            val text = row.opt("text") as? String ?: continue
-            cue.restore(text)?.let { result[id] = it }
+        fun reject(id: Int?, reason: String) {
+            SubtitleSwitchDiagnostics.log("SSE_CUE_REJECT", "id=$trace cue=$id reason=$reason")
         }
+        for (i in 0 until rows.length()) {
+            val row = rows.optJSONObject(i)
+            if (row == null) { reject(null, "invalid-row"); continue }
+            val id = row.opt("id") as? Int
+            if (id == null) { reject(null, "invalid-id"); continue }
+            val cue = expected[id]
+            if (cue == null) { reject(id, "unexpected-id"); continue }
+            if (!seen.add(id)) { result.remove(id); reject(id, "duplicate-id"); continue }
+            val text = row.opt("text") as? String
+            if (text == null) { reject(id, "invalid-text"); continue }
+            cue.restore(text) { reason -> reject(id, reason) }?.let { result[id] = it }
+        }
+        for (cue in batch) if (cue.id !in seen) reject(cue.id, "missing-id")
         return result
     }
 
     suspend fun translate(source: String, target: String, diagnosticId: String,
                           preview: (String, String) -> Unit,
-                          request: suspend (JSONObject, Stream) -> Unit): String {
+                          request: suspend (JSONObject, Stream) -> Unit): Result {
         val lines = source.lines()
         val separator = if ("\r\n" in source) "\r\n" else "\n"
         val cues = parse(lines)
         val values = arrayOfNulls<String>(cues.size)
-        fun render(partial: Boolean): String {
+        fun render(): String {
             val output = lines.toMutableList()
             for (cue in cues) {
-                val value = values[cue.id]
-                if (partial && value == null) continue
-                checkNotNull(value).split('\n').forEachIndexed { i, text ->
+                // Missing or rejected dialogue stays exactly as in the source.
+                val value = values[cue.id] ?: continue
+                value.split('\n').forEachIndexed { i, text ->
                     output[cue.first + i] = if (i == 0) cue.prefix + text else text
                 }
             }
@@ -219,15 +241,18 @@ internal object GeminiSubtitles {
                 val now = System.nanoTime()
                 if (changed && lastPreview?.let { now - it < 500_000_000L } != true) {
                     lastPreview = now
-                    preview(render(true), source)
+                    preview(render(), source)
                 }
             }
             SubtitleSwitchDiagnostics.log("SSE_START", "id=$trace cues=${batch.size}")
-            request(payload(batch, target), stream)
-            // Provisional values must never satisfy final validation or a retry.
-            for (cue in batch) values[cue.id] = null
+            try {
+                request(payload(batch, target), stream)
+            } finally {
+                // A failed or canceled repair must not promote provisional rows.
+                for (cue in batch) values[cue.id] = null
+            }
             return stream.finish()?.let {
-                decode(it, batch).also { result ->
+                decode(it, batch, trace).also { result ->
                     SubtitleSwitchDiagnostics.log("SSE_FINAL_VALID",
                         "id=$trace valid=${result.size} expected=${batch.size} hadPreview=$firstValid")
                 }
@@ -236,12 +261,22 @@ internal object GeminiSubtitles {
 
         suspend fun accept(batch: List<Cue>, result: Map<Int, String>) {
             for ((id, value) in result) values[id] = value
-            if (result.size == batch.size) return
-            // One combined request for rejected IDs, never a retry per cue.
-            val missing = batch.filter { values[it.id] == null }
-            val repaired = generate(missing)
-            check(repaired != null && repaired.size == missing.size) { "Unresolved subtitle IDs" }
-            for ((id, value) in repaired) values[id] = value
+            // Preserve every validated row; retry only the unresolved IDs as a group.
+            repeat(MAX_REPAIR_REQUESTS) { attempt ->
+                val missing = batch.filter { values[it.id] == null }
+                if (missing.isEmpty()) return
+                SubtitleSwitchDiagnostics.log("SSE_REPAIR", "source=$diagnosticId attempt=${attempt + 1} cues=${missing.size}")
+                val repaired = try {
+                    generate(missing)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    SubtitleSwitchDiagnostics.log("SSE_REPAIR_ERROR",
+                        "source=$diagnosticId attempt=${attempt + 1} type=${e.javaClass.simpleName}")
+                    return
+                }
+                repaired?.forEach { (id, value) -> values[id] = value }
+            }
         }
 
         var start = 0
@@ -265,17 +300,22 @@ internal object GeminiSubtitles {
             val result = generate(batch)
             if (result != null) {
                 accept(batch, result)
+            } else if (batch.size == 1) {
+                accept(batch, emptyMap())
             } else {
-                check(batch.size > 1) { "Truncated subtitle cue" }
                 val mid = start + batch.size / 2
                 for (half in listOf(cues.subList(start, mid), cues.subList(mid, end))) {
-                    val rows = generate(half)
-                    check(rows != null && rows.size == half.size) { "Incomplete subtitle chunk" }
-                    for ((id, value) in rows) values[id] = value
+                    accept(half, generate(half).orEmpty())
                 }
             }
             start = end
         }
-        return render(false)
+        val translated = values.count { it != null }
+        check(translated > 0) { "No validated subtitle cues" }
+        if (translated != cues.size) {
+            SubtitleSwitchDiagnostics.log("SSE_UNRESOLVED",
+                "source=$diagnosticId translated=$translated total=${cues.size}")
+        }
+        return Result(render(), translated, cues.size)
     }
 }

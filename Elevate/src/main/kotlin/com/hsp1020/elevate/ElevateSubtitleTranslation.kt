@@ -248,23 +248,29 @@ internal object ElevateSubtitleTranslation {
             val translated = GeminiSubtitles.translate(original, lang, sourceId, preview) { payload, stream ->
                 geminiHttpGate.withPermit { request(geminiKey, payload, stream) }
             }
-            SubtitleSwitchDiagnostics.log("SSE_TRANSLATION_COMPLETE", "source=$sourceId")
-            val output = translated.toByteArray(Charsets.UTF_8)
+            SubtitleSwitchDiagnostics.log(
+                if (translated.complete) "SSE_TRANSLATION_COMPLETE" else "SSE_TRANSLATION_PARTIAL",
+                "source=$sourceId translated=${translated.translated} total=${translated.total}")
+            val output = translated.text.toByteArray(Charsets.UTF_8)
+            // Partial output is playable in the current episode, but must never
+            // replace a completed file or enter its persistent download index.
+            val outputPath = if (translated.complete) path else File(dir, "$key-partial.srt")
+            val outputId = SubtitleSwitchDiagnostics.key(Uri.fromFile(outputPath).toString())
             check(output.size <= MAX_BYTES)
             ensureActive()
             val file = withContext(Dispatchers.IO) {
                 val tmp = File.createTempFile("subtitle-", ".tmp", dir)
                 try {
-                    SubtitleSwitchDiagnostics.trPayload("CACHE_INPUT", localId, output, "complete=true")
+                    SubtitleSwitchDiagnostics.trPayload("CACHE_INPUT", outputId, output, "complete=${translated.complete}")
                     tmp.writeBytes(output)
                     ensureActive()
-                    check(tmp.renameTo(path)) { "Unable to store subtitle" }
-                    SubtitleSwitchDiagnostics.trFile("CACHE_STORED", localId, path, "complete=true")
-                    path
+                    check(tmp.renameTo(outputPath)) { "Unable to store subtitle" }
+                    SubtitleSwitchDiagnostics.trFile("CACHE_STORED", outputId, outputPath, "complete=${translated.complete}")
+                    outputPath
                 } finally { tmp.delete() }
             }
-            val track = fileTrack(file, lang, suffix)
-            marker.writeText("1")
+            val track = fileTrack(file, lang, if (translated.complete) suffix else "$suffix · Partial")
+            if (translated.complete) marker.writeText("1")
             synchronized(translationGates) {
                 // Never remove files registered with the current video.
                 val protected = protectedUrls + track.url
@@ -274,7 +280,7 @@ internal object ElevateSubtitleTranslation {
                 var count = files.size
                 for (candidate in files.asReversed()) {
                     if (count <= 32 && total <= 32L * 1024L * 1024L) break
-                    if (candidate.nameWithoutExtension in translationGates ||
+                    if (candidate.nameWithoutExtension.removeSuffix("-partial") in translationGates ||
                         Uri.fromFile(candidate).toString() in protected ||
                         ElevateSubtitleCacheHook.isProtectedAlias(candidate.name, protected)) continue
                     val size = candidate.length()
@@ -286,7 +292,7 @@ internal object ElevateSubtitleTranslation {
                     }
                 }
             }
-            remember(track)
+            if (translated.complete) remember(track) else track
         }
     }
 
