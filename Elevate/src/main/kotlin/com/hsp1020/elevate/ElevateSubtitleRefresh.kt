@@ -213,6 +213,10 @@ internal object ElevateSubtitleRefreshRegistry {
         }.toByteArray(Charsets.ISO_8859_1)
     }
 
+    suspend fun preview(text: String): Prepared = withContext(Dispatchers.Default) {
+        decode(text.toByteArray(Charsets.UTF_8))
+    }
+
     private suspend fun decode(bytes: ByteArray): Prepared {
         val preview = bytes.copyOfRange(0, minOf(bytes.size, 256)).toString(Charsets.UTF_8)
         check(!preview.contains("<html", true)) { "Unexpected HTML" }

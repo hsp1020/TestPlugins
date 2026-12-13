@@ -113,19 +113,48 @@ internal object GeminiSubtitles {
                 .put("maxOutputTokens", OUTPUT_TOKENS))
     }
 
-    // Only explicit output truncation permits a split. Invalid IDs never trigger recursive fan-out.
-    private fun decode(response: String, batch: List<Cue>): Map<Int, String>? {
-        val candidate = JSONObject(response).optJSONArray("candidates")?.optJSONObject(0)
-            ?: error("Missing Gemini candidate")
-        if (candidate.optString("finishReason") == "MAX_TOKENS") return null
-        check(candidate.optString("finishReason") == "STOP")
-        val parts = candidate.getJSONObject("content").getJSONArray("parts")
-        val rows = JSONArray(buildString {
+    // Transport events and JSON rows have independent boundaries. Ignore thought parts.
+    internal class Stream(private val onRows: (List<JSONObject>) -> Unit) {
+        private val text = StringBuilder()
+        private var reason = ""
+        private var quoted = false
+        private var escaped = false
+        private var depth = 0
+        private var start = 0
+
+        fun event(data: String) {
+            val message = JSONObject(data)
+            check(!message.has("error"))
+            val candidate = message.optJSONArray("candidates")?.optJSONObject(0) ?: return
+            if (candidate.has("finishReason")) reason = candidate.getString("finishReason")
+            val parts = candidate.optJSONObject("content")?.optJSONArray("parts") ?: return
+            val rows = mutableListOf<JSONObject>()
             for (i in 0 until parts.length()) {
                 val part = parts.getJSONObject(i)
-                if (!part.optBoolean("thought")) append(part.optString("text"))
+                if (part.optBoolean("thought")) continue
+                for (c in part.optString("text", "")) {
+                    text.append(c)
+                    when {
+                        escaped -> escaped = false
+                        quoted && c == '\\' -> escaped = true
+                        c == '"' -> quoted = !quoted
+                        quoted -> Unit
+                        c == '{' -> if (depth++ == 0) start = text.length - 1
+                        c == '}' -> if (--depth == 0) rows.add(JSONObject(text.substring(start)))
+                    }
+                }
             }
-        })
+            if (rows.isNotEmpty() && reason.isEmpty()) onRows(rows)
+        }
+
+        fun finish(): JSONArray? {
+            if (reason == "MAX_TOKENS") return null
+            check(reason == "STOP" && !quoted && depth == 0) { "Incomplete Gemini stream" }
+            return JSONArray(text.toString())
+        }
+    }
+
+    private fun decode(rows: JSONArray, batch: List<Cue>): Map<Int, String> {
         val expected = batch.associateBy { it.id }
         val seen = HashSet<Int>()
         val result = HashMap<Int, String>()
@@ -140,11 +169,48 @@ internal object GeminiSubtitles {
         return result
     }
 
-    suspend fun translate(source: String, target: String, request: suspend (JSONObject) -> String): String {
-        val lines = source.lines().toMutableList()
+    suspend fun translate(source: String, target: String, preview: (String) -> Unit,
+                          request: suspend (JSONObject, Stream) -> Unit): String {
+        val lines = source.lines()
+        val separator = if ("\r\n" in source) "\r\n" else "\n"
         val cues = parse(lines)
         val values = arrayOfNulls<String>(cues.size)
-        suspend fun generate(batch: List<Cue>) = decode(request(payload(batch, target)), batch)
+        fun render(partial: Boolean): String {
+            val output = lines.toMutableList()
+            for (cue in cues) {
+                val value = values[cue.id]
+                if (partial && value == null) continue
+                checkNotNull(value).split('\n').forEachIndexed { i, text ->
+                    output[cue.first + i] = if (i == 0) cue.prefix + text else text
+                }
+            }
+            return output.joinToString(separator)
+        }
+        var lastPreview: Long? = null
+        suspend fun generate(batch: List<Cue>): Map<Int, String>? {
+            val expected = batch.associateBy { it.id }
+            val seen = HashSet<Int>()
+            val stream = Stream { rows ->
+                var changed = false
+                for (row in rows) {
+                    val id = row.opt("id") as? Int ?: continue
+                    val cue = expected[id] ?: continue
+                    val raw = row.opt("text") as? String
+                    values[id] = if (seen.add(id) && raw != null) cue.restore(raw) else null
+                    if (values[id] != null || lastPreview != null) changed = true
+                }
+                // Limit full timeline rebuilds, never the number of cues per request.
+                val now = System.nanoTime()
+                if (changed && lastPreview?.let { now - it < 500_000_000L } != true) {
+                    lastPreview = now
+                    preview(render(true))
+                }
+            }
+            request(payload(batch, target), stream)
+            // Provisional values must never satisfy final validation or a retry.
+            for (cue in batch) values[cue.id] = null
+            return stream.finish()?.let { decode(it, batch) }
+        }
 
         suspend fun accept(batch: List<Cue>, result: Map<Int, String>) {
             for ((id, value) in result) values[id] = value
@@ -188,10 +254,6 @@ internal object GeminiSubtitles {
             }
             start = end
         }
-        for (cue in cues) {
-            val translated = checkNotNull(values[cue.id]).split('\n')
-            translated.forEachIndexed { i, text -> lines[cue.first + i] = if (i == 0) cue.prefix + text else text }
-        }
-        return lines.joinToString(if ("\r\n" in source) "\r\n" else "\n")
+        return render(false)
     }
 }

@@ -21,7 +21,6 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import org.json.JSONObject
-import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
 import java.security.MessageDigest
@@ -96,20 +95,15 @@ internal object ElevateSubtitleTranslation {
             .readTimeout(480, TimeUnit.SECONDS).callTimeout(600, TimeUnit.SECONDS).build()
     }
 
-    private suspend fun generate(apiKey: String, payload: JSONObject): String {
-        return geminiHttpGate.withPermit {
-            request(apiKey, payload).toString(Charsets.UTF_8)
-        }
-    }
-
     private fun targetTag(code: String) = SubtitleHelper.fromCodeToLangTagIETF(code)
         ?: SubtitleHelper.fromCodeToLangTagIETF(code.substringBefore('-'))
 
     private fun targetName(code: String): String =
         targetTag(code)?.let(::name) ?: code
 
-    private suspend fun request(apiKey: String, body: JSONObject): ByteArray {
-        val builder = Request.Builder().url(GEMINI_ENDPOINT)
+    private suspend fun request(apiKey: String, body: JSONObject, stream: GeminiSubtitles.Stream) {
+        val builder = Request.Builder().url(
+            GEMINI_ENDPOINT.removeSuffix(":generateContent") + ":streamGenerateContent?alt=sse")
             .header("x-goog-api-key", apiKey)
             .cacheControl(CacheControl.Builder().noCache().noStore().build())
             .post(body.toString().toRequestBody("application/json".toMediaType()))
@@ -122,25 +116,29 @@ internal object ElevateSubtitleTranslation {
                 }
                 override fun onResponse(call: Call, response: Response) {
                     try {
-                        val result = response.use {
+                        response.use {
                             if (!it.isSuccessful) throw IOException("Subtitle HTTP " + it.code)
-                            val data = it.body ?: error("Empty subtitle response")
-                            require(data.contentLength() <= MAX_BYTES || data.contentLength() < 0)
-                            val bytes = data.byteStream().use { input ->
-                                val out = ByteArrayOutputStream()
-                                val buffer = ByteArray(8192)
-                                while (true) {
-                                    if (!continuation.isActive) throw IOException("Cancelled")
-                                    val count = input.read(buffer)
-                                    if (count < 0) break
-                                    check(out.size() + count <= MAX_BYTES) { "Subtitle response exceeds limit" }
-                                    out.write(buffer, 0, count)
-                                }
-                                out.toByteArray()
+                            val source = (it.body ?: error("Empty subtitle response")).source()
+                            var remaining = MAX_BYTES.toLong()
+                            val event = StringBuilder()
+                            fun flush() {
+                                if (event.isNotEmpty()) stream.event(event.toString())
+                                event.setLength(0)
                             }
-                            bytes
+                            while (!source.exhausted()) {
+                                if (!continuation.isActive) throw IOException("Cancelled")
+                                val line = source.readUtf8LineStrict(remaining)
+                                remaining -= line.toByteArray().size + 1L
+                                check(remaining >= 0) { "Subtitle response exceeds limit" }
+                                if (line.isEmpty()) flush()
+                                else if (line.startsWith("data:")) {
+                                    if (event.isNotEmpty()) event.append('\n')
+                                    event.append(line.substring(5).removePrefix(" "))
+                                }
+                            }
+                            flush()
                         }
-                        if (continuation.isActive) continuation.resume(result)
+                        if (continuation.isActive) continuation.resume(Unit)
                     } catch (e: Exception) {
                         if (continuation.isActive) continuation.resumeWithException(e)
                     }
@@ -211,7 +209,8 @@ internal object ElevateSubtitleTranslation {
 
     suspend fun translate(context: Context, sub: SubtitleData, lang: String,
                           protectedUrls: Set<String> = emptySet(), media: Pair<String, Int>? = null,
-                          sourceBytes: ByteArray? = null, embeddedSource: Boolean = false): SubtitleData = withContext(Dispatchers.IO) {
+                          sourceBytes: ByteArray? = null, embeddedSource: Boolean = false,
+                          preview: (String) -> Unit = {}): SubtitleData = withContext(Dispatchers.IO) {
         SubtitleSwitchDiagnostics.log("TRANSLATE_ENGINE", SubtitleSwitchDiagnostics.sub(sub) + " target=$lang")
         val geminiKey = apiKey(context)
         check(geminiKey.isNotBlank() && lang == targetLanguage(context))
@@ -245,7 +244,9 @@ internal object ElevateSubtitleTranslation {
                 return@withTranslationKey remember(fileTrack(path, lang, suffix))
             }
             marker.delete()
-            val translated = GeminiSubtitles.translate(original, lang) { generate(geminiKey, it) }
+            val translated = GeminiSubtitles.translate(original, lang, preview) { payload, stream ->
+                geminiHttpGate.withPermit { request(geminiKey, payload, stream) }
+            }
             val output = translated.toByteArray(Charsets.UTF_8)
             check(output.size <= MAX_BYTES)
             ensureActive()
