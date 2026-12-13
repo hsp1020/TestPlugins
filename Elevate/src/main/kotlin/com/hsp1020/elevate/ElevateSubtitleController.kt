@@ -305,7 +305,9 @@ internal class ElevateSubtitleController(
                 showResult(f, sub.url, prepared)
                 refreshedOffsetDialog?.takeIf { it.isShowing }?.let(::showRefreshedCuesInOffsetDialog)
             } catch (e: CancellationException) { throw e }
-            catch (_: Exception) { /* Keep any native cues and the manual offset controls. */ }
+            catch (e: Exception) {
+                android.util.Log.w("ElevateMkvSub", "SYNC_FAILED track=${sub.url} type=${e.javaClass.simpleName}")
+            }
         }
     }
 
@@ -572,7 +574,7 @@ internal class ElevateSubtitleController(
         }
     }
 
-    private fun selectImported(target: GeneratorPlayer, sub: SubtitleData) {
+    private fun selectImported(target: GeneratorPlayer, sub: SubtitleData, embeddedTranslation: Boolean = false) {
         val vm = model ?: return
         val method = GeneratorPlayer::class.java.getDeclaredMethod("addAndSelectSubtitles", Array<SubtitleData>::class.java)
             .apply { isAccessible = true }
@@ -581,7 +583,50 @@ internal class ElevateSubtitleController(
         // An explicit user choice may bypass the native online-language discovery filter.
         // Do not change the filter or add unselected search results.
         if (selected !in vm.state.subtitles) vm.modifyState { add(selected) }
-        method.invoke(target, arrayOf(selected) as Any)
+        if (embeddedTranslation) {
+            // Set the translated file as the requested subtitle BEFORE rebuilding the
+            // media sources; native import otherwise reloads with the old embedded choice.
+            target.player.setActiveSubtitles(vm.state.subtitles)
+            checkNotNull(target.playerView?.player)
+            if (ElevateHostAccess.select(target, selected) == true) {
+                target.player.saveData()
+                target.player.reloadPlayer(target.requireContext())
+            }
+        } else method.invoke(target, arrayOf(selected) as Any)
+    }
+
+    private fun verifyEmbeddedTranslation(target: GeneratorPlayer, vm: PlayerGeneratorViewModel,
+                                          sub: SubtitleData, instance: Int, epoch: Int) {
+        refreshScope.launch {
+            var retried = false
+            val prefix = Regex("^\\d+:")
+            repeat(40) {
+                if (fragment !== target || model !== vm || vm.state.instance != instance ||
+                    embedded.generation != epoch || selected(target) != sub.url ||
+                    target.context?.let(ElevateSubMaker::translationEnabled) != true) return@launch
+                val player = target.playerView?.player
+                val groups = player?.currentTracks?.groups.orEmpty()
+                    .filter { it.type == androidx.media3.common.C.TRACK_TYPE_TEXT }
+                val id = sub.getId()
+                val available = groups.any { group ->
+                    (0 until group.length).any { group.getTrackFormat(it).id?.replace(prefix, "") == id }
+                }
+                if (available && target.player.getCurrentPreferredSubtitle()?.url == sub.url &&
+                    groups.any { group -> (0 until group.length).any {
+                        group.isTrackSelected(it) && group.getTrackFormat(it).id?.replace(prefix, "") == id
+                    } }) {
+                    android.util.Log.i("ElevateMkvSub", "TRANSLATION_SELECTED lang=${sub.languageCode} retry=$retried")
+                    return@launch
+                }
+                if (!retried && available && player?.playbackState == Player.STATE_READY) {
+                    retried = true
+                    runCatching { ElevateHostAccess.select(target, sub) }
+                        .onFailure { android.util.Log.w("ElevateMkvSub", "TRANSLATION_RESELECT_FAILED type=${it.javaClass.simpleName}") }
+                }
+                delay(250L)
+            }
+            android.util.Log.w("ElevateMkvSub", "TRANSLATION_SELECTION_TIMEOUT lang=${sub.languageCode}")
+        }
     }
 
     private suspend fun chooseTarget(context: Context, languages: List<String>): String? {
@@ -632,6 +677,9 @@ internal class ElevateSubtitleController(
                 (if (internalTrack) epoch == embedded.generation && selected(target) == prior
                  else selected(target) == entry.originalUrl) &&
                 ElevateSubMaker.translationEnabled(context)
+            var stage = "extract"
+            var requestedTranslation: String? = null
+            if (internalTrack) android.util.Log.i("ElevateMkvSub", "TRANSLATION_START track=${sub.url} auto=$automatic")
             try {
                 val extraction = if (internalTrack) embedded.request(target, vm, sub) else null
                 val languages = ElevateSubMaker.targets(context)
@@ -649,10 +697,15 @@ internal class ElevateSubtitleController(
                 }
                 val original = extraction?.await() ?: sub
                 if (!current()) return@launch
+                stage = "translate"
+                if (internalTrack) android.util.Log.i("ElevateMkvSub", "TRANSLATION_REQUEST track=${sub.url} lang=$language")
                 val result = ElevateSubMaker.translate(context, original, language,
                     protectedUrls = vm.state.subtitles.map { it.url }.toSet(), media = key)
                 if (!current()) return@launch
                 val translated = result.subtitle
+                requestedTranslation = translated.url
+                stage = "apply"
+                if (internalTrack) android.util.Log.i("ElevateMkvSub", "TRANSLATION_RESULT lang=${translated.languageCode} progressive=${result.progressive}")
                 val next = if (automatic && result.progressive)
                     ElevateSubtitleRefreshRegistry.entryFor(translated) else null
                 // Native import unconditionally reloads the video. During startup
@@ -674,13 +727,20 @@ internal class ElevateSubtitleController(
                 endAutoRefresh()
                 sortedDialog?.takeIf { it.isShowing }?.dismiss()
                 if (next != null) appliedRefresh = DeferredRefresh(next, true, instance, videoId)
-                selectImported(target, translated)
+                selectImported(target, translated, embeddedTranslation = internalTrack)
+                stage = "applied"
+                if (internalTrack) verifyEmbeddedTranslation(target, vm, translated, instance, epoch)
                 if (next != null) target.view?.post { runAppliedRefresh() }
             } catch (e: CancellationException) {
+                if (internalTrack) android.util.Log.i("ElevateMkvSub", "TRANSLATION_CANCEL stage=$stage track=${sub.url}")
                 throw e
-            } catch (_: Exception) {
-                if (current()) CommonActivity.showToast(target.activity, "Subtitle translation failed", android.widget.Toast.LENGTH_SHORT)
+            } catch (e: Exception) {
+                if (internalTrack) android.util.Log.w("ElevateMkvSub", "TRANSLATION_FAILED stage=$stage type=${e.javaClass.simpleName}")
+                if (current() || (internalTrack && stage == "apply" && fragment === target &&
+                        vm.state.instance == instance && selected(target) == requestedTranslation))
+                    CommonActivity.showToast(target.activity, "Subtitle translation failed", android.widget.Toast.LENGTH_SHORT)
             } finally {
+                if (internalTrack && stage != "applied") android.util.Log.i("ElevateMkvSub", "TRANSLATION_END stage=$stage current=${current()}")
                 if (generation == refreshGeneration) {
                     activeRefreshUrl = null
                     refreshJob = null
@@ -1227,7 +1287,8 @@ internal class ElevateSubtitleController(
         return requestSubtitleRefresh(entry, button, automatic)
     }
 
-    fun refreshedCues(): List<SubtitleCue>? {
+    fun refreshedCues(candidate: GeneratorPlayer? = null): List<SubtitleCue>? {
+        if (candidate != null && fragment !== candidate) return null
         val url = fragment?.player?.getCurrentPreferredSubtitle()?.url ?: return null
         return refreshedCues[url]?.cues?.mapNotNull { segment ->
             val lines = segment.cues.mapNotNull { it.text?.toString()?.takeIf(String::isNotBlank) }
@@ -1328,7 +1389,7 @@ internal class ElevateSubtitleRefreshHook(
         controller.setPanelListener(listener)
     fun prepareSync() = controller.prepareSync()
     fun bindSource() = controller.bindSource()
-    fun refreshedCues(): List<SubtitleCue>? = controller.refreshedCues()
+    fun refreshedCues(candidate: GeneratorPlayer? = null): List<SubtitleCue>? = controller.refreshedCues(candidate)
     fun refreshAppearance() = controller.refreshAppearance()
     companion object {
         private var current: ElevateSubtitleRefreshHook? = null

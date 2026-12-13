@@ -11,6 +11,7 @@ import androidx.fragment.app.Fragment
 import androidx.fragment.app.FragmentActivity
 import androidx.fragment.app.FragmentManager
 import androidx.media3.common.Format
+import androidx.media3.common.MimeTypes
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
@@ -117,6 +118,13 @@ internal class SubtitleSyncCueRepair(private val application: Application) : App
                 .apply { isAccessible = true }
         }.getOrNull()
         private val trackIdPrefix = Regex("^\\d+:")
+        private val latestDecoderField = runCatching {
+            CustomSubtitleDecoderFactory::class.java.getDeclaredField("latestDecoder").apply { isAccessible = true }
+        }.getOrNull()
+        private val decoderFormatField = runCatching {
+            com.lagradost.cloudstream3.ui.player.CustomDecoder::class.java
+                .getDeclaredField("fallbackFormat").apply { isAccessible = true }
+        }.getOrNull()
 
         private fun invalidCue(cue: SubtitleCue) =
             cue.durationMs <= 0L && cue.text.all { it.isBlank() }
@@ -128,9 +136,10 @@ internal class SubtitleSyncCueRepair(private val application: Application) : App
         internal fun cuesForPlayer(f: GeneratorPlayer): List<SubtitleCue> {
             val selected = f.player.getCurrentPreferredSubtitle() ?: return emptyList()
             val active = f.playerView?.player as? ExoPlayer ?: return emptyList()
-            val cues = runCatching { f.player.getSubtitleCues().toList() }.getOrNull()
-                ?.takeIf { it.isNotEmpty() } ?: rendererCues(active, selected.getId())
-            return validCues(cues)
+            // Media3 CUES bypass the legacy decoder factory. Its last decoder may
+            // still contain an entirely different subtitle (including another language).
+            if (selected.mimeType == MimeTypes.APPLICATION_MEDIA3_CUES) return emptyList()
+            return validCues(rendererCues(active, selected.getId()))
         }
 
         private fun rendererCues(exo: ExoPlayer, selectedId: String): List<SubtitleCue> {
@@ -138,9 +147,15 @@ internal class SubtitleSyncCueRepair(private val application: Application) : App
             return runCatching {
                 for (index in 0 until exo.rendererCount) {
                     val renderer = exo.getRenderer(index) as? TextRenderer ?: continue
-                    val format = formatField?.get(renderer) as? Format
-                    if (format?.id?.replace(trackIdPrefix, "")?.let { it != selectedId } == true) continue
+                    val format = formatField?.get(renderer) as? Format ?: continue
+                    if (format.sampleMimeType == MimeTypes.APPLICATION_MEDIA3_CUES ||
+                        format.id?.replace(trackIdPrefix, "") != selectedId) continue
                     val factory = field.get(renderer) as? CustomSubtitleDecoderFactory ?: continue
+                    // The renderer can have switched streams before its legacy decoder is replaced.
+                    val decoder = latestDecoderField?.get(factory) as? java.lang.ref.WeakReference<*>
+                    val parser = decoder?.get() ?: continue
+                    val decoderFormat = decoderFormatField?.get(parser) as? Format ?: continue
+                    if (decoderFormat.id?.replace(trackIdPrefix, "") != selectedId) continue
                     val cues = factory.getSubtitleCues()?.toList().orEmpty()
                     if (cues.isNotEmpty()) return@runCatching cues
                 }
@@ -164,6 +179,26 @@ internal class SubtitleSyncCueRepair(private val application: Application) : App
         val list = dialog.findViewById<RecyclerView>(R.id.subtitle_offset_recyclerview) ?: return
         val adapter = list.adapter as? SubtitleOffsetItemAdapter ?: return
         val notice = dialog.findViewById<View>(R.id.no_subtitles_loaded_notice) ?: return
+        // The native dialog initially reads the same legacy decoder, even for a
+        // Media3 CUES track. Replace that list only with the current track's extraction.
+        val selectedTrack = f.player.getCurrentPreferredSubtitle()
+        if (selectedTrack?.mimeType == MimeTypes.APPLICATION_MEDIA3_CUES) {
+            val refresh = ElevateSubtitleRefreshHook.active()
+            val cues = refresh?.refreshedCues(f).orEmpty()
+            repairedDialog = dialog
+            adapter.submitList(cues)
+            list.visibility = if (cues.isEmpty()) View.GONE else View.VISIBLE
+            notice.visibility = if (cues.isEmpty()) View.VISIBLE else View.GONE
+            if (cues.isNotEmpty()) {
+                val time = (f.player.getPosition() ?: 0L) + f.player.getSubtitleOffset()
+                val index = cues.indexOfLast { it.startTimeMs <= time }.coerceAtLeast(0)
+                list.post {
+                    if (dialog.isShowing && fragment === f && list.adapter === adapter)
+                        list.scrollToPosition(index)
+                }
+            } else refresh?.prepareSync()
+            return
+        }
         // Preserve native cues unless there are invalid empty entries blocking active-row selection.
         val existing = adapter.immutableCurrentList
         if (existing.isNotEmpty()) {

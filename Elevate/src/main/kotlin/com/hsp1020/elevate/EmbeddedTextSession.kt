@@ -95,8 +95,14 @@ internal class EmbeddedTextSession {
         val uri = checkNotNull(link.location())
         require(episode == vm.state.instance && source == uri && supports(sub))
         val key = Key(uri, sub.url.toInt())
-        ready[key]?.let { return CompletableDeferred(it) }
-        pending[key]?.let { return it }
+        ready[key]?.let {
+            android.util.Log.i("ElevateMkvSub", "EXTRACT_CACHE track=${key.track}")
+            return CompletableDeferred(it)
+        }
+        pending[key]?.let {
+            android.util.Log.i("ElevateMkvSub", "EXTRACT_JOIN track=${key.track}")
+            return it
+        }
         check(ready.size + pending.size < 16)
         val dir = directory ?: File(ctx.cacheDir, "elevate-mkv/" + java.util.UUID.randomUUID()).also { directory = it }
         val epoch = generation
@@ -104,6 +110,8 @@ internal class EmbeddedTextSession {
         require(remote == null || remote.type == ExtractorLinkType.VIDEO)
         val label = remote?.name ?: link.second?.name.orEmpty()
         val task = scope.async {
+            var stage = "index"
+            android.util.Log.i("ElevateMkvSub", "EXTRACT_START track=${key.track} remote=${remote != null}")
             try {
                 serial.withLock {
                     val native = checkNotNull(ElevateHostAccess.matroskaIndex(f.playerView?.player, uri, key.track)) {
@@ -112,6 +120,8 @@ internal class EmbeddedTextSession {
                     ensureActive()
                     check(epoch == generation && episode == vm.state.instance &&
                         ElevateHostAccess.currentLink(f)?.location() == uri)
+                    android.util.Log.i("ElevateMkvSub", "INDEX_READY track=${key.track} codec=${native.codec} points=${native.points.size}")
+                    stage = "blocks"
                     val extractor = if (remote == null) null else reader ?: run {
                         val request = Request.Builder().url(remote.url).apply {
                             app.defaultHeaders.forEach { (k, v) -> header(k, v) }
@@ -131,13 +141,21 @@ internal class EmbeddedTextSession {
                     ensureActive()
                     check(epoch == generation && episode == vm.state.instance &&
                         ElevateHostAccess.currentLink(f)?.location() == uri)
+                    android.util.Log.i("ElevateMkvSub", "EXTRACT_READY track=${key.track} bytes=${file.length()}")
                     val suffix = listOf(ctx.getString(R.string.subtitles_from_embedded), label, sub.url)
                         .filter { it.isNotBlank() }.joinToString(" · ")
                     sub.copy(url = Uri.fromFile(file).toString(), nameSuffix = suffix,
                         origin = SubtitleOrigin.DOWNLOADED_FILE, mimeType = "application/x-subrip",
                         headers = emptyMap()).also { ready[key] = it }
                 }
+            } catch (e: CancellationException) {
+                android.util.Log.i("ElevateMkvSub", "EXTRACT_CANCEL track=${key.track} stage=$stage type=${e.javaClass.simpleName}")
+                throw e
+            } catch (e: Exception) {
+                android.util.Log.w("ElevateMkvSub", "EXTRACT_FAILED track=${key.track} stage=$stage type=${e.javaClass.simpleName}")
+                throw e
             } catch (e: LinkageError) {
+                android.util.Log.w("ElevateMkvSub", "EXTRACT_LINKAGE track=${key.track} stage=$stage type=${e.javaClass.simpleName}")
                 // A failed optional extractor initialization must not crash playback
                 // when a sync or translation coroutine awaits this shared task.
                 throw IOException("Embedded subtitle extractor unavailable", e)
