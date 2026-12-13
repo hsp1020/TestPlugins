@@ -32,19 +32,29 @@ internal object ElevateHostAccess {
      * the extractor, seek the player, or retain the host's mutable track/cue objects.
      */
     suspend fun matroskaIndex(player: Player?, location: String, track: Int): MatroskaText.TrackIndex? {
-        val exo = player as? ExoPlayer ?: return null
-        val handler = runCatching { Handler(exo.playbackLooper) }.getOrNull() ?: return null
-        return withTimeoutOrNull(500L) {
+        val exo = player as? ExoPlayer ?: return indexMiss(track, "no-exoplayer")
+        val handler = runCatching { Handler(exo.playbackLooper) }.getOrNull()
+            ?: return indexMiss(track, "playback-looper")
+        val result = withTimeoutOrNull(500L) {
             suspendCancellableCoroutine<MatroskaText.TrackIndex?> { result ->
                 val read = Runnable {
                     if (result.isActive) result.resumeWith(Result.success(
-                        runCatching { snapshotMatroska(exo, location, track) }.getOrNull()
+                        runCatching { snapshotMatroska(exo, location, track) }.getOrElse {
+                            indexMiss(track, "reflection-${it.javaClass.simpleName}")
+                        }
                     ))
                 }
                 result.invokeOnCancellation { handler.removeCallbacks(read) }
-                if (!handler.post(read)) result.resumeWith(Result.success(null))
+                if (!handler.post(read)) result.resumeWith(Result.success(indexMiss(track, "looper-post")))
             }
         }
+        if (result == null) android.util.Log.w("ElevateMkvSub", "INDEX_UNAVAILABLE track=$track source=${location.hashCode()}")
+        return result
+    }
+
+    private fun indexMiss(track: Int, reason: String): MatroskaText.TrackIndex? {
+        android.util.Log.w("ElevateMkvSub", "INDEX_MISS track=$track reason=$reason")
+        return null
     }
 
     private fun snapshotMatroska(player: ExoPlayer, location: String, track: Int): MatroskaText.TrackIndex? {
@@ -53,9 +63,11 @@ internal object ElevateHostAccess {
 
         // Resolve only the active period, never a preloaded or previous source.
         val queue = get(get(player, "internalPlayer"), "queue")
-        val playing = get(queue, "playing")
+        val playing = get(queue, "playing") ?: return indexMiss(track, "no-playing-period")
+        val seen = linkedSetOf<String>()
         fun findExtractor(period: Any?, depth: Int = 0): Any? {
             if (period == null || depth > 8) return null
+            seen.add(period.javaClass.simpleName)
             return when (period.javaClass.name) {
                 "androidx.media3.exoplayer.source.MaskingMediaPeriod",
                 "androidx.media3.exoplayer.source.ClippingMediaPeriod" ->
@@ -72,32 +84,35 @@ internal object ElevateHostAccess {
             }
         }
 
-        val extractor = findExtractor(get(playing, "mediaPeriod")) ?: return null
+        val extractor = findExtractor(get(playing, "mediaPeriod"))
+            ?: return indexMiss(track, "no-matching-extractor periods=${seen.joinToString(",")}")
         if (extractor.javaClass.name != "androidx.media3.extractor.mkv.UpdatedMatroskaExtractor" &&
-            extractor.javaClass.name != "androidx.media3.extractor.mkv.MatroskaExtractor") return null
-        if (get(extractor, "sentSeekMap") != true) return null
-        val tracks = get(extractor, "tracks") as? SparseArray<*> ?: return null
-        val info = tracks.get(track) ?: return null
-        val codec = get(info, "codecId") as? String ?: return null
+            extractor.javaClass.name != "androidx.media3.extractor.mkv.MatroskaExtractor")
+            return indexMiss(track, "extractor-${extractor.javaClass.simpleName}")
+        if (get(extractor, "sentSeekMap") != true) return indexMiss(track, "seek-map-not-ready")
+        val tracks = get(extractor, "tracks") as? SparseArray<*> ?: return indexMiss(track, "tracks-field")
+        val info = tracks.get(track) ?: return indexMiss(track, "track-not-found")
+        val codec = get(info, "codecId") as? String ?: return indexMiss(track, "codec-field")
         if (codec !in setOf("S_TEXT/UTF8", "S_TEXT/ASS", "S_TEXT/SSA", "S_TEXT/WEBVTT") ||
             get(info, "hasContentEncryption") != false || get(info, "sampleStrippedBytes") != null)
-            return null
-        val scale = get(extractor, "timecodeScale") as? Long ?: return null
-        if (scale !in 1..1000000000L) return null
-        val cues = (get(extractor, "perTrackCues") as? SparseArray<*>)?.get(track) as? List<*> ?: return null
-        if (cues.size !in 1..10000) return null
-        val type = cues.first()?.javaClass ?: return null
-        val time = field(type, "timeUs") ?: return null
-        val cluster = field(type, "clusterPosition") ?: return null
-        val relative = field(type, "relativePosition") ?: return null
+            return indexMiss(track, "unsupported-or-encoded-codec")
+        val scale = get(extractor, "timecodeScale") as? Long ?: return indexMiss(track, "scale-field")
+        if (scale !in 1..1000000000L) return indexMiss(track, "scale-invalid")
+        val cues = (get(extractor, "perTrackCues") as? SparseArray<*>)?.get(track) as? List<*>
+            ?: return indexMiss(track, "no-track-cues")
+        if (cues.size !in 1..10000) return indexMiss(track, "cue-count-${cues.size}")
+        val type = cues.first()?.javaClass ?: return indexMiss(track, "empty-cue")
+        val time = field(type, "timeUs") ?: return indexMiss(track, "cue-time-field")
+        val cluster = field(type, "clusterPosition") ?: return indexMiss(track, "cue-cluster-field")
+        val relative = field(type, "relativePosition") ?: return indexMiss(track, "cue-relative-field")
         val points = ArrayList<MatroskaText.Point>(cues.size)
         for (cue in cues) {
-            if (cue == null || cue.javaClass != type) return null
+            if (cue == null || cue.javaClass != type) return indexMiss(track, "cue-type")
             val us = time.getLong(cue)
             val pos = cluster.getLong(cue)
             val offset = relative.getLong(cue)
             // An unset relative position is not the start of a subtitle block.
-            if (us < 0 || pos <= 0 || offset < 0) return null
+            if (us < 0 || pos <= 0 || offset < 0) return indexMiss(track, "cue-position-invalid")
             points.add(MatroskaText.Point(us / 1000, pos, offset))
         }
         return MatroskaText.TrackIndex(codec, scale, points)

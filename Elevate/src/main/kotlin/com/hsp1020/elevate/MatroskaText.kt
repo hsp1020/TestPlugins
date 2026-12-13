@@ -6,6 +6,8 @@ import okhttp3.Request
 import okhttp3.Call
 import okhttp3.Callback
 import okhttp3.Response
+import okhttp3.Dispatcher
+import java.util.concurrent.TimeUnit
 import java.io.IOException
 import java.nio.ByteBuffer
 import java.nio.channels.FileChannel
@@ -15,6 +17,27 @@ import java.util.Locale
 internal class MatroskaText(private val read: suspend (List<LongRange>) -> List<ByteArray>) {
     companion object {
         private const val MAX = 4 * 1024 * 1024
+        private const val PARALLEL = 16
+        private const val TAG = "ElevateMkvSub"
+        private fun now() = System.nanoTime() / 1_000_000L
+
+        // Keep the host connection pool, headers, cookies and interceptors, but not its busy dispatcher.
+        fun rangeClient(base: OkHttpClient): OkHttpClient = base.newBuilder()
+            .dispatcher(Dispatcher().apply {
+                maxRequests = PARALLEL
+                maxRequestsPerHost = PARALLEL
+            })
+            .callTimeout(20L, TimeUnit.SECONDS)
+            .apply {
+                interceptors().add(0, okhttp3.Interceptor { chain ->
+                    chain.request().tag(RangeTiming::class.java)?.let { it.started = now() }
+                    chain.proceed(chain.request())
+                })
+            }.build()
+
+        private class RangeTiming(val queued: Long = now()) {
+            @Volatile var started = 0L
+        }
         private val contentRange = Regex("""bytes (\d+)-(\d+)/(\d+)""", RegexOption.IGNORE_CASE)
         private val tags = Regex("""\{\\[^}]*\}""")
         private val clock = "%02d:%02d:%02d,%03d"
@@ -43,54 +66,99 @@ internal class MatroskaText(private val read: suspend (List<LongRange>) -> List<
         private var batch = 8
         private var ceiling = 64
         private var validator: String? = null
-        // Grow only on success. Remember a server limit, including single-range-only origins.
-        suspend fun fetch(ranges: List<LongRange>): List<ByteArray> {
-            val result = ArrayList<ByteArray>()
-            while (result.size < ranges.size) {
-                val group = ranges.subList(result.size, minOf(ranges.size, result.size + batch)).map {
-                    require(it.first >= 0 && it.first < size)
-                    it.first..minOf(it.last, size - 1)
-                }
-                try {
-                    result.addAll(get(group))
-                    if (group.size == batch && batch > 1) batch = minOf(ceiling, batch * 2)
-                } catch (e: UnsupportedBatch) {
-                    if (group.size == 1) throw e
-                    ceiling = Integer.highestOneBit(group.size - 1)
-                    batch = ceiling
-                }
-            }
-            return result
+        private val identity = Any()
+        private val sourceId = request.url.toString().hashCode()
+        private data class Reply(val data: List<ByteArray>, val queueMs: Long, val totalMs: Long)
+        private fun sizeNow() = synchronized(identity) { size }
+        private fun clamp(range: LongRange): LongRange {
+            val end = sizeNow()
+            require(range.first >= 0 && range.first < end) { "range-outside-file" }
+            return range.first..minOf(range.last, end - 1)
         }
 
-        private class UnsupportedBatch : IOException()
-        private suspend fun get(group: List<LongRange>): List<ByteArray> = suspendCancellableCoroutine { result ->
+        // Probe before parallel requests so all responses share a known file size/validator.
+        suspend fun fetch(ranges: List<LongRange>): List<ByteArray> {
+            val result = ArrayList<ByteArray>(ranges.size)
+            val started = now()
+            var calls = 0
+            var maxQueue = 0L
+            var maxCall = 0L
+            fun accept(reply: Reply) {
+                calls++
+                maxQueue = maxOf(maxQueue, reply.queueMs)
+                maxCall = maxOf(maxCall, reply.totalMs)
+                result.addAll(reply.data)
+            }
+            try {
+                while (result.size < ranges.size) {
+                    currentCoroutineContext().ensureActive()
+                    if (batch == 1 && sizeNow() != Long.MAX_VALUE) {
+                        val wave = ranges.subList(result.size, minOf(ranges.size, result.size + PARALLEL))
+                            .map(::clamp)
+                        val replies = coroutineScope {
+                            wave.map { span -> async { get(listOf(span)) } }.awaitAll()
+                        }
+                        replies.forEach(::accept)
+                        continue
+                    }
+                    val group = ranges.subList(result.size, minOf(ranges.size, result.size + batch)).map(::clamp)
+                    try {
+                        accept(get(group))
+                        if (group.size == batch && batch > 1) batch = minOf(ceiling, batch * 2)
+                    } catch (e: UnsupportedBatch) {
+                        if (group.size == 1) throw e
+                        calls++
+                        ceiling = if (e.singleOnly) 1 else Integer.highestOneBit(group.size - 1)
+                        batch = ceiling
+                        android.util.Log.i(TAG, "RANGE_MODE source=$sourceId requested=${group.size} next=$batch reason=${e.reason}")
+                    }
+                }
+                return result
+            } finally {
+                android.util.Log.i(TAG, "RANGE_BATCH source=$sourceId ranges=${ranges.size} done=${result.size} calls=$calls mode=$batch bytes=${result.sumOf { it.size }} elapsedMs=${now() - started} maxQueueMs=$maxQueue maxCallMs=$maxCall queued=${client.dispatcher.queuedCallsCount()} running=${client.dispatcher.runningCallsCount()}")
+            }
+        }
+
+        private class UnsupportedBatch(val reason: String, val singleOnly: Boolean = false) : IOException(reason)
+        private suspend fun get(group: List<LongRange>): Reply = suspendCancellableCoroutine { result ->
+            val timing = RangeTiming()
             val req = request.newBuilder().header("Accept-Encoding", "identity")
                 .header("Range", group.joinToString(",", "bytes=") { "${it.first}-${it.last}" })
-                .apply { validator?.let { header("If-Range", it) } }.build()
+                .tag(RangeTiming::class.java, timing)
+                .apply { synchronized(identity) { validator }?.let { header("If-Range", it) } }.build()
             val call = client.newCall(req)
             result.invokeOnCancellation { call.cancel() }
             call.enqueue(object : Callback {
                 override fun onFailure(call: Call, e: IOException) {
+                    android.util.Log.w(TAG, "RANGE_IO source=$sourceId ranges=${group.size} queueMs=${if (timing.started == 0L) now() - timing.queued else timing.started - timing.queued} elapsedMs=${now() - timing.queued} canceled=${call.isCanceled()} type=${e.javaClass.simpleName}")
                     result.resumeWith(Result.failure(e))
                 }
                 override fun onResponse(call: Call, response: Response) {
-                    result.resumeWith(runCatching { response.use { parse(it, group) } })
+                    val parsed = runCatching {
+                        response.use { Reply(parse(it, group),
+                            (timing.started - timing.queued).coerceAtLeast(0L), now() - timing.queued) }
+                    }
+                    parsed.exceptionOrNull()?.let {
+                        android.util.Log.w(TAG, "RANGE_RESPONSE_FAILED source=$sourceId code=${response.code} ranges=${group.size} queueMs=${(timing.started - timing.queued).coerceAtLeast(0L)} elapsedMs=${now() - timing.queued} type=${it.javaClass.simpleName} reason=${(it as? UnsupportedBatch)?.reason ?: "validation-or-read"}")
+                    }
+                    result.resumeWith(parsed)
                 }
             })
         }
 
         private fun parse(response: Response, group: List<LongRange>): List<ByteArray> {
             if (group.size > 1 && response.code in listOf(200, 400, 416, 431, 501))
-                throw UnsupportedBatch()
-            check(response.code == 206)
+                throw UnsupportedBatch("http-${response.code}", response.code == 200)
+            check(response.code == 206) { "http-${response.code}" }
             val tag = response.header("ETag")?.takeUnless { it.startsWith("W/") }
-            if (validator == null) validator = tag
-            check(tag == null || validator == tag)
+            synchronized(identity) {
+                if (validator == null) validator = tag
+                check(tag == null || validator == tag) { "etag-changed" }
+            }
             val source = checkNotNull(response.body).source()
             val boundary = response.header("Content-Type")?.substringAfter("boundary=", "")
                 ?.substringBefore(';')?.trim()?.trim('"')?.takeIf { it.length in 1..100 }
-            if (group.size > 1 && boundary == null) throw UnsupportedBatch()
+            if (group.size > 1 && boundary == null) throw UnsupportedBatch("single-part-206", true)
             val parts = mutableMapOf<Long, ByteArray>()
             var remaining = group.sumOf { it.last - it.first + 1 } + 4096L
             while (parts.size < group.size) {
@@ -98,7 +166,7 @@ internal class MatroskaText(private val read: suspend (List<LongRange>) -> List<
                 if (boundary != null) {
                     var line = source.readUtf8LineStrict(256)
                     if (line.isEmpty()) line = source.readUtf8LineStrict(256)
-                    if (line != "--$boundary") throw UnsupportedBatch()
+                    if (line != "--$boundary") throw UnsupportedBatch("multipart-boundary")
                     value = null
                     for (i in 0..15) {
                         val header = source.readUtf8LineStrict(1024)
@@ -107,19 +175,22 @@ internal class MatroskaText(private val read: suspend (List<LongRange>) -> List<
                     }
                 }
                 val (a, b, total) = contentRange.matchEntire(value.orEmpty())?.destructured
-                    ?: throw UnsupportedBatch()
+                    ?: throw UnsupportedBatch("content-range")
                 val start = a.toLong()
                 val end = b.toLong()
-                if (size == Long.MAX_VALUE) size = total.toLong()
-                check(total.toLong() == size && start in 0..end && end < size)
-                val covered = group.filter { it.first >= start && minOf(it.last, size - 1) <= end }
+                val length = total.toLong()
+                synchronized(identity) {
+                    if (size == Long.MAX_VALUE) size = length
+                    check(length == size && start in 0..end && end < size) { "range-size-changed" }
+                }
+                val covered = group.filter { it.first >= start && minOf(it.last, length - 1) <= end }
                 if (covered.isEmpty() || end - start >= remaining || covered.any { it.first in parts })
-                    throw UnsupportedBatch()
+                    throw UnsupportedBatch("range-coverage")
                 val data = source.readByteArray(end - start + 1)
                 remaining -= data.size
                 for (span in covered) parts[span.first] = data.copyOfRange(
                     (span.first - start).toInt(), minOf(data.size.toLong(), span.last - start + 1).toInt())
-                if (boundary == null && parts.size < group.size) throw UnsupportedBatch()
+                if (boundary == null && parts.size < group.size) throw UnsupportedBatch("missing-parts")
             }
             return group.map { parts.getValue(it.first) }
         }
@@ -153,76 +224,104 @@ internal class MatroskaText(private val read: suspend (List<LongRange>) -> List<
     internal data class Point(val time: Long, val cluster: Long, val relative: Long)
     internal data class TrackIndex(val codec: String, val scale: Long, val points: List<Point>)
 
-    suspend fun extract(track: Int, index: TrackIndex): ByteArray {
-        val (codec, scale, points) = index
-        require(codec in listOf("S_TEXT/UTF8", "S_TEXT/ASS", "S_TEXT/SSA", "S_TEXT/WEBVTT"))
-        require(scale in 1..1000000000L && points.size in 1..10000)
-        require(points.all { it.time >= 0 && it.cluster > 0 && it.cluster < Long.MAX_VALUE - MAX &&
-            it.relative >= 0 && it.relative < Long.MAX_VALUE - it.cluster - MAX })
-        fun ms(n: Long): Long {
-            require(n <= Long.MAX_VALUE / scale)
-            return n * scale / 1000000
-        }
-        // Cluster sizes are EBML vints. Read their exact widths once per distinct cluster.
-        val clusters = points.map { it.cluster }.distinct().sorted()
-        val starts = clusters.zip(read(clusters.map { it..it + 11 })).associate { (pos, data) ->
-            val cluster = data.element(0)
-            require(cluster.id == 0x1f43b675L)
-            pos to pos + cluster.start
-        }
-        val blocks = points.associateBy { starts.getValue(it.cluster) + it.relative }.toSortedMap()
-        require(blocks.size == points.size)
-        val spans = ArrayList<LongRange>()
-        for (pos in blocks.keys) {
-            val last = spans.lastOrNull()
-            if (last != null && pos <= last.last + 80 && pos - last.first < 8192)
-                spans[spans.lastIndex] = last.first..pos + 127
-            else spans.add(pos..pos + 127)
-        }
-        val out = StringBuilder()
-        var count = 0
-        var payload = 0L
-        for (batch in spans.chunked(64)) {
-            currentCoroutineContext().ensureActive()
-            val windows = read(batch)
-            val extra = mutableListOf<LongRange>()
-            val heads = mutableListOf<Pair<Point, ByteArray>>()
-            for ((i, span) in batch.withIndex()) {
-                for ((pos, point) in blocks.subMap(span.first, span.last + 1)) {
-                    val data = windows[i]
-                    val start = (pos - span.first).toInt()
-                    val e = data.element(start)
-                    require(e.id in listOf(0xa0L, 0xa3L) && e.end - start <= 65536)
-                    payload += e.end - start
-                    require(payload <= MAX)
-                    heads.add(point to data.copyOfRange(start, minOf(e.end, data.size)))
-                    if (e.end > data.size) extra.add(span.first + data.size until span.first + e.end)
-                }
-            }
-            val tails = if (extra.isEmpty()) emptyList() else read(extra)
-            var next = 0
-            for ((point, head) in heads) {
-                val data = if (head.element(0).end > head.size) head + tails[next++] else head
-                val group = data.element(0)
-                require(group.end == data.size)
-                val block = if (group.id == 0xa0L) group.child(0xa1)!! else group
-                val (id, offset) = data.vint(block.start, false)
-                require(id == track.toLong() && offset + 3 <= block.end && data[offset + 2].toInt() and 6 == 0)
-                // Match the native Matroska extractor: skip text samples without BlockDuration.
-                val duration = if (group.id == 0xa0L) group.child(0x9b)?.number()?.let(::ms) else null
-                if (duration == null) continue
-                var line = String(data, offset + 3, block.end - offset - 3, Charsets.UTF_8).trim()
-                if (codec == "S_TEXT/ASS" || codec == "S_TEXT/SSA") {
-                    line = line.split(',', limit = 9).getOrNull(8)?.replace(tags, "")
-                        ?.replace("\\N", "\n")?.replace("\\n", "\n")?.replace("\\h", " ") ?: error("ASS")
-                }
-                if (line.isBlank()) continue
-                out.append(++count).append('\n').append(stamp(point.time)).append(" --> ")
-                    .append(stamp(point.time + duration.coerceAtLeast(1))).append('\n').append(line).append("\n\n")
-                require(out.length <= MAX)
+    suspend fun extract(track: Int, index: TrackIndex, progress: suspend (Int) -> Unit = {}): ByteArray {
+        val started = now()
+        var stage = "clusters"
+        var lastProgress = -5
+        suspend fun report(percent: Int) {
+            if (percent == 100 || percent - lastProgress >= 5) {
+                lastProgress = percent
+                progress(percent)
             }
         }
-        return out.toString().toByteArray().also { require(it.size in 1..MAX) }
+        try {
+            val (codec, scale, points) = index
+            require(codec in listOf("S_TEXT/UTF8", "S_TEXT/ASS", "S_TEXT/SSA", "S_TEXT/WEBVTT"))
+            require(scale in 1..1000000000L && points.size in 1..10000)
+            require(points.all { it.time >= 0 && it.cluster > 0 && it.cluster < Long.MAX_VALUE - MAX &&
+                it.relative >= 0 && it.relative < Long.MAX_VALUE - it.cluster - MAX })
+            fun ms(n: Long): Long {
+                require(n <= Long.MAX_VALUE / scale)
+                return n * scale / 1000000
+            }
+            // Cluster sizes are EBML vints. Read their exact widths once per distinct cluster.
+            val clusters = points.map { it.cluster }.distinct().sorted()
+            val starts = HashMap<Long, Long>(clusters.size)
+            for (chunk in clusters.chunked(64)) {
+                for ((pos, data) in chunk.zip(read(chunk.map { it..it + 11 }))) {
+                    val cluster = data.element(0)
+                    require(cluster.id == 0x1f43b675L) { "cluster-id" }
+                    starts[pos] = pos + cluster.start
+                }
+                report(starts.size * 35 / clusters.size)
+            }
+            android.util.Log.i(TAG, "CLUSTERS_READY track=$track clusters=${clusters.size} ms=${now() - started}")
+            stage = "blocks"
+            val blocks = points.associateBy { starts.getValue(it.cluster) + it.relative }.toSortedMap()
+            require(blocks.size == points.size)
+            val spans = ArrayList<LongRange>()
+            for (pos in blocks.keys) {
+                val last = spans.lastOrNull()
+                if (last != null && pos <= last.last + 80 && pos - last.first < 8192)
+                    spans[spans.lastIndex] = last.first..pos + 127
+                else spans.add(pos..pos + 127)
+            }
+            val out = StringBuilder()
+            var count = 0
+            var payload = 0L
+            var skippedDuration = 0
+            var skippedBlank = 0
+            var done = 0
+            android.util.Log.i(TAG, "BLOCK_PLAN track=$track points=${points.size} spans=${spans.size}")
+            for (batch in spans.chunked(64)) {
+                currentCoroutineContext().ensureActive()
+                val windows = read(batch)
+                val extra = mutableListOf<LongRange>()
+                val heads = mutableListOf<Pair<Point, ByteArray>>()
+                for ((i, span) in batch.withIndex()) {
+                    for ((pos, point) in blocks.subMap(span.first, span.last + 1)) {
+                        val data = windows[i]
+                        val start = (pos - span.first).toInt()
+                        val e = data.element(start)
+                        require(e.id in listOf(0xa0L, 0xa3L) && e.end - start <= 65536) { "subtitle-block-id-or-size" }
+                        payload += e.end - start
+                        require(payload <= MAX)
+                        heads.add(point to data.copyOfRange(start, minOf(e.end, data.size)))
+                        if (e.end > data.size) extra.add(span.first + data.size until span.first + e.end)
+                    }
+                }
+                val tails = if (extra.isEmpty()) emptyList() else read(extra)
+                var next = 0
+                for ((point, head) in heads) {
+                    val data = if (head.element(0).end > head.size) head + tails[next++] else head
+                    val group = data.element(0)
+                    require(group.end == data.size)
+                    val block = if (group.id == 0xa0L) group.child(0xa1)!! else group
+                    val (id, offset) = data.vint(block.start, false)
+                    require(id == track.toLong() && offset + 3 <= block.end && data[offset + 2].toInt() and 6 == 0) { "subtitle-block-track-or-lacing" }
+                    // Match the native Matroska extractor: skip text samples without BlockDuration.
+                    val duration = if (group.id == 0xa0L) group.child(0x9b)?.number()?.let(::ms) else null
+                    if (duration == null) { skippedDuration++; continue }
+                    var line = String(data, offset + 3, block.end - offset - 3, Charsets.UTF_8).trim()
+                    if (codec == "S_TEXT/ASS" || codec == "S_TEXT/SSA") {
+                        line = line.split(',', limit = 9).getOrNull(8)?.replace(tags, "")
+                            ?.replace("\\N", "\n")?.replace("\\n", "\n")?.replace("\\h", " ") ?: error("ASS")
+                    }
+                    if (line.isBlank()) { skippedBlank++; continue }
+                    out.append(++count).append('\n').append(stamp(point.time)).append(" --> ")
+                        .append(stamp(point.time + duration.coerceAtLeast(1))).append('\n').append(line).append("\n\n")
+                    require(out.length <= MAX)
+                }
+                done += batch.size
+                report(35 + done * 65 / spans.size)
+            }
+            val bytes = out.toString().toByteArray().also { require(it.size in 1..MAX) { "no-valid-text-cues" } }
+            android.util.Log.i(TAG, "BLOCKS_READY track=$track cues=$count skippedDuration=$skippedDuration skippedBlank=$skippedBlank bytes=${bytes.size} ms=${now() - started}")
+            return bytes
+        } catch (e: Exception) {
+            android.util.Log.w(TAG, "PARSE_END track=$track stage=$stage percent=$lastProgress type=${e.javaClass.simpleName} ms=${now() - started} reason=${e.message?.takeIf { it in setOf("cluster-id", "subtitle-block-id-or-size", "subtitle-block-track-or-lacing", "no-valid-text-cues", "range-outside-file", "etag-changed", "range-size-changed") } ?: "see-origin"} origin=${e.stackTrace.firstOrNull { it.className.startsWith("com.hsp1020.elevate.") }?.let { "${it.fileName}:${it.lineNumber}" }}")
+            throw e
+        }
     }
 }
 

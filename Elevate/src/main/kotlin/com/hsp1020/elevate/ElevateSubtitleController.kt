@@ -141,7 +141,15 @@ internal class ElevateSubtitleController(
     private var autoRefreshUrl: String? = null
     private var autoSpinView: ImageButton? = null
     private var autoSpinAnimator: ObjectAnimator? = null
-    private val embedded = EmbeddedTextSession()
+    private val embedded = EmbeddedTextSession { url ->
+        fragment?.let { target ->
+            panelListener?.invoke(target, url)
+            sortedDialog?.takeIf { it.isShowing }?.let { dialog ->
+                (dialog.findViewById<ListView>(R.id.sort_subtitles)?.adapter as? BaseAdapter)?.notifyDataSetChanged()
+                (dialog.findViewById<ListView>(R.id.sort_subtitles_options)?.adapter as? BaseAdapter)?.notifyDataSetChanged()
+            }
+        }
+    }
     private var syncJob: Job? = null
     private var syncUrl: String? = null
     private var observedPlayer: Player? = null
@@ -239,11 +247,15 @@ internal class ElevateSubtitleController(
     }
 
     private fun cancelRefresh() {
+        val previous = activeRefreshUrl
+        if (previous?.toIntOrNull() != null)
+            android.util.Log.i("ElevateMkvSub", "REFRESH_CANCEL track=$previous generation=$refreshGeneration")
         refreshGeneration++
         refreshJob?.cancel()
         refreshJob = null
         activeRefreshUrl = null
         endAutoRefresh()
+        if (previous?.toIntOrNull() != null) fragment?.let { panelListener?.invoke(it, previous) }
     }
 
     private fun clearRefreshState() {
@@ -682,8 +694,10 @@ internal class ElevateSubtitleController(
             if (internalTrack) android.util.Log.i("ElevateMkvSub", "TRANSLATION_START track=${sub.url} auto=$automatic")
             try {
                 val extraction = if (internalTrack) embedded.request(target, vm, sub) else null
+                stage = "target-languages"
                 val languages = ElevateSubMaker.targets(context)
                 if (!current()) return@launch
+                stage = "choose-language"
                 val language = chooseTarget(context, languages) ?: return@launch
                 if (!current()) return@launch
                 val media = vm.state.generatorState
@@ -695,6 +709,7 @@ internal class ElevateSubtitleController(
                     val id = media?.id
                     if (header != null && id != null) header.apiName to id else null
                 }
+                stage = "await-extract"
                 val original = extraction?.await() ?: sub
                 if (!current()) return@launch
                 stage = "translate"
@@ -740,7 +755,7 @@ internal class ElevateSubtitleController(
                         vm.state.instance == instance && selected(target) == requestedTranslation))
                     CommonActivity.showToast(target.activity, "Subtitle translation failed", android.widget.Toast.LENGTH_SHORT)
             } finally {
-                if (internalTrack && stage != "applied") android.util.Log.i("ElevateMkvSub", "TRANSLATION_END stage=$stage current=${current()}")
+                if (internalTrack && stage != "applied") android.util.Log.i("ElevateMkvSub", "TRANSLATION_END stage=$stage current=${current()} generationMatch=${generation == refreshGeneration} sourceMatch=${epoch == embedded.generation} instanceMatch=${vm.state.instance == instance} selectionMatch=${selected(target) == prior}")
                 if (generation == refreshGeneration) {
                     activeRefreshUrl = null
                     refreshJob = null
@@ -944,6 +959,9 @@ internal class ElevateSubtitleController(
             val oldText = row.getChildAt(0) as? TextView
             val text = source.getView(sourcePosition(position), oldText, parent) as TextView
             displayAt(position)?.let { text.text = it }
+            sourceAt(position)?.originalUrl?.let { url ->
+                text.text = extractionLabel(url, text.text)
+            }
             if (text !== oldText) {
                 (text.parent as? ViewGroup)?.removeView(text)
                 if (oldText != null) row.removeView(oldText)
@@ -1239,6 +1257,11 @@ internal class ElevateSubtitleController(
         return true
     }
 
+    fun extractionLabel(url: String, label: CharSequence): CharSequence =
+        embedded.progressFor(url)?.let {
+            if (label.isEmpty()) "$it%" else android.text.TextUtils.concat(label, " · $it%")
+        } ?: label
+
     fun syncPanelRefreshButton(url: String, button: ImageButton) {
         val active = activeRefreshUrl == url && refreshJob?.isActive == true
         val queued = appliedRefresh?.let {
@@ -1385,6 +1408,8 @@ internal class ElevateSubtitleRefreshHook(
         controller.releasePanelRefreshButton(button)
     fun syncPanelRefreshButton(url: String, button: ImageButton) =
         controller.syncPanelRefreshButton(url, button)
+    fun extractionLabel(url: String, label: CharSequence): CharSequence =
+        controller.extractionLabel(url, label)
     fun setPanelListener(listener: ((GeneratorPlayer, String) -> Unit)?) =
         controller.setPanelListener(listener)
     fun prepareSync() = controller.prepareSync()

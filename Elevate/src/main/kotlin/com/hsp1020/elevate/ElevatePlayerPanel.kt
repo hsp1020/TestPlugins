@@ -253,7 +253,12 @@ internal class ElevatePlayerPanel(
             if (button.tag != url || button.visibility != View.VISIBLE) continue
             if (subtitleOptions.isAttachedToWindow && row.isAttachedToWindow &&
                 button.isAttachedToWindow && button.isShown) {
-                ElevateSubtitleRefreshHook.active()?.syncPanelRefreshButton(url, button)
+                val hook = ElevateSubtitleRefreshHook.active()
+                hook?.syncPanelRefreshButton(url, button)
+                val label = row.getChildAt(1) as? TextView
+                val original = label?.tag as? CharSequence
+                if (label != null && original != null)
+                    label.text = hook?.extractionLabel(url, original) ?: original
             }
         }
     }
@@ -322,7 +327,8 @@ internal class ElevatePlayerPanel(
             visibility = if (checked) View.VISIBLE else View.INVISIBLE
         }
         (row.getChildAt(1) as TextView).apply {
-            text = label
+            tag = label
+            text = refreshUrl?.let { ElevateSubtitleRefreshHook.active()?.extractionLabel(it, label) } ?: label
             styleRow(this, checked, highlighted = highlighted)
             maxLines = if (compact) 2 else Int.MAX_VALUE
             ellipsize = if (compact) TextUtils.TruncateAt.END else null
@@ -684,6 +690,7 @@ internal class ElevatePlayerPanel(
     private val offsetHint = nativeSync.findViewById<TextView>(R.id.subtitle_offset_sub_title)
     private val syncList = nativeSync.findViewById<RecyclerView>(R.id.subtitle_offset_recyclerview)
     private val noCues = nativeSync.findViewById<TextView>(R.id.no_subtitles_loaded_notice)
+    private val noCuesLabel = noCues.text
     private val syncAdapter = SubtitleOffsetItemAdapter(0L) { cue ->
         val position = fragment.player.getPosition() ?: return@SubtitleOffsetItemAdapter
         val player = fragment.playerView?.player
@@ -1598,6 +1605,10 @@ internal class ElevatePlayerPanel(
         }
         syncList.visibility = if (cues.isEmpty()) View.GONE else View.VISIBLE
         noCues.visibility = if (cues.isEmpty()) View.VISIBLE else View.GONE
+        if (cues.isEmpty()) {
+            val progress = selected?.url?.let { ElevateSubtitleRefreshHook.active()?.extractionLabel(it, "") }
+            noCues.text = progress?.takeIf { it.isNotEmpty() } ?: noCuesLabel
+        }
         val target = (fragment.player.getPosition() ?: 0L) + fragment.player.getSubtitleOffset()
         syncAdapter.submitList(cues) {
             if (inSync) {

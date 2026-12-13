@@ -19,7 +19,7 @@ import java.io.FileInputStream
 import java.io.IOException
 
 /** Main-thread ownership. A track number is only meaningful within one video source. */
-internal class EmbeddedTextSession {
+internal class EmbeddedTextSession(private val onProgress: (String) -> Unit = {}) {
     companion object {
         private val textTypes = setOf("application/x-subrip", "text/x-ssa", "text/vtt", "application/x-media3-cues")
         fun supports(sub: SubtitleData) = sub.origin == SubtitleOrigin.EMBEDDED_IN_VIDEO &&
@@ -28,11 +28,17 @@ internal class EmbeddedTextSession {
 
     private data class Key(val source: String, val track: Int)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
-    private val serial = Mutex()
+    private class Reader(val remote: MatroskaText?) {
+        val gate = Mutex()
+    }
+    private val rangeClient by lazy { MatroskaText.rangeClient(app.baseClient) }
     private val ready = mutableMapOf<Key, SubtitleData>()
     private val pending = mutableMapOf<Key, Deferred<SubtitleData>>()
+    private val captured = mutableSetOf<Key>()
+    private val progress = mutableMapOf<Key, Int>()
     private val offsets = mutableMapOf<String, Long>()
-    private var reader: MatroskaText? = null
+    private var reader: Reader? = null
+    private var session = 0
     private var source: String? = null
     private var episode = -1
     private var enabled = false
@@ -42,25 +48,50 @@ internal class EmbeddedTextSession {
 
     private fun VideoLink.location() = first?.url ?: second?.uri?.toString()
 
+    private fun notifyProgress(track: String) {
+        runCatching { onProgress(track) }.onFailure {
+            android.util.Log.w("ElevateMkvSub", "PROGRESS_UI_FAILED track=$track type=${it.javaClass.simpleName}")
+        }
+    }
+
+    fun progressFor(track: String): Int? =
+        source?.let { uri -> track.toIntOrNull()?.let { progress[Key(uri, it)] } }
+
     fun reset(vm: PlayerGeneratorViewModel?) {
-        cancel()
+        generation++
+        session++
+        val tasks = pending.values.toList()
+        if (tasks.isNotEmpty()) android.util.Log.i("ElevateMkvSub", "SESSION_RESET tasks=${tasks.size}")
+        pending.clear()
+        captured.clear()
+        progress.clear()
+        tasks.forEach { it.cancel() }
+        reader = null
         val urls = ready.values.mapTo(hashSetOf()) { it.url }
-        if (vm != null && vm.state.subtitles.any { it.url in urls })
-            vm.modifyState { set(subtitles.filterNot { it.url in urls }) }
         ready.clear()
         offsets.clear()
         source = null
         episode = -1
         val old = directory
         directory = null
-        if (old != null) scope.launch(Dispatchers.IO) { old.deleteRecursively() }
+        if (vm != null && vm.state.subtitles.any { it.url in urls })
+            vm.modifyState { set(subtitles.filterNot { it.url in urls }) }
+        if (old != null) scope.launch(Dispatchers.IO) {
+            tasks.joinAll()
+            old.deleteRecursively()
+        }
     }
 
-    private fun cancel() {
-        generation++
-        pending.values.toList().forEach { it.cancel() }
-        pending.clear()
-        reader = null
+    private fun publishPortable(f: GeneratorPlayer, vm: PlayerGeneratorViewModel) {
+        if (!enabled || episode != vm.state.instance || ready.isEmpty()) return
+        val selected = f.player.getCurrentPreferredSubtitle()?.url
+        val portable = ready.filter { (key, file) -> key.source != source || file.url == selected }.values
+        val urls = ready.values.mapTo(hashSetOf()) { it.url }
+        val updated = vm.state.subtitles.filterNot { it.url in urls }.toSet() + portable
+        if (updated != vm.state.subtitles) {
+            vm.modifyState { set(updated) }
+            android.util.Log.i("ElevateMkvSub", "PORTABLE_PUBLISH count=${portable.size} source=${source?.hashCode()}")
+        }
     }
 
     fun bind(f: GeneratorPlayer, vm: PlayerGeneratorViewModel, manage: Boolean): Boolean {
@@ -74,17 +105,19 @@ internal class EmbeddedTextSession {
         if (previous == next) return false
         source = next
         if (previous == null) return false
-        cancel()
+        generation++
+        reader = null
+        // A captured native index is independent of the old Media3 player. Retain
+        // its original request and finish the extraction even after switching mirrors.
+        val abandoned = pending.filterKeys { it !in captured }
+        abandoned.keys.forEach { pending.remove(it) }
+        abandoned.values.forEach { it.cancel() }
+        android.util.Log.i("ElevateMkvSub", "SOURCE_SWITCH from=${previous.hashCode()} to=${next.hashCode()} retained=${pending.size} canceled=${abandoned.size}")
         if (enabled && ready.isNotEmpty()) {
             offsets[previous] = f.player.getSubtitleOffset()
             val offset = offsets[next] ?: 0L
             if (offsets[previous] != offset) runCatching { f.player.setSubtitleOffset(offset) }
-            // Only expose extracted tracks belonging to other mirrors. Never retain a
-            // stale embedded id, even when both mirrors use the same track numbers.
-            val selected = f.player.getCurrentPreferredSubtitle()?.url
-            val portable = ready.filter { (key, file) -> key.source != next || file.url == selected }.values
-            val urls = ready.values.mapTo(hashSetOf()) { it.url }
-            vm.modifyState { set(subtitles.filterNot { it.url in urls } + portable) }
+            publishPortable(f, vm)
         }
         return true
     }
@@ -93,86 +126,112 @@ internal class EmbeddedTextSession {
         val ctx = f.requireContext().applicationContext
         val link = checkNotNull(ElevateHostAccess.currentLink(f))
         val uri = checkNotNull(link.location())
-        require(episode == vm.state.instance && source == uri && supports(sub))
+        require(episode == vm.state.instance && source == uri && supports(sub)) { "source-or-track-invalid" }
         val key = Key(uri, sub.url.toInt())
         ready[key]?.let {
             android.util.Log.i("ElevateMkvSub", "EXTRACT_CACHE track=${key.track}")
             return CompletableDeferred(it)
         }
-        pending[key]?.let {
-            android.util.Log.i("ElevateMkvSub", "EXTRACT_JOIN track=${key.track}")
+        pending[key]?.takeIf { it.isActive }?.let {
+            android.util.Log.i("ElevateMkvSub", "EXTRACT_JOIN track=${key.track} source=${uri.hashCode()}")
             return it
         }
-        check(ready.size + pending.size < 16)
+        check(ready.size + pending.size < 16) { "track-cache-limit" }
         val dir = directory ?: File(ctx.cacheDir, "elevate-mkv/" + java.util.UUID.randomUUID()).also { directory = it }
-        val epoch = generation
+        val epoch = session
+        val sourceGeneration = generation
         val remote = link.first
-        require(remote == null || remote.type == ExtractorLinkType.VIDEO)
+        require(remote == null || remote.type == ExtractorLinkType.VIDEO) { "not-progressive-video" }
         val label = remote?.name ?: link.second?.name.orEmpty()
-        val task = scope.async {
+        lateinit var task: Deferred<SubtitleData>
+        task = scope.async(start = CoroutineStart.LAZY) {
             var stage = "index"
-            android.util.Log.i("ElevateMkvSub", "EXTRACT_START track=${key.track} remote=${remote != null}")
+            val started = android.os.SystemClock.elapsedRealtime()
+            val sourceId = uri.hashCode()
+            android.util.Log.i("ElevateMkvSub", "EXTRACT_START track=${key.track} source=$sourceId remote=${remote != null}")
             try {
-                serial.withLock {
-                    val native = checkNotNull(ElevateHostAccess.matroskaIndex(f.playerView?.player, uri, key.track)) {
-                        "Native MKV subtitle index unavailable"
-                    }
-                    ensureActive()
-                    check(epoch == generation && episode == vm.state.instance &&
-                        ElevateHostAccess.currentLink(f)?.location() == uri)
-                    android.util.Log.i("ElevateMkvSub", "INDEX_READY track=${key.track} codec=${native.codec} points=${native.points.size}")
+                val native = checkNotNull(ElevateHostAccess.matroskaIndex(f.playerView?.player, uri, key.track)) {
+                    "Native MKV subtitle index unavailable"
+                }
+                ensureActive()
+                check(epoch == session && sourceGeneration == generation && episode == vm.state.instance &&
+                    ElevateHostAccess.currentLink(f)?.location() == uri) { "source-changed-before-index" }
+                android.util.Log.i("ElevateMkvSub", "INDEX_READY track=${key.track} source=$sourceId codec=${native.codec} points=${native.points.size} ms=${android.os.SystemClock.elapsedRealtime() - started}")
+                val sourceReader = reader ?: Reader(if (remote == null) null else {
+                    val request = Request.Builder().url(remote.url).apply {
+                        app.defaultHeaders.forEach { (k, v) -> header(k, v) }
+                        remote.getAllHeaders().forEach { (k, v) -> header(k, v) }
+                    }.build()
+                    MatroskaText.remote(rangeClient, request)
+                }).also { reader = it }
+                captured.add(key)
+                progress[key] = 0
+                if (source == uri) notifyProgress(sub.url)
+                stage = "reader-gate"
+                val gateStart = android.os.SystemClock.elapsedRealtime()
+                sourceReader.gate.withLock {
+                    android.util.Log.i("ElevateMkvSub", "READER_READY track=${key.track} source=$sourceId waitMs=${android.os.SystemClock.elapsedRealtime() - gateStart}")
                     stage = "blocks"
-                    val extractor = if (remote == null) null else reader ?: run {
-                        val request = Request.Builder().url(remote.url).apply {
-                            app.defaultHeaders.forEach { (k, v) -> header(k, v) }
-                            remote.getAllHeaders().forEach { (k, v) -> header(k, v) }
-                        }.build()
-                        MatroskaText.remote(app.baseClient, request).also { reader = it }
-                    }
                     val file = withContext(Dispatchers.IO) {
-                        val bytes = withTimeout(90000L) {
-                            if (extractor != null) extractor.extract(key.track, native)
-                            else local(ctx, uri, key.track, native)
+                        val report: suspend (Int) -> Unit = { percent ->
+                            withContext(Dispatchers.Main.immediate) {
+                                if (epoch == session && pending[key] === task) {
+                                    progress[key] = percent
+                                    android.util.Log.i("ElevateMkvSub", "EXTRACT_PROGRESS track=${key.track} source=$sourceId percent=$percent")
+                                    if (source == uri) notifyProgress(sub.url)
+                                }
+                            }
                         }
+                        val bytes = withTimeoutOrNull(90000L) {
+                            val extractor = sourceReader.remote
+                            if (extractor != null) extractor.extract(key.track, native, report)
+                            else local(ctx, uri, key.track, native, report)
+                        } ?: throw IOException("extraction-timeout")
                         ensureActive()
                         dir.mkdirs()
                         File.createTempFile("track-", ".srt", dir).apply { writeBytes(bytes) }
                     }
                     ensureActive()
-                    check(epoch == generation && episode == vm.state.instance &&
-                        ElevateHostAccess.currentLink(f)?.location() == uri)
-                    android.util.Log.i("ElevateMkvSub", "EXTRACT_READY track=${key.track} bytes=${file.length()}")
+                    check(epoch == session && episode == vm.state.instance) { "episode-changed" }
+                    android.util.Log.i("ElevateMkvSub", "EXTRACT_READY track=${key.track} source=$sourceId bytes=${file.length()} ms=${android.os.SystemClock.elapsedRealtime() - started} portable=${source != uri}")
                     val suffix = listOf(ctx.getString(R.string.subtitles_from_embedded), label, sub.url)
                         .filter { it.isNotBlank() }.joinToString(" · ")
                     sub.copy(url = Uri.fromFile(file).toString(), nameSuffix = suffix,
                         origin = SubtitleOrigin.DOWNLOADED_FILE, mimeType = "application/x-subrip",
-                        headers = emptyMap()).also { ready[key] = it }
+                        headers = emptyMap()).also {
+                        ready[key] = it
+                        if (source != uri) publishPortable(f, vm)
+                    }
                 }
             } catch (e: CancellationException) {
-                android.util.Log.i("ElevateMkvSub", "EXTRACT_CANCEL track=${key.track} stage=$stage type=${e.javaClass.simpleName}")
+                android.util.Log.i("ElevateMkvSub", "EXTRACT_CANCEL track=${key.track} source=$sourceId stage=$stage type=${e.javaClass.simpleName}")
                 throw e
             } catch (e: Exception) {
-                android.util.Log.w("ElevateMkvSub", "EXTRACT_FAILED track=${key.track} stage=$stage type=${e.javaClass.simpleName}")
+                android.util.Log.w("ElevateMkvSub", "EXTRACT_FAILED track=${key.track} source=$sourceId stage=$stage type=${e.javaClass.simpleName} timeout=${e.message == "extraction-timeout"} origin=${e.stackTrace.firstOrNull { it.className.startsWith("com.hsp1020.elevate.") }?.let { "${it.fileName}:${it.lineNumber}" }}")
                 throw e
             } catch (e: LinkageError) {
-                android.util.Log.w("ElevateMkvSub", "EXTRACT_LINKAGE track=${key.track} stage=$stage type=${e.javaClass.simpleName}")
-                // A failed optional extractor initialization must not crash playback
-                // when a sync or translation coroutine awaits this shared task.
+                android.util.Log.w("ElevateMkvSub", "EXTRACT_LINKAGE track=${key.track} source=$sourceId stage=$stage type=${e.javaClass.simpleName}")
                 throw IOException("Embedded subtitle extractor unavailable", e)
             } finally {
-                if (generation == epoch) pending.remove(key)
+                if (epoch == session && pending[key] === task) {
+                    pending.remove(key)
+                    captured.remove(key)
+                    progress.remove(key)
+                    if (source == uri) notifyProgress(sub.url)
+                }
             }
         }
-        if (!task.isCompleted) pending[key] = task
+        pending[key] = task
+        task.start()
         return task
     }
 
     private suspend fun local(ctx: Context, location: String, track: Int,
-                              native: MatroskaText.TrackIndex): ByteArray {
+                              native: MatroskaText.TrackIndex, progress: suspend (Int) -> Unit): ByteArray {
         val uri = Uri.parse(location)
         require(uri.scheme == "file" || uri.scheme == "content")
         return checkNotNull(ctx.contentResolver.openFileDescriptor(uri, "r")).use { fd ->
-            FileInputStream(fd.fileDescriptor).use { MatroskaText.local(it.channel).extract(track, native) }
+            FileInputStream(fd.fileDescriptor).use { MatroskaText.local(it.channel).extract(track, native, progress) }
         }
     }
 }
