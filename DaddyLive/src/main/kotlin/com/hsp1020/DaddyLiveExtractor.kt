@@ -313,7 +313,7 @@ class DaddyLiveExtractor : ExtractorApi() {
                         DLiveTrace.log("PLAYER", candidate.url, "player=${candidate.player} event=START")
                         try {
                             val sourceName = "${selected.channelName} - ${candidate.player}"
-                            val link = withTimeoutOrNull(50000L) {
+                            val link = withTimeoutOrNull(100000L) {
                                 extractVideo(candidate.url, sourceName, entryUrl, sharedDembed, pageRequests)
                             }
                             DLiveTrace.log("PLAYER", candidate.url, "player=${candidate.player} result=${if (link == null) "NO_LINK" else "LINK"} current=${DaddyLiveDembed.isEpisodeCurrent(entryUrl, episodeEpoch)}", candidateStarted)
@@ -509,7 +509,7 @@ class DaddyLiveExtractor : ExtractorApi() {
                     parentUrl = referer,
                     parentOrigin = refererOrigin
                 ),
-                timeout = 15
+                timeout = 40
             )
 
             val raw = response.okhttpResponse
@@ -1811,7 +1811,7 @@ class DaddyLiveExtractor : ExtractorApi() {
             DLiveTrace.log("WEBVIEW", embedded, "event=START session=${session.id.take(8)}")
             pendingSessions[session.id] = session
             try {
-            val captured = withTimeoutOrNull(30000L) {
+            val captured = withTimeoutOrNull(40000L) {
                 suspendCancellableCoroutine<String?> { continuation ->
                     val timeout = Runnable {
                         if (continuation.isActive) {
@@ -2042,7 +2042,7 @@ class DaddyLiveExtractor : ExtractorApi() {
                                         android.os.SystemClock.elapsedRealtime()
                                     )
                             }
-                            main.postDelayed(timeout, 29000L)
+                            main.postDelayed(timeout, 40000L)
                             val url = if (parent.startsWith("https://") && !parent.contains("dembed.st")) parent else ""
                             DLiveTrace.log("WEBVIEW_INIT", embedded,
                                 "event=LOAD parent=${url.isNotBlank()} session=$sessionTag", started)
