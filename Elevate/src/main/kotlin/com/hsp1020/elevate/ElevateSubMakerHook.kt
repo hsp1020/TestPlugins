@@ -268,7 +268,8 @@ internal object ElevateSubMakerHook {
                 if (prior == null) {
                     current.subtitleCache.add(row)
                     existing[row.url] = row
-                } else if (isLocal(row.url) && prior.mimeType != row.mimeType) {
+                } else if (isLocal(row.url) && (prior.mimeType != row.mimeType ||
+                        (isEmbedded(row.url) && prior.originalName != row.originalName))) {
                     current.subtitleCache.remove(prior)
                     current.subtitleCache.add(row)
                     existing[row.url] = row
