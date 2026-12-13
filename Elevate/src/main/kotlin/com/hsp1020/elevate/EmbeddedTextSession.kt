@@ -22,7 +22,7 @@ import java.io.IOException
 internal class EmbeddedTextSession(private val onProgress: (String) -> Unit = {}) {
     companion object {
         private const val CACHE_MAX = 4 * 1024 * 1024
-        private const val CACHE_TTL = 24 * 60 * 60 * 1000L
+        private const val CACHE_TTL = 3 * 60 * 60 * 1000L
         private val diskLock = Any()
 
         // Include request identity and the complete native index, not just track number
