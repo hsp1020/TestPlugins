@@ -1,5 +1,6 @@
 package com.hsp1020.elevate
 
+import kotlin.coroutines.resume
 import android.os.Handler
 import android.util.SparseArray
 import androidx.media3.common.Player
@@ -27,25 +28,28 @@ internal object ElevateHostAccess {
     fun currentLink(player: GeneratorPlayer) = runCatching {
         link?.get(player) as? com.lagradost.cloudstream3.ui.player.VideoLink
     }.getOrNull()
+
+    class IndexPending : java.io.IOException("MKV index pending")
+
     /**
      * Read the already-parsed MKV index on Media3's playback thread. Never replace
      * the extractor, seek the player, or retain the host's mutable track/cue objects.
      */
     suspend fun matroskaIndex(player: Player?, location: String, track: Int): MatroskaText.TrackIndex? {
+        if (player == null) throw IndexPending()
         val exo = player as? ExoPlayer ?: return null
         val handler = runCatching { Handler(exo.playbackLooper) }.getOrNull()
             ?: return null
-        return withTimeoutOrNull(500L) {
-            suspendCancellableCoroutine<MatroskaText.TrackIndex?> { result ->
+        val snapshot = withTimeoutOrNull(500L) {
+            suspendCancellableCoroutine<Result<MatroskaText.TrackIndex?>> { result ->
                 val read = Runnable {
-                    if (result.isActive) result.resumeWith(Result.success(
-                        runCatching { snapshotMatroska(exo, location, track) }.getOrNull()
-                    ))
+                    if (result.isActive) result.resume(runCatching { snapshotMatroska(exo, location, track) })
                 }
                 result.invokeOnCancellation { handler.removeCallbacks(read) }
-                if (!handler.post(read)) result.resumeWith(Result.success(null))
+                if (!handler.post(read)) result.resume(Result.success(null))
             }
-        }
+        } ?: throw IndexPending()
+        return snapshot.getOrElse { if (it is IndexPending) throw it else null }
     }
 
     // CloudStream builds CacheDataSource with its default URI key and no custom
@@ -95,7 +99,7 @@ internal object ElevateHostAccess {
 
         // Resolve only the active period, never a preloaded or previous source.
         val queue = get(get(player, "internalPlayer"), "queue")
-        val playing = get(queue, "playing") ?: return null
+        val playing = get(queue, "playing") ?: throw IndexPending()
         fun findExtractor(period: Any?, depth: Int = 0): Any? {
             if (period == null || depth > 8) return null
             return when (period.javaClass.name) {
@@ -108,7 +112,7 @@ internal object ElevateHostAccess {
                     }
                 "androidx.media3.exoplayer.source.ProgressiveMediaPeriod" ->
                     if (get(period, "uri")?.toString() == location)
-                        get(get(period, "progressiveMediaExtractor"), "extractor")
+                        get(get(period, "progressiveMediaExtractor"), "extractor") ?: throw IndexPending()
                     else null
                 else -> null
             }
@@ -119,7 +123,8 @@ internal object ElevateHostAccess {
         if (extractor.javaClass.name != "androidx.media3.extractor.mkv.UpdatedMatroskaExtractor" &&
             extractor.javaClass.name != "androidx.media3.extractor.mkv.MatroskaExtractor")
             return null
-        if (get(extractor, "sentSeekMap") != true) return null
+        val sent = get(extractor, "sentSeekMap") as? Boolean ?: return null
+        if (!sent) throw IndexPending()
         val tracks = get(extractor, "tracks") as? SparseArray<*> ?: return null
         val info = tracks.get(track) ?: return null
         val codec = get(info, "codecId") as? String ?: return null

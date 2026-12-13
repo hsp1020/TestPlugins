@@ -98,7 +98,10 @@ internal class EmbeddedTextSession(private val onProgress: (String) -> Unit = {}
         val gate = Mutex()
     }
     private val rangeClient by lazy { MatroskaText.rangeClient(app.baseClient) }
-    private val ready = mutableMapOf<Key, SubtitleData>()
+    private val ready = LinkedHashMap<Key, SubtitleData>(16, 0.75f, true)
+    private var indexEvent: CompletableDeferred<Unit>? = null
+    private var translationOnly: Deferred<SubtitleData>? = null
+    private var managingOffsets = false
     private val pending = mutableMapOf<Key, Deferred<SubtitleData>>()
     private val captured = mutableSetOf<Key>()
     private val progress = mutableMapOf<Key, Int>()
@@ -126,6 +129,9 @@ internal class EmbeddedTextSession(private val onProgress: (String) -> Unit = {}
         session++
         val tasks = pending.values.toList()
         pending.clear()
+        indexEvent = null
+        translationOnly = null
+        managingOffsets = false
         captured.clear()
         progress.clear()
         tasks.forEach { it.cancel() }
@@ -174,7 +180,7 @@ internal class EmbeddedTextSession(private val onProgress: (String) -> Unit = {}
         val abandoned = pending.filterKeys { it !in captured }
         abandoned.keys.forEach { pending.remove(it) }
         abandoned.values.forEach { it.cancel() }
-        if (enabled && ready.isNotEmpty()) {
+        if (enabled && managingOffsets) {
             offsets[previous] = f.player.getSubtitleOffset()
             val offset = offsets[next] ?: 0L
             if (offsets[previous] != offset) runCatching { f.player.setSubtitleOffset(offset) }
@@ -183,31 +189,84 @@ internal class EmbeddedTextSession(private val onProgress: (String) -> Unit = {}
         return true
     }
 
-    fun request(f: GeneratorPlayer, vm: PlayerGeneratorViewModel, sub: SubtitleData): Deferred<SubtitleData> {
+    fun onIndexEvent() {
+        val event = indexEvent ?: return
+        indexEvent = null
+        event.complete(Unit)
+    }
+
+    private suspend fun index(f: GeneratorPlayer, key: Key): MatroskaText.TrackIndex {
+        // Arm before posting to playbackLooper so a concurrent track event isn't lost.
+        val signal = indexEvent ?: CompletableDeferred<Unit>().also { indexEvent = it }
+        suspend fun read() = checkNotNull(ElevateHostAccess.matroskaIndex(
+            f.playerView?.player, key.source, key.track)) { "Native MKV subtitle index unavailable" }
+        return try {
+            read()
+        } catch (pending: ElevateHostAccess.IndexPending) {
+            if (withTimeoutOrNull(10_000L) { signal.await() } == null) throw pending
+            read()
+        }
+    }
+
+    fun cancelWaitingExcept(url: String?) {
+        pending.filterKeys { it.source == source && it !in captured && it.track.toString() != url }
+            .values.forEach { it.cancel() }
+    }
+
+    suspend fun translationSource(f: GeneratorPlayer, vm: PlayerGeneratorViewModel, sub: SubtitleData): SubtitleData {
+        val work = request(f, vm, sub, translation = true)
+        try {
+            return work.await()
+        } finally {
+            // A manual selection or sync request may have joined the same extraction.
+            if (translationOnly === work) {
+                translationOnly = null
+                if (work.isActive) work.cancel()
+            }
+        }
+    }
+
+    private fun makeRoom(f: GeneratorPlayer, vm: PlayerGeneratorViewModel) {
+        if (ready.size + pending.size < 16) return
+        val playing = f.player.getCurrentPreferredSubtitle()?.url
+        val chosen = SubtitleLanguageNormalizer.manualChoice(f, episode)?.subtitle?.url
+        val oldest = ready.entries.firstOrNull { (key, file) ->
+            file.url != playing && file.url != chosen &&
+                (key.source != source || (key.track.toString() != playing && key.track.toString() != chosen))
+        } ?: error("track-cache-busy")
+        val url = oldest.value.url
+        ready.remove(oldest.key)
+        if (vm.state.subtitles.any { it.url == url })
+            vm.modifyState { set(subtitles.filterNot { it.url == url }) }
+        // Keep the file until session cleanup if a decoder still holds its URI.
+    }
+
+    fun request(f: GeneratorPlayer, vm: PlayerGeneratorViewModel, sub: SubtitleData,
+                translation: Boolean = false): Deferred<SubtitleData> {
         val ctx = f.requireContext().applicationContext
         val link = checkNotNull(ElevateHostAccess.currentLink(f))
         val uri = checkNotNull(link.location())
         require(episode == vm.state.instance && source == uri && supports(sub)) { "source-or-track-invalid" }
         val key = Key(uri, sub.url.toInt())
+        if (enabled) managingOffsets = true
         ready[key]?.let {
             return CompletableDeferred(it)
         }
         pending[key]?.takeIf { it.isActive }?.let {
+            if (translationOnly === it) translationOnly = null
             return it
         }
-        check(ready.size + pending.size < 16) { "track-cache-limit" }
         val dir = directory ?: File(ctx.cacheDir, "elevate-mkv/" + java.util.UUID.randomUUID()).also { directory = it }
         val epoch = session
         val sourceGeneration = generation
         val remote = link.first
         require(remote == null || remote.type == ExtractorLinkType.VIDEO) { "not-progressive-video" }
+        makeRoom(f, vm)
         val label = remote?.name ?: link.second?.name.orEmpty()
         lateinit var task: Deferred<SubtitleData>
         task = scope.async(start = CoroutineStart.LAZY) {
             try {
-                val native = checkNotNull(ElevateHostAccess.matroskaIndex(f.playerView?.player, uri, key.track)) {
-                    "Native MKV subtitle index unavailable"
-                }
+                val native = index(f, key)
                 ensureActive()
                 check(epoch == session && sourceGeneration == generation && episode == vm.state.instance &&
                     ElevateHostAccess.currentLink(f)?.location() == uri) { "source-changed-before-index" }
@@ -274,6 +333,7 @@ internal class EmbeddedTextSession(private val onProgress: (String) -> Unit = {}
                 }
             }
         }
+        if (translation) translationOnly = task
         pending[key] = task
         task.start()
         return task

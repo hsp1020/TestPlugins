@@ -24,7 +24,7 @@ import java.util.Locale
 /** Random access only. Never consume a full response from a server ignoring Range. */
 internal class MatroskaText(
     private val cached: ((List<LongRange>) -> List<ByteArray?>)? = null,
-    private val stream: (suspend (List<LongRange>, suspend (Int, ByteArray) -> Unit) -> Unit)? = null,
+    private val stream: (suspend (List<LongRange>, suspend (Int, ByteArray, Int) -> Unit) -> Unit)? = null,
     private val read: suspend (List<LongRange>) -> List<ByteArray>
 ) {
     companion object {
@@ -99,19 +99,20 @@ internal class MatroskaText(
         private var size = Long.MAX_VALUE
         @Volatile private var batch = 0
         private var parallel = PARALLEL
-        private data class Attempt(val generation: Long, val limit: Int)
+        private var multipartLimit = 4
+        private data class Attempt(val generation: Long, val limit: Int, val single: Boolean = true)
         private val controlLock = Any()
         @Volatile private var control = Attempt(0L, 1)
         private var pendingPressure: Attempt? = null
 
         private fun resetControl(limit: Int) = synchronized(controlLock) {
-            control = Attempt(control.generation + 1, limit)
+            control = Attempt(control.generation + 1, limit, batch == 1)
             pendingPressure = null
         }
 
         // Only a backoff invalidates errors from earlier requests.
         private fun setLimit(limit: Int) = synchronized(controlLock) {
-            control = control.copy(limit = limit)
+            control = control.copy(limit = limit, single = true)
         }
 
         private fun recordPressure(attempt: Attempt) = synchronized(controlLock) {
@@ -126,10 +127,14 @@ internal class MatroskaText(
                 val failed = listOfNotNull(pendingPressure, slow)
                     .filter { it.generation == previous.generation && it.limit > 1 }
                     .minByOrNull { it.limit } ?: return@synchronized null
-                val limit = rememberPressure(origin,
+                // Never store a multipart worker limit in the single-range origin profile.
+                val limit = if (!failed.single) {
+                    multipartLimit = maxOf(1, failed.limit / 2)
+                    if (batch > 1) multipartLimit else safe
+                } else rememberPressure(origin,
                     minOf(safe, previous.limit, lowerLimit(failed.limit))).limit
                 pendingPressure = null
-                control = Attempt(previous.generation + 1, limit)
+                control = Attempt(previous.generation + 1, limit, batch == 1)
                 limit
             }
 
@@ -218,7 +223,7 @@ internal class MatroskaText(
 
         // A completed block can immediately read its own header/tail before returning
         // its worker slot. No global 64-cue barrier or separate header phase.
-        suspend fun stream(ranges: List<LongRange>, consume: suspend (Int, ByteArray) -> Unit): Unit = coroutineScope {
+        suspend fun stream(ranges: List<LongRange>, consume: suspend (Int, ByteArray, Int) -> Unit): Unit = coroutineScope {
             resetControl(1)
             val hits = cached(ranges)
             val missing = ranges.indices.filter { hits[it] == null }
@@ -229,10 +234,16 @@ internal class MatroskaText(
                 for (i in span.indices) {
                     val range = ranges[i]
                     val start = (range.first - span.range.first).toInt()
-                    val end = minOf(data.size.toLong(), range.last - span.range.first + 1).toInt()
-                    check(start < end)
-                    consume(i, data.copyOfRange(start, end))
+                    check(start in data.indices)
+                    // Keep any block tail already present in the merged response.
+                    consume(i, data, start)
                 }
+            }
+            fun backoff(slow: Attempt? = null): Boolean {
+                val reduced = takeBackoff(parallel, slow) ?: return false
+                limit = reduced
+                if (batch == 1) parallel = reduced
+                return true
             }
             val work = ArrayList<Work>()
             val probes = ArrayList<Pair<Span, ByteArray>>()
@@ -265,7 +276,7 @@ internal class MatroskaText(
                         }
                     }
                 }
-                val spans = plan(ranges, remaining, MERGE_GAP)
+                val spans = plan(ranges, remaining, if (batch > 1) 0L else MERGE_GAP)
                 var group = ArrayList<Span>()
                 var groupBytes = 0L
                 for (span in spans) {
@@ -285,7 +296,7 @@ internal class MatroskaText(
                 // another independent pool or wait for a global batch.
                 val jobs = ArrayList<suspend () -> Int>()
                 for (i in ranges.indices) if (hits[i] != null) jobs.add {
-                    consume(i, checkNotNull(hits[i]))
+                    consume(i, checkNotNull(hits[i]), 0)
                     1
                 }
                 for ((span, data) in probes) jobs.add {
@@ -319,14 +330,8 @@ internal class MatroskaText(
                 val results = Channel<Done>(PARALLEL)
                 var next = 0
                 var active = 0
-                limit = if (batch > 1) 4 else parallel
+                limit = if (batch > 1) multipartLimit else parallel
                 resetControl(limit)
-                fun backoff(slow: Attempt? = null): Boolean {
-                    val reduced = takeBackoff(parallel, slow) ?: return false
-                    limit = reduced
-                    parallel = reduced
-                    return true
-                }
                 fun launchNext() {
                     val network = next >= networkStart
                     val job = jobs[next++]
@@ -338,14 +343,14 @@ internal class MatroskaText(
                     }
                 }
                 while (completed < ranges.size) {
-                    if (batch == 1) backoff()
+                    backoff()
                     while (active < limit && next < jobs.size) launchNext()
                     check(active > 0)
                     val done = results.receive()
                     active--
                     completed += done.cues
+                    if (backoff()) continue
                     if (batch == 1) {
-                        if (backoff()) continue
                         if (limit < parallel) {
                             limit = parallel
                             setLimit(limit)
@@ -354,10 +359,9 @@ internal class MatroskaText(
                             backoff(done.attempt)
                     }
                 }
-                if (batch == 1) backoff()
                 results.close()
             } finally {
-                if (batch == 1) takeBackoff(parallel)?.let { parallel = it }
+                backoff()
             }
         }
 
@@ -548,18 +552,18 @@ internal class MatroskaText(
             if (width != null) base + width..base + width + 127
             else base + 5..base + 12 + 127
         }
-        suspend fun consume(i: Int, window: ByteArray) {
+        suspend fun consume(i: Int, window: ByteArray, from: Int) {
             currentCoroutineContext().ensureActive()
             val point = ordered[i]
             val span = blockRanges[i]
             val base = point.cluster + point.relative
             val exact = plannedWidths[i] ?: clusterHeaders[point.cluster]
-            val start = if (exact != null) (base + exact - span.first).toInt() else {
+            val start = from + if (exact != null) (base + exact - span.first).toInt() else {
                 val markers = (0..7).filter { offset ->
-                    val id = window.getOrNull(offset)?.toInt()?.and(255)
+                    val id = window.getOrNull(from + offset)?.toInt()?.and(255)
                     id == 0xa0 || id == 0xa3
                 }
-                if (markers.size == 1 && window.size >= 8) {
+                if (markers.size == 1 && window.size - from >= 8) {
                     markers[0]
                 } else (base + width(point.cluster) - span.first).toInt()
             }
@@ -568,7 +572,7 @@ internal class MatroskaText(
             require(payload.addAndGet((e.end - start).toLong()) <= MAX)
             val head = window.copyOfRange(start, minOf(e.end, window.size))
             val data = if (e.end > window.size)
-                head + read(listOf(span.first + window.size until span.first + e.end)).single()
+                head + read(listOf(span.first - from + window.size until span.first - from + e.end)).single()
             else head
             val group = data.element(0)
             require(group.end == data.size)
@@ -591,7 +595,7 @@ internal class MatroskaText(
             }
         }
         if (stream != null) stream.invoke(blockRanges, ::consume)
-        else for ((i, span) in blockRanges.withIndex()) consume(i, read(listOf(span)).single())
+        else for ((i, span) in blockRanges.withIndex()) consume(i, read(listOf(span)).single(), 0)
         val out = StringBuilder()
         var count = 0
         for (line in lines) if (line != null) {

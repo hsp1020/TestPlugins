@@ -154,6 +154,8 @@ internal class ElevateSubtitleController(
     private var syncJob: Job? = null
     private var syncUrl: String? = null
     private var observedPlayer: Player? = null
+    private var verifySelection: (() -> Unit)? = null
+    private var verificationTimeout: Job? = null
     private var observedRoot: View? = null
     private val playerLayoutListener = View.OnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
         bindPlayer()
@@ -191,10 +193,16 @@ internal class ElevateSubtitleController(
             }
             "onTracksChanged" -> {
                 bindSource()
+                embedded.onIndexEvent()
+                verifySelection?.invoke()
                 switchProbe.sample("TRACKS")
                 null
             }
             "onPlaybackStateChanged" -> {
+                if (observedPlayer?.playbackState == Player.STATE_READY) {
+                    embedded.onIndexEvent()
+                    verifySelection?.invoke()
+                }
                 null
             }
             "onRenderedFirstFrame" -> {
@@ -225,6 +233,12 @@ internal class ElevateSubtitleController(
         SubtitleSwitchDiagnostics.log("SELECT", "instance=$instance " + SubtitleSwitchDiagnostics.sub(sub) +
             " preferred=${SubtitleSwitchDiagnostics.key(target.player.getCurrentPreferredSubtitle()?.url)}")
         val url = sub?.url
+        val previous = target.player.getCurrentPreferredSubtitle()
+        if (previous?.origin == SubtitleOrigin.EMBEDDED_IN_VIDEO &&
+            previous.url == selectedUrl && previous.url != url) {
+            // Only the outgoing manual switch owns these cues. Never clear a new track.
+            target.subView?.setCues(emptyList())
+        }
         changeSelection(url)
         if (sub?.origin == SubtitleOrigin.EMBEDDED_IN_VIDEO && manageEmbedded(target)) {
             bindSource()
@@ -251,6 +265,8 @@ internal class ElevateSubtitleController(
 
     private fun changeSelection(url: String?) {
         if (url == selectedUrl) return
+        stopVerification()
+        embedded.cancelWaitingExcept(url)
         SubtitleSwitchDiagnostics.log("SWITCH", "old=${SubtitleSwitchDiagnostics.key(selectedUrl)} new=${SubtitleSwitchDiagnostics.key(url)} " +
             "active=${SubtitleSwitchDiagnostics.key(activeRefreshUrl)} translated=${SubtitleSwitchDiagnostics.key(translatedSource)} generation=$refreshGeneration")
         fragment?.let { switchProbe.begin(it, url) }
@@ -278,6 +294,7 @@ internal class ElevateSubtitleController(
     private fun clearRefreshState() {
         syncJob?.cancel()
         syncUrl = null
+        stopVerification()
         embedded.reset(model)
         cancelRefresh()
         ElevateSubMakerDownloads.selectPlayback(null)
@@ -307,6 +324,7 @@ internal class ElevateSubtitleController(
     fun bindSource() {
         val f = fragment ?: return
         if (!embedded.bind(f, model ?: return, manageEmbedded(f))) return
+        stopVerification()
         syncJob?.cancel()
         syncUrl = null
         if (activeRefreshUrl?.toIntOrNull() != null) cancelRefresh()
@@ -346,6 +364,7 @@ internal class ElevateSubtitleController(
         resetPlayerOutput()
         observedPlayer = current
         current?.addListener(playerListener)
+        if (current != null) verifySelection?.invoke()
         runAppliedRefresh()
         appliedRefresh?.let { pending ->
             fragment?.let { panelListener?.invoke(it, pending.entry.originalUrl) }
@@ -583,8 +602,6 @@ internal class ElevateSubtitleController(
 
     private fun selectImported(target: GeneratorPlayer, sub: SubtitleData, embeddedTranslation: Boolean = false) {
         val vm = model ?: return
-        val method = GeneratorPlayer::class.java.getDeclaredMethod("addAndSelectSubtitles", Array<SubtitleData>::class.java)
-            .apply { isAccessible = true }
         val selected = vm.state.subtitles.firstOrNull { it.url == sub.url } ?: sub
         onManualSubtitle(target, vm.state.instance, selected)
         // An explicit user choice may bypass the native online-language discovery filter.
@@ -603,40 +620,58 @@ internal class ElevateSubtitleController(
             }
         } else {
             val before = ElevateHostAccess.captureSubtitlePlayback(target)
-            method.invoke(target, arrayOf(selected) as Any)
+            GeneratorPlayer::class.java.getDeclaredMethod("addAndSelectSubtitles", Array<SubtitleData>::class.java)
+                .apply { isAccessible = true }.invoke(target, arrayOf(selected) as Any)
             ElevateHostAccess.restoreSubtitlePlayback(target, before)
         }
     }
 
+    private fun stopVerification() {
+        verifySelection = null
+        verificationTimeout?.cancel()
+        verificationTimeout = null
+    }
+
     private fun verifyEmbeddedTranslation(target: GeneratorPlayer, vm: PlayerGeneratorViewModel,
                                           sub: SubtitleData, instance: Int, epoch: Int) {
-        refreshScope.launch {
-            var retried = false
-            val prefix = Regex("^\\d+:")
-            repeat(40) {
-                if (fragment !== target || model !== vm || vm.state.instance != instance ||
-                    embedded.generation != epoch || selected(target) != sub.url ||
-                    target.context?.let(ElevateSubMaker::translationEnabled) != true) return@launch
-                val player = target.playerView?.player
-                val groups = player?.currentTracks?.groups.orEmpty()
-                    .filter { it.type == androidx.media3.common.C.TRACK_TYPE_TEXT }
-                val id = sub.getId()
-                val available = groups.any { group ->
-                    (0 until group.length).any { group.getTrackFormat(it).id?.replace(prefix, "") == id }
+        stopVerification()
+        bindPlayer()
+        val id = sub.getId()
+        val prefix = Regex("""^\d+:""")
+        var early = false
+        var retried = false
+        verifySelection = verify@{
+            if (fragment !== target || model !== vm || vm.state.instance != instance ||
+                embedded.generation != epoch || selected(target) != sub.url ||
+                target.context?.let(ElevateSubMaker::translationEnabled) != true) {
+                stopVerification()
+                return@verify
+            }
+            val player = observedPlayer ?: return@verify
+            if (player !== target.playerView?.player) return@verify
+            val ready = player.playbackState == Player.STATE_READY
+            for (group in player.currentTracks.groups) {
+                if (group.type != androidx.media3.common.C.TRACK_TYPE_TEXT) continue
+                for (i in 0 until group.length) {
+                    if (group.getTrackFormat(i).id?.replace(prefix, "") != id) continue
+                    if (group.isTrackSelected(i) && target.player.getCurrentPreferredSubtitle()?.url == sub.url) {
+                        if (ready) stopVerification()
+                    } else if (!retried && (ready || !early)) {
+                        // Correct the first mismatched track list before rendering. Keep
+                        // the READY retry if Media3 replaces it during preparation.
+                        early = true
+                        retried = ready
+                        runCatching { ElevateHostAccess.select(target, sub) }
+                    }
+                    return@verify
                 }
-                if (available && target.player.getCurrentPreferredSubtitle()?.url == sub.url &&
-                    groups.any { group -> (0 until group.length).any {
-                        group.isTrackSelected(it) && group.getTrackFormat(it).id?.replace(prefix, "") == id
-                    } }) {
-                    return@launch
-                }
-                if (!retried && available && player?.playbackState == Player.STATE_READY) {
-                    retried = true
-                    runCatching { ElevateHostAccess.select(target, sub) }
-                }
-                delay(250L)
             }
         }
+        verificationTimeout = refreshScope.launch {
+            delay(10_000L)
+            stopVerification()
+        }
+        verifySelection?.invoke()
     }
 
     private suspend fun chooseTarget(context: Context, languages: List<String>): String? {
@@ -693,7 +728,6 @@ internal class ElevateSubtitleController(
             var applying = false
             var requestedTranslation: String? = null
             try {
-                val extraction = if (internalTrack) embedded.request(target, vm, sub) else null
                 val languages = ElevateSubMaker.targets(context)
                 if (!current()) return@launch
                 val language = chooseTarget(context, languages) ?: return@launch
@@ -708,7 +742,7 @@ internal class ElevateSubtitleController(
                     val id = media?.id
                     if (header != null && id != null) header.apiName to id else null
                 }
-                val original = extraction?.await() ?: sub
+                val original = if (internalTrack) embedded.translationSource(target, vm, sub) else sub
                 if (!current()) return@launch
                 SubtitleSwitchDiagnostics.log("TRANSLATE_CALL", "selected=${SubtitleSwitchDiagnostics.key(sub.url)} source=${SubtitleSwitchDiagnostics.key(original.url)}")
                 val result = ElevateSubMaker.translate(context, original, language,
