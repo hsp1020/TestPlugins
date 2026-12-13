@@ -1452,6 +1452,12 @@ internal class ElevatePlayerPanel(
         browsingSubtitleGroup = false
         beforeImport = null
         resumeAfterFileImport = null
+        if (ElevateSubtitleRefreshHook.active()?.isOverlaySelection(fragment) == true &&
+            sub?.url == fragment.player.getCurrentPreferredSubtitle()?.url) {
+            pendingSubtitleUrl = null
+            if (tab == Tab.SUBTITLES && !inSync) renderSubtitles()
+            return
+        }
         val before = ElevateHostAccess.captureSubtitlePlayback(fragment)
         SubtitleSwitchDiagnostics.log("PANEL_SELECT", "instance=${vm.state.instance} " + SubtitleSwitchDiagnostics.sub(sub) +
             " previous=${SubtitleSwitchDiagnostics.key(fragment.player.getCurrentPreferredSubtitle()?.url)}")
@@ -1489,8 +1495,8 @@ internal class ElevatePlayerPanel(
             subtitleGroups.getOrNull(selectedGroup - 1)?.first else null
         val tracks = SubtitleLanguageNormalizer.textTracks(fragment.playerView?.player?.currentTracks)
         subtitleGroups = SubtitleLanguageNormalizer.playerGroups(ctx, vm.state.subtitles, tracks, ranks)
-        if (pendingSubtitleInstance != vm.state.instance ||
-            pendingSubtitleUrl == current?.url) pendingSubtitleUrl = null
+        if (pendingSubtitleInstance != vm.state.instance || pendingSubtitleUrl == current?.url ||
+            ElevateSubtitleRefreshHook.active()?.isOverlaySelection(fragment) == true) pendingSubtitleUrl = null
         if (browsingSubtitleGroup) {
             // A late search result may insert a group before the one being browsed.
             // Preserve its identity, not the previous numeric index.

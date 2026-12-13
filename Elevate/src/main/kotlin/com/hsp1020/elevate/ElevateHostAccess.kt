@@ -170,6 +170,67 @@ internal object ElevateHostAccess {
     }
 
     val selected by lazy { field(GeneratorPlayer::class.java, "currentSelectedSubtitles") }
+    private val selectedSubtitleTracks by lazy {
+        field(com.lagradost.cloudstream3.ui.player.CS3IPlayer::class.java, "playerSelectedSubtitleTracks")
+    }
+
+    // The host picker and refresh overlay both read getCurrentPreferredSubtitle().
+    // For a locally rendered subtitle only, expose its logical selection through
+    // the host's selection snapshot, without changing actual Media3 track groups.
+    // Restore only our own snapshot; never overwrite a newer native tracks event.
+    class SubtitleProjection internal constructor(
+        val media: Player, val track: SubtitleData,
+        private val host: Any, private val snapshot: java.lang.reflect.Field
+    ) {
+        private var original: List<*>? = null
+        private var projected: List<Pair<String, Boolean>>? = null
+
+        fun matches(target: GeneratorPlayer) =
+            target.player === host && target.playerView?.player === media
+
+        fun requested(target: GeneratorPlayer): Boolean = runCatching {
+            (ElevateHostAccess.selected?.get(target) as? SubtitleData)?.url == track.url
+        }.getOrDefault(false)
+
+        fun refresh(target: GeneratorPlayer): Boolean = runCatching {
+            if (!matches(target) || !requested(target)) return@runCatching false
+            val current = snapshot.get(host) as? List<*> ?: return@runCatching false
+            if (current !== projected) {
+                original = current
+                val next = listOf(track.getId() to true)
+                projected = next
+                snapshot.set(host, next)
+            }
+            target.player.getCurrentPreferredSubtitle()?.url == track.url
+        }.getOrDefault(false)
+
+        fun release() {
+            val own = projected
+            val previous = original
+            projected = null
+            original = null
+            if (own == null || previous == null) return
+            runCatching {
+                if (snapshot.get(host) === own) snapshot.set(host, previous)
+            }.onFailure {
+                android.util.Log.w("ElevateSubtitleOverlay", "Selection snapshot restore failed", it)
+            }
+        }
+    }
+
+    fun projectSubtitle(target: GeneratorPlayer, sub: SubtitleData): SubtitleProjection? {
+        val media = target.playerView?.player ?: return null
+        val snapshot = selectedSubtitleTracks ?: return null
+        val host = target.player
+        if (!snapshot.declaringClass.isInstance(host) || media.playbackState != Player.STATE_READY) return null
+        // Manual selection must already have disabled the host's automatic
+        // language matching, or a late subtitle-list update could reload it.
+        if (runCatching { autoLanguage?.get(target) as? String }.getOrNull() != "") return null
+        val projection = SubtitleProjection(media, sub, host, snapshot)
+        if (projection.refresh(target)) return projection
+        projection.release()
+        return null
+    }
     val quality by lazy { field(FullScreenPlayer::class.java, "currentQualityProfile") }
     val loadLink by lazy {
         GeneratorPlayer::class.java.getDeclaredMethod("loadLink", Pair::class.java,

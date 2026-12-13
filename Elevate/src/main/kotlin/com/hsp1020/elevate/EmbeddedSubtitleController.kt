@@ -486,7 +486,8 @@ internal class EmbeddedSubtitleController(private val application: Application, 
         val current = player ?: return
         if (current !== f.playerView?.player || instance != model?.state?.instance) return
         trackDialog(f)
-        if (selectionDialog?.isShowing == true) return
+        if (selectionDialog?.isShowing == true ||
+            ElevateSubtitleRefreshHook.active()?.isOverlaySelection(f) == true) return
         val choice = SubtitleLanguageNormalizer.manualChoice(f, instance)
         if (!manageEmbedded && choice == null) return
         val available = SubtitleLanguageNormalizer.textTracks(tracks)

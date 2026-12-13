@@ -507,6 +507,7 @@ class ElevatePlugin : Plugin() {
                     subtitleSourceObserver = ElevateSubtitleSourceObserver().also { it.start() }
                 }
             } else {
+                subtitleRefresh?.releaseTranslationOverlay()
                 subtitleSourceObserver?.stop()
                 subtitleSourceObserver = null
             }

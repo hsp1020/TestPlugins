@@ -389,6 +389,10 @@ internal class ElevateRefreshedSubtitleOverlay {
         if (view.alpha != 1f) view.alpha = 1f
     }
 
+    fun isAttached(candidate: GeneratorPlayer, url: String): Boolean =
+        fragment === candidate && candidate.playerView?.player === mediaPlayer &&
+            targetUrl == url && overlay != null && overlay?.parent === original
+
     fun bind(candidate: GeneratorPlayer) {
         if (fragment == null) return
         val selected = candidate.player.getCurrentPreferredSubtitle()?.url

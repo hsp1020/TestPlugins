@@ -133,6 +133,7 @@ internal class ElevateSubtitleController(
     private var searchVideoId: Int? = null
     private var pendingDialog: Dialog? = null
     private val refreshedOverlay = ElevateRefreshedSubtitleOverlay()
+    private var overlaySelection: ElevateHostAccess.SubtitleProjection? = null
     private val switchProbe = SubtitleSwitchDiagnostics.Probe()
     private val refreshedCues = linkedMapOf<String, ElevateSubtitleRefreshRegistry.Prepared>()
     private val refreshScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -224,6 +225,7 @@ internal class ElevateSubtitleController(
             }
             "onTracksChanged" -> {
                 bindSource()
+                fragment?.let(::refreshOverlaySelection)
                 embedded.onIndexEvent()
                 verifySelection?.invoke()
                 switchProbe.sample("TRACKS")
@@ -286,10 +288,84 @@ internal class ElevateSubtitleController(
         }
     }
 
+    fun isOverlaySelection(target: GeneratorPlayer): Boolean =
+        fragment === target && overlaySelection?.let { it.matches(target) && it.requested(target) } == true
+
+    private fun releaseOverlaySelection(nextUrl: String? = null, clearNative: Boolean = false) {
+        val projection = overlaySelection ?: return
+        overlaySelection = null
+        projection.release()
+        val target = fragment
+        if (clearNative && target != null && projection.matches(target) &&
+            target.player.getCurrentPreferredSubtitle()?.url != nextUrl) {
+            target.subView?.setCues(emptyList())
+        }
+        refreshedOverlay.detach()
+    }
+
+    // A native picker selection may change without a new Media3 track event
+    // (e.g. choosing the actual backing track). Reconcile it on existing events
+    // and dialog dismissal, before the logical selection is projected again.
+    private fun refreshOverlaySelection(target: GeneratorPlayer) {
+        val projection = overlaySelection ?: return
+        if (!projection.matches(target)) {
+            releaseOverlaySelection()
+            return
+        }
+        if (target.context?.let(ElevateSubMaker::translationEnabled) != true) {
+            releaseTranslationOverlay()
+            return
+        }
+        if (!projection.requested(target)) {
+            val chosen = runCatching {
+                nativeSelectedSubtitleField?.get(target) as? SubtitleData
+            }.getOrNull()
+            releaseOverlaySelection(chosen?.url, clearNative = true)
+            val instance = model?.state?.instance ?: return
+            if (SubtitleLanguageNormalizer.manualChoice(target, instance)?.subtitle?.url == projection.track.url)
+                onManualSubtitle(target, instance, chosen)
+            return
+        }
+        val needsProjection = target.player.getCurrentPreferredSubtitle()?.url != projection.track.url
+        if (projection.refresh(target)) {
+            if (needsProjection) panelListener?.invoke(target, projection.track.url)
+            return
+        }
+        // Host changed its selection implementation. Fall back only for the
+        // same still-requested subtitle, never after a user/episode/source switch.
+        releaseOverlaySelection()
+        val instance = model?.state?.instance ?: return
+        val epoch = embedded.generation
+        target.view?.post {
+            if (fragment === target && model?.state?.instance == instance &&
+                embedded.generation == epoch && projection.matches(target) &&
+                overlaySelection == null && target.player.getCurrentPreferredSubtitle()?.url != projection.track.url &&
+                projection.requested(target) && selected(target) == projection.track.url &&
+                target.context?.let(ElevateSubMaker::translationEnabled) == true) {
+                runCatching { selectImported(target, projection.track, embeddedTranslation = true) }
+                    .onFailure { android.util.Log.w("ElevateSubtitleOverlay", "Native fallback failed", it) }
+            }
+        }
+    }
+
+    fun releaseTranslationOverlay() {
+        val target = fragment ?: return
+        val projection = overlaySelection ?: return
+        val restore = projection.matches(target) && projection.requested(target)
+        releaseOverlaySelection()
+        if (!restore) return
+        val instance = model?.state?.instance ?: return
+        val actual = target.player.getCurrentPreferredSubtitle()
+        onManualSubtitle(target, instance, actual)
+        runCatching { ElevateHostAccess.select(target, actual, "overlayStop") }
+    }
+
     // Player replacement during the same episode invalidates only the display.
     private fun resetPlayerOutput() {
         if (model?.state?.instance != lastInstance) clearRefreshState()
         else {
+            if (overlaySelection?.let { projection -> fragment?.let(projection::matches) != true } == true)
+                releaseOverlaySelection()
             refreshedOverlay.detach()
             refreshedOffsetDialog = null
         }
@@ -307,6 +383,7 @@ internal class ElevateSubtitleController(
         ElevateSubMakerDownloads.selectPlayback(null)
         translatedSource?.let { refreshedCues.remove(it) }
         translatedSource = null
+        releaseOverlaySelection(url, clearNative = true)
         refreshedOverlay.detach(clearPreviousCues = true)
         selectedUrl = url
         switchProbe.sample("AFTER_DETACH")
@@ -337,6 +414,7 @@ internal class ElevateSubtitleController(
         if (searchInstance != model?.state?.instance ||
             searchVideoId != model?.state?.generatorState?.id) cancelSearch()
         refreshedCues.clear()
+        releaseOverlaySelection()
         refreshedOverlay.detach()
         refreshedOffsetDialog = null
         iconSelectionUrl = null
@@ -363,6 +441,7 @@ internal class ElevateSubtitleController(
         syncUrl = null
         cancelTranslations()
         refreshedCues.keys.removeAll { it.toIntOrNull() != null }
+        releaseOverlaySelection()
         refreshedOverlay.detach()
         refreshedOffsetDialog = null
     }
@@ -437,6 +516,7 @@ internal class ElevateSubtitleController(
             clearRefreshState()
             return
         }
+        refreshOverlaySelection(target)
         val currentUrl = target.player.getCurrentPreferredSubtitle()?.url
         refreshPickerIcons(currentUrl)
         val requested = selected(target, currentUrl)
@@ -502,6 +582,7 @@ internal class ElevateSubtitleController(
             syncPlayerObservers()
         }
         bindPlayer()
+        refreshOverlaySelection(f)
         val popup = runCatching { dialogField?.get(f) as? Dialog }.getOrNull()
         if (popup != null && popup.isShowing &&
             popup !== sortedDialog && popup !== pendingDialog) {
@@ -666,19 +747,60 @@ internal class ElevateSubtitleController(
         } else if (vm.state.subtitles.none { it.url == selected.url }) vm.modifyState { add(selected) }
     }
 
-    private fun selectImported(target: GeneratorPlayer, selected: SubtitleData, embeddedTranslation: Boolean = false) {
+    private suspend fun prepareImported(
+        sub: SubtitleData, complete: Boolean
+    ): ElevateSubtitleRefreshRegistry.Prepared? {
+        if (!sub.url.startsWith("file://", true)) return null
+        return try {
+            ElevateSubtitleRefreshRegistry.fromTranslation(sub.url, complete)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: LinkageError) {
+            null
+        } catch (_: Exception) {
+            null // Native import remains available if overlay decoding fails.
+        }
+    }
+
+    private fun selectImported(
+        target: GeneratorPlayer, selected: SubtitleData, embeddedTranslation: Boolean = false,
+        prepared: ElevateSubtitleRefreshRegistry.Prepared? = null
+    ) {
         val vm = model ?: return
         onManualSubtitle(target, vm.state.instance, selected)
-        if (embeddedTranslation || ElevateSubMakerHook.isLocal(selected.url)) {
-            // Set the translated file as the requested subtitle BEFORE rebuilding the
-            // media sources; native import otherwise reloads with the old embedded choice.
+        if (embeddedTranslation || prepared != null || ElevateSubMakerHook.isLocal(selected.url)) {
+            // Keep the host's requested subtitle for a later real source change,
+            // but use the existing renderer if the new file is not a native track.
             target.player.setActiveSubtitles(vm.state.subtitles)
             checkNotNull(target.playerView?.player)
             val before = ElevateHostAccess.captureSubtitlePlayback(target)
-            if (ElevateHostAccess.select(target, selected, "translation") == true) {
+            val reload = ElevateHostAccess.select(target, selected, "translation")
+            if (reload == true) {
+                if (prepared != null && target.subView?.getChildAt(0) != null) {
+                    val projection = overlaySelection?.takeIf { it.track.url == selected.url && it.matches(target) }
+                        ?: ElevateHostAccess.projectSubtitle(target, selected)
+                    if (projection != null) {
+                        overlaySelection = projection
+                        val attached = runCatching {
+                            showResult(target, selected.url, prepared)
+                            refreshedOverlay.isAttached(target, selected.url)
+                        }.getOrDefault(false)
+                        if (attached) {
+                            SubtitleSwitchDiagnostics.log("TRANSLATION_NO_RELOAD",
+                                "id=${SubtitleSwitchDiagnostics.key(selected.url)} complete=${prepared.complete}")
+                            return
+                        }
+                        releaseOverlaySelection()
+                    }
+                }
+                // Reflection/renderer mismatch or no prepared cues: native fallback.
+                releaseOverlaySelection()
                 target.player.saveData()
                 target.player.reloadPlayer(target.requireContext())
                 ElevateHostAccess.restoreSubtitlePlayback(target, before)
+            } else if (prepared != null) {
+                // The translated file was already present in the native media source.
+                showResult(target, selected.url, prepared)
             }
         } else {
             val before = ElevateHostAccess.captureSubtitlePlayback(target)
@@ -697,6 +819,7 @@ internal class ElevateSubtitleController(
     private fun verifyEmbeddedTranslation(target: GeneratorPlayer, vm: PlayerGeneratorViewModel,
                                           sub: SubtitleData, instance: Int, epoch: Int) {
         stopVerification()
+        if (isOverlaySelection(target)) return
         bindPlayer()
         val id = sub.getId()
         val prefix = Regex("""^\d+:""")
@@ -799,8 +922,11 @@ internal class ElevateSubtitleController(
                             val output = existing.output
                             if (output == null) foregroundTask = existing
                             else vm.state.subtitles.firstOrNull { it.url == output }?.let {
-                                selectImported(target, it, embeddedTranslation = true)
-                                verifyEmbeddedTranslation(target, vm, it, instance, epoch)
+                                val prepared = refreshedCues[it.url] ?: prepareImported(it, false)
+                                if (current() && task.maySelect) {
+                                    selectImported(target, it, embeddedTranslation = true, prepared = prepared)
+                                    verifyEmbeddedTranslation(target, vm, it, instance, epoch)
+                                }
                             }
                         }
                         return@launch
@@ -829,12 +955,14 @@ internal class ElevateSubtitleController(
                 val next = if ((task?.automatic ?: automatic) && result.progressive)
                     ElevateSubtitleRefreshRegistry.entryFor(translated) else null
                 if (task != null) {
+                    val prepared = if (foregroundTask === task) prepareImported(translated, !result.progressive) else null
+                    if (!current()) return@launch
                     task.output = translated.url
                     if (foregroundTask === task) {
                         applying = true
                         sortedDialog?.takeIf { it.isShowing }?.dismiss()
                         registerTranslation(vm, result.subtitle, translated)
-                        selectImported(target, translated, embeddedTranslation = true)
+                        selectImported(target, translated, embeddedTranslation = true, prepared = prepared)
                         applying = false
                         if (current() && selected(target) == translated.url)
                             verifyEmbeddedTranslation(target, vm, translated, instance, epoch)
@@ -866,13 +994,15 @@ internal class ElevateSubtitleController(
                     }
                     return@launch
                 }
+                val prepared = prepareImported(translated, !result.progressive)
+                if (!current()) return@launch
                 activeRefreshUrl = null
                 refreshJob = null
                 endAutoRefresh()
                 sortedDialog?.takeIf { it.isShowing }?.dismiss()
                 if (next != null) appliedRefresh = DeferredRefresh(next, true, instance, videoId)
                 registerTranslation(vm, result.subtitle, translated)
-                selectImported(target, translated)
+                selectImported(target, translated, prepared = prepared)
                 if (next != null) target.view?.post { runAppliedRefresh() }
             } catch (e: CancellationException) {
                 throw e
@@ -1001,10 +1131,27 @@ internal class ElevateSubtitleController(
         }
 
         val target = fragment ?: return
+        val popupInstance = current.instance
+        val projectedAtOpen = overlaySelection?.takeIf { it.matches(target) }?.track?.url
         dialog.window?.decorView?.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
             override fun onViewAttachedToWindow(view: View) = Unit
             override fun onViewDetachedFromWindow(view: View) {
                 view.removeOnAttachStateChangeListener(this)
+                if (fragment === target && model?.state?.instance == popupInstance) {
+                    refreshOverlaySelection(target)
+                    // Native Apply can replace the player before the dialog
+                    // detaches. Preserve its explicit choice even when the
+                    // projection was already released by the source callback.
+                    if (projectedAtOpen != null &&
+                        SubtitleLanguageNormalizer.manualChoice(target, popupInstance)?.subtitle?.url == projectedAtOpen) {
+                        runCatching {
+                            nativeSelectedSubtitleField?.get(target) as? SubtitleData
+                        }.onSuccess { chosen ->
+                            if (chosen?.url != projectedAtOpen)
+                                onManualSubtitle(target, popupInstance, chosen)
+                        }
+                    }
+                }
                 val queued = queuedRefresh
                 queuedRefresh = null
                 if (queued != null && fragment === target &&
@@ -1584,6 +1731,7 @@ internal class ElevateSubtitleRefreshHook(
         PipLibraryNavigation.currentPlayerHost()?.let(::bind)
     }
     fun stop() {
+        controller.releaseTranslationOverlay()
         if (current === this) current = null
         ElevateSubMakerHook.stop()
         application.unregisterActivityLifecycleCallbacks(this)
@@ -1605,6 +1753,8 @@ internal class ElevateSubtitleRefreshHook(
         controller.setPanelListener(listener)
     fun prepareSync() = controller.prepareSync()
     fun bindSource() = controller.bindSource()
+    fun isOverlaySelection(player: GeneratorPlayer) = controller.isOverlaySelection(player)
+    fun releaseTranslationOverlay() = controller.releaseTranslationOverlay()
     fun refreshedCues(candidate: GeneratorPlayer? = null): List<SubtitleCue>? = controller.refreshedCues(candidate)
     fun refreshAppearance() = controller.refreshAppearance()
     companion object {
