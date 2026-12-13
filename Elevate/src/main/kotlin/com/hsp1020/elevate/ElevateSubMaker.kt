@@ -202,12 +202,20 @@ internal object ElevateSubMaker {
                 File(context.cacheDir, "elevate-submaker").canonicalFile }.getOrDefault(false)
 
     fun canTranslate(context: Context, sub: SubtitleData): Boolean {
-        if (!translationEnabled(context) || config(context) == null) return false
-        if (sub.origin == SubtitleOrigin.EMBEDDED_IN_VIDEO) return EmbeddedTextSession.supports(sub)
-        if (ElevateSubMakerHook.isLocal(sub.url)) return false
-        if (isLocalResult(context, sub)) return ElevateSubtitleRefreshRegistry.find(sub.url)?.bridge == true
-        return sub.url.startsWith("http://", true) || sub.url.startsWith("https://", true) ||
-            sub.url.startsWith("content://", true) || sub.url.startsWith("file://", true)
+        fun decision(allowed: Boolean, reason: String): Boolean {
+            SubtitleSwitchDiagnostics.changed("ELIGIBILITY", SubtitleSwitchDiagnostics.key(sub.url),
+                SubtitleSwitchDiagnostics.sub(sub) + " allowed=$allowed reason=$reason")
+            return allowed
+        }
+        if (!translationEnabled(context)) return decision(false, "TRANSLATION_DISABLED")
+        if (config(context) == null) return decision(false, "INVALID_CONFIG")
+        if (sub.origin == SubtitleOrigin.EMBEDDED_IN_VIDEO)
+            return decision(EmbeddedTextSession.supports(sub), "EMBEDDED_TRACK_ID_OR_MIME")
+        if (ElevateSubMakerHook.isLocal(sub.url)) return decision(false, "LOCAL_ALIAS")
+        if (isLocalResult(context, sub))
+            return decision(ElevateSubtitleRefreshRegistry.find(sub.url)?.bridge == true, "LOCAL_RESULT_BRIDGE")
+        return decision(sub.url.startsWith("http://", true) || sub.url.startsWith("https://", true) ||
+            sub.url.startsWith("content://", true) || sub.url.startsWith("file://", true), "URI_SCHEME")
     }
 
     private fun digest(value: ByteArray) = MessageDigest.getInstance("SHA-256")
@@ -307,6 +315,7 @@ internal object ElevateSubMaker {
         }
         if (wait > 0) kotlinx.coroutines.delay(wait)
         val requestUrl = if (full) url.newBuilder().setQueryParameter("mobileMode", "true").build() else url
+        SubtitleSwitchDiagnostics.log("MAKE_HTTP_START", "id=${SubtitleSwitchDiagnostics.key(raw)} full=$full")
         val response = request(requestUrl, long = true)
         val text = try {
             checkedText(response.bytes)
@@ -321,6 +330,8 @@ internal object ElevateSubMaker {
         // completion indicator. Never stop on a bare cache-control header.
         val complete = response.disposition.contains("filename=\"translated_", true) &&
             !text.contains("04:00:00,000") && !text.contains("TRANSLATION IN PROGRESS", true)
+        SubtitleSwitchDiagnostics.log("MAKE_HTTP_RESULT", "id=${SubtitleSwitchDiagnostics.key(raw)} full=$full complete=$complete " +
+            "sentinel=${text.contains("04:00:00,000")} progress=${text.contains("TRANSLATION IN PROGRESS", true)} bytes=${response.bytes.size}")
         if (full && !complete && response.disposition.contains("filename=\"translated_", true))
             throw IOException("SubMaker returned an incomplete or error subtitle")
         return TranslationBody(text.toByteArray(Charsets.UTF_8), complete)
@@ -367,6 +378,7 @@ internal object ElevateSubMaker {
     suspend fun translate(context: Context, sub: SubtitleData, lang: String,
                           protectedUrls: Set<String> = emptySet(), media: Pair<String, Int>? = null): Result = withContext(Dispatchers.IO) {
         translationGate.withLock {
+            SubtitleSwitchDiagnostics.log("TRANSLATE_ENGINE", SubtitleSwitchDiagnostics.sub(sub) + " target=$lang")
             val cfg = config(context) ?: error("Invalid SubMaker manifest URL")
             check(lang in targets(context)) { "SubMaker target language changed" }
             val sourceLang = sub.getIETF_tag() ?: "und"
@@ -389,10 +401,12 @@ internal object ElevateSubMaker {
             if (path.isFile && marker.isFile &&
                 System.currentTimeMillis() - marker.lastModified() < 7L * 86_400_000L) {
                 path.setLastModified(System.currentTimeMillis())
+                SubtitleSwitchDiagnostics.log("TRANSLATE_CACHE", "id=${SubtitleSwitchDiagnostics.key(sub.url)} complete=true")
                 return@withLock remember(cached?.first ?: fileTrack(path, lang, suffix), false)
             }
             if (cached != null && cached.second && path.isFile &&
                 ElevateSubtitleRefreshRegistry.find(cached.first.url)?.bridge == true) {
+                SubtitleSwitchDiagnostics.log("TRANSLATE_CACHE", "id=${SubtitleSwitchDiagnostics.key(sub.url)} complete=false")
                 return@withLock remember(cached.first, true)
             }
             marker.delete()
@@ -402,6 +416,7 @@ internal object ElevateSubMaker {
             val upload = JSONObject().put("configStr", cfg.token).put("videoHash", videoHash)
                 .put("trackId", "elevate_" + sourceHash).put("languageCode", sourceLang)
                 .put("content", original)
+            SubtitleSwitchDiagnostics.log("SOURCE_UPLOAD", "id=${SubtitleSwitchDiagnostics.key(sub.url)}")
             val stored = try {
                 JSONObject(request(cfg.api("save-embedded-subtitle"), upload, 64 * 1024).bytes.toString(Charsets.UTF_8))
             } catch (e: HttpFailure) {
@@ -419,6 +434,7 @@ internal object ElevateSubMaker {
                 val body = JSONObject().put("configStr", cfg.token).put("content", original)
                     .put("targetLanguage", lang)
                 if (sourceLang != "und") body.put("sourceLanguage", sourceLang)
+                SubtitleSwitchDiagnostics.log("TRANSLATE_FILE_HTTP", "id=${SubtitleSwitchDiagnostics.key(sub.url)} target=$lang")
                 val text = checkedText(request(cfg.api("translate-file"), body, long = true).bytes)
                 check(!text.contains("04:00:00,000") && !text.contains("TRANSLATION IN PROGRESS", true))
                 TranslationBody(text.toByteArray(Charsets.UTF_8), true)

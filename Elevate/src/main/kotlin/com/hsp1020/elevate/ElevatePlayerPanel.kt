@@ -432,6 +432,9 @@ internal class ElevatePlayerPanel(
                 }
                 isClickable = value.refresh != null
                 isLongClickable = value.autoRefresh != null
+                SubtitleSwitchDiagnostics.changed("PANEL_BUTTON_BIND", "${System.identityHashCode(fragment)}:${SubtitleSwitchDiagnostics.key(value.refreshUrl)}",
+                    "id=${SubtitleSwitchDiagnostics.key(value.refreshUrl)} position=$position selected=${value.selected} " +
+                        "visible=${visibility == View.VISIBLE} enabled=$isEnabled clickable=$isClickable longClickable=$isLongClickable")
             }
         }
 
@@ -1473,11 +1476,15 @@ internal class ElevatePlayerPanel(
         resumeAfterFileImport = false
         resumeAfterSubtitleReloadInstance = null
         val wasPlaying = fragment.player.getIsPlaying()
+        SubtitleSwitchDiagnostics.log("PANEL_SELECT", "instance=${vm.state.instance} " + SubtitleSwitchDiagnostics.sub(sub) +
+            " previous=${SubtitleSwitchDiagnostics.key(fragment.player.getCurrentPreferredSubtitle()?.url)}")
         onManualSubtitle(vm.state.instance, sub)
         pendingSubtitleUrl = sub?.url
         pendingSubtitleInstance = vm.state.instance
         runCatching {
             val requiresReload = ElevateHostAccess.select(fragment, sub) == true
+            SubtitleSwitchDiagnostics.log("PANEL_SELECT_RESULT", "id=${SubtitleSwitchDiagnostics.key(sub?.url)} reload=$requiresReload " +
+                "preferred=${SubtitleSwitchDiagnostics.key(fragment.player.getCurrentPreferredSubtitle()?.url)}")
             if (requiresReload) {
                 currentLink()?.let { link ->
                     if (wasPlaying) resumeAfterSubtitleReloadInstance = vm.state.instance
@@ -1564,6 +1571,10 @@ internal class ElevatePlayerPanel(
             val entry = if ((selected || sub.origin == SubtitleOrigin.EMBEDDED_IN_VIDEO) && ElevateSubMaker.canTranslate(ctx, sub))
                 ElevateSubtitleRefreshRegistry.entryFor(sub) else null
             val refreshable = refreshHook != null && entry != null
+            SubtitleSwitchDiagnostics.changed("PANEL_OPTION", "${System.identityHashCode(fragment)}:${SubtitleSwitchDiagnostics.key(sub.url)}",
+                SubtitleSwitchDiagnostics.sub(sub) + " position=$number selected=$selected group=$selectedGroup " +
+                    "visibleSelection=${SubtitleSwitchDiagnostics.key(current)} preferred=${SubtitleSwitchDiagnostics.key(fragment.player.getCurrentPreferredSubtitle()?.url)} " +
+                    "pending=${SubtitleSwitchDiagnostics.key(pendingSubtitleUrl)} hook=${refreshHook != null} entry=${entry != null} refreshable=$refreshable")
             Row(label, { setSubtitle(sub) },
                 if (refreshable) ({ button: ImageButton ->
                     val accepted = ElevateSubtitleRefreshHook.active()?.refreshSelected(false, button, sub.url)

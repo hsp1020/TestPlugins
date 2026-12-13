@@ -47,7 +47,10 @@ internal object ElevateSubMakerDownloads {
         if (old?.url == url && old?.response?.isCancelled != true) return
         playback = null
         old?.response?.cancel()
+        if (old != null || url != null) SubtitleSwitchDiagnostics.log("PLAYBACK_TRANSLATION_SELECTION",
+            "old=${SubtitleSwitchDiagnostics.key(old?.url)} new=${SubtitleSwitchDiagnostics.key(url)}")
         if (url == null || context == null || !url.contains("/translate/") || !ElevateSubMaker.isMakeUrl(url)) return
+        SubtitleSwitchDiagnostics.log("PLAYBACK_TRANSLATION_START", "id=${SubtitleSwitchDiagnostics.key(url)}")
         val first = scope.async(start = CoroutineStart.LAZY) { ElevateSubMaker.fetchTranslation(url) }
         playback = Playback(url, first)
         first.start()
@@ -59,9 +62,11 @@ internal object ElevateSubMakerDownloads {
             val response = active.response
             if (!response.isCancelled && (!response.isCompleted ||
                     (initial && SystemClock.elapsedRealtime() - active.started < ElevateSubMaker.TRANSLATE_INTERVAL))) {
+                SubtitleSwitchDiagnostics.log("PLAYBACK_TRANSLATION_JOIN", "id=${SubtitleSwitchDiagnostics.key(original)} initial=$initial")
                 return response.await()
             }
         }
+        SubtitleSwitchDiagnostics.log("PLAYBACK_TRANSLATION_REFRESH", "id=${SubtitleSwitchDiagnostics.key(original)} request=${SubtitleSwitchDiagnostics.key(url)}")
         return ElevateSubMaker.fetchTranslation(url).also { active?.response = CompletableDeferred(it) }
     }
 
@@ -210,6 +215,8 @@ internal object ElevateSubMakerDownloads {
         val request = chain.request()
         val url = request.url.toString()
         val local = ElevateSubMakerHook.isLocal(url)
+        if (local || request.url.encodedPath.contains("/translate/"))
+            SubtitleSwitchDiagnostics.log("TRANSLATION_HTTP_INTERCEPT", "id=${SubtitleSwitchDiagnostics.key(url)} method=${request.method} local=$local internal=${request.tag(ElevateSubMaker::class.java) != null}")
         val data = if (local || downloads.remove(chain.call()) == true) {
             val ctx = context ?: throw IOException("SubMaker disabled")
             try { runBlocking { bytes(ctx, url) } }

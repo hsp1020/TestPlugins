@@ -90,6 +90,7 @@ internal object ElevateSubtitleRefreshRegistry {
         if (previous != null && (previous.addonUrl != addonUrl ||
                 (previous.id != null && id != null && previous.id != id))) {
             // CloudStream collapses equal URLs. Never guess which addon owns that row.
+            SubtitleSwitchDiagnostics.log("REGISTRY_COLLISION", "id=${SubtitleSwitchDiagnostics.key(url)} addonMismatch=${previous.addonUrl != addonUrl} sourceIdMismatch=${previous.id != id}")
             entries[url] = previous.copy(ambiguous = true)
             return
         }
@@ -113,9 +114,12 @@ internal object ElevateSubtitleRefreshRegistry {
             return Entry(subtitle.url, "", null, subtitle.languageCode, null, 0, emptyMap(), embedded = true)
         val url = subtitle.url
         if (!(url.startsWith("https://", true) || url.startsWith("http://", true) ||
-                url.startsWith("content://", true) || url.startsWith("file://", true))) return null
+                url.startsWith("content://", true) || url.startsWith("file://", true))) return null.also {
+            SubtitleSwitchDiagnostics.changed("REGISTRY_REJECT", SubtitleSwitchDiagnostics.key(url), "id=${SubtitleSwitchDiagnostics.key(url)} reason=URI_SCHEME")
+        }
         entries[url]?.let { stored ->
             if (stored.ambiguous) {
+                SubtitleSwitchDiagnostics.changed("REGISTRY_REJECT", SubtitleSwitchDiagnostics.key(url), "id=${SubtitleSwitchDiagnostics.key(url)} reason=AMBIGUOUS")
                 return null
             }
             if (!subtitle.headers.isNullOrEmpty()) {
@@ -424,6 +428,7 @@ internal class ElevateRefreshedSubtitleOverlay {
         native.addView(view, FrameLayout.LayoutParams(-1, -1))
         overlay = view
         nativeOutput.alpha = 0f
+        SubtitleSwitchDiagnostics.log("OVERLAY_ATTACH", "id=${SubtitleSwitchDiagnostics.key(subtitleUrl)} complete=${prepared.complete} nativeAlpha=${nativeOutput.alpha}")
         host = candidate.activity as? FragmentActivity
         host?.addOnPictureInPictureModeChangedListener(pipListener)
         SubtitlesFragment.applyStyleEvent += styleListener
@@ -502,6 +507,8 @@ internal class ElevateRefreshedSubtitleOverlay {
         host?.removeOnPictureInPictureModeChangedListener(pipListener)
         if (overlay != null) SubtitlesFragment.applyStyleEvent -= styleListener
         val view = overlay
+        if (view != null) SubtitleSwitchDiagnostics.log("OVERLAY_DETACH", "id=${SubtitleSwitchDiagnostics.key(targetUrl)} " +
+            "overlayCues=${SubtitleSwitchDiagnostics.viewCues(view)} nativeCues=${SubtitleSwitchDiagnostics.viewCues(original)} restoreAlpha=$originalOutputAlpha")
         (view?.parent as? FrameLayout)?.removeView(view)
         originalOutput?.alpha = originalOutputAlpha
         // TextRenderer can replace its output when the subtitle offset changes.
