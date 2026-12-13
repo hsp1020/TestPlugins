@@ -248,8 +248,6 @@ internal class ElevateSubtitleController(
 
     private fun cancelRefresh() {
         val previous = activeRefreshUrl
-        if (previous?.toIntOrNull() != null)
-            android.util.Log.i("ElevateMkvSub", "REFRESH_CANCEL track=$previous generation=$refreshGeneration")
         refreshGeneration++
         refreshJob?.cancel()
         refreshJob = null
@@ -317,9 +315,7 @@ internal class ElevateSubtitleController(
                 showResult(f, sub.url, prepared)
                 refreshedOffsetDialog?.takeIf { it.isShowing }?.let(::showRefreshedCuesInOffsetDialog)
             } catch (e: CancellationException) { throw e }
-            catch (e: Exception) {
-                android.util.Log.w("ElevateMkvSub", "SYNC_FAILED track=${sub.url} type=${e.javaClass.simpleName}")
-            }
+            catch (_: Exception) { }
         }
     }
 
@@ -517,29 +513,18 @@ internal class ElevateSubtitleController(
         cancelSearch()
         searchInstance = instance
         searchVideoId = videoId
-        val trace = SystemClock.elapsedRealtime()
-        android.util.Log.i("SM_SEARCH_ROUTE", "trace=$trace instance=$instance video=$videoId event=AUTO_START")
         fun current(): Boolean = fragment === target && target.view === root &&
             vm.state.instance == instance && vm.state.generatorState?.id == videoId &&
             ElevateSubMaker.searchEnabled(context) &&
             ElevateSubMaker.manifest(context) == manifest
         searchJob = refreshScope.launch {
-            var total = 0
-            var received = 0
             try {
-                ElevateSubMaker.search(context, vm, trace) { rows ->
+                ElevateSubMaker.search(context, vm) { rows ->
                     withContext(Dispatchers.Main.immediate) {
                         if (!current()) throw CancellationException("Subtitle search context changed")
                         (generatorState.meta as? ResultEpisode)?.let {
                             ElevateSubMakerHook.addToCache(it.apiName to it.id, rows)
                         }
-                        val before = vm.state.subtitles.size
-                        val selected = target.player.getCurrentPreferredSubtitle()?.url
-                        val player = target.playerView?.player
-                        val playing = target.player.getIsPlaying()
-                        var added = 0
-                        var duplicate = 0
-                        var invalid = 0
                         // Use the native state update once per response. Do not call
                         // addAndSelectSubtitles: that path reloads and selects a track.
                         vm.modifyState {
@@ -552,37 +537,18 @@ internal class ElevateSubtitleController(
                                 else sub
                                 when {
                                     !SubtitleLanguageNormalizer.isSelectable(filterRow) ||
-                                        !vm.isValidSubtitle(filterRow) -> { invalid++; false }
-                                    !seen.add(sub.url) -> { duplicate++; false }
+                                        !vm.isValidSubtitle(filterRow) -> false
+                                    !seen.add(sub.url) -> false
                                     else -> true
                                 }
                             }
-                            added = fresh.size
                             if (fresh.isEmpty()) this else add(fresh)
-                        }
-                        received += rows.size
-                        total += added
-                        android.util.Log.i("SM_SEARCH_MERGE", "trace=$trace rows=${rows.size} added=$added " +
-                            "duplicate=$duplicate invalid=$invalid total=$total")
-                        val after = vm.state.subtitles.size
-                        root.post {
-                            if (current()) android.util.Log.i("SM_SEARCH_APPLY", "trace=$trace instance=$instance " +
-                                "before=$before after=$after added=$added actual=${vm.state.subtitles.size} " +
-                                "selectionSame=${selected == target.player.getCurrentPreferredSubtitle()?.url} " +
-                                "playerSame=${player === target.playerView?.player} " +
-                                "playingSame=${playing == target.player.getIsPlaying()}")
                         }
                     }
                 }
-                if (current()) android.util.Log.i("SM_SEARCH_MERGE",
-                    "trace=$trace event=AUTO_COMPLETE received=$received added=$total")
             } catch (e: CancellationException) {
-                android.util.Log.i("SM_SEARCH_CANCEL", "trace=$trace instance=$instance video=$videoId added=$total")
                 throw e
-            } catch (e: Exception) {
-                if (current()) android.util.Log.w("SM_SEARCH_HTTP",
-                    "trace=$trace event=AUTO_FAILED error=${e.javaClass.simpleName} added=$total")
-            }
+            } catch (_: Exception) { }
         }
     }
 
@@ -627,17 +593,14 @@ internal class ElevateSubtitleController(
                     groups.any { group -> (0 until group.length).any {
                         group.isTrackSelected(it) && group.getTrackFormat(it).id?.replace(prefix, "") == id
                     } }) {
-                    android.util.Log.i("ElevateMkvSub", "TRANSLATION_SELECTED lang=${sub.languageCode} retry=$retried")
                     return@launch
                 }
                 if (!retried && available && player?.playbackState == Player.STATE_READY) {
                     retried = true
                     runCatching { ElevateHostAccess.select(target, sub) }
-                        .onFailure { android.util.Log.w("ElevateMkvSub", "TRANSLATION_RESELECT_FAILED type=${it.javaClass.simpleName}") }
                 }
                 delay(250L)
             }
-            android.util.Log.w("ElevateMkvSub", "TRANSLATION_SELECTION_TIMEOUT lang=${sub.languageCode}")
         }
     }
 
@@ -689,15 +652,12 @@ internal class ElevateSubtitleController(
                 (if (internalTrack) epoch == embedded.generation && selected(target) == prior
                  else selected(target) == entry.originalUrl) &&
                 ElevateSubMaker.translationEnabled(context)
-            var stage = "extract"
+            var applying = false
             var requestedTranslation: String? = null
-            if (internalTrack) android.util.Log.i("ElevateMkvSub", "TRANSLATION_START track=${sub.url} auto=$automatic")
             try {
                 val extraction = if (internalTrack) embedded.request(target, vm, sub) else null
-                stage = "target-languages"
                 val languages = ElevateSubMaker.targets(context)
                 if (!current()) return@launch
-                stage = "choose-language"
                 val language = chooseTarget(context, languages) ?: return@launch
                 if (!current()) return@launch
                 val media = vm.state.generatorState
@@ -709,18 +669,14 @@ internal class ElevateSubtitleController(
                     val id = media?.id
                     if (header != null && id != null) header.apiName to id else null
                 }
-                stage = "await-extract"
                 val original = extraction?.await() ?: sub
                 if (!current()) return@launch
-                stage = "translate"
-                if (internalTrack) android.util.Log.i("ElevateMkvSub", "TRANSLATION_REQUEST track=${sub.url} lang=$language")
                 val result = ElevateSubMaker.translate(context, original, language,
                     protectedUrls = vm.state.subtitles.map { it.url }.toSet(), media = key)
                 if (!current()) return@launch
                 val translated = result.subtitle
                 requestedTranslation = translated.url
-                stage = "apply"
-                if (internalTrack) android.util.Log.i("ElevateMkvSub", "TRANSLATION_RESULT lang=${translated.languageCode} progressive=${result.progressive}")
+                applying = true
                 val next = if (automatic && result.progressive)
                     ElevateSubtitleRefreshRegistry.entryFor(translated) else null
                 // Native import unconditionally reloads the video. During startup
@@ -743,19 +699,16 @@ internal class ElevateSubtitleController(
                 sortedDialog?.takeIf { it.isShowing }?.dismiss()
                 if (next != null) appliedRefresh = DeferredRefresh(next, true, instance, videoId)
                 selectImported(target, translated, embeddedTranslation = internalTrack)
-                stage = "applied"
+                applying = false
                 if (internalTrack) verifyEmbeddedTranslation(target, vm, translated, instance, epoch)
                 if (next != null) target.view?.post { runAppliedRefresh() }
             } catch (e: CancellationException) {
-                if (internalTrack) android.util.Log.i("ElevateMkvSub", "TRANSLATION_CANCEL stage=$stage track=${sub.url}")
                 throw e
             } catch (e: Exception) {
-                if (internalTrack) android.util.Log.w("ElevateMkvSub", "TRANSLATION_FAILED stage=$stage type=${e.javaClass.simpleName}")
-                if (current() || (internalTrack && stage == "apply" && fragment === target &&
+                if (current() || (internalTrack && applying && fragment === target &&
                         vm.state.instance == instance && selected(target) == requestedTranslation))
                     CommonActivity.showToast(target.activity, "Subtitle translation failed", android.widget.Toast.LENGTH_SHORT)
             } finally {
-                if (internalTrack && stage != "applied") android.util.Log.i("ElevateMkvSub", "TRANSLATION_END stage=$stage current=${current()} generationMatch=${generation == refreshGeneration} sourceMatch=${epoch == embedded.generation} instanceMatch=${vm.state.instance == instance} selectionMatch=${selected(target) == prior}")
                 if (generation == refreshGeneration) {
                     activeRefreshUrl = null
                     refreshJob = null
@@ -1228,7 +1181,6 @@ internal class ElevateSubtitleController(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                android.util.Log.e("ElevateSubtitleRefresh", "Subtitle translation failed")
                 if (current()) {
                     CommonActivity.showToast(
                         target.activity, getPluginSubtitleString(

@@ -4,8 +4,6 @@ import android.content.Context
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
-import android.os.SystemClock
-import android.util.Log
 import androidx.fragment.app.Fragment
 import androidx.lifecycle.ViewModelProvider
 import com.lagradost.cloudstream3.APIHolder
@@ -180,7 +178,7 @@ internal object ElevateSubMakerHook {
                     if (!isCasting && ElevateSubMaker.translationEnabled(ctx)) publish(translations(ctx, key))
                     if (ElevateSubMaker.searchEnabled(ctx)) collect(ctx, ep, gen.page) { publish(it) }
                 } catch (e: CancellationException) { throw e }
-                catch (e: Exception) { Log.w("SM_SEARCH", "Collection skipped: ${e.javaClass.simpleName}") }
+                catch (_: Exception) { }
             }
             source.loadLinks(data, isCasting, { file ->
                 // Other providers can publish the same action before our own search.
@@ -222,13 +220,13 @@ internal object ElevateSubMakerHook {
                     f.job = scope.launch(start = CoroutineStart.LAZY) {
                         try {
                             val response = page ?: pageFor(ep)
-                            ElevateSubMaker.search(ctx.applicationContext, response, ep, SystemClock.elapsedRealtime()) { rows ->
+                            ElevateSubMaker.search(ctx.applicationContext, response, ep) { rows ->
                                 if (ElevateSubMaker.searchEnabled(ctx) && config == ElevateSubMaker.configId(ctx))
                                     f.state.update { (it.first + rows).distinctBy { sub -> sub.url } to false }
                             }
                             completed.put(key, f.state.value.first.size)
                         } catch (e: CancellationException) { throw e }
-                        catch (e: Exception) { Log.w("SM_SEARCH", "Search skipped: ${e.javaClass.simpleName}") }
+                        catch (_: Exception) { }
                     }
                     f.job.invokeOnCompletion { f.state.update { it.first to true } }
                 }

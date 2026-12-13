@@ -22,7 +22,6 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 import android.os.SystemClock
-import android.util.Log
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -65,7 +64,7 @@ internal object ElevateSubMaker {
     }
     data class TranslationBody(val bytes: ByteArray, val complete: Boolean)
     data class Result(val subtitle: SubtitleData, val progressive: Boolean)
-    private data class Payload(val bytes: ByteArray, val disposition: String, val status: Int)
+    private data class Payload(val bytes: ByteArray, val disposition: String)
     private class HttpFailure(val status: Int) : IOException("SubMaker HTTP " + status)
     private var clientBase: okhttp3.OkHttpClient? = null
     private var shortClient: okhttp3.OkHttpClient? = null
@@ -270,7 +269,7 @@ internal object ElevateSubMaker {
                                 }
                                 out.toByteArray()
                             }
-                            Payload(bytes, it.header("Content-Disposition").orEmpty(), it.code)
+                            Payload(bytes, it.header("Content-Disposition").orEmpty())
                         }
                         if (continuation.isActive) continuation.resume(result)
                     } catch (e: Exception) {
@@ -383,7 +382,7 @@ internal object ElevateSubMaker {
                 synchronized(translatedCache) { translatedCache[key] = track to progressive }
                 if (media != null) runCatching {
                     ElevateSubMakerHook.bindTranslation(context, media, track, digest(cfg.addon.toString()))
-                }.onFailure { Log.w("SM_DOWNLOAD", "Unable to index translation") }
+                }
                 return Result(track, progressive)
             }
             val cached = synchronized(translatedCache) { translatedCache[key] }
@@ -489,7 +488,7 @@ internal object ElevateSubMaker {
         }
     }
 
-    private data class SearchRoute(val type: String, val id: String, val via: String)
+    private data class SearchRoute(val type: String, val id: String)
 
     private fun languageTag(raw: String?): String? = raw?.takeIf { it.isNotBlank() }
         ?.let { SubtitleHelper.fromCodeToLangTagIETF(it)
@@ -552,91 +551,70 @@ internal object ElevateSubMaker {
             ?: tag.uppercase(Locale.ROOT)
     }
 
-    private suspend fun searchRoute(cfg: Config, route: SearchRoute, trace: Long): List<SubtitleData> {
+    private suspend fun searchRoute(cfg: Config, route: SearchRoute): List<SubtitleData> {
         val url = cfg.addon.newBuilder().addPathSegment("subtitles")
             .addPathSegment(route.type).addPathSegment(route.id + ".json").build()
-        val started = SystemClock.elapsedRealtime()
         val animeSearch = route.type == "anime" ||
             route.id.substringBefore(':').lowercase(Locale.ROOT) in ElevateMediaIdentity.animePrefixes
-        Log.i("SM_SEARCH_ROUTE", "trace=$trace type=${route.type} id=${route.id} via=${route.via} " +
-            "readTimeout=${if (animeSearch) 60 else 30} callTimeout=${if (animeSearch) 75 else 45}")
-        try {
-            val response = request(url, max = 1024 * 1024, animeSearch = animeSearch)
-            val list = JSONObject(response.bytes.toString(Charsets.UTF_8)).optJSONArray("subtitles")
-            val entries = (0 until (list?.length() ?: 0)).mapNotNull { list?.optJSONObject(it) }
-            val originals = entries.mapNotNull { row ->
-                val id = row.optString("id").takeIf { it.isNotBlank() && !it.startsWith("translate_") }
-                    ?: return@mapNotNull null
-                val tag = languageTag(row.optString("lang_code").ifBlank { row.optString("lang") })
-                    ?: return@mapNotNull null
-                id to tag
-            }.toMap()
-            val rows = entries.mapIndexedNotNull { i, row ->
-                val parsed = row.optString("url").toHttpUrlOrNull() ?: return@mapIndexedNotNull null
-                val lang = row.optString("lang").ifBlank { row.optString("lang_code") }
-                if (lang.isBlank() || lang.equals("und", true) || lang.equals("Unknown", true))
-                    return@mapIndexedNotNull null
-                val code = languageTag(row.optString("lang_code").ifBlank { lang })
-                val headers = mutableMapOf<String, String>()
-                row.optJSONObject("headers")?.let { h -> h.keys().forEach { headers[it] = h.optString(it) } }
-                val translation = makeRoute(cfg, parsed)
-                val make = translation != null || isTranslationUrl(parsed.toString())
-                val targetCode = translation?.targetCode
-                val source = translation?.let { sourceLanguage(row, it, originals) }
-                val baseName = if (make) lang else code?.let(::name) ?: lang
-                if (make || row.optString("id").startsWith("translate_")) {
-                    Log.i("SM_MAKE", "trace=$trace route=${route.type} row=$i recognized=$make " +
-                        "versioned=${make && parsed.pathSegments.dropLast(3).lastOrNull()?.let(versionSegment::matches) == true} " +
-                        "target=${languageTag(targetCode) ?: "unknown"} source=${source ?: "unknown"}")
-                }
-                val group = if (source == null || baseName.endsWith(" ($source)", true)) baseName
-                    else "$baseName ($source)"
-                val label = row.optString("label").trim().takeUnless { it == "null" }.orEmpty()
-                val detail = if (label.substringBefore(" • ").equals(baseName, true))
-                    label.substringAfter(" • ", "").trim() else label
-                val suffix = safeLabel(detail).take(40).trimEnd { it.isWhitespace() || it.isHighSurrogate() } + " " + (i + 1)
-                // Native sortSubs sorts by filename. Retain provider order across late batches.
-                synchronized(searchLabels) {
-                    val rank = searchRank(parsed.toString()) ?: nextRank++
-                    searchLabels.put(parsed.toString(), SearchLabel(detail, rank, make))
-                }
-                val title = safeLabel(group)
-                val subtitle = SubtitleData(if (make) manualGroup(title) else title, suffix.trim(), parsed.toString(),
-                    SubtitleOrigin.URL, parsed.encodedPath.toSubtitleMimeType(), headers,
-                    if (make) null else code ?: lang)
-                if (translation != null) ElevateSubtitleRefreshRegistry.remember(
-                    subtitle.url, cfg.addon.toString(), row.optString("id").takeIf { it.isNotBlank() },
-                    lang, url.toString(), i, headers
-                )
-                subtitle
-            }.distinctBy { it.url }
-            val counts = rows.groupingBy { SubtitleLanguageNormalizer.displayName(it.originalName) }.eachCount()
-            Log.i("SM_SEARCH_HTTP", "trace=$trace type=${route.type} id=${route.id} status=${response.status} " +
-                "ms=${SystemClock.elapsedRealtime() - started} raw=${entries.size} rows=${rows.size} languages=$counts")
-            return rows
-        } catch (e: CancellationException) {
-            Log.i("SM_SEARCH_CANCEL", "trace=$trace id=${route.id} reason=cancelled")
-            throw e
-        } catch (e: Exception) {
-            Log.w("SM_SEARCH_HTTP", "trace=$trace id=${route.id} status=${(e as? HttpFailure)?.status ?: 0} " +
-                "ms=${SystemClock.elapsedRealtime() - started} error=${e.javaClass.simpleName}")
-            throw e
-        }
+        val response = request(url, max = 1024 * 1024, animeSearch = animeSearch)
+        val list = JSONObject(response.bytes.toString(Charsets.UTF_8)).optJSONArray("subtitles")
+        val entries = (0 until (list?.length() ?: 0)).mapNotNull { list?.optJSONObject(it) }
+        val originals = entries.mapNotNull { row ->
+            val id = row.optString("id").takeIf { it.isNotBlank() && !it.startsWith("translate_") }
+                ?: return@mapNotNull null
+            val tag = languageTag(row.optString("lang_code").ifBlank { row.optString("lang") })
+                ?: return@mapNotNull null
+            id to tag
+        }.toMap()
+        val rows = entries.mapIndexedNotNull { i, row ->
+            val parsed = row.optString("url").toHttpUrlOrNull() ?: return@mapIndexedNotNull null
+            val lang = row.optString("lang").ifBlank { row.optString("lang_code") }
+            if (lang.isBlank() || lang.equals("und", true) || lang.equals("Unknown", true))
+                return@mapIndexedNotNull null
+            val code = languageTag(row.optString("lang_code").ifBlank { lang })
+            val headers = mutableMapOf<String, String>()
+            row.optJSONObject("headers")?.let { h -> h.keys().forEach { headers[it] = h.optString(it) } }
+            val translation = makeRoute(cfg, parsed)
+            val make = translation != null || isTranslationUrl(parsed.toString())
+            val source = translation?.let { sourceLanguage(row, it, originals) }
+            val baseName = if (make) lang else code?.let(::name) ?: lang
+            val group = if (source == null || baseName.endsWith(" ($source)", true)) baseName
+                else "$baseName ($source)"
+            val label = row.optString("label").trim().takeUnless { it == "null" }.orEmpty()
+            val detail = if (label.substringBefore(" • ").equals(baseName, true))
+                label.substringAfter(" • ", "").trim() else label
+            val suffix = safeLabel(detail).take(40).trimEnd { it.isWhitespace() || it.isHighSurrogate() } + " " + (i + 1)
+            // Native sortSubs sorts by filename. Retain provider order across late batches.
+            synchronized(searchLabels) {
+                val rank = searchRank(parsed.toString()) ?: nextRank++
+                searchLabels.put(parsed.toString(), SearchLabel(detail, rank, make))
+            }
+            val title = safeLabel(group)
+            val subtitle = SubtitleData(if (make) manualGroup(title) else title, suffix.trim(), parsed.toString(),
+                SubtitleOrigin.URL, parsed.encodedPath.toSubtitleMimeType(), headers,
+                if (make) null else code ?: lang)
+            if (translation != null) ElevateSubtitleRefreshRegistry.remember(
+                subtitle.url, cfg.addon.toString(), row.optString("id").takeIf { it.isNotBlank() },
+                lang, url.toString(), i, headers
+            )
+            subtitle
+        }.distinctBy { it.url }
+        return rows
     }
 
     @Suppress("DEPRECATION_ERROR")
-    suspend fun search(context: Context, vm: PlayerGeneratorViewModel, trace: Long,
+    suspend fun search(context: Context, vm: PlayerGeneratorViewModel,
                        onRows: suspend (List<SubtitleData>) -> Unit) {
         val state = vm.state.generatorState ?: error("Missing video metadata")
         val episode = state.meta as? ResultEpisode
         if (episode != null) {
             ElevateSubMakerHook.collect(context, episode, state.response, onRows)
-        } else search(context, state.response, null, trace, state.meta as? ExtractorUri, onRows)
+        } else search(context, state.response, null, state.meta as? ExtractorUri, onRows)
     }
 
     @Suppress("DEPRECATION_ERROR")
     suspend fun search(context: Context, response: LoadResponse?, episode: ResultEpisode?,
-                       trace: Long, offline: ExtractorUri? = null,
+                       offline: ExtractorUri? = null,
                        onRows: suspend (List<SubtitleData>) -> Unit) {
         withContext(Dispatchers.IO) {
             val cfg = config(context) ?: error("Invalid SubMaker manifest URL")
@@ -685,7 +663,7 @@ internal object ElevateSubMaker {
                 suspend fun fetch(route: SearchRoute) {
                     if (!requested.add(route.type to route.id)) return
                     val rows = try {
-                        searchRoute(cfg, route, trace)
+                        searchRoute(cfg, route)
                     } catch (e: CancellationException) { throw e }
                     catch (_: Exception) { return }
                     successful.incrementAndGet()
@@ -693,13 +671,13 @@ internal object ElevateSubMaker {
                 }
                 val ordinary = explicitImdb ?: tmdb
                 if (ordinary != null) launch {
-                    fetch(SearchRoute(mediaType, ordinary, if (explicitImdb != null) "IMDB" else "TMDB"))
+                    fetch(SearchRoute(mediaType, ordinary))
                 }
                 if (anime) launch {
                     if (movie) {
                         val animeId = ids.anilist?.let { "anilist:$it" } ?: direct
                             ?: ids.kitsu?.let { "kitsu:$it" } ?: ids.mal?.let { "mal:$it" }
-                        if (animeId != null) fetch(SearchRoute("anime", animeId, "ANIME_MOVIE"))
+                        if (animeId != null) fetch(SearchRoute("anime", animeId))
                         return@launch
                     }
                     if (number == null) return@launch
@@ -718,10 +696,8 @@ internal object ElevateSubMaker {
                         ?: m?.kitsu?.let { "kitsu:$it" } ?: m?.mal?.let { "mal:$it" }
                         ?: direct ?: nativeAnimeId
                     val local = mapped?.localEpisode ?: number.takeIf { direct != null || nativeAnimeId != null }
-                    Log.i("SM_SEARCH_ROUTE", "trace=$trace via=${mapped?.via ?: "UNMAPPED"} " +
-                        "inputSeason=$season inputEpisode=$number animeId=$animeId local=$local")
                     if (animeId != null && local != null) launch {
-                        fetch(SearchRoute("anime", "$animeId:$local", mapped?.via ?: "ORIGINAL_ID"))
+                        fetch(SearchRoute("anime", "$animeId:$local"))
                     }
                     // For a local anime episode, never pair the local number with a title-wide IMDb ID.
                     // Only derive a general route when the mapper supplied its explicit offset.
@@ -730,7 +706,7 @@ internal object ElevateSubMaker {
                     val offset = m?.imdbFromEpisode
                     if (ordinary == null && mappedImdb != null && mappedSeason != null &&
                         offset != null && offset > 0 && local != null) launch {
-                        fetch(SearchRoute("series", "$mappedImdb:$mappedSeason:${offset + local - 1}", "MAPPED_IMDB"))
+                        fetch(SearchRoute("series", "$mappedImdb:$mappedSeason:${offset + local - 1}"))
                     }
                 }
             }
