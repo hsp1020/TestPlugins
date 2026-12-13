@@ -143,8 +143,7 @@ internal class DownloadPickerPresentationHook(private val app: Application) :
                 val diag = SubtitleSwitchDiagnostics
                 val popupId = System.identityHashCode(popup)
                 val localize = ElevateFeaturePrefs.enabled(ctx, ElevateFeature.SUBTITLE_LANGUAGE_NAMES)
-                val presentation = external || localize || ElevateSubMaker.searchEnabled(ctx)
-                diag.log("DL_POPUP_INPUT", "popup=$popupId episode=${episode?.let { it.apiName to it.id }} external=$external localize=$localize presentation=$presentation options=${popup.options.size} captured=${captured?.size} callback=${popup.callback.javaClass.name}")
+                diag.log("DL_POPUP_INPUT", "popup=$popupId episode=${episode?.let { it.apiName to it.id }} external=$external localize=$localize options=${popup.options.size} captured=${captured?.size} callback=${popup.callback.javaClass.name}")
                 popup.options.forEachIndexed { i, option ->
                     diag.log("DL_POPUP_RAW", "popup=$popupId index=$i title=[${diag.dlText(option.asString(ctx))}] ${diag.dlRow(subs?.getOrNull(i))}")
                 }
@@ -162,32 +161,24 @@ internal class DownloadPickerPresentationHook(private val app: Application) :
                         }
                     } else diag.log("DL_POPUP_CACHE", "popup=$popupId episode=$key missing=true")
                 }
-                if (!presentation) {
-                    diag.log("DL_POPUP_ROUTE", "popup=$popupId route=DIAGNOSTIC_ONLY")
-                    return null
-                }
-                if (!external || subs == null || episode == null) {
-                    diag.log("DL_POPUP_ROUTE", "popup=$popupId route=NATIVE_LABELS external=$external aligned=${subs != null} episodeKnown=${episode != null}")
-                    val options = popup.options.mapIndexedNotNull { index, label ->
+                if (subs == null) {
+                    diag.log("DL_POPUP_ROUTE", "popup=$popupId route=NATIVE_LABELS external=$external aligned=false episodeKnown=${episode != null}")
+                    val options = popup.options.mapIndexed { index, label ->
                         val raw = label.asString(ctx)
-                        if (external && !SubtitleLanguageNormalizer.isSelectableLabel(raw)) null
-                        else {
-                            val fixed = SubtitleLanguageNormalizer.displayName(raw)
-                            (if (raw == fixed) label else txt(fixed)) to index
-                        }
+                        val fixed = SubtitleLanguageNormalizer.displayName(raw)
+                        (if (raw == fixed) label else txt(fixed)) to index
                     }
-                    if (options.size == popup.options.size &&
-                        options.indices.all { options[it].first == popup.options[it] }) null
+                    if (options.indices.all { options[it].first == popup.options[it] }) null
                     else SelectPopup.SelectArray(popup.text, options, popup.callback)
                 } else {
-                    val options = SubtitleLanguageNormalizer.subtitleChoices(ctx, subs)
-                    diag.log("DL_POPUP_ROUTE", "popup=$popupId route=EXTERNAL_CHOICES count=${options.size}")
+                    val options = SubtitleLanguageNormalizer.subtitleChoices(ctx, subs, includeUnclassified = true)
+                    diag.log("DL_POPUP_ROUTE", "popup=$popupId route=COMMON_CHOICES external=$external episodeKnown=${episode != null} count=${options.size}")
                     SelectPopup.SelectArray(
                         popup.text, options.map { txt(it.title) to it.originalIndex }
                     ) { originalIndex ->
                         diag.log("DL_POPUP_SELECT", "popup=$popupId originalIndex=$originalIndex ${diag.dlRow(originalIndex?.let { subs.getOrNull(it) })}")
-                        if (originalIndex == null) {
-                            popup.callback(null)
+                        if (!external || episode == null || originalIndex == null) {
+                            popup.callback(originalIndex)
                         } else {
                             val subtitle = subs.getOrNull(originalIndex)
                             val label = options.firstOrNull { it.originalIndex == originalIndex }?.title

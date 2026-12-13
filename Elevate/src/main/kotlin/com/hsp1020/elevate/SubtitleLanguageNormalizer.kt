@@ -512,16 +512,24 @@ internal class SubtitleLanguageNormalizer(private val application: Application) 
         }
 
         /** Use exactly the same display title for manual and automatic subtitle downloads. */
-        internal fun subtitleChoices(context: Context, subs: List<SubtitleData>): List<SubtitleChoice> {
+        internal fun subtitleChoices(
+            context: Context, subs: List<SubtitleData>, includeUnclassified: Boolean = false
+        ): List<SubtitleChoice> {
             val ranks = stremioRanks()
             val details = stremioDetailCache()
             val localize = ElevateFeaturePrefs.enabled(context, ElevateFeature.SUBTITLE_LANGUAGE_NAMES)
             val appLanguage = appLanguage(context)
             data class Row(val index: Int, val language: String, val suffix: String, val priority: Long, val rank: Long, val embedded: Boolean)
 
+            val unclassified = mutableListOf<SubtitleChoice>()
             val rows = subs.mapIndexedNotNull { index, sub ->
                 if (!isSelectable(sub)) {
-                    SubtitleSwitchDiagnostics.log("DL_SORT_SKIP", "index=$index reason=NOT_SELECTABLE ${SubtitleSwitchDiagnostics.dlRow(sub)}")
+                    if (includeUnclassified) {
+                        unclassified.add(SubtitleChoice(sub, displayName(sub.name), index))
+                        SubtitleSwitchDiagnostics.log("DL_SORT_UNCLASSIFIED", "index=$index ${SubtitleSwitchDiagnostics.dlRow(sub)}")
+                    } else {
+                        SubtitleSwitchDiagnostics.log("DL_SORT_SKIP", "index=$index reason=NOT_SELECTABLE ${SubtitleSwitchDiagnostics.dlRow(sub)}")
+                    }
                     return@mapIndexedNotNull null
                 }
                 val label = if (localize) localized(sub) else sub
@@ -554,16 +562,17 @@ internal class SubtitleLanguageNormalizer(private val application: Application) 
                     if (!row.embedded) add(row)
                 }
             }
-            return downloadOrder.map { row ->
+            val choices = downloadOrder.map { row ->
                 val sub = subs[row.index]
                 val number = (counts[row.language] ?: 0) + 1
                 counts[row.language] = number
                 val detail = ElevateSubMaker.searchLabel(sub.url)
                     ?: details?.get(sub.url)?.takeIf { it.isNotBlank() }
                     ?: displayName(row.suffix).takeIf { it.isNotBlank() && it.toIntOrNull() == null }
-                val title = "${row.language} $number" + (detail?.takeIf { it.isNotBlank() }?.let { "($it)" } ?: "")
+                val title = "${row.language} $number" + (detail?.takeIf { it.isNotBlank() }?.let { "(${displayName(it)})" } ?: "")
                 SubtitleChoice(sub, title, row.index)
             }
+            return if (unclassified.isEmpty()) choices else choices + unclassified
         }
 
         /** StremioC's saved URL ranks are meaningful only for its playback. */

@@ -328,14 +328,9 @@ class ElevatePlugin : Plugin() {
             externalDownloaderLifecycle = null
         }
         val subMakerSearch = ElevateSubMaker.searchEnabled(application)
-        if (enabled(ElevateFeature.EXTERNAL_DOWNLOADS) || subMakerSearch ||
-            enabled(ElevateFeature.SUBTITLE_LANGUAGE_NAMES) || enabled(ElevateFeature.EMBEDDED_SUBTITLES)) {
-            if (downloadPickerPresentation == null) {
-                downloadPickerPresentation = DownloadPickerPresentationHook(application).also { it.start() }
-            }
-        } else {
-            downloadPickerPresentation?.stop()
-            downloadPickerPresentation = null
+        // Download subtitle presentation is independent of the download destination.
+        if (downloadPickerPresentation == null) {
+            downloadPickerPresentation = DownloadPickerPresentationHook(application).also { it.start() }
         }
         if (enabled(ElevateFeature.PIP_LIBRARY_BROWSE)) {
             if (pipLibrary == null) pipLibrary = PipLibraryNavigation(application)
