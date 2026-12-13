@@ -92,9 +92,9 @@ internal enum class ElevateFeature(
     COMPACT_PLAYER_CONTROLS("Playback & Subtitles", "Compact Player Controls",
         "Show compact icon-only player controls when player button names are hidden."),
     SUBTITLE_SEARCH_TRANSLATION("Playback & Subtitles", "Subtitle Search & Translation",
-        "Search for subtitles and translate external text subtitles using SubMaker."),
+        "Search for subtitles and translate external or embedded text subtitles using SubMaker."),
     EMBEDDED_SUBTITLES("Playback & Subtitles", "Embedded Subtitle Management",
-        "Automatically select embedded subtitles in the preferred language and manage tracks."),
+        "Auto-select preferred embedded subtitles. Extract selected MKV text tracks for sync and reuse across sources in this episode."),
     SUBTITLE_LANGUAGE_NAMES("Playback & Subtitles", "Subtitle Language Names",
         "Localize subtitle language names and group matching tracks."),
     AUDIO_TRACKS("Playback & Subtitles", "Automatic Audio Language",
@@ -493,7 +493,7 @@ class ElevateSettingsFragment(private val host: FragmentActivity) {
                             Triple(ElevateFeaturePrefs.SUBMAKER_SEARCH, "Subtitle Search",
                                 "Automatically load original and translated subtitles from SubMaker."),
                             Triple(ElevateFeaturePrefs.SUBMAKER_TRANSLATION, "Subtitle Translation",
-                                "Translate external text subtitles across providers and refresh ongoing translations.")
+                                "Translate external and embedded MKV text subtitles and refresh ongoing translations.")
                         )) {
                             val item = LinearLayout(ctx).apply {
                                 orientation = LinearLayout.HORIZONTAL

@@ -17,6 +17,10 @@ internal object ElevateHostAccess {
     val sourceDialog by lazy { field(FullScreenPlayer::class.java, "selectSourceDialog") }
     val subtitleDialog by lazy { field(FullScreenPlayer::class.java, "selectSubtitlesDialog") }
     val autoLanguage by lazy { field(GeneratorPlayer::class.java, "preferredAutoSelectSubtitles") }
+    private val link by lazy { field(GeneratorPlayer::class.java, "currentSelectedLink") }
+    fun currentLink(player: GeneratorPlayer) = runCatching {
+        link?.get(player) as? com.lagradost.cloudstream3.ui.player.VideoLink
+    }.getOrNull()
     val selected by lazy { field(GeneratorPlayer::class.java, "currentSelectedSubtitles") }
     val quality by lazy { field(FullScreenPlayer::class.java, "currentQualityProfile") }
     val loadLink by lazy {

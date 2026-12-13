@@ -68,7 +68,8 @@ internal object ElevateSubtitleRefreshRegistry {
         val headers: Map<String, String>,
         val latestUrl: String = originalUrl,
         val ambiguous: Boolean = false,
-        val bridge: Boolean = false
+        val bridge: Boolean = false,
+        val embedded: Boolean = false
     )
 
     private val entries = object : LinkedHashMap<String, Entry>(32, 0.75f, true) {
@@ -108,7 +109,8 @@ internal object ElevateSubtitleRefreshRegistry {
     /** No provider restriction: refresh independent text tracks using their exact URI. */
     @Synchronized
     fun entryFor(subtitle: SubtitleData): Entry? {
-        if (subtitle.origin == SubtitleOrigin.EMBEDDED_IN_VIDEO) return null
+        if (subtitle.origin == SubtitleOrigin.EMBEDDED_IN_VIDEO)
+            return Entry(subtitle.url, "", null, subtitle.languageCode, null, 0, emptyMap(), embedded = true)
         val url = subtitle.url
         if (!(url.startsWith("https://", true) || url.startsWith("http://", true) ||
                 url.startsWith("content://", true) || url.startsWith("file://", true))) return null

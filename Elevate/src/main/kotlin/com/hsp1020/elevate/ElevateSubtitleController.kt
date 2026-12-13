@@ -141,6 +141,9 @@ internal class ElevateSubtitleController(
     private var autoRefreshUrl: String? = null
     private var autoSpinView: ImageButton? = null
     private var autoSpinAnimator: ObjectAnimator? = null
+    private val embedded = EmbeddedTextSession()
+    private var syncJob: Job? = null
+    private var syncUrl: String? = null
     private var observedPlayer: Player? = null
     private var observedRoot: View? = null
     private val playerLayoutListener = View.OnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
@@ -173,6 +176,7 @@ internal class ElevateSubtitleController(
                 null
             }
             "onTracksChanged" -> {
+                bindSource()
                 null
             }
             "onPlaybackStateChanged" -> {
@@ -202,6 +206,11 @@ internal class ElevateSubtitleController(
         if (target !== fragment || model?.state?.instance != instance) return
         val url = sub?.url
         changeSelection(url)
+        if (sub?.origin == SubtitleOrigin.EMBEDDED_IN_VIDEO && manageEmbedded(target)) {
+            bindSource()
+            // Warming is best effort. A failed extraction never changes the playing track.
+            runCatching { embedded.request(target, model ?: return, sub) }
+        }
         if (appliedRefresh?.entry?.originalUrl != url) appliedRefresh = null
         if (sub?.origin == SubtitleOrigin.URL && ElevateSubMaker.isTranslationAction(sub) &&
             target.context?.let(ElevateSubMaker::translationEnabled) == true &&
@@ -238,6 +247,9 @@ internal class ElevateSubtitleController(
     }
 
     private fun clearRefreshState() {
+        syncJob?.cancel()
+        syncUrl = null
+        embedded.reset(model)
         cancelRefresh()
         ElevateSubMakerDownloads.selectPlayback(null)
         selectedUrl = null
@@ -259,9 +271,48 @@ internal class ElevateSubtitleController(
         searchVideoId = null
     }
 
+    private fun manageEmbedded(f: GeneratorPlayer) = f.context?.let {
+        ElevateFeaturePrefs.enabled(it, ElevateFeature.EMBEDDED_SUBTITLES)
+    } == true
+
+    fun bindSource() {
+        val f = fragment ?: return
+        if (!embedded.bind(f, model ?: return, manageEmbedded(f))) return
+        syncJob?.cancel()
+        syncUrl = null
+        if (activeRefreshUrl?.toIntOrNull() != null) cancelRefresh()
+        refreshedCues.keys.removeAll { it.toIntOrNull() != null }
+        refreshedOverlay.detach()
+        refreshedOffsetDialog = null
+    }
+
+    fun prepareSync() {
+        val f = fragment ?: return
+        val vm = model ?: return
+        val sub = f.player.getCurrentPreferredSubtitle() ?: return
+        if (!manageEmbedded(f) || sub.origin != SubtitleOrigin.EMBEDDED_IN_VIDEO) return
+        bindSource()
+        if (sub.url in refreshedCues || (syncUrl == sub.url && syncJob?.isActive == true)) return
+        syncJob?.cancel()
+        syncUrl = sub.url
+        val epoch = embedded.generation
+        syncJob = refreshScope.launch {
+            try {
+                val file = embedded.request(f, vm, sub).await()
+                val prepared = ElevateSubtitleRefreshRegistry.fromTranslation(file.url, true)
+                if (fragment !== f || epoch != embedded.generation || vm.state.instance != lastInstance ||
+                    f.player.getCurrentPreferredSubtitle()?.url != sub.url) return@launch
+                showResult(f, sub.url, prepared)
+                refreshedOffsetDialog?.takeIf { it.isShowing }?.let(::showRefreshedCuesInOffsetDialog)
+            } catch (e: CancellationException) { throw e }
+            catch (_: Exception) { /* Keep any native cues and the manual offset controls. */ }
+        }
+    }
+
     private fun bindPlayer() {
         val current = fragment?.playerView?.player
         if (current === observedPlayer) return
+        bindSource()
         observedPlayer?.removeListener(playerListener)
         resetPlayerOutput()
         observedPlayer = current
@@ -311,9 +362,7 @@ internal class ElevateSubtitleController(
             return
         }
         refreshedOverlay.bind(target)
-        currentUrl?.let { url ->
-            refreshedCues[url]?.let { refreshedOverlay.attach(target, url, it) }
-        }
+        currentUrl?.let { url -> refreshedCues[url]?.let { applyOutput(target, url, it) } }
         refreshedOverlay.onPlayerEvent()
         runAppliedRefresh()
     }
@@ -324,16 +373,9 @@ internal class ElevateSubtitleController(
     // Reuse the native offset adapter so its seek/offset and progress behavior stays intact.
     private fun showRefreshedCuesInOffsetDialog(dialog: Dialog) {
         val target = fragment ?: return
-        val url = target.player.getCurrentPreferredSubtitle()?.url ?: return
-        val prepared = refreshedCues[url] ?: return
         val list = dialog.findViewById<RecyclerView>(R.id.subtitle_offset_recyclerview) ?: return
         val adapter = list.adapter as? SubtitleOffsetItemAdapter ?: return
-        val items = prepared.cues.mapNotNull { segment ->
-            val lines = segment.cues.mapNotNull { it.text?.toString()?.takeIf(String::isNotBlank) }
-            if (lines.isEmpty()) null else SubtitleCue(
-                segment.startTimeMs, (segment.endTimeMs - segment.startTimeMs).coerceAtLeast(1L), lines
-            )
-        }
+        val items = refreshedCues() ?: return
         if (items.isEmpty()) return
         adapter.submitList(items)
         list.visibility = View.VISIBLE
@@ -381,7 +423,8 @@ internal class ElevateSubtitleController(
                 if (popup.isShowing && fragment === f) {
                     val ctx = f.requireContext()
                     val vm = model ?: return@post
-                    if (SubtitleLanguageNormalizer.sortPopup(popup, vm, f.playerView?.player?.currentTracks)) {
+                    if ((ElevateSubMaker.translationEnabled(ctx) || ElevateSubMaker.searchEnabled(ctx)) &&
+                        SubtitleLanguageNormalizer.sortPopup(popup, vm, f.playerView?.player?.currentTracks)) {
                         if (ElevateSubMaker.translationEnabled(ctx)) {
                             installRefreshIcons(popup)
                         } else if (ElevateSubMaker.searchEnabled(ctx) &&
@@ -398,6 +441,7 @@ internal class ElevateSubtitleController(
         if (offsetDialog != null && offsetDialog.isShowing &&
             offsetDialog !== refreshedOffsetDialog) {
             refreshedOffsetDialog = offsetDialog
+            prepareSync()
             showRefreshedCuesInOffsetDialog(offsetDialog)
         }
     }
@@ -565,7 +609,11 @@ internal class ElevateSubtitleController(
         if (!ElevateSubMaker.canTranslate(context, sub)) return false
         val instance = vm.state.instance
         val videoId = vm.state.generatorState?.id
-        val pending = target.player.getCurrentPreferredSubtitle()?.url != entry.originalUrl
+        val internalTrack = sub.origin == SubtitleOrigin.EMBEDDED_IN_VIDEO
+        if (internalTrack) bindSource()
+        val epoch = embedded.generation
+        val prior = selected(target)
+        val pending = !internalTrack && target.player.getCurrentPreferredSubtitle()?.url != entry.originalUrl
         val generation = ++refreshGeneration
         activeRefreshUrl = entry.originalUrl
         if (automatic) {
@@ -581,9 +629,11 @@ internal class ElevateSubtitleController(
         refreshJob = refreshScope.launch {
             fun current() = generation == refreshGeneration && fragment === target &&
                 vm.state.instance == instance && vm.state.generatorState?.id == videoId &&
-                selected(target) == entry.originalUrl &&
+                (if (internalTrack) epoch == embedded.generation && selected(target) == prior
+                 else selected(target) == entry.originalUrl) &&
                 ElevateSubMaker.translationEnabled(context)
             try {
+                val extraction = if (internalTrack) embedded.request(target, vm, sub) else null
                 val languages = ElevateSubMaker.targets(context)
                 if (!current()) return@launch
                 val language = chooseTarget(context, languages) ?: return@launch
@@ -597,7 +647,9 @@ internal class ElevateSubtitleController(
                     val id = media?.id
                     if (header != null && id != null) header.apiName to id else null
                 }
-                val result = ElevateSubMaker.translate(context, sub, language,
+                val original = extraction?.await() ?: sub
+                if (!current()) return@launch
+                val result = ElevateSubMaker.translate(context, original, language,
                     protectedUrls = vm.state.subtitles.map { it.url }.toSet(), media = key)
                 if (!current()) return@launch
                 val translated = result.subtitle
@@ -888,7 +940,7 @@ internal class ElevateSubtitleController(
             // ListView can update Checkable rows without rebinding the adapter.
             // Update the refresh action on the same event as the native checkmark.
             row.onCheckedChanged = {
-                val selected = row.isChecked && entry != null
+                val selected = entry != null && (row.isChecked || entry.embedded)
                 val queued = queuedRefresh?.takeIf {
                     selected && it.instance == model?.state?.instance &&
                         it.entry.originalUrl == entry?.originalUrl
@@ -966,7 +1018,7 @@ internal class ElevateSubtitleController(
     ) {
         val target = fragment ?: return
         val instance = model?.state?.instance ?: return
-        if (selected(target) == entry.originalUrl) {
+        if (entry.embedded || selected(target) == entry.originalUrl) {
             queuedRefresh = null
             requestSubtitleRefresh(entry, button, automatic)
         } else if (sortedDialog?.isShowing == true) {
@@ -992,12 +1044,21 @@ internal class ElevateSubtitleController(
         }
     }
 
+    private fun applyOutput(target: GeneratorPlayer, url: String, result: ElevateSubtitleRefreshRegistry.Prepared) {
+        val current = target.player.getCurrentPreferredSubtitle() ?: return
+        if (current.url != url) return
+        // Preserve native ASS layout when simply opening the sync list or resetting to zero.
+        if (current.origin == SubtitleOrigin.EMBEDDED_IN_VIDEO && target.player.getSubtitleOffset() == 0L)
+            refreshedOverlay.detach()
+        else refreshedOverlay.attach(target, url, result)
+    }
+
     private fun showResult(target: GeneratorPlayer, url: String, result: ElevateSubtitleRefreshRegistry.Prepared) {
         if (url !in refreshedCues && refreshedCues.size >= 4) {
             refreshedCues.keys.firstOrNull { it != selectedUrl }?.let(refreshedCues::remove)
         }
         refreshedCues[url] = result
-        if (target.player.getCurrentPreferredSubtitle()?.url == url) refreshedOverlay.attach(target, url, result)
+        applyOutput(target, url, result)
         panelListener?.invoke(target, url)
     }
 
@@ -1044,7 +1105,7 @@ internal class ElevateSubtitleController(
         if (target.context?.let(ElevateSubMaker::translationEnabled) != true) return false
         bindPlayer()
         val actual = selected(target)
-        if (actual != entry.originalUrl) {
+        if (actual != entry.originalUrl && !entry.embedded) {
             return false
         }
         changeSelection(actual)
@@ -1142,7 +1203,13 @@ internal class ElevateSubtitleController(
         panelListener = listener
     }
 
-    fun refreshAppearance() = refreshedOverlay.onSubtitleOffsetChanged()
+    fun refreshAppearance() {
+        val target = fragment ?: return
+        val sub = target.player.getCurrentPreferredSubtitle()
+        if (sub?.origin == SubtitleOrigin.EMBEDDED_IN_VIDEO)
+            refreshedCues[sub.url]?.let { applyOutput(target, sub.url, it) }
+        refreshedOverlay.onSubtitleOffsetChanged()
+    }
 
     /** Called directly from the integrated panel, never through a fake Dialog. */
     fun refreshSelected(automatic: Boolean = false, button: ImageButton? = null,
@@ -1259,6 +1326,8 @@ internal class ElevateSubtitleRefreshHook(
         controller.syncPanelRefreshButton(url, button)
     fun setPanelListener(listener: ((GeneratorPlayer, String) -> Unit)?) =
         controller.setPanelListener(listener)
+    fun prepareSync() = controller.prepareSync()
+    fun bindSource() = controller.bindSource()
     fun refreshedCues(): List<SubtitleCue>? = controller.refreshedCues()
     fun refreshAppearance() = controller.refreshAppearance()
     companion object {

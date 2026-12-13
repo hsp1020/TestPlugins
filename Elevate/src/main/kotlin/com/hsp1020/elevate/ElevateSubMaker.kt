@@ -203,8 +203,8 @@ internal object ElevateSubMaker {
                 File(context.cacheDir, "elevate-submaker").canonicalFile }.getOrDefault(false)
 
     fun canTranslate(context: Context, sub: SubtitleData): Boolean {
-        if (!translationEnabled(context) || config(context) == null ||
-            sub.origin == SubtitleOrigin.EMBEDDED_IN_VIDEO) return false
+        if (!translationEnabled(context) || config(context) == null) return false
+        if (sub.origin == SubtitleOrigin.EMBEDDED_IN_VIDEO) return EmbeddedTextSession.supports(sub)
         if (ElevateSubMakerHook.isLocal(sub.url)) return false
         if (isLocalResult(context, sub)) return ElevateSubtitleRefreshRegistry.find(sub.url)?.bridge == true
         return sub.url.startsWith("http://", true) || sub.url.startsWith("https://", true) ||

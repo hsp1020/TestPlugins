@@ -433,6 +433,7 @@ internal class EmbeddedSubtitleController(private val application: Application, 
 
         instance = nextInstance
         if (nextUrl != null) linkUrl = nextUrl
+        if (changedSource || changedPlayer) ElevateSubtitleRefreshHook.active()?.bindSource()
         if (changedSource) {
             // A new episode has its own selection state; a mirror change does not.
             if (changedInstance) SubtitleLanguageNormalizer.restoreAutomatic(f, nextInstance)

@@ -175,7 +175,8 @@ class ElevatePlugin : Plugin() {
                                         key == ElevateFeaturePrefs.ACTOR_GEMINI_API_KEY) {
                                         app?.let { syncActorTranslation(it, restart = true) }
                                     } else {
-                                        if (key == ElevateFeaturePrefs.SUBMAKER_URL ||
+                                        if (key == ElevateFeature.EMBEDDED_SUBTITLES.name ||
+                                            key == ElevateFeaturePrefs.SUBMAKER_URL ||
                                             key == ElevateFeaturePrefs.SUBMAKER_SEARCH ||
                                             key == ElevateFeaturePrefs.SUBMAKER_TRANSLATION) {
                                             subtitleRefresh?.stop()
@@ -499,7 +500,8 @@ class ElevatePlugin : Plugin() {
             nativeEpisodeOverlay?.stop()
             nativeEpisodeOverlay = null
         }
-        if (subMakerSearch || ElevateSubMaker.translationEnabled(application)) {
+        val manageEmbedded = enabled(ElevateFeature.EMBEDDED_SUBTITLES)
+        if (manageEmbedded || subMakerSearch || ElevateSubMaker.translationEnabled(application)) {
             if (ElevateSubMaker.translationEnabled(application)) {
                 if (subtitleSourceObserver == null) {
                     subtitleSourceObserver = ElevateSubtitleSourceObserver().also { it.start() }
@@ -543,7 +545,6 @@ class ElevatePlugin : Plugin() {
             subtitleLanguageNormalizer?.stop()
             subtitleLanguageNormalizer = null
         }
-        val manageEmbedded = enabled(ElevateFeature.EMBEDDED_SUBTITLES)
         if (manageEmbedded || panelEnabled || subMakerSearch) {
             if (embeddedSubtitles?.manageEmbedded != manageEmbedded) {
                 embeddedSubtitles?.stop()

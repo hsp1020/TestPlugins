@@ -1239,10 +1239,7 @@ internal class ElevatePlayerPanel(
         }
     }
 
-    private fun currentLink(): VideoLink? = runCatching {
-        GeneratorPlayer::class.java.getDeclaredField("currentSelectedLink")
-            .apply { isAccessible = true }.get(fragment) as? VideoLink
-    }.getOrNull()
+    private fun currentLink(): VideoLink? = ElevateHostAccess.currentLink(fragment)
 
     private fun sourceGroup(link: VideoLink, api: String): String {
         // A StremioC MainAPI may be renamed to the selected addon.
@@ -1557,9 +1554,9 @@ internal class ElevatePlayerPanel(
             }
             val selected = sub.url == current
             val refreshHook = ElevateSubtitleRefreshHook.active()
-            val entry = if (selected && ElevateSubMaker.canTranslate(ctx, sub))
+            val entry = if ((selected || sub.origin == SubtitleOrigin.EMBEDDED_IN_VIDEO) && ElevateSubMaker.canTranslate(ctx, sub))
                 ElevateSubtitleRefreshRegistry.entryFor(sub) else null
-            val refreshable = selected && refreshHook != null && entry != null
+            val refreshable = refreshHook != null && entry != null
             Row(label, { setSubtitle(sub) },
                 if (refreshable) ({ button: ImageButton ->
                     val accepted = ElevateSubtitleRefreshHook.active()?.refreshSelected(false, button, sub.url)
@@ -1630,6 +1627,7 @@ internal class ElevatePlayerPanel(
         subtitleTools.visibility = View.GONE
         updateSyncHeader(true)
         offsetBeforeSync = fragment.player.getSubtitleOffset()
+        ElevateSubtitleRefreshHook.active()?.prepareSync()
         panelContent(nativeSync)
         // The bottom_player_bar includes a large (invisible) preview area.
         // Anchor the buttons to the actual seek line instead of that container's top.
