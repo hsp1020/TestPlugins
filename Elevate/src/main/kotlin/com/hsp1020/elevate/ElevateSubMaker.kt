@@ -127,14 +127,19 @@ internal object ElevateSubMaker {
         val temp = File.createTempFile("subtitle-", ".tmp", file.parentFile)
         try {
             temp.writeBytes(bytes)
+            SubtitleSwitchDiagnostics.trFile("BRIDGE_TEMP", SubtitleSwitchDiagnostics.key(url), temp, "complete=$complete")
             kotlinx.coroutines.currentCoroutineContext().ensureActive()
             synchronized(translatedCache) {
-                if (!complete && File(file.path + ".complete").isFile) return
+                if (!complete && File(file.path + ".complete").isFile) {
+                    SubtitleSwitchDiagnostics.log("TR_BRIDGE_SKIP", "id=${SubtitleSwitchDiagnostics.key(url)} reason=ALREADY_COMPLETE")
+                    return
+                }
                 check(temp.renameTo(file)) { "Could not update translated subtitle" }
                 val entry = translatedCache.entries.firstOrNull { it.value.first.url == url }
                 if (entry != null) entry.setValue(entry.value.first.copy(mimeType = subtitleMime(bytes)) to !complete)
                 if (complete) markComplete(url)
             }
+            SubtitleSwitchDiagnostics.trPayload("BRIDGE_COMMITTED", SubtitleSwitchDiagnostics.key(url), bytes, "complete=$complete")
         } finally { temp.delete() }
     }
 
@@ -339,6 +344,7 @@ internal object ElevateSubMaker {
         val text = try {
             checkedText(response.bytes)
         } catch (e: IllegalStateException) {
+            SubtitleSwitchDiagnostics.log("TR_RESPONSE_INVALID", "id=${SubtitleSwitchDiagnostics.key(raw)} full=$full bytes=${response.bytes.size}")
             // A duplicate mobile-mode request can return a plain status message
             // without a subtitle filename while the primary request completes.
             if (full && response.disposition.isBlank()) throw PendingTranslation()
@@ -351,9 +357,14 @@ internal object ElevateSubMaker {
             !text.contains("04:00:00,000") && !text.contains("TRANSLATION IN PROGRESS", true)
         SubtitleSwitchDiagnostics.log("MAKE_HTTP_RESULT", "id=${SubtitleSwitchDiagnostics.key(raw)} full=$full complete=$complete " +
             "sentinel=${text.contains("04:00:00,000")} progress=${text.contains("TRANSLATION IN PROGRESS", true)} bytes=${response.bytes.size}")
+        SubtitleSwitchDiagnostics.trPayload("HTTP_RAW", SubtitleSwitchDiagnostics.key(raw), response.bytes,
+            "full=$full complete=$complete")
         if (full && !complete && response.disposition.contains("filename=\"translated_", true))
             throw IOException("SubMaker returned an incomplete or error subtitle")
-        return TranslationBody(text.toByteArray(Charsets.UTF_8), complete)
+        val normalized = text.toByteArray(Charsets.UTF_8)
+        SubtitleSwitchDiagnostics.trPayload("HTTP_NORMALIZED", SubtitleSwitchDiagnostics.key(raw), normalized,
+            "full=$full complete=$complete")
+        return TranslationBody(normalized, complete)
     }
 
     private fun readSourceText(context: Context, bytes: ByteArray, embeddedSource: Boolean): String {
@@ -423,6 +434,8 @@ internal object ElevateSubMaker {
         val bytes = sourceBytes?.takeIf { it.size <= MAX_BYTES }
             ?: ElevateSubtitleRefreshRegistry.readBytes(sub.getFixedUrl(), sub.headers, MAX_BYTES)
         val original = withContext(Dispatchers.Default) { readSourceText(context, bytes, embeddedSource) }
+        val sourceId = SubtitleSwitchDiagnostics.key(sub.url)
+        SubtitleSwitchDiagnostics.trPayload("SOURCE_READ", sourceId, bytes, "embedded=$embeddedSource")
         val sourceHash = digest(original)
         fun translationKey(hash: String) = digest(cfg.addon.toString() + "|" + hash + "|" + sourceLang + "|" + lang)
         val key = translationKey(sourceHash)
@@ -441,16 +454,21 @@ internal object ElevateSubMaker {
                 }
                 return Result(track, progressive)
             }
+            val localId = SubtitleSwitchDiagnostics.key(Uri.fromFile(path).toString())
+            val aliasId = SubtitleSwitchDiagnostics.key(ElevateSubMakerHook.aliasForUrl(Uri.fromFile(path).toString()))
+            SubtitleSwitchDiagnostics.log("TR_LINK", "source=$sourceId local=$localId alias=$aliasId media=$media sourceLang=$sourceLang target=$lang")
             val cached = synchronized(translatedCache) { translatedCache[key] }
             if (path.isFile && marker.isFile &&
                 System.currentTimeMillis() - marker.lastModified() < 7L * 86_400_000L) {
                 path.setLastModified(System.currentTimeMillis())
                 SubtitleSwitchDiagnostics.log("TRANSLATE_CACHE", "id=${SubtitleSwitchDiagnostics.key(sub.url)} complete=true")
+                SubtitleSwitchDiagnostics.trFile("CACHE_HIT", localId, path, "complete=true")
                 return@withTranslationKey remember(fileTrack(path, lang, suffix), false)
             }
             if (cached != null && cached.second && path.isFile &&
                 ElevateSubtitleRefreshRegistry.find(cached.first.url)?.bridge == true) {
                 SubtitleSwitchDiagnostics.log("TRANSLATE_CACHE", "id=${SubtitleSwitchDiagnostics.key(sub.url)} complete=false")
+                SubtitleSwitchDiagnostics.trFile("CACHE_HIT", localId, path, "complete=false")
                 return@withTranslationKey remember(cached.first, true)
             }
             marker.delete()
@@ -465,6 +483,8 @@ internal object ElevateSubMaker {
                 upload.put("metadata", JSONObject().put("sourceFormat", sourceFormat))
             }
             SubtitleSwitchDiagnostics.log("SOURCE_UPLOAD", "id=${SubtitleSwitchDiagnostics.key(sub.url)}")
+            SubtitleSwitchDiagnostics.trPayload("UPLOAD", sourceId, upload.getString("content").toByteArray(Charsets.UTF_8),
+                "route=save-embedded-subtitle local=$localId")
             val stored = try {
                 JSONObject(request(cfg.api("save-embedded-subtitle"), upload, 64 * 1024).bytes.toString(Charsets.UTF_8))
             } catch (e: HttpFailure) {
@@ -477,22 +497,29 @@ internal object ElevateSubMaker {
             }
             val remote = cacheKey?.let { cfg.addon.newBuilder().addPathSegment("translate")
                 .addPathSegment("xembed_" + it).addPathSegment(lang + ".srt").build().toString() }
+            SubtitleSwitchDiagnostics.log("TR_UPLOAD_RESULT", "source=$sourceId local=$localId remote=${SubtitleSwitchDiagnostics.key(remote)} supported=${stored != null} success=${stored?.optBoolean("success")} kept=${stored?.optBoolean("kept")}")
             val result = if (remote != null) fetchTranslation(remote) else {
                 check(original.length <= FILE_LIMIT) { "Subtitle exceeds file translation limit" }
                 val body = JSONObject().put("configStr", cfg.token).put("content", original)
                     .put("targetLanguage", lang)
                 if (sourceLang != "und") body.put("sourceLanguage", sourceLang)
                 SubtitleSwitchDiagnostics.log("TRANSLATE_FILE_HTTP", "id=${SubtitleSwitchDiagnostics.key(sub.url)} target=$lang")
-                val text = checkedText(request(cfg.api("translate-file"), body, long = true).bytes)
+                SubtitleSwitchDiagnostics.trPayload("UPLOAD", sourceId, body.getString("content").toByteArray(Charsets.UTF_8),
+                    "route=translate-file local=$localId")
+                val response = request(cfg.api("translate-file"), body, long = true)
+                val text = checkedText(response.bytes)
+                SubtitleSwitchDiagnostics.trPayload("HTTP_RAW", localId, response.bytes, "route=translate-file")
                 check(!text.contains("04:00:00,000") && !text.contains("TRANSLATION IN PROGRESS", true))
                 TranslationBody(text.toByteArray(Charsets.UTF_8), true)
             }
             val file = withContext(Dispatchers.IO) {
                 val tmp = File.createTempFile("subtitle-", ".tmp", dir)
                 try {
+                    SubtitleSwitchDiagnostics.trPayload("CACHE_INPUT", localId, result.bytes, "complete=${result.complete}")
                     tmp.writeBytes(result.bytes)
                     ensureActive()
                     check(tmp.renameTo(path)) { "Unable to store subtitle" }
+                    SubtitleSwitchDiagnostics.trFile("CACHE_STORED", localId, path, "complete=${result.complete}")
                     path
                 } finally { tmp.delete() }
             }
@@ -535,8 +562,10 @@ internal object ElevateSubMaker {
         if (file != null && file.isFile && File(file.parentFile, file.name + ".complete").isFile) {
             val bytes = file.readBytes()
             val text = checkedText(bytes)
-            if (!text.contains("04:00:00,000") && !text.contains("TRANSLATION IN PROGRESS", true))
+            if (!text.contains("04:00:00,000") && !text.contains("TRANSLATION IN PROGRESS", true)) {
+                SubtitleSwitchDiagnostics.trPayload("DOWNLOAD_CACHE", SubtitleSwitchDiagnostics.key(sub.url), bytes)
                 return@withContext bytes
+            }
         }
         val remote = if (local) ElevateSubtitleRefreshRegistry.find(sub.url)?.latestUrl else sub.url
         check(remote != null && isMakeUrl(remote)) { "Translation is not complete" }
@@ -552,6 +581,8 @@ internal object ElevateSubMaker {
                 if (result?.complete != true) delay(10_000L)
             }
             if (local) writeBridge(sub.url, result.bytes, true)
+            SubtitleSwitchDiagnostics.trPayload("DOWNLOAD_FINAL", SubtitleSwitchDiagnostics.key(sub.url), result.bytes,
+                "remote=${SubtitleSwitchDiagnostics.key(remote)}")
             result.bytes
         }
     }

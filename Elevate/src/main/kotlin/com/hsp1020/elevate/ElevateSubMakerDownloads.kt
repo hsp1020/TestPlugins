@@ -90,6 +90,8 @@ internal object ElevateSubMakerDownloads {
             if (track == null) throw IOException("Embedded subtitle expired")
             java.io.File(java.net.URI(track.url)).readBytes().also {
                 SubtitleSwitchDiagnostics.log("DL_BYTES_READY", "alias=${SubtitleSwitchDiagnostics.key(url)} bytes=${it.size}")
+                SubtitleSwitchDiagnostics.trPayload("DOWNLOAD_ORIGINAL", SubtitleSwitchDiagnostics.key(url), it,
+                    "local=${SubtitleSwitchDiagnostics.key(track.url)}")
             }
         }
         if (ElevateSubMakerHook.isLocal(url)) check(ElevateSubMaker.translationEnabled(ctx))
@@ -114,6 +116,7 @@ internal object ElevateSubMakerDownloads {
     // loopback URL for the completed bytes, never the addon token or headers.
     suspend fun externalUrl(ctx: Context, url: String, filename: String): String {
         val data = bytes(ctx, url)
+        SubtitleSwitchDiagnostics.trPayload("DELIVERY_EXTERNAL", SubtitleSwitchDiagnostics.key(url), data)
         return Relay.publish(data, filename)
     }
 
@@ -249,6 +252,8 @@ internal object ElevateSubMakerDownloads {
             }
         }
         if (chain.call().isCanceled()) throw IOException("Cancelled")
+        if (request.method == "GET") SubtitleSwitchDiagnostics.trPayload("DELIVERY_HTTP",
+            SubtitleSwitchDiagnostics.key(url), data, "local=$local")
         Response.Builder().request(request).protocol(Protocol.HTTP_1_1).code(200).message("OK")
             .header("Cache-Control", "no-store").header("Accept-Ranges", "none")
             .header("Content-Length", data.size.toString())

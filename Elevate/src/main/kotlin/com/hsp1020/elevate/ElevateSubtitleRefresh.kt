@@ -287,6 +287,9 @@ internal object ElevateSubtitleRefreshRegistry {
             else -> null
         }
         val bytes = translation?.bytes ?: readBytes(url, entry.headers, MAX_SUB_BYTES)
+        if (translation != null) SubtitleSwitchDiagnostics.trPayload("REFRESH_INPUT",
+            SubtitleSwitchDiagnostics.key(entry.originalUrl), bytes,
+            "remote=${SubtitleSwitchDiagnostics.key(url)} complete=${translation.complete}")
         check(bytes.isNotEmpty()) { "Empty subtitle" }
         val fingerprint = MessageDigest.getInstance("SHA-256").digest(bytes)
         if (previous != null && previous.fingerprint.contentEquals(fingerprint)) {
@@ -306,6 +309,7 @@ internal object ElevateSubtitleRefreshRegistry {
 
     suspend fun fromTranslation(fileUrl: String, complete: Boolean): Prepared = withContext(Dispatchers.IO) {
         val bytes = readBytes(fileUrl, emptyMap(), MAX_SUB_BYTES)
+        SubtitleSwitchDiagnostics.trPayload("PLAYBACK_FILE", SubtitleSwitchDiagnostics.key(fileUrl), bytes, "complete=$complete")
         decode(bytes, MessageDigest.getInstance("SHA-256").digest(bytes), complete)
     }
 

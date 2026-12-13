@@ -35,6 +35,67 @@ internal object SubtitleSwitchDiagnostics {
     fun log(event: String, data: String) {
         Log.i(TAG, "t=" + SystemClock.elapsedRealtime() + " event=" + event + " " + data)
     }
+    // Temporary translation integrity probe. Capture only subtitle payloads, never
+    // request JSON, URLs, headers or configuration. Identical bytes are emitted once.
+    private val trCaptured = LruCache<String, Boolean>(128)
+    private val trFileLock = Any()
+    fun trPayload(stage: String, identity: String, bytes: ByteArray, detail: String = "") {
+        runCatching {
+            val hash = java.security.MessageDigest.getInstance("SHA-256").digest(bytes)
+                .joinToString("") { "%02x".format(it.toInt() and 255) }
+            log("TR_PAYLOAD", "stage=$stage id=$identity sha256=$hash bytes=${bytes.size} $detail")
+            if (synchronized(trCaptured) { trCaptured.get(hash) != null }) return
+            val compressed = java.io.ByteArrayOutputStream().apply {
+                java.util.zip.GZIPOutputStream(this).use { it.write(bytes) }
+            }.toByteArray()
+            if (compressed.size <= 96 * 1024) {
+                val encoded = android.util.Base64.encodeToString(compressed, android.util.Base64.NO_WRAP)
+                val chunkSize = 1600
+                val count = (encoded.length + chunkSize - 1) / chunkSize
+                for (part in 0 until count) {
+                    log("TR_DATA", "sha256=$hash part=${part + 1}/$count gzip64=" +
+                        encoded.substring(part * chunkSize, minOf(encoded.length, (part + 1) * chunkSize)))
+                }
+            } else {
+                // Large payloads stay out of logcat. Use a bounded app cache directory.
+                val ctx = com.lagradost.cloudstream3.CloudStreamApp.context
+                    ?: error("No application context")
+                synchronized(trFileLock) {
+                    val dir = java.io.File(ctx.externalCacheDir ?: ctx.cacheDir, "elevate-subdiag")
+                    check(dir.isDirectory || dir.mkdirs())
+                    val file = java.io.File(dir, "$hash.bin")
+                    if (!file.isFile) {
+                        val temp = java.io.File.createTempFile("trace-", ".tmp", dir)
+                        try {
+                            temp.writeBytes(bytes)
+                            check(temp.renameTo(file))
+                        } finally { temp.delete() }
+                    }
+                    var total = 0L
+                    var kept = 0
+                    dir.listFiles()?.filter { it.extension == "bin" }
+                        ?.sortedByDescending { if (it == file) Long.MAX_VALUE else it.lastModified() }
+                        ?.forEach {
+                            if (kept < 16 && total + it.length() <= 32L * 1024 * 1024) {
+                                total += it.length()
+                                kept++
+                            } else if (it != file) it.delete()
+                        }
+                    log("TR_DATA_FILE", "sha256=$hash path=${file.absolutePath}")
+                }
+            }
+            synchronized(trCaptured) { trCaptured.put(hash, true) }
+        }.onFailure { log("TR_CAPTURE_ERROR", "stage=$stage id=$identity type=${it.javaClass.simpleName}") }
+    }
+
+    fun trFile(stage: String, identity: String, file: java.io.File, detail: String = "") {
+        runCatching {
+            if (!file.isFile || file.length() > 8L * 1024 * 1024) {
+                log("TR_FILE_UNAVAILABLE", "stage=$stage id=$identity size=${file.length()}")
+            } else trPayload(stage, identity, file.readBytes(), detail)
+        }.onFailure { log("TR_CAPTURE_ERROR", "stage=$stage id=$identity type=${it.javaClass.simpleName}") }
+    }
+
     fun changed(event: String, identity: String, data: String) {
         val id = event + ":" + identity
         if (synchronized(last) { last.put(id, data) } != data) log(event, data)
