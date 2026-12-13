@@ -132,7 +132,6 @@ internal class MatroskaText(private val read: suspend (List<LongRange>) -> List<
             for (i in start until end) n = (n shl 8) or (bytes[i].toLong() and 255)
             return n.also { require(it >= 0) }
         }
-        fun text() = String(bytes, start, end - start, Charsets.UTF_8)
         fun children() = sequence {
             var p = start
             while (p < end) {
@@ -151,95 +150,10 @@ internal class MatroskaText(private val read: suspend (List<LongRange>) -> List<
         return Element(id, start, minOf(Int.MAX_VALUE.toLong(), start + size).toInt(), this)
     }
 
-    internal data class Point(val time: Long, val duration: Long?, val cluster: Long, val relative: Long)
+    internal data class Point(val time: Long, val cluster: Long, val relative: Long)
     internal data class TrackIndex(val codec: String, val scale: Long, val points: List<Point>)
-    private data class Index(val tracks: Element, val cues: Element, val scale: Long, val base: Long)
-    private var index: Index? = null
 
-    private suspend fun bytes(p: Long, n: Int): ByteArray {
-        require(p >= 0 && n in 1..MAX && p < Long.MAX_VALUE - n)
-        return read(listOf(p until p + n)).single()
-    }
-
-    private suspend fun load(): Index {
-        val head = bytes(0, 16384)
-        val header = head.element(0)
-        require(header.id == 0x1a45dfa3L)
-        val segment = head.element(header.end)
-        require(segment.id == 0x18538067L)
-        val base = segment.start.toLong()
-        val positions = mutableMapOf<Long, Long>()
-        var p = segment.start
-        while (p < head.size - 12) {
-            val e = head.element(p)
-            positions[e.id] = p.toLong()
-            if (e.id == 0x1f43b675L || e.id == 0x114d9b74L) break
-            p = e.end
-        }
-        suspend fun table(id: Long): Element {
-            val pos = positions.getValue(id)
-            val first = if (pos <= head.size - 12) head.copyOfRange(pos.toInt(), head.size)
-                else bytes(pos, 8192)
-            val e = first.element(0)
-            require(e.id == id && e.end <= MAX)
-            if (e.end <= first.size) return e
-            val all = first + bytes(pos + first.size, e.end - first.size)
-            require(all.size == e.end)
-            return all.element(0)
-        }
-        if (0x114d9b74L in positions) {
-            for (entry in table(0x114d9b74).children().filter { it.id == 0x4dbbL }) {
-                val id = entry.child(0x53ab)?.number() ?: continue
-                val offset = entry.child(0x53ac)?.number() ?: continue
-                positions[id] = base + offset
-            }
-        }
-        require(0x1c53bb6bL in positions) { "No seekable subtitle index" }
-        val scale = table(0x1549a966).child(0x2ad7b1)?.number() ?: 1000000L
-        require(scale in 1..1000000000L)
-        return Index(table(0x1654ae6b), table(0x1c53bb6b), scale, base)
-    }
-
-    suspend fun extract(track: Int, native: TrackIndex? = null): ByteArray {
-        if (native != null) {
-            try {
-                return extractTrack(track, native, nativeIndex = true)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (_: Exception) {
-                // Incomplete native cues or unsupported blocks: retain the independent fallback.
-                currentCoroutineContext().ensureActive()
-            }
-        }
-        return extractTrack(track, loadTrack(track), nativeIndex = false)
-    }
-
-    private suspend fun loadTrack(track: Int): TrackIndex {
-        val idx = index ?: load().also { index = it }
-        val info = idx.tracks.children().first { it.id == 0xaeL && it.child(0xd7)?.number() == track.toLong() }
-        require(info.child(0x83)?.number() == 17L && info.child(0x6d80) == null)
-        val codec = requireNotNull(info.child(0x86)?.text())
-        require(codec in listOf("S_TEXT/UTF8", "S_TEXT/ASS", "S_TEXT/SSA", "S_TEXT/WEBVTT"))
-        fun ms(n: Long): Long {
-            require(n <= Long.MAX_VALUE / idx.scale)
-            return n * idx.scale / 1000000
-        }
-        val points = ArrayList<Point>()
-        for (cue in idx.cues.children().filter { it.id == 0xbbL }) {
-            for (loc in cue.children().filter { it.id == 0xb7L }) {
-                if (loc.child(0xf7)?.number() != track.toLong()) continue
-                val cluster = idx.base + loc.child(0xf1)!!.number()
-                val relative = loc.child(0xf0)?.number() ?: 0L
-                require(cluster > 0 && relative < Long.MAX_VALUE - cluster - MAX)
-                points.add(Point(ms(cue.child(0xb3)!!.number()), loc.child(0xb2)?.number()?.let(::ms),
-                    cluster, relative))
-                check(points.size <= 10000)
-            }
-        }
-        return TrackIndex(codec, idx.scale, points)
-    }
-
-    private suspend fun extractTrack(track: Int, index: TrackIndex, nativeIndex: Boolean): ByteArray {
+    suspend fun extract(track: Int, index: TrackIndex): ByteArray {
         val (codec, scale, points) = index
         require(codec in listOf("S_TEXT/UTF8", "S_TEXT/ASS", "S_TEXT/SSA", "S_TEXT/WEBVTT"))
         require(scale in 1..1000000000L && points.size in 1..10000)
@@ -267,7 +181,6 @@ internal class MatroskaText(private val read: suspend (List<LongRange>) -> List<
         }
         val out = StringBuilder()
         var count = 0
-        var indexInTrack = 0
         var payload = 0L
         for (batch in spans.chunked(64)) {
             currentCoroutineContext().ensureActive()
@@ -295,13 +208,9 @@ internal class MatroskaText(private val read: suspend (List<LongRange>) -> List<
                 val block = if (group.id == 0xa0L) group.child(0xa1)!! else group
                 val (id, offset) = data.vint(block.start, false)
                 require(id == track.toLong() && offset + 3 <= block.end && data[offset + 2].toInt() and 6 == 0)
-                indexInTrack++
-                val exactDuration = point.duration ?: (if (group.id == 0xa0L) group.child(0x9b)?.number()?.let(::ms) else null)
-                // CloudStream does not retain CueDuration. Consult raw Cues instead of
-                // estimating a duration when the native index and block cannot supply one.
-                if (nativeIndex) require(exactDuration != null)
-                val duration = exactDuration
-                    ?: minOf(3000L, (points.getOrNull(indexInTrack)?.time ?: Long.MAX_VALUE) - point.time)
+                // Match the native Matroska extractor: skip text samples without BlockDuration.
+                val duration = if (group.id == 0xa0L) group.child(0x9b)?.number()?.let(::ms) else null
+                if (duration == null) continue
                 var line = String(data, offset + 3, block.end - offset - 3, Charsets.UTF_8).trim()
                 if (codec == "S_TEXT/ASS" || codec == "S_TEXT/SSA") {
                     line = line.split(',', limit = 9).getOrNull(8)?.replace(tags, "")

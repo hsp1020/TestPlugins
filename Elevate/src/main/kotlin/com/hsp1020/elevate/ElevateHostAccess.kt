@@ -98,7 +98,7 @@ internal object ElevateHostAccess {
             val offset = relative.getLong(cue)
             // An unset relative position is not the start of a subtitle block.
             if (us < 0 || pos <= 0 || offset < 0) return null
-            points.add(MatroskaText.Point(us / 1000, null, pos, offset))
+            points.add(MatroskaText.Point(us / 1000, pos, offset))
         }
         return MatroskaText.TrackIndex(codec, scale, points)
     }

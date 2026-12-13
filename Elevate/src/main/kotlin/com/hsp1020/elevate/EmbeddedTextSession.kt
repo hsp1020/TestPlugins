@@ -105,6 +105,12 @@ internal class EmbeddedTextSession {
         val task = scope.async {
             try {
                 serial.withLock {
+                    val native = checkNotNull(ElevateHostAccess.matroskaIndex(f.playerView?.player, uri, key.track)) {
+                        "Native MKV subtitle index unavailable"
+                    }
+                    ensureActive()
+                    check(epoch == generation && episode == vm.state.instance &&
+                        ElevateHostAccess.currentLink(f)?.location() == uri)
                     val extractor = if (remote == null) null else reader ?: run {
                         val request = Request.Builder().url(remote.url).apply {
                             app.defaultHeaders.forEach { (k, v) -> header(k, v) }
@@ -112,10 +118,6 @@ internal class EmbeddedTextSession {
                         }.build()
                         MatroskaText.remote(app.baseClient, request).also { reader = it }
                     }
-                    val native = ElevateHostAccess.matroskaIndex(f.playerView?.player, uri, key.track)
-                    ensureActive()
-                    check(epoch == generation && episode == vm.state.instance &&
-                        ElevateHostAccess.currentLink(f)?.location() == uri)
                     val file = withContext(Dispatchers.IO) {
                         val bytes = withTimeout(90000L) {
                             if (extractor != null) extractor.extract(key.track, native)
@@ -143,7 +145,7 @@ internal class EmbeddedTextSession {
     }
 
     private suspend fun local(ctx: Context, location: String, track: Int,
-                              native: MatroskaText.TrackIndex?): ByteArray {
+                              native: MatroskaText.TrackIndex): ByteArray {
         val uri = Uri.parse(location)
         require(uri.scheme == "file" || uri.scheme == "content")
         return checkNotNull(ctx.contentResolver.openFileDescriptor(uri, "r")).use { fd ->
