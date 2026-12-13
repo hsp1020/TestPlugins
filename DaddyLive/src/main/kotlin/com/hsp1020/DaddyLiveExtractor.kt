@@ -57,6 +57,16 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import java.util.concurrent.TimeUnit
+import okhttp3.Call
+import okhttp3.Connection
+import okhttp3.ConnectionPool
+import okhttp3.EventListener
+import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import okhttp3.Request
+import okhttp3.Response
+import kotlinx.coroutines.runInterruptible
 import org.json.JSONObject
 import org.json.JSONTokener
 import org.json.JSONArray
@@ -75,6 +85,38 @@ class DaddyLiveExtractor : ExtractorApi() {
             val host = runCatching { Uri.parse(address).host }.getOrNull() ?: "-"
             val ms = started?.let { now() - it } ?: -1L
             android.util.Log.i("DaddyLiveTrace", "stage=$stage host=$host key=${UrlKey.pathKey(address)} ms=$ms $detail")
+        }
+
+        fun headers(response: Response): String {
+            val wire = response.networkResponse ?: response
+            fun header(name: String) = wire.header(name)?.take(100) ?: "-"
+            return "http=${response.code} protocol=${response.protocol} type=${header("Content-Type")} encoding=${header("Content-Encoding")} length=${header("Content-Length")} transfer=${header("Transfer-Encoding")} network=${response.networkResponse != null} cache=${response.cacheResponse != null}"
+        }
+
+        private fun hex(bytes: ByteArray): String =
+            bytes.joinToString("") { "%02x".format(it.toInt() and 255) }
+
+        fun textInfo(html: String): String {
+            val bytes = html.toByteArray(Charsets.UTF_8)
+            return "utf8Bytes=${bytes.size} sha256=${hex(MessageDigest.getInstance("SHA-256").digest(bytes))}"
+        }
+
+        // Count/hash decoded bytes without keeping an additional full HTML copy.
+        fun body(input: InputStream, address: String, mode: String, started: Long) {
+            val hash = MessageDigest.getInstance("SHA-256")
+            val buffer = ByteArray(8192)
+            var count = 0L
+            var complete = false
+            try {
+                while (count < 5_000_000L) {
+                    val n = input.read(buffer, 0, minOf(buffer.size.toLong(), 5_000_000L - count).toInt())
+                    if (n < 0) { complete = true; break }
+                    hash.update(buffer, 0, n)
+                    count += n
+                }
+            } finally {
+                log("HTTP_PROBE_BODY", address, "mode=$mode complete=$complete bytes=$count sha256=${hex(hash.digest())}", started)
+            }
         }
     }
 
@@ -130,6 +172,137 @@ class DaddyLiveExtractor : ExtractorApi() {
         val url: String
     )
 
+    // Temporary failure-only matrix: do not replace app.baseClient or alter global TLS/DNS.
+    private suspend fun comparePageHttp(candidates: List<PlayerCandidate>, entryUrl: String,
+                                        isCurrent: () -> Boolean) = withContext(Dispatchers.IO) {
+        val sample = candidates.first()
+        val headers = pageHeaders(entryUrl, originOf(entryUrl) ?: mainUrl)
+        val timeout = 10L
+        fun configure(builder: OkHttpClient.Builder) = builder
+            .callTimeout(timeout, TimeUnit.SECONDS).connectTimeout(timeout, TimeUnit.SECONDS)
+            .readTimeout(timeout, TimeUnit.SECONDS).writeTimeout(timeout, TimeUnit.SECONDS)
+
+        suspend fun probe(client: OkHttpClient, candidate: PlayerCandidate, mode: String,
+                          encoding: String? = null) {
+            currentCoroutineContext().ensureActive()
+            if (!isCurrent()) return
+            val address = candidate.url
+            val started = DLiveTrace.now()
+            val trace = object : EventListener() {
+                override fun connectionAcquired(call: Call, connection: Connection) {
+                    DLiveTrace.log("HTTP_PROBE_CONNECTION", address,
+                        "mode=$mode ip=${connection.route().socketAddress.address?.hostAddress} protocol=${connection.protocol()} connection=${System.identityHashCode(connection)}", started)
+                }
+                override fun responseHeadersEnd(call: Call, response: Response) {
+                    DLiveTrace.log("HTTP_PROBE_WIRE_HEADERS", address,
+                        "mode=$mode ${DLiveTrace.headers(response)}", started)
+                }
+                override fun responseBodyEnd(call: Call, byteCount: Long) {
+                    DLiveTrace.log("HTTP_PROBE_WIRE_BODY", address, "mode=$mode bytes=$byteCount", started)
+                }
+            }
+            val request = Request.Builder().url(address).apply {
+                headers.forEach { (key, value) -> header(key, value) }
+                if (encoding != null) header("Accept-Encoding", encoding)
+            }.build()
+            val call = client.newBuilder().eventListener(trace).build().newCall(request)
+            DLiveTrace.log("HTTP_PROBE", address, "mode=$mode event=START timeout=$timeout")
+            try {
+                runInterruptible(Dispatchers.IO) {
+                    call.execute().use { response ->
+                        DLiveTrace.log("HTTP_PROBE_HEADERS", address,
+                            "mode=$mode ${DLiveTrace.headers(response)}", started)
+                        if (response.isSuccessful) {
+                            val input = response.body.byteStream()
+                            // Explicit gzip disables transparent decoding. Decode once here.
+                            if (encoding == "gzip" && response.header("Content-Encoding").equals("gzip", true)) {
+                                GZIPInputStream(input).use { DLiveTrace.body(it, address, mode, started) }
+                            } else {
+                                input.use { DLiveTrace.body(it, address, mode, started) }
+                            }
+                        }
+                    }
+                }
+                DLiveTrace.log("HTTP_PROBE", address, "mode=$mode event=END", started)
+            } catch (e: CancellationException) {
+                call.cancel()
+                throw e
+            } catch (e: Exception) {
+                currentCoroutineContext().ensureActive()
+                DLiveTrace.log("HTTP_PROBE", address, "mode=$mode error=${e.javaClass.simpleName}", started)
+            }
+        }
+
+        // Repeat the exact NiceHttp text read in isolation; compare with its raw byte stream.
+        for (raw in listOf(false, true)) {
+            if (!isCurrent()) return@withContext
+            val mode = if (raw) "app_raw" else "app_text_single"
+            val started = DLiveTrace.now()
+            var phase = "request"
+            DLiveTrace.log("HTTP_PROBE", sample.url, "mode=$mode event=START timeout=$timeout")
+            try {
+                val response = app.get(sample.url, headers = headers, timeout = timeout)
+                DLiveTrace.log("HTTP_PROBE_HEADERS", sample.url,
+                    "mode=$mode ${DLiveTrace.headers(response.okhttpResponse)}", started)
+                phase = "body"
+                response.okhttpResponse.use {
+                    if (response.isSuccessful) runInterruptible(Dispatchers.IO) {
+                        if (raw) response.body.byteStream().use {
+                            DLiveTrace.body(it, sample.url, mode, started)
+                        } else {
+                            DLiveTrace.log("HTTP_PROBE_BODY", sample.url,
+                                "mode=$mode complete=true ${DLiveTrace.textInfo(response.text)}", started)
+                        }
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                currentCoroutineContext().ensureActive()
+                DLiveTrace.log("HTTP_PROBE", sample.url, "mode=$mode phase=$phase error=${e.javaClass.simpleName}", started)
+            }
+        }
+
+        // Direct calls retaining app settings, with shared versus fresh pool.
+        val shared = configure(app.baseClient.newBuilder()).build()
+        val fresh = configure(app.baseClient.newBuilder()).connectionPool(ConnectionPool()).build()
+        val independent = configure(OkHttpClient.Builder()).build()
+        try {
+            probe(shared, sample, "app_pool")
+            probe(fresh, sample, "fresh_pool")
+            probe(independent, sample, "independent_single")
+            probe(independent, sample, "independent_reuse")
+            for (mode in listOf("http1_only", "gzip_explicit", "identity")) {
+                val isolated = independent.newBuilder().connectionPool(ConnectionPool()).apply {
+                    if (mode == "http1_only") protocols(listOf(Protocol.HTTP_1_1))
+                }.build()
+                try {
+                    probe(isolated, sample, mode, when (mode) {
+                        "gzip_explicit" -> "gzip"
+                        "identity" -> "identity"
+                        else -> null
+                    })
+                } finally {
+                    isolated.connectionPool.evictAll()
+                }
+            }
+            val parallel = independent.newBuilder().connectionPool(ConnectionPool()).build()
+            try {
+                supervisorScope {
+                    candidates.take(3).forEach { candidate ->
+                        launch { probe(parallel, candidate, "independent_parallel_${candidate.player}") }
+                    }
+                }
+            } finally {
+                parallel.connectionPool.evictAll()
+            }
+        } finally {
+            // Never evict/shut down the app's shared pool or dispatcher.
+            fresh.connectionPool.evictAll()
+            independent.connectionPool.evictAll()
+        }
+    }
+
     override suspend fun getUrl(
         url: String,
         referer: String?,
@@ -175,6 +348,40 @@ class DaddyLiveExtractor : ExtractorApi() {
         val next = AtomicInteger(workers)
         val callbackMutex = Mutex()
         val callbackContext = currentCoroutineContext()
+        val pageReads = AtomicInteger()
+        val published = AtomicInteger()
+
+        suspend fun publish(candidate: PlayerCandidate, link: ExtractorLink, sourceName: String) {
+            val original = if (candidate.player == "player")
+                DaddyLiveDembed.wrapDirectHls(link, episodeEpoch) else link
+            // Keep stream/watch names distinct even when their Dembed URL and WebView are shared.
+            val playing = newExtractorLink(
+                candidate.player, sourceName,
+                if (original.url.startsWith("http://127.0.0.1:"))
+                    Uri.parse(original.url).buildUpon()
+                        .appendQueryParameter("source", candidate.player).build().toString()
+                else original.url,
+                original.type
+            ) {
+                this.referer = original.referer
+                quality = original.quality
+                headers = original.headers
+                extractorData = original.extractorData
+                audioTracks = original.audioTracks
+            }
+            callbackMutex.lock()
+            try {
+                withContext(callbackContext) {
+                    if (DaddyLiveDembed.isEpisodeCurrent(entryUrl, episodeEpoch)) {
+                        callback(playing)
+                        published.incrementAndGet()
+                    }
+                }
+            } finally {
+                callbackMutex.unlock()
+            }
+        }
+
         supervisorScope {
             repeat(workers) { slot ->
                 launch(Dispatchers.IO) {
@@ -186,35 +393,12 @@ class DaddyLiveExtractor : ExtractorApi() {
                         try {
                             val sourceName = "${selected.channelName} - ${candidate.player}"
                             val link = withTimeoutOrNull(35000L) {
-                                extractVideo(candidate.url, sourceName, entryUrl, sharedDembed)
+                                extractVideo(candidate.url, sourceName, entryUrl, sharedDembed,
+                                    onPageRead = { pageReads.incrementAndGet() })
                             }
                             DLiveTrace.log("PLAYER", candidate.url, "player=${candidate.player} result=${if (link == null) "NO_LINK" else "LINK"} current=${DaddyLiveDembed.isEpisodeCurrent(entryUrl, episodeEpoch)}", candidateStarted)
                             if (link != null && DaddyLiveDembed.isEpisodeCurrent(entryUrl, episodeEpoch)) {
-                                val original = if (candidate.player == "player")
-                                    DaddyLiveDembed.wrapDirectHls(link, episodeEpoch) else link
-                                // Keep stream/watch names distinct even when their Dembed URL and WebView are shared.
-                                val playing = newExtractorLink(
-                                    candidate.player, sourceName,
-                                    if (original.url.startsWith("http://127.0.0.1:"))
-                                        Uri.parse(original.url).buildUpon()
-                                            .appendQueryParameter("source", candidate.player).build().toString()
-                                    else original.url,
-                                    original.type
-                                ) {
-                                    this.referer = original.referer
-                                    quality = original.quality
-                                    headers = original.headers
-                                    extractorData = original.extractorData
-                                    audioTracks = original.audioTracks
-                                }
-                                callbackMutex.lock()
-                                try {
-                                    withContext(callbackContext) {
-                                        if (DaddyLiveDembed.isEpisodeCurrent(entryUrl, episodeEpoch)) callback(playing)
-                                    }
-                                } finally {
-                                    callbackMutex.unlock()
-                                }
+                                publish(candidate, link, sourceName)
                             }
                         } catch (cancel: CancellationException) {
                             DLiveTrace.log("PLAYER", candidate.url, "player=${candidate.player} result=CANCELLED", candidateStarted)
@@ -226,6 +410,43 @@ class DaddyLiveExtractor : ExtractorApi() {
                     }
                 }
             }
+        }
+        // Only when the initial extraction failed before ANY complete player HTML read.
+        // Keep the normal six-player path and its timeout unchanged.
+        if (pageReads.get() == 0 && published.get() == 0 &&
+            DaddyLiveDembed.isEpisodeCurrent(entryUrl, episodeEpoch)) {
+            DLiveTrace.log("HTTP_PROBE", entryUrl, "event=MATRIX_START")
+            try {
+                comparePageHttp(candidates, entryUrl) {
+                    DaddyLiveDembed.isEpisodeCurrent(entryUrl, episodeEpoch)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                DLiveTrace.log("HTTP_PROBE", entryUrl, "event=MATRIX_ERROR type=${e.javaClass.simpleName}")
+            }
+            if (DaddyLiveDembed.isEpisodeCurrent(entryUrl, episodeEpoch)) {
+                val candidate = candidates.first()
+                val started = DLiveTrace.now()
+                val sourceName = "${selected.channelName} - ${candidate.player}"
+                DLiveTrace.log("PLAYER_RETRY", candidate.url, "event=START timeout=120")
+                try {
+                    val link = withContext(Dispatchers.IO) {
+                        withTimeoutOrNull(155000L) {
+                            extractVideo(candidate.url, sourceName, entryUrl, sharedDembed,
+                                timeoutSeconds = 120L, onPageRead = { pageReads.incrementAndGet() })
+                        }
+                    }
+                    DLiveTrace.log("PLAYER_RETRY", candidate.url, "result=${if (link == null) "NO_LINK" else "LINK"}", started)
+                    if (link != null && DaddyLiveDembed.isEpisodeCurrent(entryUrl, episodeEpoch))
+                        publish(candidate, link, sourceName)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    DLiveTrace.log("PLAYER_RETRY", candidate.url, "error=${e.javaClass.simpleName}", started)
+                }
+            }
+            DLiveTrace.log("HTTP_PROBE", entryUrl, "event=MATRIX_END pageReads=${pageReads.get()} published=${published.get()}")
         }
         DLiveTrace.log("EXTRACT", entryUrl, "event=END", extractionStarted)
     }
@@ -255,9 +476,10 @@ class DaddyLiveExtractor : ExtractorApi() {
             )
 
 
-            DLiveTrace.log("ENTRY_HTTP", entryUrl, "http=${response.code}", started)
+            DLiveTrace.log("ENTRY_HTTP", entryUrl, DLiveTrace.headers(response.okhttpResponse), started)
             if (response.isSuccessful) {
-                val html = response.text
+                val html = response.okhttpResponse.use { response.text }
+                DLiveTrace.log("ENTRY_BODY", entryUrl, "event=END ${DLiveTrace.textInfo(html)}", started)
 
                 // 1) HTML 안의 실제 stream-<id>.php URL을 직접 수집.
                 val urlPatterns = listOf(
@@ -359,9 +581,12 @@ class DaddyLiveExtractor : ExtractorApi() {
         url: String,
         sourceName: String,
         parentReferer: String?,
-        sharedDembed: ConcurrentHashMap<String, CompletableDeferred<ExtractorLink?>> = ConcurrentHashMap()
+        sharedDembed: ConcurrentHashMap<String, CompletableDeferred<ExtractorLink?>> = ConcurrentHashMap(),
+        timeoutSeconds: Long = 10L,
+        onPageRead: (() -> Unit)? = null
     ): ExtractorLink? {
         val started = DLiveTrace.now()
+        var stage = "request"
         try {
             currentCoroutineContext().ensureActive()
 
@@ -379,18 +604,25 @@ class DaddyLiveExtractor : ExtractorApi() {
                     parentUrl = referer,
                     parentOrigin = refererOrigin
                 ),
-                timeout = 10
+                timeout = timeoutSeconds
             )
 
-
-            DLiveTrace.log("PLAYER_HTTP", url, "http=${response.code}", started)
+            DLiveTrace.log("PLAYER_HTTP", url, DLiveTrace.headers(response.okhttpResponse), started)
             if (!response.isSuccessful) {
+                response.okhttpResponse.close()
                 return null
             }
 
+            stage = "body"
+            val bodyStarted = DLiveTrace.now()
+            DLiveTrace.log("PLAYER_BODY", url, "event=START timeout=$timeoutSeconds", started)
+            val html = response.okhttpResponse.use { response.text }
+            onPageRead?.invoke()
+            DLiveTrace.log("PLAYER_BODY", url, "event=END ${DLiveTrace.textInfo(html)} totalMs=${DLiveTrace.now() - started}", bodyStarted)
+            stage = "parse"
             val link = parseAndExtract(
                 pageUrl = url,
-                pageHtml = response.text,
+                pageHtml = html,
                 sourceName = sourceName,
                 depth = 0,
                 visited = linkedSetOf(),
@@ -401,13 +633,13 @@ class DaddyLiveExtractor : ExtractorApi() {
         } catch (e: CancellationException) {
             throw e
         } catch (e: SocketTimeoutException) {
-            DLiveTrace.log("PLAYER_HTTP", url, "error=${e.javaClass.simpleName}", started)
+            DLiveTrace.log("PLAYER_HTTP", url, "phase=$stage error=${e.javaClass.simpleName}", started)
             return null
         } catch (e: IOException) {
-            DLiveTrace.log("PLAYER_HTTP", url, "error=${e.javaClass.simpleName}", started)
+            DLiveTrace.log("PLAYER_HTTP", url, "phase=$stage error=${e.javaClass.simpleName}", started)
             return null
         } catch (e: Exception) {
-            DLiveTrace.log("PLAYER_HTTP", url, "error=${e.javaClass.simpleName}", started)
+            DLiveTrace.log("PLAYER_HTTP", url, "phase=$stage error=${e.javaClass.simpleName}", started)
             return null
         }
     }
