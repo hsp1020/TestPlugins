@@ -33,6 +33,16 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.RequestBody.Companion.toRequestBody
 import java.util.Locale
 
+internal const val GEMINI_MODEL = "gemini-3.1-flash-lite"
+internal const val GEMINI_ENDPOINT = "https://generativelanguage.googleapis.com/v1beta/models/$GEMINI_MODEL:generateContent"
+internal val geminiHttpGate = Semaphore(3)
+
+internal fun geminiTextSchema() = JSONObject().put("type", "ARRAY").put("items",
+    JSONObject().put("type", "OBJECT").put("properties", JSONObject()
+        .put("id", JSONObject().put("type", "INTEGER"))
+        .put("text", JSONObject().put("type", "STRING")))
+        .put("required", JSONArray(listOf("id", "text"))))
+
 internal enum class TranslationEngine {
     None, Auto, Google, Papago, Gemini;
 
@@ -95,10 +105,8 @@ internal class ElevateTranslation(
 ) {
     private companion object {
         const val GEMINI_MAX_ITEMS = 200
-        const val GEMINI_MODEL = "gemini-3.1-flash-lite"
         val workGate = Semaphore(6)
         val normalHttpGate = Semaphore(6)
-        val geminiHttpGate = Semaphore(3)
     }
 
     private val gemini = engine == TranslationEngine.Gemini
@@ -355,11 +363,6 @@ internal class ElevateTranslation(
             chunks.forEachIndexed { id, chunk ->
                 items.put(JSONObject().put("id", id).put("type", chunk.source.type.tag).put("text", chunk.text))
             }
-            val schema = JSONObject().put("type", "ARRAY").put("items",
-                JSONObject().put("type", "OBJECT").put("properties", JSONObject()
-                    .put("id", JSONObject().put("type", "INTEGER"))
-                    .put("text", JSONObject().put("type", "STRING")))
-                    .put("required", JSONArray(listOf("id", "text"))))
             val referenceJson = reference?.json()?.takeIf { it.length() > 0 }
             val input = if (referenceJson == null) items.toString()
                 else JSONObject().put("context", referenceJson).put("items", items).toString()
@@ -389,10 +392,10 @@ internal class ElevateTranslation(
                     .put("temperature", 0.8)
                     .put("thinkingConfig", JSONObject().put("thinkingLevel", "MINIMAL"))
                     .put("responseMimeType", "application/json")
-                    .put("responseSchema", schema)
+                    .put("responseSchema", geminiTextSchema())
                     .put("maxOutputTokens", 16384))
             val response = app.post(
-                "https://generativelanguage.googleapis.com/v1beta/models/" + GEMINI_MODEL + ":generateContent",
+                GEMINI_ENDPOINT,
                 headers = mapOf("x-goog-api-key" to geminiKey),
                 requestBody = payload.toString().toRequestBody("application/json".toMediaType()),
                 cacheTime = 0, timeout = 30L)

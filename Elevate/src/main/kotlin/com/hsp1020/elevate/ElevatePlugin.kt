@@ -176,9 +176,7 @@ class ElevatePlugin : Plugin() {
                                         app?.let { syncActorTranslation(it, restart = true) }
                                     } else {
                                         if (key == ElevateFeature.EMBEDDED_SUBTITLES.name ||
-                                            key == ElevateFeaturePrefs.SUBMAKER_URL ||
-                                            key == ElevateFeaturePrefs.SUBMAKER_SEARCH ||
-                                            key == ElevateFeaturePrefs.SUBMAKER_TRANSLATION) {
+                                            ElevateFeaturePrefs.isSubtitleKey(key)) {
                                             subtitleRefresh?.stop()
                                             subtitleRefresh = null
                                         }

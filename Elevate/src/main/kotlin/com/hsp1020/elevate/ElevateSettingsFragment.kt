@@ -92,7 +92,7 @@ internal enum class ElevateFeature(
     COMPACT_PLAYER_CONTROLS("Playback & Subtitles", "Compact Player Controls",
         "Show compact icon-only player controls when player button names are hidden."),
     SUBTITLE_SEARCH_TRANSLATION("Playback & Subtitles", "Subtitle Search & Translation",
-        "Search for subtitles and translate external or embedded text subtitles using SubMaker."),
+        "Search for original subtitles with SubMaker or translate text subtitles with Gemini."),
     EMBEDDED_SUBTITLES("Playback & Subtitles", "Embedded Subtitle Management",
         "Auto-select preferred embedded subtitles. Extract selected MKV text tracks for sync and reuse across sources in this episode."),
     SUBTITLE_LANGUAGE_NAMES("Playback & Subtitles", "Subtitle Language Names",
@@ -128,12 +128,15 @@ internal object ElevateFeaturePrefs {
     const val GEMINI_API_KEY = "GEMINI_API_KEY"
     const val ACTOR_TRANSLATION_ENGINE = "ACTOR_TRANSLATION_ENGINE"
     const val ACTOR_GEMINI_API_KEY = "ACTOR_GEMINI_API_KEY"
+    const val SUBTITLE_GEMINI_API_KEY = "SUBTITLE_GEMINI_API_KEY"
+    const val SUBTITLE_TARGETS = "SUBTITLE_TARGETS"
     const val SUBMAKER_URL = "SUBMAKER_URL"
     const val SUBMAKER_SEARCH = "SUBMAKER_SEARCH"
     const val SUBMAKER_TRANSLATION = "SUBMAKER_TRANSLATION"
     const val METADATA_SWAP_ADDON_URL = "METADATA_SWAP_ADDON_URL"
     fun isSubtitleKey(key: String?) = key == SUBMAKER_SEARCH ||
-        key == SUBMAKER_TRANSLATION || key == SUBMAKER_URL
+        key == SUBMAKER_TRANSLATION || key == SUBMAKER_URL ||
+        key == SUBTITLE_GEMINI_API_KEY || key == SUBTITLE_TARGETS
 
     fun defaultEnabled(@Suppress("UNUSED_PARAMETER") feature: ElevateFeature): Boolean = false
     fun enabled(context: Context, feature: ElevateFeature): Boolean =
@@ -321,8 +324,8 @@ class ElevateSettingsFragment(private val host: FragmentActivity) {
         callback?.invoke()
         if (!host.isFinishing && !host.isDestroyed && host.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED) &&
             initialSubtitles != subtitleSettings()) {
-            AlertDialog.Builder(host).setTitle("SubMaker")
-                .setMessage("Restart CloudStream completely to refresh cached subtitles after changing SubMaker settings.")
+            AlertDialog.Builder(host).setTitle("Subtitles")
+                .setMessage("Restart CloudStream completely to refresh cached subtitles after changing subtitle settings.")
                 .setPositiveButton(android.R.string.ok, null).show()
         }
     }
@@ -370,6 +373,22 @@ class ElevateSettingsFragment(private val host: FragmentActivity) {
         }
         var savePosterSettings: (() -> Unit)? = null
         val saveGeminiKeys = mutableListOf<() -> Unit>()
+        fun geminiField(keyPreference: String, label: String): View {
+            val keyInput = EditText(ctx).apply {
+                hint = label
+                inputType = android.text.InputType.TYPE_CLASS_TEXT or
+                    android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
+                isSingleLine = true
+                applyElevateSettingsField()
+                setText(preferences.getString(keyPreference, "").orEmpty())
+            }
+            saveGeminiKeys.add {
+                val key = keyInput.text.toString().trim()
+                if (preferences.getString(keyPreference, "").orEmpty() != key)
+                    preferences.edit().putString(keyPreference, key).apply()
+            }
+            return elevateApiKeyField(keyInput)
+        }
         ElevateFeature.entries.groupBy { it.section }.forEach { (section, features) ->
             content.addView(TextView(ctx).apply {
                 text = section
@@ -482,7 +501,7 @@ class ElevateSettingsFragment(private val host: FragmentActivity) {
                     LinearLayout(ctx).apply {
                         orientation = LinearLayout.VERTICAL
                         setPaddingRelative(dp(24), 0, 0, dp(ELEVATE_SETTINGS_GROUP_GAP_DP))
-                        addView(urlInput(ElevateFeaturePrefs.SUBMAKER_URL, "SubMaker manifest.json URL"),
+                        addView(urlInput(ElevateFeaturePrefs.SUBMAKER_URL, "SubMaker manifest.json URL (search only)"),
                             LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(ELEVATE_SETTINGS_FIELD_HEIGHT_DP)))
                         addView(TextView(ctx).apply {
                             text = "Subtitle Options"
@@ -491,9 +510,9 @@ class ElevateSettingsFragment(private val host: FragmentActivity) {
                         })
                         for ((key, title, description) in listOf(
                             Triple(ElevateFeaturePrefs.SUBMAKER_SEARCH, "Subtitle Search",
-                                "Automatically load original and translated subtitles from SubMaker."),
+                                "Automatically load original subtitles from SubMaker."),
                             Triple(ElevateFeaturePrefs.SUBMAKER_TRANSLATION, "Subtitle Translation",
-                                "Translate external and embedded MKV text subtitles and refresh ongoing translations.")
+                                "Send external or embedded text dialogue directly to Gemini. Leave target languages blank to use the app language.")
                         )) {
                             val item = LinearLayout(ctx).apply {
                                 orientation = LinearLayout.HORIZONTAL
@@ -523,6 +542,20 @@ class ElevateSettingsFragment(private val host: FragmentActivity) {
                             }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT,
                                 ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginStart = dp(12) })
                             addView(item)
+                        }
+                        addView(geminiField(ElevateFeaturePrefs.SUBTITLE_GEMINI_API_KEY, "Subtitle Gemini API Key"),
+                            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(ELEVATE_SETTINGS_FIELD_HEIGHT_DP)))
+                        val targets = EditText(ctx).apply {
+                            hint = "Target languages (e.g. ko, en, ja)"
+                            isSingleLine = true
+                            applyElevateSettingsField()
+                            setText(preferences.getString(ElevateFeaturePrefs.SUBTITLE_TARGETS, ""))
+                        }
+                        addView(targets, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
+                            dp(ELEVATE_SETTINGS_FIELD_HEIGHT_DP)))
+                        saveGeminiKeys.add {
+                            preferences.edit().putString(ElevateFeaturePrefs.SUBTITLE_TARGETS,
+                                targets.text.toString().trim()).apply()
                         }
                     }
                 } else null
@@ -581,21 +614,8 @@ class ElevateSettingsFragment(private val host: FragmentActivity) {
                             applyElevateSettingsText(14f, 400, 18f)
                             setPadding(0, dp(ELEVATE_SETTINGS_GROUP_GAP_DP), 0, dp(ELEVATE_SETTINGS_LABEL_GAP_DP))
                         })
-                        val keyInput = EditText(ctx).apply {
-                            hint = "Gemini API Key"
-                            inputType = android.text.InputType.TYPE_CLASS_TEXT or
-                                android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
-                            isSingleLine = true
-                            applyElevateSettingsField()
-                            setText(preferences.getString(keyPreference, "").orEmpty())
-                        }
-                        val keyField = elevateApiKeyField(keyInput).apply {
+                        val keyField = geminiField(keyPreference, "Gemini API Key").apply {
                             visibility = if (selected == TranslationEngine.Gemini) View.VISIBLE else View.GONE
-                        }
-                        saveGeminiKeys.add {
-                            val key = keyInput.text.toString().trim()
-                            if (preferences.getString(keyPreference, "").orEmpty() != key)
-                                preferences.edit().putString(keyPreference, key).apply()
                         }
                         addView(Spinner(ctx).apply {
                             useElevateSettingsDropdown(ctx, engines.map { it.name }, settingsStyle = true)

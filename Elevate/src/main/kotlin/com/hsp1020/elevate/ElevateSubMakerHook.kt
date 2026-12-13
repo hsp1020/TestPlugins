@@ -402,7 +402,7 @@ internal object ElevateSubMakerHook {
 
     private fun registered(ctx: Context, key: Pair<String, Int>): List<SubtitleData> {
         val original = embeddedEnabled(ctx)
-        val config = if (ElevateSubMaker.translationEnabled(ctx)) ElevateSubMaker.configId(ctx) else null
+        val config = if (ElevateSubMaker.translationEnabled(ctx)) GeminiSubtitles.VERSION else null
         if (!original && config == null) return emptyList()
         return index(ctx).all.mapNotNull { (name, raw) ->
             val meta = runCatching { JSONObject(raw as String) }.getOrNull() ?: return@mapNotNull null
@@ -430,7 +430,7 @@ internal object ElevateSubMakerHook {
         if (!ElevateSubMaker.translationEnabled(ctx)) return null
         if (!name.matches(Regex("[a-f0-9]{64}\\.srt"))) return null
         val meta = saved ?: index(ctx).getString(name, null)?.let { JSONObject(it) } ?: return null
-        if (meta.optString("config") != ElevateSubMaker.configId(ctx)) return null
+        if (meta.optString("config") != GeminiSubtitles.VERSION) return null
         val file = File(ctx.cacheDir, "elevate-submaker/$name")
         val local = Uri.fromFile(file).toString()
         val marker = File(file.path + ".complete")
