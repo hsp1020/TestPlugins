@@ -517,7 +517,7 @@ internal class SubtitleLanguageNormalizer(private val application: Application) 
             val details = stremioDetailCache()
             val localize = ElevateFeaturePrefs.enabled(context, ElevateFeature.SUBTITLE_LANGUAGE_NAMES)
             val appLanguage = appLanguage(context)
-            data class Row(val index: Int, val language: String, val suffix: String, val priority: Long, val rank: Long)
+            data class Row(val index: Int, val language: String, val suffix: String, val priority: Long, val rank: Long, val embedded: Boolean)
 
             val rows = subs.mapIndexedNotNull { index, sub ->
                 if (!isSelectable(sub)) {
@@ -529,18 +529,32 @@ internal class SubtitleLanguageNormalizer(private val application: Application) 
                 val priority = when {
                     matchesPreference(sub, appLanguage) -> 0L
                     rank in SUBMAKER_BASE until ADDON_BASE -> 1L
-                    ElevateSubMakerHook.isEmbedded(sub.url) -> 2L
                     // Use the provider's complete ordering without interpreting its rank ranges.
                     else -> rank
                 }
                 SubtitleSwitchDiagnostics.log("DL_SORT_INPUT", "index=$index priority=$priority rank=$rank localized=$localize label=[${SubtitleSwitchDiagnostics.dlText(label.originalName)}] ${SubtitleSwitchDiagnostics.dlRow(sub)}")
-                Row(index, displayName(label.originalName), label.nameSuffix, priority, rank)
+                Row(index, displayName(label.originalName), label.nameSuffix, priority, rank,
+                    ElevateSubMakerHook.isEmbedded(sub.url))
             }
             // A language may span several priority groups. Keep its numbering continuous.
             val counts = java.util.TreeMap<String, Int>(String.CASE_INSENSITIVE_ORDER)
-            return rows.sortedWith(compareBy<Row> { it.priority }
+            val ordered = rows.sortedWith(compareBy<Row> { it.priority }
                 .thenBy(String.CASE_INSENSITIVE_ORDER) { it.language }
-                .thenBy { it.rank }.thenBy { it.index }).map { row ->
+                .thenBy { it.rank }.thenBy { it.index })
+            // Insert extracted originals before the first subtitle of their language,
+            // not in a separate global priority group. Preserve all other rows' order.
+            fun languageKey(row: Row) = languageTag(subs[row.index])?.lowercase() ?: row.language.lowercase()
+            val embeddedByLanguage = ordered.filter { it.embedded }.groupBy(::languageKey).toMutableMap()
+            val downloadOrder = if (embeddedByLanguage.isEmpty()) ordered else buildList<Row> {
+                for (row in ordered) {
+                    if (embeddedByLanguage.isNotEmpty() &&
+                        (row.embedded || !ElevateSubMaker.isTranslationAction(subs[row.index]))) {
+                        embeddedByLanguage.remove(languageKey(row))?.let { addAll(it) }
+                    }
+                    if (!row.embedded) add(row)
+                }
+            }
+            return downloadOrder.map { row ->
                 val sub = subs[row.index]
                 val number = (counts[row.language] ?: 0) + 1
                 counts[row.language] = number
