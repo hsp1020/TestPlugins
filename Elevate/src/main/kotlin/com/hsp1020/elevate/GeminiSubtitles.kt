@@ -177,26 +177,67 @@ internal object GeminiSubtitles {
         }
     }
 
-    private fun decode(rows: JSONArray, batch: List<Cue>, trace: String): Map<Int, String> {
+    private fun decode(rows: JSONArray, batch: List<Cue>, trace: String,
+                       sourceLines: List<String>): Map<Int, String> {
         val expected = batch.associateBy { it.id }
-        val seen = HashSet<Int>()
+        val seen = HashMap<Int, Int>()
         val result = HashMap<Int, String>()
-        fun reject(id: Int?, reason: String) {
+        // Temporary diagnostics: only rejected rows, with exact dialogue and token mapping.
+        // Reuse the existing compressed, lossless log payload instead of truncating long ASS lines.
+        val rejected = JSONArray()
+        fun reject(id: Int?, reason: String, row: Any? = null, previous: Any? = null) {
             SubtitleSwitchDiagnostics.log("SSE_CUE_REJECT", "id=$trace cue=$id reason=$reason")
+            runCatching {
+                val cue = id?.let { expected[it] }
+                val raw = (row as? JSONObject)?.opt("text")
+                val detail = JSONObject()
+                    .put("id", id ?: JSONObject.NULL)
+                    .put("reason", reason)
+                    .put("response", raw ?: JSONObject.NULL)
+                    .put("responseRow", row ?: JSONObject.NULL)
+                    .put("actualTokens", (raw as? String)?.let {
+                        JSONArray(token.findAll(it).map { match -> match.value }.toList())
+                    } ?: JSONObject.NULL)
+                if (previous != null) detail.put("previousResponseRow", previous)
+                if (cue != null) {
+                    val original = sourceLines.subList(cue.first, cue.last + 1)
+                        .joinToString("\n").removePrefix(cue.prefix)
+                    detail.put("original", original)
+                        .put("request", cue.text)
+                        .put("expectedTokens", JSONArray(cue.tags.indices.map { "[T$it]" }))
+                        .put("protectedValues", JSONArray(cue.tags))
+                }
+                rejected.put(detail)
+            }.onFailure {
+                SubtitleSwitchDiagnostics.log("SSE_REJECT_CAPTURE_ERROR", "id=$trace cue=$id type=${it.javaClass.simpleName}")
+            }
         }
         for (i in 0 until rows.length()) {
             val row = rows.optJSONObject(i)
-            if (row == null) { reject(null, "invalid-row"); continue }
+            if (row == null) { reject(null, "invalid-row", rows.opt(i)); continue }
             val id = row.opt("id") as? Int
-            if (id == null) { reject(null, "invalid-id"); continue }
+            if (id == null) { reject(null, "invalid-id", row); continue }
             val cue = expected[id]
-            if (cue == null) { reject(id, "unexpected-id"); continue }
-            if (!seen.add(id)) { result.remove(id); reject(id, "duplicate-id"); continue }
+            if (cue == null) { reject(id, "unexpected-id", row); continue }
+            val previous = seen.put(id, i)
+            if (previous != null) {
+                result.remove(id)
+                reject(id, "duplicate-id", row, rows.opt(previous))
+                continue
+            }
             val text = row.opt("text") as? String
-            if (text == null) { reject(id, "invalid-text"); continue }
-            cue.restore(text) { reason -> reject(id, reason) }?.let { result[id] = it }
+            if (text == null) { reject(id, "invalid-text", row); continue }
+            cue.restore(text) { reason -> reject(id, reason, row) }?.let { result[id] = it }
         }
         for (cue in batch) if (cue.id !in seen) reject(cue.id, "missing-id")
+        if (rejected.length() != 0) {
+            runCatching {
+                SubtitleSwitchDiagnostics.trPayload("SSE_REJECT_DETAILS", trace,
+                    rejected.toString().toByteArray(Charsets.UTF_8), "rejected=${rejected.length()}")
+            }.onFailure {
+                SubtitleSwitchDiagnostics.log("SSE_REJECT_CAPTURE_ERROR", "id=$trace type=${it.javaClass.simpleName}")
+            }
+        }
         return result
     }
 
@@ -252,7 +293,7 @@ internal object GeminiSubtitles {
                 for (cue in batch) values[cue.id] = null
             }
             return stream.finish()?.let {
-                decode(it, batch, trace).also { result ->
+                decode(it, batch, trace, lines).also { result ->
                     SubtitleSwitchDiagnostics.log("SSE_FINAL_VALID",
                         "id=$trace valid=${result.size} expected=${batch.size} hadPreview=$firstValid")
                 }
