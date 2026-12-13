@@ -1,7 +1,5 @@
 package com.hsp1020.elevate
 
-import android.app.Activity
-import android.content.Context
 import android.os.Handler
 import android.os.Looper
 import android.os.Build
@@ -26,7 +24,6 @@ import com.lagradost.cloudstream3.ui.player.GeneratorPlayer
 import com.lagradost.cloudstream3.ui.subtitles.SubtitlesFragment
 import com.lagradost.cloudstream3.ui.subtitles.SubtitlesFragment.Companion.applyStyle
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -39,10 +36,7 @@ import java.io.IOException
 import okhttp3.CacheControl
 import okhttp3.Request
 import okhttp3.OkHttpClient
-import org.json.JSONObject
 import java.io.ByteArrayOutputStream
-import java.util.LinkedHashMap
-import java.security.MessageDigest
 import android.net.Uri
 import com.lagradost.cloudstream3.CloudStreamApp
 import com.lagradost.cloudstream3.ui.player.SubtitleData
@@ -62,101 +56,24 @@ internal fun isSubtitleRequestUrl(raw: String): Boolean {
         url.startsWith("content://", true) || url.startsWith("file://", true)
 }
 
-/** Keep provenance outside CloudStream's SubtitleData and fall back to the exact subtitle URL. */
 @OptIn(UnstableApi::class)
 internal object ElevateSubtitleRefreshRegistry {
     data class TimedCues(val startTimeMs: Long, val endTimeMs: Long, val cues: List<Cue>)
     data class Prepared(
         val cues: List<TimedCues>, val timeline: SubtitleTimeline,
-        val preserveAssLayout: Boolean = false, val fingerprint: ByteArray = byteArrayOf(),
-        val complete: Boolean = false,
+        val preserveAssLayout: Boolean = false,
         // Keep only small ordinary external files in the existing four-entry
         // cue cache so a following translation can reuse the exact source bytes.
         val sourceBytes: ByteArray? = null,
         val mimeType: String = MimeTypes.APPLICATION_SUBRIP
     )
 
-    data class Entry(
-        val originalUrl: String,
-        val addonUrl: String,
-        val id: String?,
-        val lang: String?,
-        val listUrl: String?,
-        val position: Int,
-        val headers: Map<String, String>,
-        val latestUrl: String = originalUrl,
-        val ambiguous: Boolean = false,
-        val bridge: Boolean = false,
-        val embedded: Boolean = false
-    )
+    data class Entry(val originalUrl: String, val headers: Map<String, String>, val embedded: Boolean)
 
-    private val entries = object : LinkedHashMap<String, Entry>(32, 0.75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Entry>?) = size > 1200
-    }
-
-    @Synchronized
-    fun remember(
-        url: String, addonUrl: String, id: String?, lang: String?,
-        listUrl: String?, position: Int, headers: Map<String, String> = emptyMap()
-    ) {
-        if (url.isBlank()) return
-        // Direct-URL fallback may precede passive list observation.
-        if (addonUrl.isNotBlank() && entries[url]?.addonUrl == "") entries.remove(url)
-        // The native player de-duplicates by URL. Prefer exact list provenance
-        // if an inline stream entry for the same addon was recorded first.
-        val previous = entries[url]
-        if (previous != null && (previous.addonUrl != addonUrl ||
-                (previous.id != null && id != null && previous.id != id))) {
-            // CloudStream collapses equal URLs. Never guess which addon owns that row.
-            SubtitleSwitchDiagnostics.log("REGISTRY_COLLISION", "id=${SubtitleSwitchDiagnostics.key(url)} addonMismatch=${previous.addonUrl != addonUrl} sourceIdMismatch=${previous.id != id}")
-            entries[url] = previous.copy(ambiguous = true)
-            return
-        }
-        if (previous?.ambiguous == true) return
-        if (previous == null || (previous.addonUrl == addonUrl &&
-            listUrl != null &&
-            (previous.id == null || previous.id == id))) {
-            entries[url] = Entry(
-                url, addonUrl, id?.takeIf { it.isNotBlank() }, lang, listUrl, position, headers
-            )
-        }
-    }
-
-    @Synchronized
-    fun find(url: String): Entry? = entries[url]?.takeUnless { it.ambiguous }
-
-    /** No provider restriction: refresh independent text tracks using their exact URI. */
-    @Synchronized
     fun entryFor(subtitle: SubtitleData): Entry? {
-        if (subtitle.origin == SubtitleOrigin.EMBEDDED_IN_VIDEO)
-            return Entry(subtitle.url, "", null, subtitle.languageCode, null, 0, emptyMap(), embedded = true)
-        val url = subtitle.url
-        if (!isSubtitleRequestUrl(url)) return null.also {
-            SubtitleSwitchDiagnostics.changed("REGISTRY_REJECT", SubtitleSwitchDiagnostics.key(url), "id=${SubtitleSwitchDiagnostics.key(url)} reason=URI_SCHEME")
-        }
-        entries[url]?.let { stored ->
-            if (stored.ambiguous) {
-                SubtitleSwitchDiagnostics.changed("REGISTRY_REJECT", SubtitleSwitchDiagnostics.key(url), "id=${SubtitleSwitchDiagnostics.key(url)} reason=AMBIGUOUS")
-                return null
-            }
-            if (!subtitle.headers.isNullOrEmpty()) {
-                val merged = stored.copy(headers = stored.headers + subtitle.headers.orEmpty())
-                entries[url] = merged
-                return merged
-            }
-            return stored
-        }
-        return Entry(url, "", null, subtitle.languageCode, null, 0,
-            subtitle.headers.orEmpty()).also { entries[url] = it }
-    }
-
-
-    @Synchronized
-    private fun update(entry: Entry, url: String) {
-        val stored = entries[entry.originalUrl]
-        if (stored != null && stored.addonUrl == entry.addonUrl && stored.id == entry.id) {
-            entries[entry.originalUrl] = stored.copy(latestUrl = url)
-        }
+        val embedded = subtitle.origin == SubtitleOrigin.EMBEDDED_IN_VIDEO
+        if (!embedded && !isSubtitleRequestUrl(subtitle.url)) return null
+        return Entry(subtitle.url, subtitle.headers.orEmpty(), embedded)
     }
 
     private var refreshBaseClient: OkHttpClient? = null
@@ -173,7 +90,6 @@ internal object ElevateSubtitleRefreshRegistry {
     }
     private val cacheControl = CacheControl.Builder().noCache().noStore().build()
     private const val MAX_SUB_BYTES = 4 * 1024 * 1024
-    private const val MAX_LIST_BYTES = 512 * 1024
 
     internal suspend fun readBytes(url: String, headers: Map<String, String>, max: Int): ByteArray {
         val requestUrl = subtitleRequestUrl(url)
@@ -238,79 +154,17 @@ internal object ElevateSubtitleRefreshRegistry {
         }
     }
 
-    @Synchronized
-    fun registerBridge(localUrl: String, remoteUrl: String, lang: String) {
-        entries[localUrl] = Entry(localUrl, "", null, lang, null, 0, emptyMap(),
-            latestUrl = remoteUrl, bridge = true)
-    }
-
-    /**
-     * Refresh only the originating addon request and selected subtitle body.
-     * A changed URL is matched by id; if id is absent we only accept the
-     * original URL; ambiguous or missing identities fail without replacing cues.
-     */
-    suspend fun refresh(
-        entry: Entry, previous: Prepared? = null, checkList: Boolean = true,
-        keepSource: Boolean = false
-    ): Prepared = withContext(Dispatchers.IO) {
-        val current = find(entry.originalUrl) ?: error("Subtitle provenance changed")
-        check(current.addonUrl == entry.addonUrl && current.id == entry.id &&
-            current.listUrl == entry.listUrl) { "Subtitle provenance changed" }
-        var url = current.latestUrl
-        if (checkList && entry.listUrl != null) {
-            // Translation addons can temporarily fail to list tracks. Only
-            // the exact known URL is safe as fallback, not language/position.
-            val updated = try {
-                val response = JSONObject(readBytes(entry.listUrl, emptyMap(), MAX_LIST_BYTES).toString(Charsets.UTF_8))
-                val subtitles = response.optJSONArray("subtitles") ?: error("Missing subtitles")
-                val candidates = (0 until subtitles.length()).mapNotNull { index ->
-                    subtitles.optJSONObject(index)?.let { candidate ->
-                        SubtitleRefreshCandidate(
-                            candidate.optString("id").takeIf { it.isNotBlank() },
-                            candidate.optString("lang", candidate.optString("lang_code")).takeIf { it.isNotBlank() },
-                            candidate.optString("url")
-                        )
-                    }
-                }
-                selectRefreshedSubtitleUrl(entry.id, entry.lang, entry.originalUrl, current.latestUrl, candidates)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (_: Exception) {
-                null
-            }
-            if (updated != null) url = updated
-        }
-        val translation = when {
-            entry.bridge -> ElevateSubMaker.fetchTranslation(url)
-            ElevateSubMaker.isMakeUrl(url) ->
-                ElevateSubMakerDownloads.refreshPlayback(entry.originalUrl, url, previous == null)
-            else -> null
-        }
-        val bytes = translation?.bytes ?: readBytes(url, entry.headers, MAX_SUB_BYTES)
-        if (translation != null) SubtitleSwitchDiagnostics.trPayload("REFRESH_INPUT",
-            SubtitleSwitchDiagnostics.key(entry.originalUrl), bytes,
-            "remote=${SubtitleSwitchDiagnostics.key(url)} complete=${translation.complete}")
+    suspend fun refresh(entry: Entry): Prepared = withContext(Dispatchers.IO) {
+        val bytes = readBytes(entry.originalUrl, entry.headers, MAX_SUB_BYTES)
         check(bytes.isNotEmpty()) { "Empty subtitle" }
-        val fingerprint = MessageDigest.getInstance("SHA-256").digest(bytes)
-        if (previous != null && previous.fingerprint.contentEquals(fingerprint)) {
-            update(entry, url)
-            if (entry.bridge && translation?.complete == true) ElevateSubMaker.markComplete(entry.originalUrl)
-            return@withContext if (previous.complete == (translation?.complete == true)) previous
-                else previous.copy(complete = translation?.complete == true)
-        }
-        val decoded = decode(bytes, fingerprint, translation?.complete == true)
-        val prepared = if (keepSource && translation == null && bytes.size <= 1024 * 1024)
-            decoded.copy(sourceBytes = bytes) else decoded
-        ensureActive()
-        if (entry.bridge) ElevateSubMaker.writeBridge(entry.originalUrl, bytes, prepared.complete)
-        update(entry, url)
-        prepared
+        val decoded = decode(bytes)
+        if (bytes.size <= 1024 * 1024) decoded.copy(sourceBytes = bytes) else decoded
     }
 
-    suspend fun fromTranslation(fileUrl: String, complete: Boolean): Prepared = withContext(Dispatchers.IO) {
+    suspend fun fromTranslation(fileUrl: String): Prepared = withContext(Dispatchers.IO) {
         val bytes = readBytes(fileUrl, emptyMap(), MAX_SUB_BYTES)
-        SubtitleSwitchDiagnostics.trPayload("PLAYBACK_FILE", SubtitleSwitchDiagnostics.key(fileUrl), bytes, "complete=$complete")
-        decode(bytes, MessageDigest.getInstance("SHA-256").digest(bytes), complete)
+        SubtitleSwitchDiagnostics.trPayload("PLAYBACK_FILE", SubtitleSwitchDiagnostics.key(fileUrl), bytes)
+        decode(bytes)
     }
 
     // Media3's SSA parser strips override tags but otherwise treats drawing
@@ -359,10 +213,10 @@ internal object ElevateSubtitleRefreshRegistry {
         }.toByteArray(Charsets.ISO_8859_1)
     }
 
-    private suspend fun decode(bytes: ByteArray, fingerprint: ByteArray, complete: Boolean): Prepared {
+    private suspend fun decode(bytes: ByteArray): Prepared {
         val preview = bytes.copyOfRange(0, minOf(bytes.size, 256)).toString(Charsets.UTF_8)
         check(!preview.contains("<html", true)) { "Unexpected HTML" }
-        val type = ElevateSubMaker.subtitleMime(bytes)
+        val type = ElevateSubtitleTranslation.subtitleMime(bytes)
         val isAss = type == MimeTypes.TEXT_SSA
         val prepared = withContext(Dispatchers.Default) {
             val decoder = CustomDecoder(Format.Builder().setSampleMimeType(type).build())
@@ -382,7 +236,7 @@ internal object ElevateSubtitleRefreshRegistry {
             val timeline = SubtitleTimeline(
                 cues.map { it.startTimeMs }.toLongArray(), cues.map { it.endTimeMs }.toLongArray()
             )
-            Prepared(cues, timeline, isAss, fingerprint, complete, mimeType = type)
+            Prepared(cues, timeline, isAss, mimeType = type)
         }
         check(prepared.cues.isNotEmpty()) { "No valid subtitle cues" }
         return prepared
@@ -498,7 +352,7 @@ internal class ElevateRefreshedSubtitleOverlay {
         native.addView(view, FrameLayout.LayoutParams(-1, -1))
         overlay = view
         nativeOutput.alpha = 0f
-        SubtitleSwitchDiagnostics.log("OVERLAY_ATTACH", "id=${SubtitleSwitchDiagnostics.key(subtitleUrl)} complete=${prepared.complete} nativeAlpha=${nativeOutput.alpha}")
+        SubtitleSwitchDiagnostics.log("OVERLAY_ATTACH", "id=${SubtitleSwitchDiagnostics.key(subtitleUrl)} nativeAlpha=${nativeOutput.alpha}")
         host = candidate.activity as? FragmentActivity
         host?.addOnPictureInPictureModeChangedListener(pipListener)
         SubtitlesFragment.applyStyleEvent += styleListener
@@ -579,8 +433,7 @@ internal class ElevateRefreshedSubtitleOverlay {
         val view = overlay
         if (view != null) SubtitleSwitchDiagnostics.log("OVERLAY_DETACH", "id=${SubtitleSwitchDiagnostics.key(targetUrl)} " +
             "overlayCues=${SubtitleSwitchDiagnostics.viewCues(view)} nativeCues=${SubtitleSwitchDiagnostics.viewCues(original)} restoreAlpha=$originalOutputAlpha")
-        // The hidden native output can still retain SubMaker's loading cue.
-        // Clear it before restoring alpha only while the previous track is still
+        // Clear native cues before restoring alpha only while the previous track is still
         // selected. Same-track refresh/style/sync and already-switched tracks
         // must keep their current native cues.
         if (clearPreviousCues && view != null &&
@@ -606,35 +459,6 @@ internal class ElevateRefreshedSubtitleOverlay {
         rendered = null
         lastOffset = Long.MIN_VALUE
     }
-}
-
-internal data class SubtitleRefreshCandidate(val id: String?, val language: String?, val url: String)
-
-/** Candidates must come from the originating addon request, never a merged subtitle list. */
-internal fun selectRefreshedSubtitleUrl(
-    id: String?, language: String?, originalUrl: String, latestUrl: String,
-    candidates: List<SubtitleRefreshCandidate>
-): String? {
-    val matching = candidates.filter {
-        it.url.isNotBlank() && (id == null || it.id == id) &&
-            (language == null || language.equals(it.language, true))
-    }
-    val exactUrls = matching.filter { it.url == latestUrl || it.url == originalUrl }
-        .map { it.url }.distinct()
-    if (exactUrls.size == 1) return exactUrls.single()
-    if (exactUrls.size > 1) return null
-    // Some addons serialize the same URL with escaped slashes. Do not merge
-    // registry identities, but accept one equivalent request URI.
-    val normalizedOriginal = subtitleRequestUrl(originalUrl)
-    val normalizedLatest = subtitleRequestUrl(latestUrl)
-    val equivalent = matching.filter {
-        val normalized = subtitleRequestUrl(it.url)
-        normalized == normalizedOriginal || normalized == normalizedLatest
-    }.map { it.url }.distinct()
-    if (equivalent.size == 1) return equivalent.single()
-    if (equivalent.size > 1) return null
-    // A language or array position alone must never identify a changed URL.
-    return if (id != null) matching.singleOrNull()?.url else null
 }
 
 /** Immutable index built off the UI thread. Intervals are start-inclusive, end-exclusive. */

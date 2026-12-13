@@ -28,8 +28,8 @@ internal object SubtitleSwitchDiagnostics {
     fun dlText(value: String): String = value.replace('\n', ' ').replace('\r', ' ').take(300)
     fun dlRow(s: SubtitleData?): String = if (s == null) "-" else
         sub(s) + " source=" + when {
-            ElevateSubMakerHook.isEmbedded(s.url) -> "embedded"
-            ElevateSubMakerHook.isLocal(s.url) -> "translation"
+            ElevateSubtitleCacheHook.isEmbedded(s.url) -> "embedded"
+            ElevateSubtitleCacheHook.isLocal(s.url) -> "translation"
             else -> "other"
         } + " name=[" + dlText(s.originalName) + "] suffix=[" + dlText(s.nameSuffix) + "]"
     fun log(event: String, data: String) {

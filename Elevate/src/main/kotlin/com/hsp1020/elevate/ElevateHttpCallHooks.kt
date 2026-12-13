@@ -5,9 +5,9 @@ import okhttp3.Call
 import okhttp3.EventListener
 import okhttp3.Interceptor
 
-/** One immutable delegation chain for the two call-origin observers. */
+/** One immutable delegation chain for call observers and request guards. */
 internal object ElevateHttpCallHooks {
-    private data class Registration(val observer: (Call) -> Unit, val guard: Interceptor?)
+    private data class Registration(val observer: ((Call) -> Unit)?, val guard: Interceptor?)
     @Volatile private var observers = emptyMap<Any, Registration>()
     private val creating = ThreadLocal<Call?>()
 
@@ -17,7 +17,7 @@ internal object ElevateHttpCallHooks {
             val previous = creating.get()
             creating.set(call)
             return try {
-                observers.values.forEach { entry -> runCatching { entry.observer(call) } }
+                observers.values.forEach { entry -> runCatching { entry.observer?.invoke(call) } }
                 delegate.create(call)
             } finally {
                 if (previous == null) creating.remove() else creating.set(previous)
@@ -26,7 +26,7 @@ internal object ElevateHttpCallHooks {
     }
 
     @Synchronized fun set(key: Any, observer: ((Call) -> Unit)?, guard: Interceptor? = null) {
-        observers = if (observer == null) observers - key
+        observers = if (observer == null && guard == null) observers - key
             else observers + (key to Registration(observer, guard))
         ensureInstalled()
     }
@@ -37,7 +37,7 @@ internal object ElevateHttpCallHooks {
         val missingGuards = observers.values.mapNotNull { it.guard }.filter { guard ->
             client.interceptors.none { it === guard }
         }
-        val factory = if (observers.isEmpty()) (current as? Factory)?.delegate ?: current
+        val factory = if (observers.values.none { it.observer != null }) (current as? Factory)?.delegate ?: current
             else if (current is Factory) current else Factory(current)
         if (missingGuards.isNotEmpty() || factory !== current) {
             app.baseClient = client.newBuilder().apply {

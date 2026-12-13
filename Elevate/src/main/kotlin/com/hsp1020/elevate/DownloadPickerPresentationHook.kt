@@ -156,7 +156,7 @@ internal class DownloadPickerPresentationHook(private val app: Application) :
                     if (cache != null) synchronized(cache) {
                         diag.log("DL_POPUP_CACHE", "popup=$popupId episode=$key saturated=${cache.saturated} rows=${cache.subtitleCache.size}")
                         cache.subtitleCache.forEachIndexed { i, row ->
-                            if (ElevateSubMakerHook.isLocal(row.url))
+                            if (ElevateSubtitleCacheHook.isLocal(row.url))
                                 diag.log("DL_POPUP_CACHE_ROW", "popup=$popupId index=$i ${diag.dlRow(row)}")
                         }
                     } else diag.log("DL_POPUP_CACHE", "popup=$popupId episode=$key missing=true")

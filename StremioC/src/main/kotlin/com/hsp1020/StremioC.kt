@@ -1183,19 +1183,6 @@ open class StremioC(
         // Download-only metadata; preserve normal source labels and bound memory usage.
         internal val streamFilenameByLink = Collections.synchronizedMap(lruCacheMap<String, String>(256))
 
-        private val translationPath = Regex("""/addon/[^/]+/(?:v[0-9]+(?:\.[0-9]+)*/)?translate/[^/]+/[^/]+$""")
-
-        // CloudStream decodes subtitle names once on registration and once in the picker.
-        // Keep translation labels opaque to language auto-selection until the picker.
-        internal fun translationGroupId(label: String): String = buildString {
-            var i = 0
-            while (i < label.length) {
-                val codePoint = Character.codePointAt(label, i)
-                append("&amp;#").append(codePoint).append(';')
-                i += Character.charCount(codePoint)
-            }
-        }
-
         private data class AddonMetaEntry(val bytes: ByteArray, val at: Long, val ttlMs: Long)
         private val addonMetaCache = LinkedHashMap<String, AddonMetaEntry>(48, 0.75f, true)
         private var addonMetaCacheBytes = 0L
@@ -3048,11 +3035,11 @@ open class StremioC(
                 val addonSource = preferredName?.takeIf { it.isNotBlank() }
                     ?: getActualStremioAddonName(addonUrl)
                     ?: name.takeIf { addonUrl == currentMainUrl && !it.equals("StremioC", true) }
-                res?.subtitles?.let { entries -> entries.forEachIndexed { position, sub ->
-                    sub.toCloudStreamSubtitle(addonSource, preferredName, sub.translationSourceLanguage(entries))?.let { file ->
+                res?.subtitles?.forEach { sub ->
+                    sub.toCloudStreamSubtitle(addonSource, preferredName)?.let { file ->
                         emitRanked(file, addonUrl, group)
                     }
-                } }
+                }
             }.onFailure { error ->
                 if (error is CancellationException) throw error
             }
@@ -3192,9 +3179,8 @@ open class StremioC(
                             response?.streams.orEmpty().forEach { stream ->
                                 if (stream.url == null && stream.infoHash == null &&
                                     stream.externalUrl == null && stream.ytId == null) return@forEach
-                                stream.subtitles.forEachIndexed { position, sub ->
-                                    sub.toCloudStreamSubtitle(addon.name, addon.name,
-                                        sub.translationSourceLanguage(stream.subtitles))?.let { file ->
+                                stream.subtitles.forEach { sub ->
+                                    sub.toCloudStreamSubtitle(addon.name, addon.name)?.let { file ->
                                         emitRanked(file, addon.url, 1)
                                     }
                                 }
@@ -6845,7 +6831,6 @@ open class StremioC(
         @JsonProperty("url") val url: String?,
         @JsonProperty("lang") val lang: String?,
         @JsonProperty("lang_code") val lang_code: String?,
-        @JsonProperty("id") val id: String?,
         @JsonProperty("label") val label: JsonNode? = null,
         @JsonProperty("name") val name: JsonNode? = null
     )
@@ -6874,44 +6859,14 @@ open class StremioC(
         return cleaned.takeIf { it.isNotBlank() }
     }
 
-    private fun Subtitle.translationSourceLanguage(entries: List<Subtitle>): String? {
-        val derivedId = id ?: return null
-        val separator = derivedId.lastIndexOf("_to_")
-        if (separator <= 0) return null
-        val target = SubtitleHelper.fromCodeToLangTagIETF(derivedId.substring(separator + 4))
-            ?: return null
-        val reported = lang_code ?: lang
-        val reportedTag = SubtitleHelper.fromCodeToLangTagIETF(reported)
-            ?: SubtitleHelper.fromLanguageToTagIETF(reported, true)
-        if (reportedTag != target) return null
-
-        // Match a source ID within this response, without assuming an addon or language name.
-        val sourcePrefix = derivedId.substring(0, separator)
-        val source = entries.singleOrNull { candidate ->
-            val sourceId = candidate.id ?: return@singleOrNull false
-            val start = sourcePrefix.length - sourceId.length
-            start >= 0 && sourcePrefix.endsWith(sourceId) &&
-                (start == 0 || sourcePrefix[start - 1] == '_')
-        } ?: return null
-        val sourceCode = source.lang_code ?: source.lang
-        val sourceTag = SubtitleHelper.fromCodeToLangTagIETF(sourceCode)
-            ?: SubtitleHelper.fromLanguageToTagIETF(sourceCode, true)
-            ?: return null
-        if (sourceTag == target) return null
-        return SubtitleHelper.languages.firstOrNull { it.IETF_tag == sourceTag }
-            ?.ISO_639_3?.takeIf { it.isNotBlank() }
-            ?.uppercase(java.util.Locale.ROOT)
-    }
-
     private suspend fun Subtitle.toCloudStreamSubtitle(
-        addonName: String?, preferredName: String? = null, sourceLanguage: String? = null
+        addonName: String?, preferredName: String? = null
     ): SubtitleFile? {
         val subtitleUrl = url ?: return null
         val rawLang = lang?.trim()?.takeUnless { it.isBlank() || it.equals("Unknown", true) }
             ?: lang_code?.trim()?.takeUnless { it.isBlank() || it.equals("Unknown", true) }
             ?: return null
         val language = SubtitleHelper.fromTagToEnglishLanguageName(rawLang) ?: rawLang
-        val displayLanguage = if (sourceLanguage != null) "$language ($sourceLanguage)" else language
         val mainLabel = label.textOrNull()?.let { cleanSubtitleDisplayLabel(it, language) }
         val responseSource = name.textOrNull()?.trim()?.takeIf {
             it.isNotBlank() && !it.equals("StremioC", true) && !it.startsWith("http", true) &&
@@ -6935,12 +6890,7 @@ open class StremioC(
         if (sourceLabel != null) synchronized(subtitleSourceByUrl) {
             subtitleSourceByUrl[subtitleUrl] = sourceLabel
         }
-        // Keep translated choices distinct from actual target-language subtitles.
-        // The source row may be absent from a partial response.
-        val manual = sourceLanguage != null || (subtitleUrl.contains("/translate/") &&
-            subtitleUrl.toHttpUrlOrNull()?.encodedPath?.let(translationPath::containsMatchIn) == true)
-        val groupKey = if (manual) translationGroupId(displayLanguage) else language
-        return newSubtitleFile(groupKey, subtitleUrl)
+        return newSubtitleFile(language, subtitleUrl)
     }
     private data class ProxyHeaders(@JsonProperty("request") val request: Map<String, String>?)   
     private data class BehaviorHints(@JsonProperty("proxyHeaders") val proxyHeaders: ProxyHeaders?, @JsonProperty("headers") val headers: Map<String, String>?, @JsonProperty("filename") val filename: String? = null)
@@ -7077,9 +7027,9 @@ open class StremioC(
 
             val hasPlayableTarget = url != null || ytId != null || externalUrl != null || infoHash != null
             if (emitSubtitles && hasPlayableTarget) {
-                subtitles.forEachIndexed { position, sub ->
+                subtitles.forEach { sub ->
                     provider.run {
-                        sub.toCloudStreamSubtitle(sourceName, preferredName, sub.translationSourceLanguage(subtitles))
+                        sub.toCloudStreamSubtitle(sourceName, preferredName)
                     }?.let { file ->
                         stremioSubtitleCallback(file)
                     }

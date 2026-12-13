@@ -27,14 +27,14 @@ internal class EmbeddedTextSession(private val onProgress: (String) -> Unit = {}
 
         // Include request identity and the complete native index, not just track number
         // or title. The hashed key contains no plaintext URL or credentials.
-        private fun cacheKey(request: Request, track: Int, native: MatroskaText.TrackIndex, legacy: Boolean = false): String {
+        private fun cacheKey(request: Request, track: Int, native: MatroskaText.TrackIndex): String {
             val digest = java.security.MessageDigest.getInstance("SHA-256")
             fun add(value: String) {
                 val bytes = value.toByteArray(Charsets.UTF_8)
                 digest.update(java.nio.ByteBuffer.allocate(4).putInt(bytes.size).array())
                 digest.update(bytes)
             }
-            add(if (native.ass && !legacy) "mkv-ass-v2" else "mkv-srt-v1")
+            add(if (native.ass) "mkv-ass-v2" else "mkv-srt-v1")
             add(request.url.toString())
             val names = request.headers.names().sorted()
             add(names.size.toString())
@@ -46,7 +46,7 @@ internal class EmbeddedTextSession(private val onProgress: (String) -> Unit = {}
             }
             add(track.toString())
             add(native.codec)
-            if (!legacy) native.codecPrivate?.let {
+            native.codecPrivate?.let {
                 add(it.size.toString())
                 digest.update(it)
             }
@@ -109,9 +109,6 @@ internal class EmbeddedTextSession(private val onProgress: (String) -> Unit = {}
     }
     private val rangeClient by lazy { MatroskaText.rangeClient(app.baseClient) }
     private val ready = LinkedHashMap<Key, SubtitleData>(16, 0.75f, true)
-    // Only used to retire an exactly identified legacy ASS->SRT translation.
-    private val legacySourceHashes = mutableMapOf<String, String>()
-    fun legacySourceHash(url: String): String? = legacySourceHashes[url]
     private var indexEvent: CompletableDeferred<Unit>? = null
     private val translationUsers = mutableMapOf<Deferred<SubtitleData>, Int>()
     private val translationOnly = mutableSetOf<Deferred<SubtitleData>>()
@@ -155,7 +152,6 @@ internal class EmbeddedTextSession(private val onProgress: (String) -> Unit = {}
         reader = null
         val urls = ready.values.mapTo(hashSetOf()) { it.url }
         ready.clear()
-        legacySourceHashes.clear()
         offsets.clear()
         source = null
         episode = -1
@@ -279,7 +275,6 @@ internal class EmbeddedTextSession(private val onProgress: (String) -> Unit = {}
         } ?: error("track-cache-busy")
         val url = oldest.value.url
         ready.remove(oldest.key)
-        legacySourceHashes.remove(url)
         if (vm.state.subtitles.any { it.url == url })
             vm.modifyState { set(subtitles.filterNot { it.url == url }) }
         // Keep the file until session cleanup if a decoder still holds its URI.
@@ -309,7 +304,7 @@ internal class EmbeddedTextSession(private val onProgress: (String) -> Unit = {}
         require(remote == null || remote.type == ExtractorLinkType.VIDEO) { "not-progressive-video" }
         makeRoom(f, vm)
         val label = remote?.name ?: link.second?.name.orEmpty()
-        val media = if (enabled) ElevateSubMakerHook.mediaKey(ctx, vm) else null
+        val media = if (enabled) ElevateSubtitleCacheHook.mediaKey(ctx, vm) else null
         lateinit var task: Deferred<SubtitleData>
         task = scope.async(start = CoroutineStart.LAZY) {
             val start = System.nanoTime()
@@ -338,7 +333,6 @@ internal class EmbeddedTextSession(private val onProgress: (String) -> Unit = {}
                 sourceReader.gate.withLock {
                     val queueMs = elapsed() - indexMs
                     stage = "disk"
-                    var legacyHash: String? = null
                     var registeredKey: String? = null
                     val file = withContext(Dispatchers.IO) {
                         val report: suspend (Int) -> Unit = { percent ->
@@ -351,12 +345,6 @@ internal class EmbeddedTextSession(private val onProgress: (String) -> Unit = {}
                         }
                         val diskKey = sourceReader.request?.let { cacheKey(it, key.track, native) }
                         val stored = diskKey?.let { readStored(ctx, it, native.extension) }
-                        if (native.ass && ElevateSubMaker.translationEnabled(ctx)) sourceReader.request?.let { request ->
-                            val legacyKey = cacheKey(request, key.track, native, legacy = true)
-                            readStored(ctx, legacyKey, "srt")?.let { old ->
-                                legacyHash = ElevateSubMaker.legacySourceHash(ctx, old)
-                            }
-                        }
                         val beforeRead = elapsed()
                         SubtitleSwitchDiagnostics.log("MKV_SOURCE", "$id points=${native.points.size} indexMs=$indexMs " +
                             "queueMs=$queueMs diskMs=${beforeRead - indexMs - queueMs} diskHit=${stored != null} remote=${remote != null}")
@@ -408,11 +396,10 @@ internal class EmbeddedTextSession(private val onProgress: (String) -> Unit = {}
                         SubtitleSwitchDiagnostics.log("DL_EXTRACT_READY",
                             "episode=$media hash=${registeredKey?.take(12)} extension=${native.extension} ${SubtitleSwitchDiagnostics.dlRow(it)}")
                         if (media != null) registeredKey?.let { hash ->
-                            runCatching { ElevateSubMakerHook.bindEmbedded(ctx, media, hash, native.extension, it) }
+                            runCatching { ElevateSubtitleCacheHook.bindEmbedded(ctx, media, hash, native.extension, it) }
                                 .onFailure { error -> SubtitleSwitchDiagnostics.log("DL_BIND_ERROR",
                                     "episode=$media hash=${hash.take(12)} type=${error.javaClass.simpleName}") }
                         }
-                        legacyHash?.let { hash -> legacySourceHashes[it.url] = hash }
                         SubtitleSwitchDiagnostics.log("MKV_PORTABLE_READY",
                             "$id file=${SubtitleSwitchDiagnostics.key(it.url)} currentGeneration=$generation carried=${source != uri}")
                         if (source != uri) publishPortable(f, vm)

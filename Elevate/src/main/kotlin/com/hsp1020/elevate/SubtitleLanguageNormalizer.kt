@@ -169,9 +169,6 @@ internal class SubtitleLanguageNormalizer(private val application: Application) 
         private val embeddedForcedLabel = Regex("""(?i)\bforced?\b|강제""")
         private val embeddedTrackPrefix = Regex("""^\d+:""")
 
-        // Within a language: embedded (normal, forced, SDH), SubMaker in arrival
-        // order, then the addon's own rank. Reserve enough space for any Int sequence.
-        private const val SUBMAKER_BASE = 3L
         private const val ADDON_BASE = 1L shl 32
         internal fun textTracks(tracks: Tracks?): Map<String, Pair<Tracks.Group, Int>> {
             if (tracks == null) return emptyMap()
@@ -191,7 +188,6 @@ internal class SubtitleLanguageNormalizer(private val application: Application) 
             tracks: Map<String, Pair<Tracks.Group, Int>> = emptyMap()
         ): Long {
             if (sub.origin != SubtitleOrigin.EMBEDDED_IN_VIDEO) {
-                ElevateSubMaker.searchRank(sub.url)?.let { return SUBMAKER_BASE + it }
                 return ADDON_BASE + ((stremioRanks?.get(sub.url) as? Number)?.toInt() ?: Int.MAX_VALUE)
             }
             val format = tracks[sub.url]?.let { (group, index) -> group.getTrackFormat(index) }
@@ -274,8 +270,7 @@ internal class SubtitleLanguageNormalizer(private val application: Application) 
         private fun appLanguage(context: Context) = baseLanguage(getCurrentLocale(context))
 
         internal fun matchesPreference(sub: SubtitleData, preferred: String): Boolean {
-            if (preferred.isBlank() || preferred.equals("und", true) ||
-                ElevateSubMaker.isTranslationAction(sub)) return false
+            if (preferred.isBlank() || preferred.equals("und", true)) return false
             val tag = languageTag(sub) ?: return false
             return tag.equals(preferred, true) ||
                 ('-' !in preferred && baseLanguage(tag).equals(preferred, true))
@@ -345,7 +340,7 @@ internal class SubtitleLanguageNormalizer(private val application: Application) 
 
         private data class LabelKey(val locale: String, val code: String?, val name: String, val suffix: String)
         private data class LanguageLabel(
-            val name: String, val tag: String?, val manual: Boolean = false, val variant: Boolean = false
+            val name: String, val tag: String?, val variant: Boolean = false
         )
         private val labels = LruCache<LabelKey, LanguageLabel>(512)
 
@@ -378,9 +373,7 @@ internal class SubtitleLanguageNormalizer(private val application: Application) 
             private val app = baseLanguage(locale)
 
             fun label(sub: SubtitleData): LanguageLabel {
-                val manual = ElevateSubMaker.isTranslationAction(sub)
-                if (manual || !enabled) return LanguageLabel(displayName(sub.originalName),
-                    if (manual) null else languageTag(sub), manual)
+                if (!enabled) return LanguageLabel(displayName(sub.originalName), languageTag(sub))
                 val key = LabelKey(locale, codeOf(sub), sub.originalName,
                     if (sub.origin == SubtitleOrigin.EMBEDDED_IN_VIDEO) sub.nameSuffix else "")
                 return labels.get(key) ?: resolveLabel(key, sub).also { labels.put(key, it) }
@@ -389,7 +382,7 @@ internal class SubtitleLanguageNormalizer(private val application: Application) 
             fun order(rows: List<LanguageLabel>, ranks: List<Long>? = null): List<Int> {
                 fun tier(row: LanguageLabel) = when {
                     row.tag != null && baseLanguage(row.tag).equals(app, true) -> 0
-                    !enabled || row.manual -> 1
+                    !enabled -> 1
                     row.tag != null -> 2
                     else -> 3
                 }
@@ -536,13 +529,12 @@ internal class SubtitleLanguageNormalizer(private val application: Application) 
                 val rank = subtitlePriority(sub, ranks)
                 val priority = when {
                     matchesPreference(sub, appLanguage) -> 0L
-                    rank in SUBMAKER_BASE until ADDON_BASE -> 1L
                     // Use the provider's complete ordering without interpreting its rank ranges.
                     else -> rank
                 }
                 SubtitleSwitchDiagnostics.log("DL_SORT_INPUT", "index=$index priority=$priority rank=$rank localized=$localize label=[${SubtitleSwitchDiagnostics.dlText(label.originalName)}] ${SubtitleSwitchDiagnostics.dlRow(sub)}")
                 Row(index, displayName(label.originalName), label.nameSuffix, priority, rank,
-                    ElevateSubMakerHook.isEmbedded(sub.url))
+                    ElevateSubtitleCacheHook.isEmbedded(sub.url))
             }
             // A language may span several priority groups. Keep its numbering continuous.
             val counts = java.util.TreeMap<String, Int>(String.CASE_INSENSITIVE_ORDER)
@@ -555,8 +547,7 @@ internal class SubtitleLanguageNormalizer(private val application: Application) 
             val embeddedByLanguage = ordered.filter { it.embedded }.groupBy(::languageKey).toMutableMap()
             val downloadOrder = if (embeddedByLanguage.isEmpty()) ordered else buildList<Row> {
                 for (row in ordered) {
-                    if (embeddedByLanguage.isNotEmpty() &&
-                        (row.embedded || !ElevateSubMaker.isTranslationAction(subs[row.index]))) {
+                    if (embeddedByLanguage.isNotEmpty()) {
                         embeddedByLanguage.remove(languageKey(row))?.let { addAll(it) }
                     }
                     if (!row.embedded) add(row)
@@ -566,8 +557,7 @@ internal class SubtitleLanguageNormalizer(private val application: Application) 
                 val sub = subs[row.index]
                 val number = (counts[row.language] ?: 0) + 1
                 counts[row.language] = number
-                val detail = ElevateSubMaker.searchLabel(sub.url)
-                    ?: details?.get(sub.url)?.takeIf { it.isNotBlank() }
+                val detail = details?.get(sub.url)?.takeIf { it.isNotBlank() }
                     ?: displayName(row.suffix).takeIf { it.isNotBlank() && it.toIntOrNull() == null }
                 val title = "${row.language} $number" + (detail?.takeIf { it.isNotBlank() }?.let { "(${displayName(it)})" } ?: "")
                 SubtitleChoice(sub, title, row.index)
@@ -602,8 +592,6 @@ internal class SubtitleLanguageNormalizer(private val application: Application) 
         if (sub.origin == SubtitleOrigin.EMBEDDED_IN_VIDEO) return sub
         val code = codeOf(sub)
         if (sub.origin != SubtitleOrigin.URL) return sub
-
-        if (ElevateSubMaker.isTranslationAction(sub)) return sub
 
         val sourceName = sub.originalName.trim()
         val stremio = sourceName.endsWith(" (Stremio)", ignoreCase = true)
@@ -857,8 +845,7 @@ internal class SubtitleLanguageNormalizer(private val application: Application) 
         if (vm.generator !is RepoLinkGenerator || vm.state.loading !is Resource.Success ||
             vm.state.subtitles.none { it.origin == SubtitleOrigin.URL }) return
         if (!ElevateFeaturePrefs.enabled(application, ElevateFeature.SUBTITLE_LANGUAGE_NAMES) &&
-            !ElevateFeaturePrefs.enabled(application, ElevateFeature.PLAYER_PANEL) &&
-            !ElevateSubMaker.searchEnabled(application)) return
+            !ElevateFeaturePrefs.enabled(application, ElevateFeature.PLAYER_PANEL)) return
         val instance = vm.state.instance
         onlineSelection = f.viewLifecycleOwner.lifecycleScope.launch {
             delay(150)

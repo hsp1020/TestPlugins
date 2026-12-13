@@ -5,14 +5,11 @@ import android.net.Uri
 import android.os.Handler
 import android.os.Looper
 import androidx.fragment.app.Fragment
-import androidx.lifecycle.ViewModelProvider
 import com.lagradost.cloudstream3.APIHolder
-import com.lagradost.cloudstream3.LoadResponse
 import com.lagradost.cloudstream3.MainAPI
 import com.lagradost.cloudstream3.MainActivity
 import com.lagradost.cloudstream3.SubtitleFile
 import com.lagradost.cloudstream3.newSubtitleFile
-import com.lagradost.cloudstream3.ui.APIRepository
 import com.lagradost.cloudstream3.ui.player.Cache
 import com.lagradost.cloudstream3.ui.player.ExtractorUri
 import com.lagradost.cloudstream3.ui.player.PlayerGeneratorViewModel
@@ -23,51 +20,24 @@ import com.lagradost.cloudstream3.ui.player.RepoLinkGenerator
 import com.lagradost.cloudstream3.ui.player.SubtitleData
 import com.lagradost.cloudstream3.ui.player.SubtitleOrigin
 import com.lagradost.cloudstream3.ui.result.ResultEpisode
-import com.lagradost.cloudstream3.ui.result.getId
 import com.lagradost.cloudstream3.ui.result.ResultFragmentPhone
 import com.lagradost.cloudstream3.ui.result.ResultFragmentTv
-import com.lagradost.cloudstream3.ui.result.ResultViewModel2
 import com.lagradost.cloudstream3.utils.AtomicList
 import com.lagradost.cloudstream3.utils.ExtractorLink
 import kotlinx.coroutines.*
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.flow.update
 import org.json.JSONObject
 import java.io.File
-import java.lang.ref.WeakReference
 import kotlin.coroutines.intrinsics.suspendCoroutineUninterceptedOrReturn
 import kotlin.coroutines.jvm.internal.CoroutineStackFrame
 
-internal object ElevateSubMakerHook {
+internal object ElevateSubtitleCacheHook {
     @Volatile private var context: Context? = null
     private val main = Handler(Looper.getMainLooper())
     private val plugins: (Boolean) -> Unit = { main.post { install() } }
-    private val responseField get() = ElevateHostAccess.response
-    @Volatile private var detail = WeakReference<ResultViewModel2>(null)
-
-    // Download generators omit page. The detail screen may already be showing another title.
-    private val pageCache by lazy {
-        runCatching { APIRepository::class.java.getDeclaredField("cache").apply { isAccessible = true } }.getOrNull()
-    }
-
-    private fun pageFor(ep: ResultEpisode): LoadResponse? {
-        fun matches(r: LoadResponse) = r.apiName == ep.apiName && r.getId() == ep.parentId
-        val current = runCatching { responseField?.get(detail.get()) as? LoadResponse }.getOrNull()
-        if (current != null && matches(current)) return current
-        return runCatching {
-            val list = pageCache?.get(null) as? AtomicList<*> ?: return@runCatching null
-            list.withLock { list.toList() }.filterIsInstance<APIRepository.Companion.SavedLoadResponse>()
-                .filter { APIHolder.unixTime - it.unixTime < 600 && matches(it.response) }
-                .maxByOrNull { it.unixTime }?.response
-        }.getOrNull()
-    }
-
     fun watch(fragment: Fragment) {
         install()
         if (fragment is ResultFragmentPhone || fragment is ResultFragmentTv) {
             ElevateHttpCallHooks.ensureInstalled()
-            detail = WeakReference(ViewModelProvider(fragment)[ResultViewModel2::class.java])
             context?.let { pruneEmbedded(it) }
         }
     }
@@ -76,7 +46,7 @@ internal object ElevateSubMakerHook {
         context = app.applicationContext
         MainActivity.afterPluginsLoadedEvent += plugins
         install()
-        ElevateSubMakerDownloads.start(app.applicationContext)
+        ElevateSubtitleDownloads.start(app.applicationContext)
     }
 
     fun install() {
@@ -101,9 +71,7 @@ internal object ElevateSubMakerHook {
                 if (current is Lookup && current === APIHolder.apis) APIHolder.apis = current.original
             }
         }
-        detail.clear()
-        scope.coroutineContext.cancelChildren()
-        ElevateSubMakerDownloads.stop()
+        ElevateSubtitleDownloads.stop()
     }
 
     // Keep iteration, provider settings, searches and nested provider lookups on the original objects.
@@ -158,7 +126,6 @@ internal object ElevateSubMakerHook {
                     val output = fields.singleOrNull { it.type == Function1::class.java }
                         ?.apply { isAccessible = true }?.get(subtitleCallback) as? ((SubtitleData) -> Unit)
                     // RepoLinkGenerator serializes both native callbacks on this cache.
-                    // Publish each route before a skip can cancel the remaining requests.
                     val seen = HashSet<String>()
                     suspend fun publish(rows: List<SubtitleData>) {
                         if (context !== ctx) return
@@ -180,12 +147,9 @@ internal object ElevateSubMakerHook {
                         } else for (row in rows) {
                             ensureActive()
                             if (!seen.add(row.url)) continue
-                            // RepoLinkGenerator decodes one layer before caching SubtitleFile.
-                            val label = if (ElevateSubMaker.isTranslationAction(row))
-                                row.originalName.replace("&#", "&amp;#") else row.originalName
                             if (isEmbedded(row.url)) SubtitleSwitchDiagnostics.log("DL_RESTORE_ROW",
                                 "episode=$key direct=false ${SubtitleSwitchDiagnostics.dlRow(row)}")
-                            subtitleCallback(newSubtitleFile(label, row.url) { headers = row.headers })
+                            subtitleCallback(newSubtitleFile(row.originalName, row.url) { headers = row.headers })
                         }
                     }
                     if (!isCasting) {
@@ -193,7 +157,6 @@ internal object ElevateSubMakerHook {
                         SubtitleSwitchDiagnostics.log("DL_RESTORE", "episode=$key rows=${rows.size} embedded=${rows.count { isEmbedded(it.url) }} captured=${captured != null} output=${output != null}")
                         publish(rows)
                     }
-                    if (ElevateSubMaker.searchEnabled(ctx)) collect(ctx, ep, gen.page) { publish(it) }
                 } catch (e: CancellationException) {
                     SubtitleSwitchDiagnostics.log("DL_RESTORE_CANCEL", "provider=${source.name}")
                     throw e
@@ -202,76 +165,11 @@ internal object ElevateSubMakerHook {
                     SubtitleSwitchDiagnostics.log("DL_RESTORE_ERROR", "provider=${source.name} type=${e.javaClass.simpleName}")
                 }
             }
-            source.loadLinks(data, isCasting, { file ->
-                // Other providers can publish the same action before our own search.
-                if (ElevateSubMaker.isTranslationUrl(file.url) && !file.lang.startsWith("&amp;#")) {
-                    val label = SubtitleLanguageNormalizer.displayName(file.lang)
-                    subtitleCallback(file.copy(lang = ElevateSubMaker.manualGroup(label).replace("&#", "&amp;#")))
-                } else subtitleCallback(file)
-            }, callback)
+            source.loadLinks(data, isCasting, subtitleCallback, callback)
         }
     }
 
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private class Flight {
-        val state = MutableStateFlow(emptyList<SubtitleData>() to false)
-        lateinit var job: Job
-        var users = 0
-    }
-    private val flights = mutableMapOf<Triple<String, Int, String>, Flight>()
-
-    // A skipped search can leave usable rows in the host cache without finishing all routes.
-    private val completed = android.util.LruCache<Triple<String, Int, String>, Int>(256)
-
-    // Both the player and the wrapper can start first. Replay each completed route to late joiners.
-    suspend fun collect(ctx: Context, ep: ResultEpisode, page: LoadResponse?,
-                        emit: suspend (List<SubtitleData>) -> Unit) {
-        val config = ElevateSubMaker.configId(ctx) ?: return
-        val media = ep.apiName to ep.id
-        val key = Triple(ep.apiName, ep.id, config)
-        if (synchronized(flights) { key !in flights }) {
-            val cached = cache(media)?.let { c -> synchronized(c) {
-                if (APIHolder.unixTime - c.lastCachedTimestamp > 1200) emptyList()
-                else c.subtitleCache.filter { ElevateSubMaker.searchLabel(it.url) != null }
-            } }.orEmpty()
-            if (cached.isNotEmpty() && completed.get(key) == cached.size) { emit(cached); return }
-        }
-        val flight = synchronized(flights) {
-            flights.getOrPut(key) {
-                Flight().also { f ->
-                    f.job = scope.launch(start = CoroutineStart.LAZY) {
-                        try {
-                            val response = page ?: pageFor(ep)
-                            ElevateSubMaker.search(ctx.applicationContext, response, ep) { rows ->
-                                if (ElevateSubMaker.searchEnabled(ctx) && config == ElevateSubMaker.configId(ctx))
-                                    f.state.update { (it.first + rows).distinctBy { sub -> sub.url } to false }
-                            }
-                            completed.put(key, f.state.value.first.size)
-                        } catch (e: CancellationException) { throw e }
-                        catch (_: Exception) { }
-                    }
-                    f.job.invokeOnCompletion { f.state.update { it.first to true } }
-                }
-            }.also { it.users++ }
-        }
-        try {
-            flight.job.start()
-            var count = 0
-            flight.state.first { (rows, done) ->
-                if (rows.size > count && config == ElevateSubMaker.configId(ctx) && ElevateSubMaker.searchEnabled(ctx)) {
-                    emit(rows.drop(count))
-                    count = rows.size
-                }
-                done
-            }
-        } finally {
-            synchronized(flights) {
-                if (--flight.users == 0) { flights.remove(key); flight.job.cancel() }
-            }
-        }
-    }
-
-    fun addToCache(key: Pair<String, Int>, rows: List<SubtitleData>) {
+    private fun addToCache(key: Pair<String, Int>, rows: List<SubtitleData>) {
         val current = cache(key)
         if (current == null) {
             for (row in rows) if (isEmbedded(row.url))
@@ -296,7 +194,7 @@ internal object ElevateSubMakerHook {
         }
     }
 
-    private const val LOCAL = "https://elevate-submaker.invalid/"
+    private const val LOCAL = "https://elevate-subtitles.invalid/"
     private const val EMBEDDED = "embedded/"
     fun isLocal(url: String) = url.startsWith(LOCAL)
     fun isEmbedded(url: String) = url.startsWith(LOCAL + EMBEDDED)
@@ -316,23 +214,9 @@ internal object ElevateSubMakerHook {
     fun aliasForUrl(url: String) = LOCAL + url.substringAfterLast('/')
     fun aliasFor(track: SubtitleData) = aliasForUrl(track.url)
     fun isProtectedAlias(name: String, urls: Set<String>) = LOCAL + name in urls
-    private fun index(ctx: Context) = ctx.getSharedPreferences("ElevateSubMakerIndex", Context.MODE_PRIVATE)
+    private fun index(ctx: Context) = ctx.getSharedPreferences("ElevateSubtitleIndex", Context.MODE_PRIVATE)
 
     fun forgetTranslation(ctx: Context, name: String) = index(ctx).edit().remove(name).apply()
-
-    // Old entries have no source format. Retire only a matching legacy content
-    // key for this episode; other translations and the shared file stay intact.
-    @Synchronized
-    fun forgetLegacyBinding(ctx: Context, key: Pair<String, Int>, name: String, config: String) {
-        val prefs = index(ctx)
-        val meta = prefs.getString(name, null)?.let { JSONObject(it) } ?: return
-        if (meta.optString("config") != config || !meta.optBoolean(key.toString())) return
-        meta.remove(key.toString())
-        prefs.edit().putString(name, meta.toString()).apply()
-        cache(key)?.let { current ->
-            synchronized(current) { current.subtitleCache.removeAll { it.url == LOCAL + name } }
-        }
-    }
 
     private fun bindCached(ctx: Context, key: Pair<String, Int>, name: String,
                            track: SubtitleData, meta: JSONObject) {
@@ -402,7 +286,7 @@ internal object ElevateSubMakerHook {
 
     private fun registered(ctx: Context, key: Pair<String, Int>): List<SubtitleData> {
         val original = embeddedEnabled(ctx)
-        val config = if (ElevateSubMaker.translationEnabled(ctx)) GeminiSubtitles.VERSION else null
+        val config = if (ElevateSubtitleTranslation.translationEnabled(ctx)) GeminiSubtitles.VERSION else null
         if (!original && config == null) return emptyList()
         return index(ctx).all.mapNotNull { (name, raw) ->
             val meta = runCatching { JSONObject(raw as String) }.getOrNull() ?: return@mapNotNull null
@@ -425,18 +309,17 @@ internal object ElevateSubMakerHook {
             val meta = saved ?: index(ctx).getString(name, null)?.let { JSONObject(it) } ?: return null
             val file = embeddedFile(ctx, name, meta) ?: return null
             return SubtitleData(meta.getString("target"), meta.getString("suffix"), Uri.fromFile(file).toString(),
-                SubtitleOrigin.DOWNLOADED_FILE, ElevateSubMaker.subtitleMime(file), emptyMap(), meta.optString("lang"))
+                SubtitleOrigin.DOWNLOADED_FILE, ElevateSubtitleTranslation.subtitleMime(file), emptyMap(), meta.optString("lang"))
         }
-        if (!ElevateSubMaker.translationEnabled(ctx)) return null
+        if (!ElevateSubtitleTranslation.translationEnabled(ctx)) return null
         if (!name.matches(Regex("[a-f0-9]{64}\\.srt"))) return null
         val meta = saved ?: index(ctx).getString(name, null)?.let { JSONObject(it) } ?: return null
         if (meta.optString("config") != GeminiSubtitles.VERSION) return null
-        val file = File(ctx.cacheDir, "elevate-submaker/$name")
+        val file = File(ctx.cacheDir, "elevate-gemini-subtitles/$name")
         val local = Uri.fromFile(file).toString()
         val marker = File(file.path + ".complete")
-        if (!file.isFile || (!marker.isFile || System.currentTimeMillis() - marker.lastModified() >= 7L * 86_400_000L)
-            && ElevateSubtitleRefreshRegistry.find(local)?.bridge != true) return null
+        if (!file.isFile || !marker.isFile || System.currentTimeMillis() - marker.lastModified() >= 7L * 86_400_000L) return null
         return SubtitleData(meta.getString("target"), meta.getString("suffix"), local,
-            SubtitleOrigin.DOWNLOADED_FILE, ElevateSubMaker.subtitleMime(file), emptyMap(), meta.optString("lang"))
+            SubtitleOrigin.DOWNLOADED_FILE, ElevateSubtitleTranslation.subtitleMime(file), emptyMap(), meta.optString("lang"))
     }
 }

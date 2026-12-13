@@ -109,7 +109,6 @@ class ElevatePlugin : Plugin() {
     private var compactPlayerControls: CompactPlayerControls? = null
     private var nativePanelEnabled = false
     private var subtitleRefresh: ElevateSubtitleRefreshHook? = null
-    private var subtitleSourceObserver: ElevateSubtitleSourceObserver? = null
     private var metadataDiagnostics: MetadataDiagnostics? = null
     private var playbackTrace: ElevatePlaybackTrace? = null
     private var activeSettingsDialog: ElevateSettingsFragment? = null
@@ -325,7 +324,6 @@ class ElevatePlugin : Plugin() {
             externalDownloaderLifecycle?.stop()
             externalDownloaderLifecycle = null
         }
-        val subMakerSearch = ElevateSubMaker.searchEnabled(application)
         // Download subtitle presentation is independent of the download destination.
         if (downloadPickerPresentation == null) {
             downloadPickerPresentation = DownloadPickerPresentationHook(application).also { it.start() }
@@ -494,17 +492,9 @@ class ElevatePlugin : Plugin() {
             nativeEpisodeOverlay = null
         }
         val manageEmbedded = enabled(ElevateFeature.EMBEDDED_SUBTITLES)
-        if (!manageEmbedded && subtitleRefresh != null) ElevateSubMakerHook.pruneEmbedded(application, include = false)
-        if (manageEmbedded || subMakerSearch || ElevateSubMaker.translationEnabled(application)) {
-            if (ElevateSubMaker.translationEnabled(application)) {
-                if (subtitleSourceObserver == null) {
-                    subtitleSourceObserver = ElevateSubtitleSourceObserver().also { it.start() }
-                }
-            } else {
-                subtitleRefresh?.releaseTranslationOverlay()
-                subtitleSourceObserver?.stop()
-                subtitleSourceObserver = null
-            }
+        if (!manageEmbedded && subtitleRefresh != null) ElevateSubtitleCacheHook.pruneEmbedded(application, include = false)
+        if (manageEmbedded || ElevateSubtitleTranslation.translationEnabled(application)) {
+            if (!ElevateSubtitleTranslation.translationEnabled(application)) subtitleRefresh?.releaseTranslationOverlay()
             if (subtitleRefresh == null) {
                 subtitleRefresh = ElevateSubtitleRefreshHook(application,
                     resources ?: application.resources, ::manualSubtitle).also { it.start() }
@@ -512,8 +502,6 @@ class ElevatePlugin : Plugin() {
         } else {
             subtitleRefresh?.stop()
             subtitleRefresh = null
-            subtitleSourceObserver?.stop()
-            subtitleSourceObserver = null
         }
         if (enabled(ElevateFeature.AUDIO_TRACKS)) {
             if (audioSelector == null) {
@@ -531,7 +519,7 @@ class ElevatePlugin : Plugin() {
             skipController?.stop()
             skipController = null
         }
-        if (enabled(ElevateFeature.SUBTITLE_LANGUAGE_NAMES) || panelEnabled || subMakerSearch ||
+        if (enabled(ElevateFeature.SUBTITLE_LANGUAGE_NAMES) || panelEnabled ||
             enabled(ElevateFeature.EXTERNAL_DOWNLOADS)) {
             if (subtitleLanguageNormalizer == null) {
                 subtitleLanguageNormalizer = SubtitleLanguageNormalizer(application).also { it.start() }
@@ -540,7 +528,7 @@ class ElevatePlugin : Plugin() {
             subtitleLanguageNormalizer?.stop()
             subtitleLanguageNormalizer = null
         }
-        if (manageEmbedded || panelEnabled || subMakerSearch) {
+        if (manageEmbedded || panelEnabled) {
             if (embeddedSubtitles?.manageEmbedded != manageEmbedded) {
                 embeddedSubtitles?.stop()
                 embeddedSubtitles = EmbeddedSubtitleController(application, manageEmbedded).also { it.start() }
@@ -644,8 +632,6 @@ class ElevatePlugin : Plugin() {
         compactPlayerControls = null
         subtitleRefresh?.stop()
         subtitleRefresh = null
-        subtitleSourceObserver?.stop()
-        subtitleSourceObserver = null
         nativePanelEnabled = false
         ElevateJavaAllocationProfile.shutdown()
         app = null

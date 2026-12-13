@@ -1,0 +1,301 @@
+package com.hsp1020.elevate
+
+import android.content.Context
+import android.net.Uri
+import com.lagradost.cloudstream3.ui.player.SubtitleData
+import com.lagradost.cloudstream3.ui.player.SubtitleOrigin
+import com.lagradost.cloudstream3.utils.SubtitleHelper
+import kotlinx.coroutines.sync.withPermit
+import com.lagradost.cloudstream3.ui.settings.getCurrentLocale
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import okhttp3.CacheControl
+import okhttp3.Call
+import okhttp3.Callback
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
+import org.json.JSONObject
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.IOException
+import java.security.MessageDigest
+import java.util.Locale
+import java.util.concurrent.TimeUnit
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
+
+internal object ElevateSubtitleTranslation {
+    private const val MAX_BYTES = 4 * 1024 * 1024
+    // Waiters recheck the file under the same key. Keep the mutex until
+    // the last waiter leaves, including cancellation before acquiring it.
+    private class Gate(val mutex: Mutex = Mutex(), var users: Int = 0)
+    private val translationGates = mutableMapOf<String, Gate>()
+    private suspend fun <T> withTranslationKey(key: String, action: suspend () -> T): T {
+        val gate = synchronized(translationGates) {
+            translationGates.getOrPut(key) { Gate() }.also { it.users++ }
+        }
+        try {
+            return gate.mutex.withLock { action() }
+        } finally {
+            synchronized(translationGates) {
+                if (--gate.users == 0) translationGates.remove(key)
+            }
+        }
+    }
+
+    private fun prefs(context: Context) = context.getSharedPreferences(ElevateFeaturePrefs.FILE, Context.MODE_PRIVATE)
+    fun translationEnabled(context: Context) =
+        ElevateFeaturePrefs.enabled(context, ElevateFeature.SUBTITLE_TRANSLATION)
+    private fun isLocalResult(context: Context, sub: SubtitleData): Boolean =
+        sub.origin == SubtitleOrigin.DOWNLOADED_FILE &&
+            runCatching { File(java.net.URI(sub.url)).parentFile?.canonicalFile ==
+                File(context.cacheDir, "elevate-gemini-subtitles").canonicalFile }.getOrDefault(false)
+
+    fun canTranslate(context: Context, sub: SubtitleData): Boolean {
+        fun decision(allowed: Boolean, reason: String): Boolean {
+            SubtitleSwitchDiagnostics.changed("ELIGIBILITY", SubtitleSwitchDiagnostics.key(sub.url),
+                SubtitleSwitchDiagnostics.sub(sub) + " allowed=$allowed reason=$reason")
+            return allowed
+        }
+        if (!translationEnabled(context)) return decision(false, "TRANSLATION_DISABLED")
+        if (apiKey(context).isEmpty()) return decision(false, "MISSING_GEMINI_KEY")
+        if (sub.origin == SubtitleOrigin.EMBEDDED_IN_VIDEO)
+            return decision(EmbeddedTextSession.supports(sub), "EMBEDDED_TRACK_ID_OR_MIME")
+        if (ElevateSubtitleCacheHook.isEmbedded(sub.url))
+            return decision(ElevateSubtitleCacheHook.embeddedEnabled(context), "EMBEDDED_CACHE")
+        if (ElevateSubtitleCacheHook.isLocal(sub.url)) return decision(false, "LOCAL_ALIAS")
+        if (isLocalResult(context, sub)) return decision(false, "LOCAL_RESULT")
+        return decision(isSubtitleRequestUrl(sub.url), "URI_SCHEME")
+    }
+
+    private fun digest(value: ByteArray) = MessageDigest.getInstance("SHA-256")
+        .digest(value).joinToString("") { "%02x".format(it.toInt() and 0xff) }
+    private fun digest(value: String) = digest(value.toByteArray(Charsets.UTF_8))
+
+    private fun apiKey(context: Context) =
+        prefs(context).getString(ElevateFeaturePrefs.SUBTITLE_GEMINI_API_KEY, null).orEmpty().trim()
+
+    fun targetLanguage(context: Context): String {
+        val appTag = getCurrentLocale(context)
+        val code = SubtitleHelper.fromCodeToLangTagIETF(appTag) ?: appTag.substringBefore('-')
+        val locale = Locale.Builder().setLanguageTag(code.trim().replace('_', '-')).build()
+        require(locale.language.isNotBlank() && locale.language != "und")
+        return locale.toLanguageTag()
+    }
+
+    private val geminiClient by lazy {
+        okhttp3.OkHttpClient.Builder().followRedirects(false).followSslRedirects(false)
+            // Match the existing long subtitle request timeouts. Do not replay a paid POST.
+            .retryOnConnectionFailure(false)
+            .readTimeout(480, TimeUnit.SECONDS).callTimeout(600, TimeUnit.SECONDS).build()
+    }
+
+    private suspend fun generate(apiKey: String, payload: JSONObject): String {
+        return geminiHttpGate.withPermit {
+            request(apiKey, payload).toString(Charsets.UTF_8)
+        }
+    }
+
+    private fun targetTag(code: String) = SubtitleHelper.fromCodeToLangTagIETF(code)
+        ?: SubtitleHelper.fromCodeToLangTagIETF(code.substringBefore('-'))
+
+    private fun targetName(code: String): String =
+        targetTag(code)?.let(::name) ?: code
+
+    private suspend fun request(apiKey: String, body: JSONObject): ByteArray {
+        val builder = Request.Builder().url(GEMINI_ENDPOINT)
+            .header("x-goog-api-key", apiKey)
+            .cacheControl(CacheControl.Builder().noCache().noStore().build())
+            .post(body.toString().toRequestBody("application/json".toMediaType()))
+        return suspendCancellableCoroutine { continuation ->
+            val call = geminiClient.newCall(builder.build())
+            continuation.invokeOnCancellation { call.cancel() }
+            call.enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    if (continuation.isActive) continuation.resumeWithException(e)
+                }
+                override fun onResponse(call: Call, response: Response) {
+                    try {
+                        val result = response.use {
+                            if (!it.isSuccessful) throw IOException("Subtitle HTTP " + it.code)
+                            val data = it.body ?: error("Empty subtitle response")
+                            require(data.contentLength() <= MAX_BYTES || data.contentLength() < 0)
+                            val bytes = data.byteStream().use { input ->
+                                val out = ByteArrayOutputStream()
+                                val buffer = ByteArray(8192)
+                                while (true) {
+                                    if (!continuation.isActive) throw IOException("Cancelled")
+                                    val count = input.read(buffer)
+                                    if (count < 0) break
+                                    check(out.size() + count <= MAX_BYTES) { "Subtitle response exceeds limit" }
+                                    out.write(buffer, 0, count)
+                                }
+                                out.toByteArray()
+                            }
+                            bytes
+                        }
+                        if (continuation.isActive) continuation.resume(result)
+                    } catch (e: Exception) {
+                        if (continuation.isActive) continuation.resumeWithException(e)
+                    }
+                }
+            })
+        }
+    }
+
+    private fun checkedText(bytes: ByteArray): String {
+        val text = bytes.toString(Charsets.UTF_8).trimStart('\uFEFF', '\r', '\n', ' ', '\t')
+        check(text.isNotBlank() &&
+            !text.startsWith("<html", true) && !text.startsWith("<!doctype", true)) { "Invalid subtitle response" }
+        check(text.contains("-->") || text.contains("[Events]", true)) { "No text subtitle cues" }
+        return text
+    }
+
+    private fun readSourceText(context: Context, bytes: ByteArray, embeddedSource: Boolean): String {
+        // Matroska text is UTF-8; do not apply the user's external-file encoding override.
+        if (embeddedSource) return checkedText(bytes)
+        val forced = androidx.preference.PreferenceManager.getDefaultSharedPreferences(context)
+            .getString(context.getString(com.lagradost.cloudstream3.R.string.subtitles_encoding_key), null)
+            ?.takeIf { it.isNotBlank() }
+        val encoding = forced ?: runCatching {
+            // The host already ships the encoding detector; no new plugin dependency.
+            val type = Class.forName("org.mozilla.universalchardet.UniversalDetector",
+                true, com.lagradost.cloudstream3.ui.player.CustomDecoder::class.java.classLoader)
+            val detector = type.getDeclaredConstructor().newInstance()
+            type.getMethod("handleData", ByteArray::class.java, Int::class.javaPrimitiveType!!,
+                Int::class.javaPrimitiveType!!).invoke(detector, bytes, 0, bytes.size)
+            type.getMethod("dataEnd").invoke(detector)
+            type.getMethod("getDetectedCharset").invoke(detector) as? String
+        }.getOrNull()
+        val charset = runCatching { java.nio.charset.Charset.forName(encoding ?: "UTF-8") }
+            .getOrDefault(Charsets.UTF_8)
+        val content = bytes.toString(charset).trimStart('\uFEFF')
+        check(content.contains("-->") || content.contains("[Events]", true)) { "Unsupported text subtitle format" }
+        return content
+    }
+
+    private fun name(lang: String) = SubtitleHelper.fromTagToEnglishLanguageName(lang) ?: lang
+    // Inspect payloads, never use the cache filename to determine the MIME type.
+    internal fun subtitleMime(bytes: ByteArray): String {
+        val head = bytes.copyOfRange(0, minOf(bytes.size, 2048)).toString(Charsets.UTF_8)
+        val trimmed = head.trimStart('\uFEFF', ' ', '\r', '\n', '\t')
+        return when {
+            trimmed.startsWith("WEBVTT", true) -> "text/vtt"
+            trimmed.startsWith("Title:", true) || trimmed.lineSequence().any {
+                val line = it.trim()
+                line.equals("[Script Info]", true) || line.equals("[Events]", true) ||
+                    line.equals("[V4+ Styles]", true) || line.equals("[V4 Styles]", true)
+            } -> "text/x-ssa"
+            else -> "application/x-subrip"
+        }
+    }
+
+    internal fun subtitleMime(file: File): String = runCatching {
+        file.inputStream().use { input ->
+            val buffer = ByteArray(2048)
+            val n = input.read(buffer)
+            subtitleMime(if (n > 0) buffer.copyOf(n) else byteArrayOf())
+        }
+    }.getOrDefault("application/x-subrip")
+
+    private fun fileTrack(file: File, lang: String, suffix: String) = SubtitleData(
+        targetName(lang), suffix, Uri.fromFile(file).toString(), SubtitleOrigin.DOWNLOADED_FILE,
+        subtitleMime(file), emptyMap(), targetTag(lang) ?: lang
+    )
+
+    suspend fun translate(context: Context, sub: SubtitleData, lang: String,
+                          protectedUrls: Set<String> = emptySet(), media: Pair<String, Int>? = null,
+                          sourceBytes: ByteArray? = null, embeddedSource: Boolean = false): SubtitleData = withContext(Dispatchers.IO) {
+        SubtitleSwitchDiagnostics.log("TRANSLATE_ENGINE", SubtitleSwitchDiagnostics.sub(sub) + " target=$lang")
+        val geminiKey = apiKey(context)
+        check(geminiKey.isNotBlank() && lang == targetLanguage(context))
+        val sourceLang = sub.getIETF_tag() ?: "und"
+        val bytes = sourceBytes?.takeIf { it.size <= MAX_BYTES }
+            ?: ElevateSubtitleRefreshRegistry.readBytes(sub.getFixedUrl(), sub.headers, MAX_BYTES)
+        val original = withContext(Dispatchers.Default) { readSourceText(context, bytes, embeddedSource) }
+        val sourceId = SubtitleSwitchDiagnostics.key(sub.url)
+        SubtitleSwitchDiagnostics.trPayload("SOURCE_READ", sourceId, bytes, "embedded=$embeddedSource")
+        val key = digest(GeminiSubtitles.VERSION + "|" + digest(original) + "|" + lang)
+        withTranslationKey(key) {
+            val dir = File(context.cacheDir, "elevate-gemini-subtitles").apply { mkdirs() }
+            val path = File(dir, key + ".srt")
+            val marker = File(dir, path.name + ".complete")
+            val suffix = "Gemini · " + name(sourceLang)
+            fun remember(track: SubtitleData): SubtitleData {
+                if (media != null) runCatching {
+                    val configKey = GeminiSubtitles.VERSION
+                    ElevateSubtitleCacheHook.bindTranslation(context, media, track, configKey)
+                }
+                return track
+            }
+            val localId = SubtitleSwitchDiagnostics.key(Uri.fromFile(path).toString())
+            val aliasId = SubtitleSwitchDiagnostics.key(ElevateSubtitleCacheHook.aliasForUrl(Uri.fromFile(path).toString()))
+            SubtitleSwitchDiagnostics.log("TR_LINK", "source=$sourceId local=$localId alias=$aliasId media=$media sourceLang=$sourceLang target=$lang")
+            if (path.isFile && marker.isFile &&
+                System.currentTimeMillis() - marker.lastModified() < 7L * 86_400_000L) {
+                path.setLastModified(System.currentTimeMillis())
+                SubtitleSwitchDiagnostics.log("TRANSLATE_CACHE", "id=${SubtitleSwitchDiagnostics.key(sub.url)} complete=true")
+                SubtitleSwitchDiagnostics.trFile("CACHE_HIT", localId, path, "complete=true")
+                return@withTranslationKey remember(fileTrack(path, lang, suffix))
+            }
+            marker.delete()
+            val translated = GeminiSubtitles.translate(original, lang) { generate(geminiKey, it) }
+            val output = translated.toByteArray(Charsets.UTF_8)
+            check(output.size <= MAX_BYTES)
+            ensureActive()
+            val file = withContext(Dispatchers.IO) {
+                val tmp = File.createTempFile("subtitle-", ".tmp", dir)
+                try {
+                    SubtitleSwitchDiagnostics.trPayload("CACHE_INPUT", localId, output, "complete=true")
+                    tmp.writeBytes(output)
+                    ensureActive()
+                    check(tmp.renameTo(path)) { "Unable to store subtitle" }
+                    SubtitleSwitchDiagnostics.trFile("CACHE_STORED", localId, path, "complete=true")
+                    path
+                } finally { tmp.delete() }
+            }
+            val track = fileTrack(file, lang, suffix)
+            marker.writeText("1")
+            synchronized(translationGates) {
+                // Never remove files registered with the current video.
+                val protected = protectedUrls + track.url
+                val files = dir.listFiles()?.filter { it.extension == "srt" }
+                    ?.sortedByDescending { it.lastModified() }.orEmpty()
+                var total = files.sumOf { it.length() }
+                var count = files.size
+                for (candidate in files.asReversed()) {
+                    if (count <= 32 && total <= 32L * 1024L * 1024L) break
+                    if (candidate.nameWithoutExtension in translationGates ||
+                        Uri.fromFile(candidate).toString() in protected ||
+                        ElevateSubtitleCacheHook.isProtectedAlias(candidate.name, protected)) continue
+                    val size = candidate.length()
+                    if (candidate.delete()) {
+                        File(dir, candidate.name + ".complete").delete()
+                        ElevateSubtitleCacheHook.forgetTranslation(context, candidate.name)
+                        total -= size
+                        count--
+                    }
+                }
+            }
+            remember(track)
+        }
+    }
+
+    suspend fun completedBytes(context: Context, sub: SubtitleData): ByteArray = withContext(Dispatchers.IO) {
+        val local = isLocalResult(context, sub)
+        val file = if (local) File(java.net.URI(sub.url)) else null
+        if (file != null && file.isFile && File(file.parentFile, file.name + ".complete").isFile) {
+            val bytes = file.readBytes()
+            checkedText(bytes)
+            SubtitleSwitchDiagnostics.trPayload("DOWNLOAD_CACHE", SubtitleSwitchDiagnostics.key(sub.url), bytes)
+            return@withContext bytes
+        }
+        error("Translation is not complete")
+    }
+}

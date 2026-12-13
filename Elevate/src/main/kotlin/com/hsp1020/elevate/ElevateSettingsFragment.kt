@@ -129,22 +129,14 @@ internal object ElevateFeaturePrefs {
     const val ACTOR_TRANSLATION_ENGINE = "ACTOR_TRANSLATION_ENGINE"
     const val ACTOR_GEMINI_API_KEY = "ACTOR_GEMINI_API_KEY"
     const val SUBTITLE_GEMINI_API_KEY = "SUBTITLE_GEMINI_API_KEY"
-    // Retain the previous addon identity for compatibility with existing subtitle URLs.
-    const val SUBMAKER_URL = "SUBMAKER_URL"
-    private const val LEGACY_SUBTITLE_FEATURE = "SUBTITLE_SEARCH_TRANSLATION"
-    private const val LEGACY_SUBTITLE_TRANSLATION = "SUBMAKER_TRANSLATION"
     const val METADATA_SWAP_ADDON_URL = "METADATA_SWAP_ADDON_URL"
     fun isSubtitleKey(key: String?) = key == ElevateFeature.SUBTITLE_TRANSLATION.name ||
-        key == SUBTITLE_GEMINI_API_KEY || key == SUBMAKER_URL
+        key == SUBTITLE_GEMINI_API_KEY
 
     fun defaultEnabled(@Suppress("UNUSED_PARAMETER") feature: ElevateFeature): Boolean = false
     fun enabled(context: Context, feature: ElevateFeature): Boolean {
         val preferences = context.getSharedPreferences(FILE, Context.MODE_PRIVATE)
-        val fallback = if (feature == ElevateFeature.SUBTITLE_TRANSLATION)
-            preferences.getBoolean(LEGACY_SUBTITLE_FEATURE, false) &&
-                preferences.getBoolean(LEGACY_SUBTITLE_TRANSLATION, false)
-        else defaultEnabled(feature)
-        return preferences.getBoolean(feature.name, fallback)
+        return preferences.getBoolean(feature.name, defaultEnabled(feature))
     }
 }
 
@@ -283,7 +275,7 @@ class ElevateSettingsFragment(private val host: FragmentActivity) {
         }, "ElevateJavaAllocExport").start()
     }
 
-    private val initialSubtitleTranslation = ElevateSubMaker.translationEnabled(host)
+    private val initialSubtitleTranslation = ElevateSubtitleTranslation.translationEnabled(host)
 
     fun show(onDismiss: () -> Unit) {
         if (host.isFinishing || host.isDestroyed || host.lifecycle.currentState == Lifecycle.State.DESTROYED) {
@@ -325,7 +317,7 @@ class ElevateSettingsFragment(private val host: FragmentActivity) {
         onClosed = null
         callback?.invoke()
         if (!host.isFinishing && !host.isDestroyed && host.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED) &&
-            initialSubtitleTranslation != ElevateSubMaker.translationEnabled(host)) {
+            initialSubtitleTranslation != ElevateSubtitleTranslation.translationEnabled(host)) {
             AlertDialog.Builder(host).setTitle("Subtitles")
                 .setMessage("Restart CloudStream completely to refresh cached subtitles after changing subtitle settings.")
                 .setPositiveButton(android.R.string.ok, null).show()

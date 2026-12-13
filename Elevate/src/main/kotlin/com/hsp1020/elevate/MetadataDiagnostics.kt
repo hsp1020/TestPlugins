@@ -106,8 +106,8 @@ internal class MetadataDiagnostics(private val application: Application) :
             val subtitleCall = when (caller?.className?.substringBefore('$')) {
                 MatroskaText::class.java.name,
                 EmbeddedTextSession::class.java.name,
-                ElevateSubMaker::class.java.name,
-                ElevateSubMakerDownloads::class.java.name,
+                ElevateSubtitleTranslation::class.java.name,
+                ElevateSubtitleDownloads::class.java.name,
                 ElevateSubtitleRefreshRegistry::class.java.name -> true
                 else -> false
             }

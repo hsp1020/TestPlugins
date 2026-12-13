@@ -344,13 +344,12 @@ internal object ExternalDownloads {
         val languages = SubtitlesFragment.getDownloadSubsLanguageTagIETF()
         return SubtitleLanguageNormalizer.subtitleChoices(context, subs).asSequence().filter { choice ->
             val sub = choice.subtitle
-            !ElevateSubMaker.isTranslationAction(sub) &&
-                languages.any { language ->
-                    sub.getIETF_tag()?.equals(language, true) == true ||
-                        sub.originalName.contains(
-                            SubtitleHelper.fromTagToEnglishLanguageName(language) ?: language, true
-                        )
-                }
+            languages.any { language ->
+                sub.getIETF_tag()?.equals(language, true) == true ||
+                    sub.originalName.contains(
+                        SubtitleHelper.fromTagToEnglishLanguageName(language) ?: language, true
+                    )
+            }
         }.take(5).toList()
     }
 
@@ -376,21 +375,21 @@ internal object ExternalDownloads {
 
     // Only the chosen app writes files. Keep ordinary links on the synchronous path.
     private fun handoffTransfers(context: Context, app: App, transfers: List<Transfer>): Boolean {
-        val translate = transfers.map { it.queued == null && ElevateSubMakerDownloads.handles(it.url) }
+        val translate = transfers.map { it.queued == null && ElevateSubtitleDownloads.handles(it.url) }
         if (true !in translate) return dispatch(context, app, transfers)
         val ctx = context.applicationContext
         scanner.launch {
             val ready = transfers.mapIndexedNotNull { index, item ->
                 if (!translate[index]) return@mapIndexedNotNull item
                 try {
-                    val url = ElevateSubMakerDownloads.externalUrl(ctx, item.url, item.filename)
+                    val url = ElevateSubtitleDownloads.externalUrl(ctx, item.url, item.filename)
                     item.copy(url = url, headers = emptyMap())
                 } catch (_: Exception) {
                     kotlinx.coroutines.currentCoroutineContext().ensureActive()
-                    toast(ctx, "SubMaker subtitle download failed")
+                    toast(ctx, "Local subtitle download failed")
                     null
                 } catch (_: LinkageError) {
-                    toast(ctx, "SubMaker subtitle download failed")
+                    toast(ctx, "Local subtitle download failed")
                     null
                 }
             }
