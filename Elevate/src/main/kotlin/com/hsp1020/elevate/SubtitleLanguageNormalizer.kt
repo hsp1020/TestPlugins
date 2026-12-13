@@ -529,6 +529,7 @@ internal class SubtitleLanguageNormalizer(private val application: Application) 
                 val priority = when {
                     matchesPreference(sub, appLanguage) -> 0L
                     rank in SUBMAKER_BASE until ADDON_BASE -> 1L
+                    ElevateSubMakerHook.isEmbedded(sub.url) -> 2L
                     // Use the provider's complete ordering without interpreting its rank ranges.
                     else -> rank
                 }
