@@ -16,7 +16,7 @@ internal class MatroskaText(private val read: suspend (List<LongRange>) -> List<
     companion object {
         private const val MAX = 4 * 1024 * 1024
         private val contentRange = Regex("""bytes (\d+)-(\d+)/(\d+)""", RegexOption.IGNORE_CASE)
-        private val tags = Regex("""\{\\[^}]*}""")
+        private val tags = Regex("""\{\\[^}]*\}""")
         private val clock = "%02d:%02d:%02d,%03d"
         private fun stamp(ms: Long) = String.format(Locale.ROOT, clock, ms / 3600000,
             ms / 60000 % 60, ms / 1000 % 60, ms % 1000)

@@ -16,6 +16,7 @@ import kotlinx.coroutines.sync.withLock
 import okhttp3.Request
 import java.io.File
 import java.io.FileInputStream
+import java.io.IOException
 
 /** Main-thread ownership. A track number is only meaningful within one video source. */
 internal class EmbeddedTextSession {
@@ -136,6 +137,10 @@ internal class EmbeddedTextSession {
                         origin = SubtitleOrigin.DOWNLOADED_FILE, mimeType = "application/x-subrip",
                         headers = emptyMap()).also { ready[key] = it }
                 }
+            } catch (e: LinkageError) {
+                // A failed optional extractor initialization must not crash playback
+                // when a sync or translation coroutine awaits this shared task.
+                throw IOException("Embedded subtitle extractor unavailable", e)
             } finally {
                 if (generation == epoch) pending.remove(key)
             }
