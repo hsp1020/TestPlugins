@@ -69,7 +69,10 @@ internal object ElevateSubtitleRefreshRegistry {
     data class Prepared(
         val cues: List<TimedCues>, val timeline: SubtitleTimeline,
         val preserveAssLayout: Boolean = false, val fingerprint: ByteArray = byteArrayOf(),
-        val complete: Boolean = false
+        val complete: Boolean = false,
+        // Keep only small ordinary external files in the existing four-entry
+        // cue cache so a following translation can reuse the exact source bytes.
+        val sourceBytes: ByteArray? = null
     )
 
     data class Entry(
@@ -246,7 +249,8 @@ internal object ElevateSubtitleRefreshRegistry {
      * original URL; ambiguous or missing identities fail without replacing cues.
      */
     suspend fun refresh(
-        entry: Entry, previous: Prepared? = null, checkList: Boolean = true
+        entry: Entry, previous: Prepared? = null, checkList: Boolean = true,
+        keepSource: Boolean = false
     ): Prepared = withContext(Dispatchers.IO) {
         val current = find(entry.originalUrl) ?: error("Subtitle provenance changed")
         check(current.addonUrl == entry.addonUrl && current.id == entry.id &&
@@ -290,7 +294,9 @@ internal object ElevateSubtitleRefreshRegistry {
             return@withContext if (previous.complete == (translation?.complete == true)) previous
                 else previous.copy(complete = translation?.complete == true)
         }
-        val prepared = decode(bytes, fingerprint, translation?.complete == true)
+        val decoded = decode(bytes, fingerprint, translation?.complete == true)
+        val prepared = if (keepSource && translation == null && bytes.size <= 1024 * 1024)
+            decoded.copy(sourceBytes = bytes) else decoded
         ensureActive()
         if (entry.bridge) ElevateSubMaker.writeBridge(entry.originalUrl, bytes, prepared.complete)
         update(entry, url)

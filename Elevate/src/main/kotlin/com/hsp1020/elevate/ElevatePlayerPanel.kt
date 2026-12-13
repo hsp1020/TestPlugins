@@ -1468,7 +1468,8 @@ internal class ElevatePlayerPanel(
             val requiresReload = ElevateHostAccess.select(fragment, sub) == true
             SubtitleSwitchDiagnostics.log("PANEL_SELECT_RESULT", "id=${SubtitleSwitchDiagnostics.key(sub?.url)} reload=$requiresReload " +
                 "preferred=${SubtitleSwitchDiagnostics.key(fragment.player.getCurrentPreferredSubtitle()?.url)}")
-            if (requiresReload) {
+            if (requiresReload && !(sub != null &&
+                    ElevateSubtitleRefreshHook.active()?.selectLateExternal(fragment, sub) == true)) {
                 currentLink()?.let { link ->
                     ElevateHostAccess.loadLink.invoke(fragment, link, true)
                     ElevateHostAccess.restoreSubtitlePlayback(fragment, before)

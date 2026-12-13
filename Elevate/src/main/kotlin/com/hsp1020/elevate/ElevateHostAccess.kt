@@ -170,6 +170,52 @@ internal object ElevateHostAccess {
     }
 
     val selected by lazy { field(GeneratorPlayer::class.java, "currentSelectedSubtitles") }
+    private val subtitleHelperField by lazy {
+        field(com.lagradost.cloudstream3.ui.player.CS3IPlayer::class.java, "subtitleHelper")
+    }
+    private val activeSubtitleField by lazy {
+        field(com.lagradost.cloudstream3.ui.player.PlayerSubtitleHelper::class.java, "activeSubtitles")
+    }
+
+    fun subtitleHelper(target: GeneratorPlayer) = runCatching {
+        subtitleHelperField?.get(target.player) as? com.lagradost.cloudstream3.ui.player.PlayerSubtitleHelper
+    }.getOrNull()
+
+    @Suppress("UNCHECKED_CAST")
+    fun activeSubtitles(helper: com.lagradost.cloudstream3.ui.player.PlayerSubtitleHelper): Set<SubtitleData>? =
+        runCatching { activeSubtitleField?.get(helper) as? Set<SubtitleData> }.getOrNull()
+
+    // Native Apply checks the helper's active set before rebuilding the video.
+    // Stage only the row explicitly browsed in the popup; no download or
+    // logical selection until Apply has actually changed the requested track.
+    class SubtitleStage internal constructor(
+        val media: Player, val track: SubtitleData,
+        private val helper: com.lagradost.cloudstream3.ui.player.PlayerSubtitleHelper,
+        private val added: Boolean
+    ) {
+        fun release(target: GeneratorPlayer) {
+            if (!added || target.playerView?.player !== media || subtitleHelper(target) !== helper) return
+            // Preserve embedded tracks added by another listener while the popup
+            // was open, and never remove a track now present in the media source.
+            if (track.getId() in SubtitleLanguageNormalizer.textTracks(media.currentTracks)) return
+            runCatching {
+                val current = activeSubtitles(helper) ?: return@runCatching
+                if (track in current) helper.setActiveSubtitles(current - track)
+            }
+        }
+    }
+
+    fun stageSubtitle(target: GeneratorPlayer, track: SubtitleData): SubtitleStage? = runCatching {
+        val media = target.playerView?.player ?: return@runCatching null
+        if (media.playbackState != Player.STATE_READY ||
+            track.getId() in SubtitleLanguageNormalizer.textTracks(media.currentTracks)) return@runCatching null
+        val helper = subtitleHelper(target) ?: return@runCatching null
+        val active = activeSubtitles(helper) ?: return@runCatching null
+        val added = track !in active
+        if (added) helper.setActiveSubtitles(active + track)
+        SubtitleStage(media, track, helper, added)
+    }.getOrNull()
+
     private val selectedSubtitleTracks by lazy {
         field(com.lagradost.cloudstream3.ui.player.CS3IPlayer::class.java, "playerSelectedSubtitleTracks")
     }

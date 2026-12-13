@@ -120,14 +120,6 @@ internal class EmbeddedSubtitleController(private val application: Application, 
 
     private val dialogField get() = ElevateHostAccess.sourceDialog
     private val selectedField get() = ElevateHostAccess.selected
-    private val helperField = runCatching {
-        CS3IPlayer::class.java.getDeclaredField("subtitleHelper")
-            .apply { isAccessible = true }
-    }.getOrNull()
-    private val activeField = runCatching {
-        PlayerSubtitleHelper::class.java.getDeclaredField("activeSubtitles")
-            .apply { isAccessible = true }
-    }.getOrNull()
     private val linkField = runCatching {
         CS3IPlayer::class.java.getDeclaredField("currentLink")
             .apply { isAccessible = true }
@@ -460,11 +452,8 @@ internal class EmbeddedSubtitleController(private val application: Application, 
 
     private fun markActive(f: GeneratorPlayer, embedded: Set<SubtitleData>): Boolean =
         runCatching {
-            val helper = helperField?.get(f.player) as? PlayerSubtitleHelper
-                ?: return@runCatching false
-            @Suppress("UNCHECKED_CAST")
-            val existing = activeField?.get(helper) as? Set<SubtitleData>
-                ?: return@runCatching false
+            val helper = ElevateHostAccess.subtitleHelper(f) ?: return@runCatching false
+            val existing = ElevateHostAccess.activeSubtitles(helper) ?: return@runCatching false
             val trackIds = embedded.mapTo(mutableSetOf<String>()) { it.url }
             val updated = existing.filterNot {
                 it.origin == SubtitleOrigin.EMBEDDED_IN_VIDEO && it.url in trackIds

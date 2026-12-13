@@ -228,8 +228,7 @@ internal class MatroskaText(
             return fetch(listOf(range)).single()
         }
 
-        private fun plan(ranges: List<LongRange>, ordered: List<Int>, gap: Long,
-                         maxSpan: Int = MERGE_MAX, budget: Long = GAP_BUDGET): List<Span> {
+        private fun plan(ranges: List<LongRange>, ordered: List<Int>, gap: Long): List<Span> {
             val spans = ArrayList<Span>()
             var overread = 0L
             for (i in ordered) {
@@ -238,8 +237,8 @@ internal class MatroskaText(
                 val distance = if (previous == null) Long.MAX_VALUE
                     else (range.first - previous.range.last - 1).coerceAtLeast(0L)
                 if (previous != null && distance <= gap &&
-                    overread + distance <= budget &&
-                    maxOf(previous.range.last, range.last) - previous.range.first < maxSpan) {
+                    overread + distance <= GAP_BUDGET &&
+                    maxOf(previous.range.last, range.last) - previous.range.first < MERGE_MAX) {
                     overread += distance
                     previous.range = previous.range.first..maxOf(previous.range.last, range.last)
                     previous.indices.add(i)
@@ -310,18 +309,6 @@ internal class MatroskaText(
                 }
                 val ordered = remaining.sortedBy { ranges[it].first }
                 val spans = plan(ranges, ordered, if (batch > 1) 0L else MERGE_GAP)
-                if (batch == 1 && ordered.size > 1) {
-                    // Compare only planned initial spans on the same cache misses.
-                    // No extra HTTP, no change to the current 32/128/1024 KiB policy.
-                    fun summary(candidate: List<Span>) =
-                        "${candidate.size}:${candidate.sumOf { it.range.last - it.range.first + 1 }}"
-                    val a = plan(ranges, ordered, 64 * 1024L, 256 * 1024, 2 * 1024 * 1024L)
-                    val b = plan(ranges, ordered, 128 * 1024L, 512 * 1024, 4 * 1024 * 1024L)
-                    val c = plan(ranges, ordered, 256 * 1024L, 1024 * 1024, 8 * 1024 * 1024L)
-                    SubtitleSwitchDiagnostics.log("MKV_PLAN",
-                        "ranges=${ordered.size} cacheHits=${ranges.size - missing.size} probeSpans=${probes.size} " +
-                            "base=${summary(spans)} a=${summary(a)} b=${summary(b)} c=${summary(c)} unit=calls:bytes")
-                }
                 var group = ArrayList<Span>()
                 var groupBytes = 0L
                 for (span in spans) {

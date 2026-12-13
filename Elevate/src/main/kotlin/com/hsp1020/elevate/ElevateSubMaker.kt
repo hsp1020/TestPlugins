@@ -391,12 +391,14 @@ internal object ElevateSubMaker {
     )
 
     suspend fun translate(context: Context, sub: SubtitleData, lang: String,
-                          protectedUrls: Set<String> = emptySet(), media: Pair<String, Int>? = null): Result = withContext(Dispatchers.IO) {
+                          protectedUrls: Set<String> = emptySet(), media: Pair<String, Int>? = null,
+                          sourceBytes: ByteArray? = null): Result = withContext(Dispatchers.IO) {
         SubtitleSwitchDiagnostics.log("TRANSLATE_ENGINE", SubtitleSwitchDiagnostics.sub(sub) + " target=$lang")
         val cfg = config(context) ?: error("Invalid SubMaker manifest URL")
         check(lang in targets(context)) { "SubMaker target language changed" }
         val sourceLang = sub.getIETF_tag() ?: "und"
-        val bytes = ElevateSubtitleRefreshRegistry.readBytes(sub.getFixedUrl(), sub.headers, MAX_BYTES)
+        val bytes = sourceBytes?.takeIf { it.size <= MAX_BYTES }
+            ?: ElevateSubtitleRefreshRegistry.readBytes(sub.getFixedUrl(), sub.headers, MAX_BYTES)
         val original = withContext(Dispatchers.Default) { readSourceText(context, bytes) }
         val sourceHash = digest(original)
         val key = digest(cfg.addon.toString() + "|" + sourceHash + "|" + sourceLang + "|" + lang)
