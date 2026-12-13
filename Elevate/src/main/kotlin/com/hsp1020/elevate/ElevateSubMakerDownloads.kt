@@ -15,6 +15,9 @@ import okhttp3.Protocol
 import okhttp3.Response
 import okhttp3.ResponseBody.Companion.toResponseBody
 import java.io.IOException
+import java.net.InetAddress
+import java.net.ServerSocket
+import java.net.Socket
 import java.util.Collections
 import java.util.WeakHashMap
 
@@ -94,6 +97,115 @@ internal object ElevateSubMakerDownloads {
         finally { synchronized(pending) { if (pending[url] === task) pending.remove(url) } }
     }
 
+    // ADM and 1DM run in another process. Give them only an expiring, random
+    // loopback URL for the completed bytes, never the addon token or headers.
+    suspend fun externalUrl(ctx: Context, url: String, filename: String): String {
+        val data = bytes(ctx, url)
+        return Relay.publish(data, filename)
+    }
+
+    private object Relay {
+        private val files = mutableMapOf<String, ByteArray>()
+        private var listener: ServerSocket? = null
+        private val clients = java.util.concurrent.Semaphore(6)
+        private val range = Regex("""bytes=(\d*)-(\d*)""", RegexOption.IGNORE_CASE)
+
+        @Synchronized fun publish(data: ByteArray, filename: String): String {
+            check(context != null && data.isNotEmpty())
+            check(files.values.sumOf { it.size } + data.size <= 32 * 1024 * 1024)
+            val server = listener ?: ServerSocket(0, 12, InetAddress.getByName("127.0.0.1")).also {
+                listener = it
+                scope.launch { accept(it) }
+            }
+            val token = java.util.UUID.randomUUID().toString()
+            files[token] = data
+            scope.launch {
+                delay(600_000L)
+                synchronized(this@Relay) {
+                    files.remove(token)
+                    if (files.isEmpty()) close()
+                }
+            }
+            val name = java.net.URLEncoder.encode(filename, "UTF-8").replace("+", "%20")
+            return "http://127.0.0.1:${server.localPort}/$token/$name"
+        }
+
+        @Synchronized fun close() {
+            files.clear()
+            runCatching { listener?.close() }
+            listener = null
+        }
+
+        private fun accept(server: ServerSocket) {
+            try {
+                while (!server.isClosed) {
+                    val socket = server.accept()
+                    if (!clients.tryAcquire()) {
+                        socket.close()
+                        continue
+                    }
+                    scope.launch {
+                        val timeout = launch { delay(15_000L); socket.close() }
+                        try {
+                            socket.use { serve(it) }
+                        } catch (_: IOException) {
+                            // A probe or range request may be aborted by the downloader.
+                        } finally {
+                            timeout.cancel()
+                        }
+                    }.invokeOnCompletion {
+                        runCatching { socket.close() }
+                        clients.release()
+                    }
+                }
+            } catch (_: IOException) {
+                synchronized(this) { if (listener === server) close() }
+            }
+        }
+
+        private fun serve(socket: Socket) {
+            socket.soTimeout = 5000
+            val input = socket.getInputStream().buffered()
+            val headers = StringBuilder()
+            while (headers.length < 16384) {
+                val byte = input.read()
+                if (byte < 0) return
+                headers.append(byte.toChar())
+                if (byte == 10 && headers.endsWith("\r\n\r\n")) break
+            }
+            if (!headers.endsWith("\r\n\r\n")) return
+            val lines = headers.lines()
+            val request = lines.first().split(' ')
+            val output = socket.getOutputStream()
+            fun reply(status: String, length: Int = 0, extra: String = "") {
+                output.write(("HTTP/1.1 $status\r\nConnection: close\r\nCache-Control: no-store\r\n" +
+                    "Accept-Ranges: bytes\r\nContent-Length: $length\r\n$extra\r\n").toByteArray())
+            }
+            if (request.size != 3 || (request[0] != "HEAD" && request[0] != "GET"))
+                return reply("405 Method Not Allowed")
+            val token = request[1].removePrefix("/").substringBefore('/')
+            val data = synchronized(this) { files[token] } ?: return reply("404 Not Found")
+            val part = lines.firstOrNull { it.startsWith("Range:", true) }?.substringAfter(':')?.trim()
+            var first = 0
+            var last = data.lastIndex
+            var extra = "Content-Type: application/octet-stream\r\n"
+            if (part != null && request[0] == "GET") {
+                fun invalid() = reply("416 Range Not Satisfiable", extra = "Content-Range: bytes */${data.size}\r\n")
+                val (from, to) = range.matchEntire(part)?.destructured ?: return invalid()
+                if (from.isEmpty()) {
+                    first = (data.size - (to.toIntOrNull() ?: return invalid())).coerceAtLeast(0)
+                } else {
+                    first = from.toIntOrNull() ?: return invalid()
+                    if (to.isNotEmpty()) last = minOf(last.toLong(), to.toLongOrNull() ?: return invalid()).toInt()
+                }
+                if (first > last) return invalid()
+                extra += "Content-Range: bytes $first-$last/${data.size}\r\n"
+                reply("206 Partial Content", last - first + 1, extra)
+            } else reply("200 OK", data.size, extra)
+            if (request[0] == "GET") output.write(data, first, last - first + 1)
+        }
+    }
+
     private val guard = Interceptor { chain ->
         val request = chain.request()
         val url = request.url.toString()
@@ -136,6 +248,7 @@ internal object ElevateSubMakerDownloads {
     fun stop() {
         selectPlayback(null)
         context = null
+        Relay.close()
         ElevateHttpCallHooks.set(this, null)
         if (app.baseClient.interceptors.any { it === guard })
             app.baseClient = app.baseClient.newBuilder().apply { interceptors().removeAll { it === guard } }.build()

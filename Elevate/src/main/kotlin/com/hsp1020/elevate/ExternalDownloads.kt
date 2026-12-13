@@ -42,6 +42,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 
 /** A single external target; the download path is CloudStream's own General setting. */
@@ -370,27 +371,32 @@ internal object ExternalDownloads {
             }?.displayName
         val stem = existing?.let { subtitleStemFromVideo(episode.id, it) }
             ?: episodeStem(episode.id, title, episode.season, episode.episode)
-        val transfer = subtitleTransfer(stem, subtitle, shownTitle)
-        if (ElevateSubMakerDownloads.handles(transfer.url)) {
-            saveTranslation(context.applicationContext, transfer)
-            return true
-        }
-        return dispatch(context, app, listOf(transfer))
+        return handoffTransfers(context, app, listOf(subtitleTransfer(stem, subtitle, shownTitle)))
     }
 
-    // Get the finished translation before opening the file. The host may strip
-    // DownloadStatus, so do not call downloadThing or inspect its return type.
-    private fun saveTranslation(ctx: Context, item: Transfer) {
+    // Only the chosen app writes files. Keep ordinary links on the synchronous path.
+    private fun handoffTransfers(context: Context, app: App, transfers: List<Transfer>): Boolean {
+        val translate = transfers.map { it.queued == null && ElevateSubMakerDownloads.handles(it.url) }
+        if (true !in translate) return dispatch(context, app, transfers)
+        val ctx = context.applicationContext
         scanner.launch {
-            try {
-                val data = ElevateSubMakerDownloads.bytes(ctx, item.url)
-                val dir = checkNotNull(directory(ctx, basePath(ctx)))
-                val file = dir.findFile(item.filename) ?: dir.createFileOrThrow(item.filename)
-                file.openOutputStreamOrThrow(false).use { it.write(data) }
-            } catch (e: kotlinx.coroutines.CancellationException) { throw e }
-            catch (_: Exception) { toast(ctx, "SubMaker subtitle download failed") }
-            catch (_: LinkageError) { toast(ctx, "SubMaker subtitle download failed") }
+            val ready = transfers.mapIndexedNotNull { index, item ->
+                if (!translate[index]) return@mapIndexedNotNull item
+                try {
+                    val url = ElevateSubMakerDownloads.externalUrl(ctx, item.url, item.filename)
+                    item.copy(url = url, headers = emptyMap())
+                } catch (_: Exception) {
+                    kotlinx.coroutines.currentCoroutineContext().ensureActive()
+                    toast(ctx, "SubMaker subtitle download failed")
+                    null
+                } catch (_: LinkageError) {
+                    toast(ctx, "SubMaker subtitle download failed")
+                    null
+                }
+            }
+            if (ready.isNotEmpty()) main.post { dispatch(ctx, app, ready) }
         }
+        return true
     }
 
     private fun headersFor(link: ExtractorLink): Map<String, String> {
@@ -511,13 +517,7 @@ internal object ExternalDownloads {
                 subtitleTransfer(stem, choice.subtitle, choice.title)
             }
         }
-        // Completed local files have no URL that an external app can read.
-        val (local, external) = transfers.partition {
-            it.queued == null && ElevateSubMakerHook.isLocal(it.url)
-        }
-        if (dispatch(context, app, external)) {
-            local.forEach { saveTranslation(context.applicationContext, it) }
-        }
+        handoffTransfers(context, app, transfers)
     }
 
     fun handoff(activity: Activity, queued: DownloadObjects.DownloadQueueWrapper, link: ExtractorLink) =
