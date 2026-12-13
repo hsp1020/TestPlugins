@@ -28,7 +28,6 @@ import com.lagradost.cloudstream3.MainActivity
 import com.lagradost.cloudstream3.ui.player.CS3IPlayer
 import com.lagradost.cloudstream3.ui.player.GeneratorPlayer
 import com.lagradost.cloudstream3.ui.player.PlayerGeneratorViewModel
-import com.lagradost.cloudstream3.ui.player.PlayerSubtitleHelper
 import com.lagradost.cloudstream3.ui.player.SubtitleData
 import com.lagradost.cloudstream3.ui.player.SubtitleOrigin
 import com.lagradost.cloudstream3.ui.player.VideoLink
@@ -255,10 +254,8 @@ internal class EmbeddedSubtitleController(private val application: Application, 
             }
         }
         runCatching {
-            val helper = helperField?.get(f?.player) as? PlayerSubtitleHelper
-                ?: return@runCatching
-            @Suppress("UNCHECKED_CAST")
-            val active = activeField?.get(helper) as? Set<SubtitleData>
+            val helper = f?.let(ElevateHostAccess::subtitleHelper) ?: return@runCatching
+            val active = ElevateHostAccess.activeSubtitles(helper)
             if (active?.any { it.origin == SubtitleOrigin.EMBEDDED_IN_VIDEO && it in stale } == true) {
                 helper.setActiveSubtitles(active.filterNot {
                     it.origin == SubtitleOrigin.EMBEDDED_IN_VIDEO && it in stale
