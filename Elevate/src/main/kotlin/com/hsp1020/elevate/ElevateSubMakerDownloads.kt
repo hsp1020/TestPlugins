@@ -85,8 +85,12 @@ internal object ElevateSubMakerDownloads {
     suspend fun bytes(ctx: Context, url: String): ByteArray {
         check(context != null && handles(url)) { "Subtitle download unavailable" }
         if (ElevateSubMakerHook.isEmbedded(url)) return withContext(Dispatchers.IO) {
-            val track = ElevateSubMakerHook.localTrack(ctx, url) ?: throw IOException("Embedded subtitle expired")
-            java.io.File(java.net.URI(track.url)).readBytes()
+            val track = ElevateSubMakerHook.localTrack(ctx, url)
+            SubtitleSwitchDiagnostics.log("DL_BYTES", "alias=${SubtitleSwitchDiagnostics.key(url)} resolved=${track != null} ${SubtitleSwitchDiagnostics.dlRow(track)}")
+            if (track == null) throw IOException("Embedded subtitle expired")
+            java.io.File(java.net.URI(track.url)).readBytes().also {
+                SubtitleSwitchDiagnostics.log("DL_BYTES_READY", "alias=${SubtitleSwitchDiagnostics.key(url)} bytes=${it.size}")
+            }
         }
         if (ElevateSubMakerHook.isLocal(url)) check(ElevateSubMaker.translationEnabled(ctx))
         val task = synchronized(pending) {

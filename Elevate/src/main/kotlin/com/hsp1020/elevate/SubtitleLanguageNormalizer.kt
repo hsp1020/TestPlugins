@@ -520,7 +520,10 @@ internal class SubtitleLanguageNormalizer(private val application: Application) 
             data class Row(val index: Int, val language: String, val suffix: String, val priority: Long, val rank: Long)
 
             val rows = subs.mapIndexedNotNull { index, sub ->
-                if (!isSelectable(sub)) return@mapIndexedNotNull null
+                if (!isSelectable(sub)) {
+                    SubtitleSwitchDiagnostics.log("DL_SORT_SKIP", "index=$index reason=NOT_SELECTABLE ${SubtitleSwitchDiagnostics.dlRow(sub)}")
+                    return@mapIndexedNotNull null
+                }
                 val label = if (localize) localized(sub) else sub
                 val rank = subtitlePriority(sub, ranks)
                 val priority = when {
@@ -529,6 +532,7 @@ internal class SubtitleLanguageNormalizer(private val application: Application) 
                     // Use the provider's complete ordering without interpreting its rank ranges.
                     else -> rank
                 }
+                SubtitleSwitchDiagnostics.log("DL_SORT_INPUT", "index=$index priority=$priority rank=$rank localized=$localize label=[${SubtitleSwitchDiagnostics.dlText(label.originalName)}] ${SubtitleSwitchDiagnostics.dlRow(sub)}")
                 Row(index, displayName(label.originalName), label.nameSuffix, priority, rank)
             }
             // A language may span several priority groups. Keep its numbering continuous.

@@ -135,12 +135,39 @@ internal class DownloadPickerPresentationHook(private val app: Application) :
         if (!external && title != ctx.getString(R.string.episode_action_download_subtitle)) return null
         return when (title) {
             ctx.getString(R.string.episode_action_download_subtitle) -> {
-                val subs = capturedResult(popup.callback)?.subs
-                    ?.takeIf { it.size == popup.options.size }
+                val captured = capturedResult(popup.callback)?.subs
+                val subs = captured?.takeIf { it.size == popup.options.size }
                 val episode = capturedEpisode(popup.callback)
                     ?: (model.movie.value as? Resource.Success)?.value?.second
                     ?: (model.episodes.value as? Resource.Success)?.value?.singleOrNull()
+                val diag = SubtitleSwitchDiagnostics
+                val popupId = System.identityHashCode(popup)
+                val localize = ElevateFeaturePrefs.enabled(ctx, ElevateFeature.SUBTITLE_LANGUAGE_NAMES)
+                val presentation = external || localize || ElevateSubMaker.searchEnabled(ctx)
+                diag.log("DL_POPUP_INPUT", "popup=$popupId episode=${episode?.let { it.apiName to it.id }} external=$external localize=$localize presentation=$presentation options=${popup.options.size} captured=${captured?.size} callback=${popup.callback.javaClass.name}")
+                popup.options.forEachIndexed { i, option ->
+                    diag.log("DL_POPUP_RAW", "popup=$popupId index=$i title=[${diag.dlText(option.asString(ctx))}] ${diag.dlRow(subs?.getOrNull(i))}")
+                }
+                if (subs == null) captured?.forEachIndexed { i, row ->
+                    diag.log("DL_POPUP_CAPTURED", "popup=$popupId index=$i ${diag.dlRow(row)}")
+                }
+                episode?.let { ep ->
+                    val key = ep.apiName to ep.id
+                    val cache = synchronized(RepoLinkGenerator.cache) { RepoLinkGenerator.cache[key] }
+                    if (cache != null) synchronized(cache) {
+                        diag.log("DL_POPUP_CACHE", "popup=$popupId episode=$key saturated=${cache.saturated} rows=${cache.subtitleCache.size}")
+                        cache.subtitleCache.forEachIndexed { i, row ->
+                            if (ElevateSubMakerHook.isLocal(row.url))
+                                diag.log("DL_POPUP_CACHE_ROW", "popup=$popupId index=$i ${diag.dlRow(row)}")
+                        }
+                    } else diag.log("DL_POPUP_CACHE", "popup=$popupId episode=$key missing=true")
+                }
+                if (!presentation) {
+                    diag.log("DL_POPUP_ROUTE", "popup=$popupId route=DIAGNOSTIC_ONLY")
+                    return null
+                }
                 if (!external || subs == null || episode == null) {
+                    diag.log("DL_POPUP_ROUTE", "popup=$popupId route=NATIVE_LABELS external=$external aligned=${subs != null} episodeKnown=${episode != null}")
                     val options = popup.options.mapIndexedNotNull { index, label ->
                         val raw = label.asString(ctx)
                         if (external && !SubtitleLanguageNormalizer.isSelectableLabel(raw)) null
@@ -154,9 +181,11 @@ internal class DownloadPickerPresentationHook(private val app: Application) :
                     else SelectPopup.SelectArray(popup.text, options, popup.callback)
                 } else {
                     val options = SubtitleLanguageNormalizer.subtitleChoices(ctx, subs)
+                    diag.log("DL_POPUP_ROUTE", "popup=$popupId route=EXTERNAL_CHOICES count=${options.size}")
                     SelectPopup.SelectArray(
                         popup.text, options.map { txt(it.title) to it.originalIndex }
                     ) { originalIndex ->
+                        diag.log("DL_POPUP_SELECT", "popup=$popupId originalIndex=$originalIndex ${diag.dlRow(originalIndex?.let { subs.getOrNull(it) })}")
                         if (originalIndex == null) {
                             popup.callback(null)
                         } else {
@@ -221,12 +250,24 @@ internal class DownloadPickerPresentationHook(private val app: Application) :
         var replacement: SelectPopup? = null
         val observer = Observer<SelectPopup?> { popup ->
             if (popup !is SelectPopup.SelectText || popup === replacement) return@Observer
+            val ctx = fragment.context
+            val subtitle = ctx != null && popup.getTitle(ctx) == ctx.getString(R.string.episode_action_download_subtitle)
             val revised = runCatching { updatedPopup(fragment, model, popup) }
-                .getOrNull() ?: return@Observer
+                .onFailure { if (subtitle) SubtitleSwitchDiagnostics.log("DL_POPUP_ERROR",
+                    "popup=${System.identityHashCode(popup)} type=${it.javaClass.simpleName}") }.getOrNull()
             val mutable = model.selectPopup as? MutableLiveData<SelectPopup?>
-            if (mutable == null) {
-                return@Observer
+            if (subtitle && ctx != null) {
+                val diag = SubtitleSwitchDiagnostics
+                val popupId = System.identityHashCode(popup)
+                val array = revised as? SelectPopup.SelectArray
+                val applied = array != null && mutable != null
+                val finalRows = if (applied && array != null) array.options else popup.options.mapIndexed { i, label -> label to i }
+                diag.log("DL_POPUP_FINAL", "popup=$popupId applied=$applied count=${finalRows.size}")
+                finalRows.forEachIndexed { i, (label, original) ->
+                    diag.log("DL_POPUP_FINAL_ROW", "popup=$popupId position=$i originalIndex=$original title=[${diag.dlText(label.asString(ctx))}]")
+                }
             }
+            if (revised == null || mutable == null) return@Observer
             replacement = revised
             mutable.value = revised
         }

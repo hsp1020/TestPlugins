@@ -399,8 +399,12 @@ internal class EmbeddedTextSession(private val onProgress: (String) -> Unit = {}
                         headers = emptyMap()).also {
                         stage = "ready"
                         ready[key] = it
+                        SubtitleSwitchDiagnostics.log("DL_EXTRACT_READY",
+                            "episode=$media hash=${registeredKey?.take(12)} extension=${native.extension} ${SubtitleSwitchDiagnostics.dlRow(it)}")
                         if (media != null) registeredKey?.let { hash ->
                             runCatching { ElevateSubMakerHook.bindEmbedded(ctx, media, hash, native.extension, it) }
+                                .onFailure { error -> SubtitleSwitchDiagnostics.log("DL_BIND_ERROR",
+                                    "episode=$media hash=${hash.take(12)} type=${error.javaClass.simpleName}") }
                         }
                         legacyHash?.let { hash -> legacySourceHashes[it.url] = hash }
                         SubtitleSwitchDiagnostics.log("MKV_PORTABLE_READY",

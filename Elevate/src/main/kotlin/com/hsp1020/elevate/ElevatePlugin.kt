@@ -329,7 +329,7 @@ class ElevatePlugin : Plugin() {
         }
         val subMakerSearch = ElevateSubMaker.searchEnabled(application)
         if (enabled(ElevateFeature.EXTERNAL_DOWNLOADS) || subMakerSearch ||
-            enabled(ElevateFeature.SUBTITLE_LANGUAGE_NAMES)) {
+            enabled(ElevateFeature.SUBTITLE_LANGUAGE_NAMES) || enabled(ElevateFeature.EMBEDDED_SUBTITLES)) {
             if (downloadPickerPresentation == null) {
                 downloadPickerPresentation = DownloadPickerPresentationHook(application).also { it.start() }
             }

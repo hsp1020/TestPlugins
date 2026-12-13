@@ -24,6 +24,14 @@ internal object SubtitleSwitchDiagnostics {
             " mime=" + s.mimeType + " scheme=" + s.url.substringBefore(':').takeIf {
                 it in setOf("http", "https", "file", "content")
             } + " numeric=" + (s.url.toIntOrNull() != null)
+    // Temporary download-list diagnostics. Never log request URLs or headers.
+    fun dlText(value: String): String = value.replace('\n', ' ').replace('\r', ' ').take(300)
+    fun dlRow(s: SubtitleData?): String = if (s == null) "-" else
+        sub(s) + " source=" + when {
+            ElevateSubMakerHook.isEmbedded(s.url) -> "embedded"
+            ElevateSubMakerHook.isLocal(s.url) -> "translation"
+            else -> "other"
+        } + " name=[" + dlText(s.originalName) + "] suffix=[" + dlText(s.nameSuffix) + "]"
     fun log(event: String, data: String) {
         Log.i(TAG, "t=" + SystemClock.elapsedRealtime() + " event=" + event + " " + data)
     }
