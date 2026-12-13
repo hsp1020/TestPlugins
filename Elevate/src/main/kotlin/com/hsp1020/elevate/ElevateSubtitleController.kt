@@ -258,7 +258,7 @@ internal class ElevateSubtitleController(
         ElevateSubMakerDownloads.selectPlayback(null)
         translatedSource?.let { refreshedCues.remove(it) }
         translatedSource = null
-        refreshedOverlay.detach()
+        refreshedOverlay.detach(clearPreviousCues = true)
         selectedUrl = url
         switchProbe.sample("AFTER_DETACH")
     }
@@ -595,11 +595,17 @@ internal class ElevateSubtitleController(
             // media sources; native import otherwise reloads with the old embedded choice.
             target.player.setActiveSubtitles(vm.state.subtitles)
             checkNotNull(target.playerView?.player)
+            val before = ElevateHostAccess.captureSubtitlePlayback(target)
             if (ElevateHostAccess.select(target, selected) == true) {
                 target.player.saveData()
                 target.player.reloadPlayer(target.requireContext())
+                ElevateHostAccess.restoreSubtitlePlayback(target, before)
             }
-        } else method.invoke(target, arrayOf(selected) as Any)
+        } else {
+            val before = ElevateHostAccess.captureSubtitlePlayback(target)
+            method.invoke(target, arrayOf(selected) as Any)
+            ElevateHostAccess.restoreSubtitlePlayback(target, before)
+        }
     }
 
     private fun verifyEmbeddedTranslation(target: GeneratorPlayer, vm: PlayerGeneratorViewModel,

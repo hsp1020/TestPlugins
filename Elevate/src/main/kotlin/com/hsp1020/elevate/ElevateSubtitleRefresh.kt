@@ -48,6 +48,20 @@ import com.lagradost.cloudstream3.CloudStreamApp
 import com.lagradost.cloudstream3.ui.player.SubtitleData
 import com.lagradost.cloudstream3.ui.player.SubtitleOrigin
 
+// Normalize only the request URI; the native subtitle URL remains its identity.
+internal fun subtitleRequestUrl(raw: String): String {
+    val url = if (raw.startsWith("http:", true) || raw.startsWith("https:", true) ||
+        raw.startsWith("//") || raw.startsWith("\\/\\/")) raw.replace("\\/", "/") else raw
+    // Same protocol-relative fallback as CloudStream's SubtitleData.getFixedUrl().
+    return if (url.startsWith("//")) "https:$url" else url
+}
+
+internal fun isSubtitleRequestUrl(raw: String): Boolean {
+    val url = subtitleRequestUrl(raw)
+    return url.startsWith("https://", true) || url.startsWith("http://", true) ||
+        url.startsWith("content://", true) || url.startsWith("file://", true)
+}
+
 /** Keep provenance outside CloudStream's SubtitleData and fall back to the exact subtitle URL. */
 @OptIn(UnstableApi::class)
 internal object ElevateSubtitleRefreshRegistry {
@@ -113,8 +127,7 @@ internal object ElevateSubtitleRefreshRegistry {
         if (subtitle.origin == SubtitleOrigin.EMBEDDED_IN_VIDEO)
             return Entry(subtitle.url, "", null, subtitle.languageCode, null, 0, emptyMap(), embedded = true)
         val url = subtitle.url
-        if (!(url.startsWith("https://", true) || url.startsWith("http://", true) ||
-                url.startsWith("content://", true) || url.startsWith("file://", true))) return null.also {
+        if (!isSubtitleRequestUrl(url)) return null.also {
             SubtitleSwitchDiagnostics.changed("REGISTRY_REJECT", SubtitleSwitchDiagnostics.key(url), "id=${SubtitleSwitchDiagnostics.key(url)} reason=URI_SCHEME")
         }
         entries[url]?.let { stored ->
@@ -159,12 +172,13 @@ internal object ElevateSubtitleRefreshRegistry {
     private const val MAX_LIST_BYTES = 512 * 1024
 
     internal suspend fun readBytes(url: String, headers: Map<String, String>, max: Int): ByteArray {
-        if (url.startsWith("content://", true) || url.startsWith("file://", true)) {
+        val requestUrl = subtitleRequestUrl(url)
+        if (requestUrl.startsWith("content://", true) || requestUrl.startsWith("file://", true)) {
             return withContext(Dispatchers.IO) {
-                val source = if (url.startsWith("content://", true)) {
-                    CloudStreamApp.context?.contentResolver?.openInputStream(Uri.parse(url))
+                val source = if (requestUrl.startsWith("content://", true)) {
+                    CloudStreamApp.context?.contentResolver?.openInputStream(Uri.parse(requestUrl))
                 } else {
-                    java.io.File(java.net.URI(url)).inputStream()
+                    java.io.File(java.net.URI(requestUrl)).inputStream()
                 } ?: error("Subtitle URI unavailable")
                 source.use { stream ->
                     val out = ByteArrayOutputStream()
@@ -180,8 +194,8 @@ internal object ElevateSubtitleRefreshRegistry {
                 }
             }
         }
-        require(url.startsWith("https://", true) || url.startsWith("http://", true))
-        val request = Request.Builder().url(url).cacheControl(cacheControl).apply {
+        require(requestUrl.startsWith("https://", true) || requestUrl.startsWith("http://", true))
+        val request = Request.Builder().url(requestUrl).cacheControl(cacheControl).apply {
             app.defaultHeaders.forEach { (name, value) -> header(name, value) }
             headers.forEach { (name, value) -> header(name, value) }
         }.build()
@@ -502,13 +516,21 @@ internal class ElevateRefreshedSubtitleOverlay {
         main.postDelayed(tick, wait)
     }
 
-    fun detach() {
+    fun detach(clearPreviousCues: Boolean = false) {
         main.removeCallbacks(tick)
         host?.removeOnPictureInPictureModeChangedListener(pipListener)
         if (overlay != null) SubtitlesFragment.applyStyleEvent -= styleListener
         val view = overlay
         if (view != null) SubtitleSwitchDiagnostics.log("OVERLAY_DETACH", "id=${SubtitleSwitchDiagnostics.key(targetUrl)} " +
             "overlayCues=${SubtitleSwitchDiagnostics.viewCues(view)} nativeCues=${SubtitleSwitchDiagnostics.viewCues(original)} restoreAlpha=$originalOutputAlpha")
+        // The hidden native output can still retain SubMaker's loading cue.
+        // Clear it before restoring alpha only while the previous track is still
+        // selected. Same-track refresh/style/sync and already-switched tracks
+        // must keep their current native cues.
+        if (clearPreviousCues && view != null &&
+            fragment?.player?.getCurrentPreferredSubtitle()?.url == targetUrl) {
+            original?.setCues(emptyList())
+        }
         (view?.parent as? FrameLayout)?.removeView(view)
         originalOutput?.alpha = originalOutputAlpha
         // TextRenderer can replace its output when the subtitle offset changes.
@@ -545,6 +567,16 @@ internal fun selectRefreshedSubtitleUrl(
         .map { it.url }.distinct()
     if (exactUrls.size == 1) return exactUrls.single()
     if (exactUrls.size > 1) return null
+    // Some addons serialize the same URL with escaped slashes. Do not merge
+    // registry identities, but accept one equivalent request URI.
+    val normalizedOriginal = subtitleRequestUrl(originalUrl)
+    val normalizedLatest = subtitleRequestUrl(latestUrl)
+    val equivalent = matching.filter {
+        val normalized = subtitleRequestUrl(it.url)
+        normalized == normalizedOriginal || normalized == normalizedLatest
+    }.map { it.url }.distinct()
+    if (equivalent.size == 1) return equivalent.single()
+    if (equivalent.size > 1) return null
     // A language or array position alone must never identify a changed URL.
     return if (id != null) matching.singleOrNull()?.url else null
 }

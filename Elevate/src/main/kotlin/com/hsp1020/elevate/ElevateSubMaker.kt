@@ -190,7 +190,7 @@ internal object ElevateSubMaker {
     fun makeAddonIdentity(raw: String): String? {
         val context = CloudStreamApp.context ?: return null
         val cfg = config(context) ?: return null
-        val url = raw.toHttpUrlOrNull() ?: return null
+        val url = subtitleRequestUrl(raw).toHttpUrlOrNull() ?: return null
         if (makeRoute(cfg, url) == null) return null
         return cfg.addon.toString()
     }
@@ -214,8 +214,7 @@ internal object ElevateSubMaker {
         if (ElevateSubMakerHook.isLocal(sub.url)) return decision(false, "LOCAL_ALIAS")
         if (isLocalResult(context, sub))
             return decision(ElevateSubtitleRefreshRegistry.find(sub.url)?.bridge == true, "LOCAL_RESULT_BRIDGE")
-        return decision(sub.url.startsWith("http://", true) || sub.url.startsWith("https://", true) ||
-            sub.url.startsWith("content://", true) || sub.url.startsWith("file://", true), "URI_SCHEME")
+        return decision(isSubtitleRequestUrl(sub.url), "URI_SCHEME")
     }
 
     private fun digest(value: ByteArray) = MessageDigest.getInstance("SHA-256")
@@ -300,7 +299,7 @@ internal object ElevateSubMaker {
 
     suspend fun fetchTranslation(raw: String, full: Boolean = false): TranslationBody {
         check(isMakeUrl(raw)) { "Not a configured SubMaker translation" }
-        val url = raw.toHttpUrlOrNull() ?: error("Invalid translation URL")
+        val url = subtitleRequestUrl(raw).toHttpUrlOrNull() ?: error("Invalid translation URL")
         val context = CloudStreamApp.context ?: error("Missing application context")
         val cfg = config(context) ?: error("Missing SubMaker configuration")
         val route = makeRoute(cfg, url) ?: error("Invalid translation route")
@@ -536,12 +535,13 @@ internal object ElevateSubMaker {
     }
 
     internal fun isTranslationUrl(url: String): Boolean {
-        if (!url.contains("/translate/")) return false
+        val requestUrl = subtitleRequestUrl(url)
+        if (!requestUrl.contains("/translate/")) return false
         val entry = ElevateSubtitleRefreshRegistry.find(url)
         if (entry != null && !entry.bridge && entry.addonUrl.isNotBlank()) return true
         // A provider can supply a translation without a configured Elevate addon.
         // This only classifies the row. Requests still require makeRoute(cfg, url).
-        val parts = url.toHttpUrlOrNull()?.pathSegments ?: return false
+        val parts = requestUrl.toHttpUrlOrNull()?.pathSegments ?: return false
         val addon = parts.lastIndexOf("addon")
         if (addon < 0 || parts.getOrNull(addon + 1).isNullOrBlank()) return false
         return translationRoute(parts, addon + 2) != null

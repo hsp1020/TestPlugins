@@ -162,6 +162,31 @@ internal object ElevateHostAccess {
     fun select(player: GeneratorPlayer, sub: SubtitleData?) =
         setSubtitles.invoke(player, sub, false) as? Boolean
 
+    // Capture the user's playback intent, not isPlaying (false while buffering).
+    // The native HTTP/file subtitle reload attaches and prepares a new player
+    // synchronously; setting its intent now avoids a late Play overriding a pause.
+    class SubtitlePlayback internal constructor(
+        val player: Player, val root: android.view.View, val playWhenReady: Boolean
+    )
+
+    fun captureSubtitlePlayback(target: GeneratorPlayer): SubtitlePlayback? {
+        val player = target.playerView?.player ?: return null
+        val root = target.view ?: return null
+        return SubtitlePlayback(player, root, player.playWhenReady)
+    }
+
+    fun restoreSubtitlePlayback(target: GeneratorPlayer, before: SubtitlePlayback?) {
+        if (before == null || target.view !== before.root) return
+        val player = target.playerView?.player ?: return
+        if (player === before.player || player.playWhenReady == before.playWhenReady) return
+        runCatching {
+            player.playWhenReady = before.playWhenReady
+            SubtitleSwitchDiagnostics.log("RELOAD_PLAYBACK_RESTORED", "playWhenReady=${before.playWhenReady} state=${player.playbackState}")
+        }.onFailure {
+            android.util.Log.w("ElevateSubtitleReload", "Playback intent restore failed", it)
+        }
+    }
+
     private const val STREMIO = "com.hsp1020.StremioC"
     fun isStremio(api: String?, provider: String? = null): Boolean {
         if (api.isNullOrBlank()) return false

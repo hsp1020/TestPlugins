@@ -222,7 +222,6 @@ internal class ElevatePlayerPanel(
     private var refreshRebindPosted = false
     private var pendingSubtitleUrl: String? = null
     private var pendingSubtitleInstance = -1
-    private var resumeAfterSubtitleReloadInstance: Int? = null
     private val list = ListView(ctx).apply {
         choiceMode = AbsListView.CHOICE_MODE_NONE
         divider = null
@@ -465,7 +464,7 @@ internal class ElevatePlayerPanel(
     }
     // All subtitle origins share the same language and option lists.
     private var beforeImport: Set<String>? = null
-    private var resumeAfterFileImport = false
+    private var resumeAfterFileImport: ElevateHostAccess.SubtitlePlayback? = null
     private var importInstance = -1
 
     private fun syncImportInstance() {
@@ -473,7 +472,7 @@ internal class ElevatePlayerPanel(
         importInstance = vm.state.instance
         subtitleDetails.clear()
         beforeImport = null
-        resumeAfterFileImport = false
+        resumeAfterFileImport = null
     }
     private fun importAction(label: Int, action: () -> Unit) = LinearLayout(ctx).apply {
         orientation = LinearLayout.HORIZONTAL
@@ -498,12 +497,12 @@ internal class ElevatePlayerPanel(
         enableTvFocus()
     }
     private val fileImport = importAction(R.string.player_load_subtitles) {
-        resumeAfterFileImport = fragment.player.getIsPlaying()
+        resumeAfterFileImport = ElevateHostAccess.captureSubtitlePlayback(fragment)
         runCatching {
             GeneratorPlayer::class.java.getDeclaredMethod("openSubPicker")
                 .apply { isAccessible = true }.invoke(fragment)
         }.onFailure {
-            resumeAfterFileImport = false
+            resumeAfterFileImport = null
             android.util.Log.w("ElevatePanel", "Subtitle file picker failed", it)
         }
     }
@@ -828,19 +827,6 @@ internal class ElevatePlayerPanel(
     }
     // Only subtitle cue events update the sync list; no polling.
     private var cuePlayer: Player? = null
-    private fun resumeSubtitleReloadIfReady() {
-        val instance = resumeAfterSubtitleReloadInstance ?: return
-        if (vm.state.instance != instance || fragment.view !== root || !fragment.isResumed) {
-            resumeAfterSubtitleReloadInstance = null
-            return
-        }
-        val player = fragment.playerView?.player ?: return
-        if (player !== cuePlayer || player.playbackState != Player.STATE_READY) return
-        resumeAfterSubtitleReloadInstance = null
-        if (!fragment.player.getIsPlaying()) {
-            fragment.player.handleEvent(CSPlayerEvent.Play, PlayerEventSource.UI)
-        }
-    }
     private val cueListener = java.lang.reflect.Proxy.newProxyInstance(
         Player.Listener::class.java.classLoader, arrayOf(Player.Listener::class.java)
     ) { proxy, method, args ->
@@ -863,13 +849,7 @@ internal class ElevatePlayerPanel(
                 if (tab == Tab.SUBTITLES && !inSync)
                     root.post {
                         if (tab == Tab.SUBTITLES && !inSync) renderSubtitles()
-                        resumeSubtitleReloadIfReady()
                     }
-                null
-            }
-            "onPlaybackStateChanged" -> {
-                if (resumeAfterSubtitleReloadInstance != null)
-                    root.post { resumeSubtitleReloadIfReady() }
                 null
             }
             "equals" -> proxy === args?.getOrNull(0)
@@ -885,8 +865,6 @@ internal class ElevatePlayerPanel(
         previous?.removeListener(cueListener)
         cuePlayer = next
         next?.addListener(cueListener)
-        if (resumeAfterSubtitleReloadInstance != null)
-            root.post { resumeSubtitleReloadIfReady() }
     }
     private val touches = ArrayList<View>()
     private val linksChanged = Observer<VideoLive<Set<VideoLink>>> { update ->
@@ -903,16 +881,17 @@ internal class ElevatePlayerPanel(
                 onManualSubtitle(vm.state.instance, added.first())
                 beforeImport = null
                 browsingSubtitleGroup = false
-                val resume = resumeAfterFileImport &&
+                val before = resumeAfterFileImport?.takeIf {
                     added.first().origin == SubtitleOrigin.DOWNLOADED_FILE
-                resumeAfterFileImport = false
-                if (resume) {
+                }
+                resumeAfterFileImport = null
+                if (before != null) {
                     val instance = vm.state.instance
                     // Runs after native addAndSelectSubtitles() has reloaded and selected the file.
                     root.post {
-                        if (fragment.isResumed && fragment.view === root &&
-                            vm.state.instance == instance && !fragment.player.getIsPlaying()) {
-                            fragment.player.handleEvent(CSPlayerEvent.Play, PlayerEventSource.UI)
+                        if (fragment.isResumed && vm.state.instance == instance &&
+                            SubtitleLanguageNormalizer.manualChoice(fragment, instance)?.subtitle?.url == added.first().url) {
+                            ElevateHostAccess.restoreSubtitlePlayback(fragment, before)
                         }
                     }
                 }
@@ -1092,8 +1071,7 @@ internal class ElevatePlayerPanel(
         vm.currentLinks.removeObserver(linksChanged)
         vm.currentSubtitles.removeObserver(subtitlesChanged)
         beforeImport = null
-        resumeAfterFileImport = false
-        resumeAfterSubtitleReloadInstance = null
+        resumeAfterFileImport = null
         importInstance = -1
         subtitleDetails.clear()
         pendingRefreshRebindUrl = null
@@ -1473,9 +1451,8 @@ internal class ElevatePlayerPanel(
         syncImportInstance()
         browsingSubtitleGroup = false
         beforeImport = null
-        resumeAfterFileImport = false
-        resumeAfterSubtitleReloadInstance = null
-        val wasPlaying = fragment.player.getIsPlaying()
+        resumeAfterFileImport = null
+        val before = ElevateHostAccess.captureSubtitlePlayback(fragment)
         SubtitleSwitchDiagnostics.log("PANEL_SELECT", "instance=${vm.state.instance} " + SubtitleSwitchDiagnostics.sub(sub) +
             " previous=${SubtitleSwitchDiagnostics.key(fragment.player.getCurrentPreferredSubtitle()?.url)}")
         onManualSubtitle(vm.state.instance, sub)
@@ -1487,14 +1464,13 @@ internal class ElevatePlayerPanel(
                 "preferred=${SubtitleSwitchDiagnostics.key(fragment.player.getCurrentPreferredSubtitle()?.url)}")
             if (requiresReload) {
                 currentLink()?.let { link ->
-                    if (wasPlaying) resumeAfterSubtitleReloadInstance = vm.state.instance
                     ElevateHostAccess.loadLink.invoke(fragment, link, true)
+                    ElevateHostAccess.restoreSubtitlePlayback(fragment, before)
                     // Native reload replaces Media3 Player; transfer our existing listener.
                     observeCuePlayer(tab == Tab.SUBTITLES)
                 }
             }
         }.onFailure {
-            resumeAfterSubtitleReloadInstance = null
             pendingSubtitleUrl = null
             android.util.Log.w("ElevatePanelSelect", "Subtitle selection failed", it)
         }

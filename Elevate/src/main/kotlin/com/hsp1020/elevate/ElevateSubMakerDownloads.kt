@@ -32,12 +32,12 @@ internal object ElevateSubMakerDownloads {
     }
 
     fun handles(url: String) = ElevateSubMakerHook.isLocal(url) ||
-        (context != null && url.contains("/translate/") && ElevateSubMaker.isMakeUrl(url))
+        (context != null && subtitleRequestUrl(url).contains("/translate/") && ElevateSubMaker.isMakeUrl(url))
 
     // Only the selected track can share a progressive response. Never put it
     // into the completed-file cache used by the download manager.
     private class Playback(val url: String, @Volatile var response: Deferred<ElevateSubMaker.TranslationBody>) {
-        val requestUrl = url.toHttpUrlOrNull()
+        val requestUrl = subtitleRequestUrl(url).toHttpUrlOrNull()
         val started = SystemClock.elapsedRealtime()
     }
     @Volatile private var playback: Playback? = null
@@ -49,7 +49,7 @@ internal object ElevateSubMakerDownloads {
         old?.response?.cancel()
         if (old != null || url != null) SubtitleSwitchDiagnostics.log("PLAYBACK_TRANSLATION_SELECTION",
             "old=${SubtitleSwitchDiagnostics.key(old?.url)} new=${SubtitleSwitchDiagnostics.key(url)}")
-        if (url == null || context == null || !url.contains("/translate/") || !ElevateSubMaker.isMakeUrl(url)) return
+        if (url == null || context == null || !subtitleRequestUrl(url).contains("/translate/") || !ElevateSubMaker.isMakeUrl(url)) return
         SubtitleSwitchDiagnostics.log("PLAYBACK_TRANSLATION_START", "id=${SubtitleSwitchDiagnostics.key(url)}")
         val first = scope.async(start = CoroutineStart.LAZY) { ElevateSubMaker.fetchTranslation(url) }
         playback = Playback(url, first)
