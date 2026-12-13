@@ -51,6 +51,9 @@ import kotlin.coroutines.resume
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.currentCoroutineContext
@@ -67,9 +70,30 @@ import org.json.JSONArray
 
 class DaddyLiveExtractor : ExtractorApi() {
     companion object {
-        internal fun releaseSessionsOnPlayerExit(reason: String) =
+        internal fun releaseSessionsOnPlayerExit(reason: String) {
             DaddyLiveDembed.releaseAllSessions(reason)
+            cancelObsoleteFlights()
+        }
         internal fun onPlayerCreated() = DaddyLiveDembed.playerEntered()
+
+        private data class FlightKey(val entry: String, val epoch: Long)
+        private class Flight {
+            val links = mutableListOf<ExtractorLink>()
+            val subscribers = linkedSetOf<Channel<ExtractorLink>>()
+            lateinit var job: Job
+        }
+        private val flights = mutableMapOf<FlightKey, Flight>()
+
+        private fun cancelObsoleteFlights() {
+            val obsolete = synchronized(flights) {
+                val stale = flights.filterKeys {
+                    !DaddyLiveDembed.isEpisodeCurrent(it.entry, it.epoch)
+                }
+                stale.keys.forEach { flights.remove(it) }
+                stale.values.toList()
+            }
+            obsolete.forEach { it.job.cancel() }
+        }
     }
 
     // Temporary diagnostics; no URL queries, cookies, headers or response bodies.
@@ -179,6 +203,89 @@ class DaddyLiveExtractor : ExtractorApi() {
 
         val entryUrl = "$entryOrigin/watch.php?id=${selected.streamId}"
         val episodeEpoch = DaddyLiveDembed.selectEpisode(entryUrl)
+        cancelObsoleteFlights()
+        val key = FlightKey(entryUrl, episodeEpoch)
+        val inbox = Channel<ExtractorLink>(Channel.UNLIMITED)
+        val flight = synchronized(flights) {
+            if (!DaddyLiveDembed.isEpisodeCurrent(entryUrl, episodeEpoch)) {
+                inbox.close()
+                return
+            }
+            val existing = flights[key]
+            if (existing != null) {
+                existing.links.forEach { inbox.trySend(it) }
+                existing.subscribers.add(inbox)
+                DLiveTrace.log("EXTRACT_SHARED", entryUrl, "event=JOIN subscribers=${existing.subscribers.size} replay=${existing.links.size}")
+                existing
+            } else {
+                val created = Flight()
+                created.subscribers.add(inbox)
+                created.job = CoroutineScope(Dispatchers.IO).launch(start = CoroutineStart.LAZY) {
+                    try {
+                        if (DaddyLiveDembed.isEpisodeCurrent(entryUrl, episodeEpoch)) {
+                            extractChannel(selected, entryOrigin, entryUrl, episodeEpoch) { link ->
+                                synchronized(flights) {
+                                    if (flights[key] === created) {
+                                        created.links.add(link)
+                                        created.subscribers.toList().forEach { it.trySend(link) }
+                                    }
+                                }
+                            }
+                        }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        DLiveTrace.log("EXTRACT_SHARED", entryUrl, "event=ERROR type=${e.javaClass.simpleName}")
+                    }
+                }
+                flights[key] = created
+                created.job.invokeOnCompletion { cause ->
+                    val subscribers = synchronized(flights) {
+                        if (flights[key] === created) flights.remove(key)
+                        val waiting = created.subscribers.toList()
+                        created.subscribers.clear()
+                        created.links.clear()
+                        waiting
+                    }
+                    subscribers.forEach { it.close(cause) }
+                }
+                created
+            }
+        }
+        try {
+            flight.job.start()
+            for (link in inbox) {
+                currentCoroutineContext().ensureActive()
+                if (!DaddyLiveDembed.isEpisodeCurrent(entryUrl, episodeEpoch)) break
+                callback(newExtractorLink(link.source, "${selected.channelName} - ${link.source}",
+                    link.url, link.type) {
+                    this.referer = link.referer
+                    quality = link.quality
+                    headers = link.headers
+                    extractorData = link.extractorData
+                    audioTracks = link.audioTracks
+                })
+            }
+        } finally {
+            val abandoned = synchronized(flights) {
+                flight.subscribers.remove(inbox)
+                if (flight.subscribers.isEmpty() && flights[key] === flight) {
+                    flights.remove(key)
+                    true
+                } else false
+            }
+            inbox.cancel()
+            if (abandoned) flight.job.cancel()
+        }
+    }
+
+    private suspend fun extractChannel(
+        selected: ExtractorChannelSelection,
+        entryOrigin: String,
+        entryUrl: String,
+        episodeEpoch: Long,
+        callback: (ExtractorLink) -> Unit
+    ) {
         val extractionStarted = DLiveTrace.now()
         DLiveTrace.log("EXTRACT", entryUrl, "event=START")
         val candidates = discoverPlayerCandidates(
@@ -206,7 +313,7 @@ class DaddyLiveExtractor : ExtractorApi() {
                         DLiveTrace.log("PLAYER", candidate.url, "player=${candidate.player} event=START")
                         try {
                             val sourceName = "${selected.channelName} - ${candidate.player}"
-                            val link = withTimeoutOrNull(35000L) {
+                            val link = withTimeoutOrNull(50000L) {
                                 extractVideo(candidate.url, sourceName, entryUrl, sharedDembed, pageRequests)
                             }
                             DLiveTrace.log("PLAYER", candidate.url, "player=${candidate.player} result=${if (link == null) "NO_LINK" else "LINK"} current=${DaddyLiveDembed.isEpisodeCurrent(entryUrl, episodeEpoch)}", candidateStarted)
@@ -402,7 +509,7 @@ class DaddyLiveExtractor : ExtractorApi() {
                     parentUrl = referer,
                     parentOrigin = refererOrigin
                 ),
-                timeout = 10
+                timeout = 15
             )
 
             val raw = response.okhttpResponse
@@ -847,6 +954,13 @@ class DaddyLiveExtractor : ExtractorApi() {
               window.__daddyResponseProbe = true;
               var bridge = window.DaddyResponseTrace;
               function emit(x) { try { if (bridge) { x.origin = location.origin; bridge.postMessage(JSON.stringify(x)); } } catch (_) {} }
+              emit({stage:"script_start"});
+              try {
+                var nav=performance.getEntriesByType("navigation")[0];
+                if(nav) emit({stage:"frame_timing",rs:Math.round(nav.responseStart),
+                  re:Math.round(nav.responseEnd),di:Math.round(nav.domInteractive),
+                  status:nav.responseStatus||0});
+              } catch (_) {}
               function pathOf(raw) { try { return new URL(raw, location.href).pathname; } catch (_) { return ""; } }
               function absoluteOf(raw) { try { return new URL(raw,location.href).href; } catch (_) { return String(raw); } }
               function kindOf(raw, method) {
@@ -895,6 +1009,7 @@ class DaddyLiveExtractor : ExtractorApi() {
                     if (nativeStarts<=12) emit({stage:"native_start"});
                   }
                   var start = performance.now();
+                  if (kind) emit({stage:"auth_start",kind:kind,url:url});
                   var promise = nativeFetch.apply(this, arguments);
                    if (nativeMedia(url,method,kind)) {
                      var opts=init||{}, req=input && input.headers ? input : null;
@@ -974,6 +1089,7 @@ class DaddyLiveExtractor : ExtractorApi() {
                      });
                    }
                   if (entry && entry.kind) {
+                    emit({stage:"auth_start",kind:entry.kind,url:entry.url});
                     var start=performance.now();
                     this.addEventListener("loadend",function() {
                       var body="",readError="";
@@ -1079,6 +1195,11 @@ class DaddyLiveExtractor : ExtractorApi() {
             })();
         """.trimIndent()
         private val responseProbeBytes by lazy { (responseProbe + "\n;\n").toByteArray(Charsets.UTF_8) }
+        private val playerScriptEndBytes = ("\n;\n" + """
+            (function(){try{window.DaddyResponseTrace.postMessage(JSON.stringify({
+              stage:"player_script_end",origin:location.origin
+            }));}catch(_){}})();
+        """).toByteArray(Charsets.UTF_8)
         @Volatile private var observedPlayerJsUrl: String? = null
         /** Intercept only the embedded player's JavaScript, not its auth or media API.
          * Prepend the response probe before daddy.min.js runs while retaining the script body. */
@@ -1095,6 +1216,10 @@ class DaddyLiveExtractor : ExtractorApi() {
             url: String, requested: Map<String, String>, session: Session
         ): ByteArray? {
             val started = DLiveTrace.now()
+            val mode = if (requested.isEmpty()) "prefetch" else "intercept"
+            val sessionTag = session.id.take(8)
+            var phase = "connect"
+            DLiveTrace.log("PLAYER_JS_HTTP", url, "event=START mode=$mode session=$sessionTag", started)
             var connection: HttpURLConnection? = null
             return try {
                 val active = URL(url).openConnection() as HttpURLConnection
@@ -1113,10 +1238,12 @@ class DaddyLiveExtractor : ExtractorApi() {
                     active.setRequestProperty("User-Agent", session.userAgent)
                 scriptCookie(url)?.let { active.setRequestProperty("Cookie", it) }
                 val code = active.responseCode
-                DLiveTrace.log("PLAYER_JS_HTTP", url, "http=$code", started)
+                DLiveTrace.log("PLAYER_JS_HTTP", url, "event=HEADERS mode=$mode http=$code session=$sessionTag", started)
                 if (code != 200 || !active.url.host.equals("dembed.st", true)) {
+                    DLiveTrace.log("PLAYER_JS_HTTP", url, "event=REJECTED mode=$mode session=$sessionTag", started)
                     return null
                 }
+                phase = "body"
                 val input = if (active.contentEncoding.equals("gzip", true))
                     GZIPInputStream(active.inputStream) else active.inputStream
                 val out = ByteArrayOutputStream()
@@ -1126,15 +1253,17 @@ class DaddyLiveExtractor : ExtractorApi() {
                         val n = stream.read(buffer)
                         if (n < 0) break
                         if (out.size() + n > 2 * 1024 * 1024) {
+                            DLiveTrace.log("PLAYER_JS_HTTP", url, "event=SIZE_LIMIT mode=$mode session=$sessionTag", started)
                             return null
                         }
                         out.write(buffer, 0, n)
                     }
                 }
-                val bytes = out.toByteArray().takeIf { it.isNotEmpty() } ?: return null
-                bytes
+                val bytes = out.toByteArray()
+                DLiveTrace.log("PLAYER_JS_HTTP", url, "event=BODY_END mode=$mode bytes=${bytes.size} session=$sessionTag", started)
+                bytes.takeIf { it.isNotEmpty() }
             } catch (e: Exception) {
-                DLiveTrace.log("PLAYER_JS_HTTP", url, "error=${e.javaClass.simpleName}", started)
+                DLiveTrace.log("PLAYER_JS_HTTP", url, "mode=$mode phase=$phase error=${e.javaClass.simpleName} session=$sessionTag", started)
                 null
             } finally {
                 connection?.disconnect()
@@ -1163,17 +1292,26 @@ class DaddyLiveExtractor : ExtractorApi() {
                 browserAgent != null && browserAgent != cached.agent -> "agent_changed"
                 else -> "hit"
             }
+            val sessionTag = session.id.take(8)
+            DLiveTrace.log("WEBVIEW_JS", address, "event=INTERCEPT cache=$result session=$sessionTag", started)
             return try {
                 val script = if (result == "hit") {
                     cached!!.body
-                } else fetchPlayerScript(address, request.requestHeaders, session) ?: return null
+                } else fetchPlayerScript(address, request.requestHeaders, session) ?: run {
+                    DLiveTrace.log("WEBVIEW_JS", address, "event=NATIVE_FALLBACK session=$sessionTag", started)
+                    return null
+                }
                 val probe = responseProbeBytes
-                val bytes = ByteArray(probe.size + script.size)
+                val tail = playerScriptEndBytes
+                val bytes = ByteArray(probe.size + script.size + tail.size)
                 System.arraycopy(probe, 0, bytes, 0, probe.size)
                 System.arraycopy(script, 0, bytes, probe.size, script.size)
+                System.arraycopy(tail, 0, bytes, probe.size + script.size, tail.size)
+                DLiveTrace.log("WEBVIEW_JS", address, "event=DELIVERED bytes=${script.size} session=$sessionTag", started)
                 WebResourceResponse("application/javascript", "UTF-8", 200, "OK",
                     mapOf("Cache-Control" to "no-store"), ByteArrayInputStream(bytes))
             } catch (e: Exception) {
+                DLiveTrace.log("WEBVIEW_JS", address, "event=ERROR type=${e.javaClass.simpleName} session=$sessionTag", started)
                 null
             }
         }
@@ -1430,6 +1568,16 @@ class DaddyLiveExtractor : ExtractorApi() {
                 when (stage) {
                     "installed" -> {
                         probeInstalled = true
+                        DLiveTrace.log("WEBVIEW_JS_EXEC", embedded, "event=PROBE_INSTALLED session=${id.take(8)}")
+                    }
+                    "script_start", "player_script_end" ->
+                        DLiveTrace.log("WEBVIEW_JS_EXEC", embedded, "event=$stage session=${id.take(8)}")
+                    "frame_timing" ->
+                        DLiveTrace.log("WEBVIEW_FRAME_TIMING", embedded,
+                            "responseStart=${message.optInt("rs")} responseEnd=${message.optInt("re")} domInteractive=${message.optInt("di")} status=${message.optInt("status")} session=${id.take(8)}")
+                    "auth_start", "read_error", "network_error", "clone_error", "install_error" -> {
+                        val kind = message.optString("kind").takeIf { it in setOf("ticket", "token", "manifest") } ?: "-"
+                        DLiveTrace.log("WEBVIEW_AUTH", embedded, "event=$stage kind=$kind session=${id.take(8)}")
                     }
                     "response" -> {
                         val kind = message.optString("kind")
@@ -1444,7 +1592,7 @@ class DaddyLiveExtractor : ExtractorApi() {
                         val body = message.optString("body")
                         val status = message.optInt("http", -1)
                         val truncated = message.optBoolean("truncated", false)
-                        DLiveTrace.log("BROWSER_RESPONSE", target, "kind=$kind http=$status truncated=$truncated bytes=${body.length}")
+                        DLiveTrace.log("BROWSER_RESPONSE", target, "kind=$kind http=$status truncated=$truncated bytes=${body.length} elapsedMs=${message.optInt("elapsedMs", -1)} session=${id.take(8)}")
                         responseState(kind, status, target, body, truncated)
                     }
                     "native_start" -> { jsMediaRequests.incrementAndGet() }
@@ -1658,15 +1806,18 @@ class DaddyLiveExtractor : ExtractorApi() {
             embedded: String, parent: String, name: String, previousId: String? = null
         ): ExtractorLink? {
             val started = DLiveTrace.now()
-            DLiveTrace.log("WEBVIEW", embedded, "event=START")
             val initialEpoch = sessionEpoch
             val session = Session(parent, embedded, previousId ?: UUID.randomUUID().toString().replace("-", ""))
+            DLiveTrace.log("WEBVIEW", embedded, "event=START session=${session.id.take(8)}")
             pendingSessions[session.id] = session
             try {
-            val captured = withTimeoutOrNull(20000L) {
+            val captured = withTimeoutOrNull(30000L) {
                 suspendCancellableCoroutine<String?> { continuation ->
                     val timeout = Runnable {
-                        if (continuation.isActive) continuation.resume(null)
+                        if (continuation.isActive) {
+                            DLiveTrace.log("WEBVIEW_TIMEOUT", embedded, "event=DEADLINE session=${session.id.take(8)}", started)
+                            continuation.resume(null)
+                        }
                     }
                     continuation.invokeOnCancellation {
                         session.close()
@@ -1679,7 +1830,9 @@ class DaddyLiveExtractor : ExtractorApi() {
                         }
                         try {
                             val context = (CloudStreamApp.context ?: app) as android.content.Context
+                            DLiveTrace.log("WEBVIEW_INIT", embedded, "event=CREATE_START session=${session.id.take(8)}", started)
                             val view = WebView(context)
+                            DLiveTrace.log("WEBVIEW_INIT", embedded, "event=CREATED session=${session.id.take(8)}", started)
                             if (!session.attachBrowser(view)) {
                                 runCatching { view.destroy() }
                                 if (continuation.isActive) continuation.resume(null)
@@ -1699,8 +1852,70 @@ class DaddyLiveExtractor : ExtractorApi() {
                             // without depending on AndroidX WebKit classes at runtime.
                             session.probeAvailable = true
                             view.addJavascriptInterface(session, "DaddyResponseTrace")
-                            view.webChromeClient = WebChromeClient()
+                            val consoleCount = AtomicInteger()
+                            val sessionTag = session.id.take(8)
+                            view.webChromeClient = object : WebChromeClient() {
+                                override fun onConsoleMessage(message: android.webkit.ConsoleMessage?): Boolean {
+                                    if (message != null &&
+                                        message.messageLevel() == android.webkit.ConsoleMessage.MessageLevel.ERROR &&
+                                        consoleCount.incrementAndGet() <= 12) {
+                                        val kind = listOf("SyntaxError", "ReferenceError", "TypeError", "RangeError", "NetworkError")
+                                            .firstOrNull { message.message().contains(it) } ?: "OTHER"
+                                        DLiveTrace.log("WEBVIEW_CONSOLE", message.sourceId().orEmpty(),
+                                            "kind=$kind line=${message.lineNumber()} session=$sessionTag", started)
+                                    }
+                                    return super.onConsoleMessage(message)
+                                }
+                            }
+                            // Observe existing navigation; no additional HTTP request.
+                            fun navigationTiming(view: WebView?, address: String, event: String) {
+                                if (view == null || session.isClosed()) return
+                                runCatching {
+                                    view.evaluateJavascript("""(function(){
+                                      var n=performance.getEntriesByType('navigation')[0];
+                                      var frames=performance.getEntriesByType('resource').filter(function(e){
+                                        return e.initiatorType==='iframe'||e.initiatorType==='frame';
+                                      }).slice(0,8).map(function(e){
+                                        return [Math.round(e.startTime),Math.round(e.responseStart),Math.round(e.responseEnd)];
+                                      });
+                                      return JSON.stringify({main:n?[Math.round(n.responseStart),Math.round(n.responseEnd),
+                                        Math.round(n.domInteractive),Math.round(n.domContentLoadedEventEnd),
+                                        Math.round(n.loadEventEnd),n.responseStatus||0]:[],frames:frames});
+                                    })()""") { value ->
+                                        val timing = runCatching {
+                                            val json = JSONTokener(value ?: "null").nextValue() as? String
+                                            json?.let { JSONObject(it) }
+                                        }.getOrNull()
+                                        val nav = timing?.optJSONArray("main")
+                                        val frames = timing?.optJSONArray("frames")
+                                        fun numeric(array: JSONArray?, limit: Int) =
+                                            (0 until minOf(array?.length() ?: 0, limit))
+                                                .joinToString(",") { array?.optLong(it, -1L).toString() }
+                                        val frameTimes = (0 until minOf(frames?.length() ?: 0, 8))
+                                            .joinToString(";") { numeric(frames?.optJSONArray(it), 3) }
+                                        DLiveTrace.log("WEBVIEW_TIMING", address,
+                                            "event=$event main=${numeric(nav, 6)} frames=$frameTimes session=$sessionTag", started)
+                                    }
+                                }
+                            }
                             view.webViewClient = object : WebViewClient() {
+                                override fun onPageStarted(view: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
+                                    DLiveTrace.log("WEBVIEW_PAGE", url.orEmpty(), "event=START session=$sessionTag", started)
+                                    super.onPageStarted(view, url, favicon)
+                                }
+
+                                override fun onPageCommitVisible(view: WebView?, url: String?) {
+                                    DLiveTrace.log("WEBVIEW_PAGE", url.orEmpty(), "event=COMMIT_VISIBLE session=$sessionTag", started)
+                                    navigationTiming(view, url.orEmpty(), "COMMIT_VISIBLE")
+                                    super.onPageCommitVisible(view, url)
+                                }
+
+                                override fun onPageFinished(view: WebView?, url: String?) {
+                                    DLiveTrace.log("WEBVIEW_PAGE", url.orEmpty(), "event=FINISHED session=$sessionTag", started)
+                                    navigationTiming(view, url.orEmpty(), "FINISHED")
+                                    super.onPageFinished(view, url)
+                                }
+
                                 override fun onReceivedSslError(
                                     view: WebView?, handler: android.webkit.SslErrorHandler?,
                                     error: android.net.http.SslError?
@@ -1750,6 +1965,12 @@ class DaddyLiveExtractor : ExtractorApi() {
                                     // Suppress documented ad/analytics subresources only, not
                                     // player, challenge, media or navigation requests.
                                     val host = uri.host.orEmpty()
+                                    if (request.isForMainFrame ||
+                                        (host.equals("dembed.st", true) && uri.path == Uri.parse(embedded).path &&
+                                            request.method.equals("GET", true))) {
+                                        DLiveTrace.log("WEBVIEW_HTML", address,
+                                            "event=REQUEST main=${request.isForMainFrame} session=$sessionTag", started)
+                                    }
                                     if (!request.isForMainFrame && uri.scheme == "https" &&
                                         request.method.equals("GET", true) &&
                                         adDomains.any { host == it || host.endsWith(".$it") }) {
@@ -1759,6 +1980,7 @@ class DaddyLiveExtractor : ExtractorApi() {
                                     if (request.method.equals("GET", true) &&
                                         uri.scheme == "https" && uri.host.equals("dembed.st", true) &&
                                         uri.path?.equals("/premiumtv/daddy.min.js", true) == true) {
+                                        DLiveTrace.log("WEBVIEW_JS", address, "event=REQUEST session=$sessionTag", started)
                                         return instrumentPlayerScript(request, session)
                                     }
                                     if (uri.scheme == "https" && uri.path == "/api/playlist-token" &&
@@ -1766,6 +1988,7 @@ class DaddyLiveExtractor : ExtractorApi() {
                                             uri.getQueryParameter("channel")?.startsWith("premium") == true ||
                                             uri.getQueryParameter("tk") != null)
                                     ) {
+                                        DLiveTrace.log("WEBVIEW_AUTH", address, "event=TOKEN_REQUEST session=$sessionTag", started)
                                         session.authHttpError = null
                                         return null
                                     }
@@ -1819,8 +2042,10 @@ class DaddyLiveExtractor : ExtractorApi() {
                                         android.os.SystemClock.elapsedRealtime()
                                     )
                             }
-                            main.postDelayed(timeout, 19000L)
+                            main.postDelayed(timeout, 29000L)
                             val url = if (parent.startsWith("https://") && !parent.contains("dembed.st")) parent else ""
+                            DLiveTrace.log("WEBVIEW_INIT", embedded,
+                                "event=LOAD parent=${url.isNotBlank()} session=$sessionTag", started)
                             if (url.isNotBlank()) {
                                 view.loadUrl(url)
                             } else {
@@ -1830,13 +2055,14 @@ class DaddyLiveExtractor : ExtractorApi() {
                                 view.loadDataWithBaseURL("https://thedaddy.li/", html, "text/html", "UTF-8", null)
                             }
                         } catch (e: Exception) {
+                            DLiveTrace.log("WEBVIEW_INIT", embedded, "event=ERROR type=${e.javaClass.simpleName} session=${session.id.take(8)}", started)
                             main.removeCallbacks(timeout)
                             if (continuation.isActive) continuation.resume(null)
                         }
                     }
                 }
             }
-            DLiveTrace.log("WEBVIEW", embedded, "captured=${!captured.isNullOrBlank()} probe=${session.probeInstalled} authHttp=${session.authHttpError}", started)
+            DLiveTrace.log("WEBVIEW", embedded, "captured=${!captured.isNullOrBlank()} probe=${session.probeInstalled} authHttp=${session.authHttpError} session=${session.id.take(8)}", started)
             if (captured.isNullOrBlank()) {
                 session.close()
                 return null
