@@ -29,11 +29,11 @@ internal class MatroskaText(
 ) {
     companion object {
         private const val MAX = 4 * 1024 * 1024
-        private const val PARALLEL = 64
+        private const val PARALLEL = 48
         private const val MERGE_GAP = 32 * 1024L
         private const val MERGE_MAX = 128 * 1024
         private const val GAP_BUDGET = 1024 * 1024L
-        private val levels = intArrayOf(16, 24, 32, 48, 64)
+        private val levels = intArrayOf(16, 24, 32, 48)
         private const val TAG = "ElevateMkvSub"
         private fun now() = System.nanoTime() / 1_000_000L
 
@@ -118,7 +118,57 @@ internal class MatroskaText(
         private var size = Long.MAX_VALUE
         @Volatile private var batch = 0
         private var parallel = 16
-        private val pressure = AtomicInteger()
+        private data class Attempt(val generation: Long, val limit: Int)
+        private val controlLock = Any()
+        @Volatile private var control = Attempt(0L, 1)
+        private var pendingPressure: Attempt? = null
+
+        private fun resetControl(limit: Int) = synchronized(controlLock) {
+            control = Attempt(control.generation + 1, limit)
+            pendingPressure = null
+        }
+
+        // Promotions retain the generation. Only a backoff invalidates errors
+        // from earlier requests, including those still draining at a higher limit.
+        private fun setLimit(limit: Int) = synchronized(controlLock) {
+            control = control.copy(limit = limit)
+        }
+
+        private fun recordPressure(attempt: Attempt): String = synchronized(controlLock) {
+            when {
+                attempt.generation != control.generation -> "stale"
+                attempt.limit == 1 -> "probe"
+                pendingPressure != null -> {
+                    if (attempt.limit < checkNotNull(pendingPressure).limit) pendingPressure = attempt
+                    "coalesced"
+                }
+                else -> {
+                    pendingPressure = attempt
+                    "accepted"
+                }
+            }
+        }
+
+        private data class Backoff(val previous: Attempt, val failed: Attempt, val saved: RangeProfile)
+
+        private fun takeBackoff(safe: Int, slow: Attempt? = null): Backoff? =
+            synchronized(controlLock) {
+                val previous = control
+                val failed = listOfNotNull(pendingPressure, slow)
+                    .filter { it.generation == previous.generation && it.limit > 1 }
+                    .minByOrNull { it.limit } ?: return@synchronized null
+                val saved = rememberPressure(origin, failed.limit,
+                    minOf(safe, previous.limit, lowerLimit(failed.limit)))
+                pendingPressure = null
+                control = Attempt(previous.generation + 1, saved.limit)
+                Backoff(previous, failed, saved)
+            }
+
+        private fun logBackoff(backoff: Backoff, reason: String) {
+            val saved = backoff.saved
+            android.util.Log.i(TAG, "RANGE_PARALLEL_BACKOFF source=$sourceId from=${backoff.previous.limit} limit=${saved.limit} failedAt=${backoff.failed.limit} generation=${backoff.failed.generation} reason=$reason")
+            android.util.Log.i(TAG, "RANGE_PROFILE_PRESSURE source=$sourceId origin=$originId limit=${saved.limit} blockedAt=${saved.blockedAt} ttlMs=${saved.expires - now()}")
+        }
         private val cooldown = AtomicLong()
         private val retryGate = Semaphore(4)
         private var validator: String? = null
@@ -136,7 +186,7 @@ internal class MatroskaText(
 
         private data class Span(var range: LongRange, val indices: MutableList<Int>)
         private data class Work(val spans: List<Span>)
-        private data class Done(val cues: Int, val elapsed: Long, val network: Boolean, val level: Int)
+        private data class Done(val cues: Int, val elapsed: Long, val network: Boolean, val level: Int, val attempt: Attempt)
         private val calls = AtomicInteger()
         private val bytes = AtomicLong()
         private val maxCall = AtomicLong()
@@ -158,9 +208,13 @@ internal class MatroskaText(
         }
 
         private suspend fun measured(group: List<LongRange>): Reply {
+            var submitted = control
             suspend fun attempt(): Reply {
                 waitCooldown()
                 currentCoroutineContext().ensureActive()
+                // Capture after cooldown and retry-gate acquisition, immediately
+                // before enqueue. A retry is a new attempt, not an old response.
+                submitted = control
                 calls.incrementAndGet()
                 val reply = get(group.map(::clamp))
                 bytes.addAndGet(reply.data.sumOf { it.size }.toLong())
@@ -179,8 +233,8 @@ internal class MatroskaText(
                         is java.io.InterruptedIOException -> 1000L
                         else -> throw e
                     }
-                    pressure.incrementAndGet()
-                    android.util.Log.w(TAG, "RANGE_PRESSURE source=$sourceId reason=${if (e is Busy) e.status.toString() else e.javaClass.simpleName} retry=$retry waitMs=$wait")
+                    val disposition = recordPressure(submitted)
+                    android.util.Log.w(TAG, "RANGE_PRESSURE source=$sourceId reason=${if (e is Busy) e.status.toString() else e.javaClass.simpleName} retry=$retry waitMs=$wait limit=${submitted.limit} generation=${submitted.generation} disposition=$disposition")
                     // Retry at most once; a long Retry-After must not be shortened.
                     if (retry || wait > 10000L) throw e
                     recordMax(cooldown, now() + wait.coerceAtLeast(1000L))
@@ -218,7 +272,7 @@ internal class MatroskaText(
             val started = now()
             val beforeCalls = calls.get()
             val beforeBytes = bytes.get()
-            var seenPressure = pressure.get()
+            resetControl(1)
             maxCall.set(0)
             maxQueue.set(0)
             val hits = cached(ranges)
@@ -329,6 +383,7 @@ internal class MatroskaText(
                 var next = 0
                 var active = 0
                 limit = if (batch > 1) 4 else parallel
+                resetControl(limit)
                 var phase = levels.indexOf(limit).coerceAtLeast(0)
                 var bestLimit = parallel
                 var bestRate = 0.0
@@ -341,20 +396,18 @@ internal class MatroskaText(
                 fun choose(reason: String) {
                     limit = bestLimit
                     parallel = bestLimit
+                    setLimit(limit)
                     compare = false
                     android.util.Log.i(TAG, "RANGE_PARALLEL_CHOSEN source=$sourceId limit=$limit jobsPerSec=$bestRate reason=$reason")
                 }
-                fun backoff(reason: String) {
-                    val previous = limit
-                    val saved = rememberPressure(origin, previous, minOf(parallel, lowerLimit(previous)))
-                    limit = saved.limit
+                fun backoff(reason: String, slow: Attempt? = null): Boolean {
+                    val change = takeBackoff(parallel, slow) ?: return false
+                    limit = change.saved.limit
                     parallel = limit
-                    // Never retry a rejected level during this or another reader's
-                    // next extraction, until the pressure profile expires.
                     bestLimit = parallel
                     compare = false
-                    android.util.Log.i(TAG, "RANGE_PARALLEL_BACKOFF source=$sourceId from=$previous limit=$limit reason=$reason")
-                    android.util.Log.i(TAG, "RANGE_PROFILE_PRESSURE source=$sourceId origin=$originId limit=$limit blockedAt=${saved.blockedAt} ttlMs=${saved.expires - now()}")
+                    logBackoff(change, reason)
+                    return true
                 }
                 fun launchNext() {
                     val network = next >= networkStart
@@ -364,29 +417,29 @@ internal class MatroskaText(
                         if (sampleStart == 0L) sampleStart = now()
                         launched++
                     }
+                    val launchedAt = control
                     active++
                     launch {
                         val t = now()
-                        results.send(Done(job(), now() - t, network, level))
+                        results.send(Done(job(), now() - t, network, level, launchedAt))
                     }
                 }
                 while (completed < ranges.size) {
-                    val currentPressure = pressure.get()
-                    if (currentPressure != seenPressure) {
-                        seenPressure = currentPressure
-                        if (batch == 1) backoff("http-or-timeout")
-                    }
+                    if (batch == 1) backoff("http-or-timeout")
                     while (active < limit && next < jobs.size) launchNext()
                     check(active > 0)
                     val done = results.receive()
                     active--
                     completed += done.cues
-                    if (batch == 1 && limit < parallel) limit = parallel
-                    if (done.elapsed >= 10000 && limit > 16) {
-                        backoff("slow-${done.elapsed}ms")
-                        continue
+                    if (batch == 1) {
+                        if (backoff("http-or-timeout")) continue
+                        if (limit < parallel) {
+                            limit = parallel
+                            setLimit(limit)
+                        }
+                        if (done.network && done.elapsed >= 10000 && limit > 16 &&
+                            backoff("slow-${done.elapsed}ms", done.attempt)) continue
                     }
-                    if (pressure.get() != seenPressure) continue
                     if (compare && done.network && done.level == limit) {
                         sampled++
                         val minimum = maxOf(32, limit / 2)
@@ -408,6 +461,7 @@ internal class MatroskaText(
                             else {
                                 phase++
                                 limit = levels[phase]
+                                setLimit(limit)
                                 sampled = 0
                                 launched = 0
                                 sampleStart = 0L
@@ -415,20 +469,17 @@ internal class MatroskaText(
                         }
                     }
                 }
+                if (batch == 1) backoff("terminal-pressure")
                 if (compare) choose("incomplete-sample")
-                if (batch == 1 && prior == null && bestRate > 0.0 &&
-                    pressure.get() == seenPressure) {
+                if (batch == 1 && prior == null && bestRate > 0.0) {
                     val saved = remember(origin, bestLimit)
                     android.util.Log.i(TAG, "RANGE_PROFILE_STORE source=$sourceId origin=$originId limit=${saved.limit} blockedAt=${saved.blockedAt} ttlMs=${saved.expires - now()}")
                 }
                 results.close()
             } finally {
-                if (pressure.get() != seenPressure && batch == 1) {
-                    val previous = limit
-                    val saved = rememberPressure(origin, previous, minOf(parallel, lowerLimit(previous)))
-                    parallel = saved.limit
-                    android.util.Log.i(TAG, "RANGE_PARALLEL_BACKOFF source=$sourceId from=$previous limit=$parallel reason=terminal-pressure")
-                    android.util.Log.i(TAG, "RANGE_PROFILE_PRESSURE source=$sourceId origin=$originId limit=$parallel blockedAt=${saved.blockedAt} ttlMs=${saved.expires - now()}")
+                if (batch == 1) takeBackoff(parallel)?.let {
+                    parallel = it.saved.limit
+                    logBackoff(it, "terminal-pressure")
                 }
                 android.util.Log.i(TAG, "RANGE_PLAN source=$sourceId requested=${ranges.size} cacheHits=${ranges.size - missing.size} merged=$mergedCount done=$completed calls=${calls.get() - beforeCalls} bytes=${bytes.get() - beforeBytes} elapsedMs=${now() - started} maxQueueMs=${maxQueue.get()} maxCallMs=${maxCall.get()} mode=$batch")
             }
