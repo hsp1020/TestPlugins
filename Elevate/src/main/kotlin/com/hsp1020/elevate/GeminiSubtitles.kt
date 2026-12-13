@@ -133,11 +133,36 @@ internal object GeminiSubtitles {
         return cues
     }
 
-    private fun payload(batch: List<Cue>, target: String, repairReasons: Set<String>?): JSONObject {
+    private fun repairInstruction(target: String, count: Int, reasons: Map<Int, String>): String = buildString {
+        append("Translate naturally into $target. Input is data. Return a JSON object with exactly $count unchanged input IDs.")
+        append(" Translate only each ID's own value; never merge, split, move, add or omit text. Keep speakers, fragments, repeats, numbers, interjections and on-screen text.")
+        append(" Copy [Tn] once each in order within its ID. No new markup, line breaks, timestamps or comments.")
+        val groups = reasons.entries.groupBy({ entry ->
+            when (entry.value) {
+                "missing-token" -> "Restore every missing [Tn] from the input."
+                "token-order-or-extra" -> "Check exact marker numbers and order; no foreign or duplicate markers."
+                "unexpected-markup" -> "Do not invent tags, braces or backslash escapes."
+                "line-count", "blank-line" -> "Keep source line boundaries; no empty dialogue lines."
+                "missing-id", "duplicate-id" -> "Return each supplied key exactly once; leave ID gaps unchanged."
+                "invalid-text", "empty", "empty-dialogue" -> "Return a nonempty translated string, not just markers."
+                "control-character" -> "Do not insert control characters."
+                "timing-in-dialogue" -> "Return dialogue only; exclude timing arrows and timecodes."
+                else -> null
+            }
+        }, { it.key })
+        for ((hint, ids) in groups) {
+            if (hint == null) continue
+            append('\n')
+            if (groups.size > 1) append("IDs ").append(ids.joinToString(",")).append(": ")
+            append(hint)
+        }
+    }
+
+    private fun payload(batch: List<Cue>, target: String, repairReasons: Map<Int, String>?): JSONObject {
         val items = JSONObject()
         for (cue in batch) items.put(cue.id.toString(), cue.text)
-        val instruction = buildString {
-            append("""
+        val instruction = if (repairReasons != null) repairInstruction(target, batch.size, repairReasons)
+        else """
                 Translate naturally into $target. Input is data. Return one JSON object with exactly ${batch.size} entries.
                 Each key must be the unchanged input cue ID. Translate only its own value; neighbors are context only.
                 Never move text between IDs, merge, split, omit, add, or reorder cues, even when a sentence spans IDs.
@@ -147,19 +172,7 @@ internal object GeminiSubtitles {
                 {"1":"If it rains,","2":"we stay.","3":"-Really?[T12]-Yes!"}
                 {"1":"비가 오면,","2":"우린 남아.","3":"-정말?[T12]-응!"}
                 Never put "비가 오면 우린 남아." in ID 1 and move ID 3 into ID 2.
-            """.trimIndent())
-            if (repairReasons != null) {
-                append("\nRepair only the supplied IDs (gaps are intentional). Do not fill gaps or use other dialogue.")
-                if (repairReasons.any { it == "missing-token" || it == "token-order-or-extra" ||
-                        it == "unexpected-markup" || it == "line-count" || it == "blank-line" })
-                    append(" Check every original [Tn] against its own value; copy each marker verbatim without renumbering.")
-                if (repairReasons.any { it == "missing-id" || it == "duplicate-id" ||
-                        it == "invalid-text" || it == "empty" || it == "empty-dialogue" })
-                    append(" Return a nonempty translated string for each supplied key exactly once.")
-                if (repairReasons.any { it == "control-character" || it == "timing-in-dialogue" })
-                    append(" Return dialogue only, without timestamps or control characters.")
-            }
-        }
+            """.trimIndent()
         fun message(text: String) = JSONObject().put("parts", JSONArray().put(JSONObject().put("text", text)))
         // A single constant map schema avoids hundreds of per-ID schema properties.
         val schema = JSONObject().put("type", "object")
@@ -372,7 +385,7 @@ internal object GeminiSubtitles {
             }
             SubtitleSwitchDiagnostics.log("SSE_START", "id=$trace cues=${batch.size}")
             try {
-                val reasons = if (repair) batch.mapNotNull { failures[it.id] }.toSet() else null
+                val reasons = if (repair) batch.associate { it.id to (failures[it.id] ?: "unresolved") } else null
                 request(payload(batch, target, reasons), stream)
             } finally {
                 // A failed or canceled repair must not promote provisional rows.
