@@ -3,6 +3,8 @@ package com.hsp1020.elevate
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.sync.withLock
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
@@ -27,9 +29,11 @@ internal class MatroskaText(
 ) {
     companion object {
         private const val MAX = 4 * 1024 * 1024
-        private const val PARALLEL = 32
-        private const val MERGE_MAX = 1024 * 1024
-        private const val GAP_BUDGET = 24L * 1024 * 1024
+        private const val PARALLEL = 128
+        private const val MERGE_GAP = 32 * 1024L
+        private const val MERGE_MAX = 128 * 1024
+        private const val GAP_BUDGET = 1024 * 1024L
+        private val levels = intArrayOf(16, 24, 32, 48, 64, 96, 128)
         private const val TAG = "ElevateMkvSub"
         private fun now() = System.nanoTime() / 1_000_000L
 
@@ -82,7 +86,9 @@ internal class MatroskaText(
         private var size = Long.MAX_VALUE
         @Volatile private var batch = 0
         private var parallel = 16
-        private var gap = 128 * 1024L
+        private val pressure = AtomicInteger()
+        private val cooldown = AtomicLong()
+        private val retryGate = Semaphore(4)
         private var validator: String? = null
         private val identity = Any()
         private val sourceId = request.url.toString().hashCode()
@@ -96,7 +102,7 @@ internal class MatroskaText(
 
         private data class Span(var range: LongRange, val indices: MutableList<Int>)
         private data class Work(val spans: List<Span>)
-        private data class Done(val cues: Int, val elapsed: Long)
+        private data class Done(val cues: Int, val elapsed: Long, val network: Boolean, val level: Int)
         private val calls = AtomicInteger()
         private val bytes = AtomicLong()
         private val maxCall = AtomicLong()
@@ -107,13 +113,46 @@ internal class MatroskaText(
             while (value > previous && !counter.compareAndSet(previous, value)) previous = counter.get()
         }
 
+        private class Busy(val status: Int, val retryMs: Long) : IOException("http-$status")
+
+        private suspend fun waitCooldown() {
+            while (true) {
+                val remaining = cooldown.get() - now()
+                if (remaining <= 0) return
+                delay(remaining)
+            }
+        }
+
         private suspend fun measured(group: List<LongRange>): Reply {
-            calls.incrementAndGet()
-            val reply = get(group.map(::clamp))
-            bytes.addAndGet(reply.data.sumOf { it.size }.toLong())
-            recordMax(maxCall, reply.totalMs)
-            recordMax(maxQueue, reply.queueMs)
-            return reply
+            suspend fun attempt(): Reply {
+                waitCooldown()
+                currentCoroutineContext().ensureActive()
+                calls.incrementAndGet()
+                val reply = get(group.map(::clamp))
+                bytes.addAndGet(reply.data.sumOf { it.size }.toLong())
+                recordMax(maxCall, reply.totalMs)
+                recordMax(maxQueue, reply.queueMs)
+                return reply
+            }
+            var retry = false
+            while (true) {
+                try {
+                    return if (retry) retryGate.withPermit { attempt() } else attempt()
+                } catch (e: IOException) {
+                    currentCoroutineContext().ensureActive()
+                    val wait = when (e) {
+                        is Busy -> e.retryMs
+                        is java.io.InterruptedIOException -> 1000L
+                        else -> throw e
+                    }
+                    pressure.incrementAndGet()
+                    android.util.Log.w(TAG, "RANGE_PRESSURE source=$sourceId reason=${if (e is Busy) e.status.toString() else e.javaClass.simpleName} retry=$retry waitMs=$wait")
+                    // Retry at most once; a long Retry-After must not be shortened.
+                    if (retry || wait > 10000L) throw e
+                    recordMax(cooldown, now() + wait.coerceAtLeast(1000L))
+                    retry = true
+                }
+            }
         }
 
         suspend fun single(range: LongRange): ByteArray =
@@ -127,9 +166,9 @@ internal class MatroskaText(
                 val previous = spans.lastOrNull()
                 val distance = if (previous == null) Long.MAX_VALUE
                     else (range.first - previous.range.last - 1).coerceAtLeast(0L)
-                if (previous != null && (range.first <= previous.range.last ||
-                        (distance <= gap && overread + distance <= GAP_BUDGET &&
-                            maxOf(previous.range.last, range.last) - previous.range.first < MERGE_MAX))) {
+                if (previous != null && distance <= gap &&
+                    overread + distance <= GAP_BUDGET &&
+                    maxOf(previous.range.last, range.last) - previous.range.first < MERGE_MAX) {
                     overread += distance
                     previous.range = previous.range.first..maxOf(previous.range.last, range.last)
                     previous.indices.add(i)
@@ -145,6 +184,7 @@ internal class MatroskaText(
             val started = now()
             val beforeCalls = calls.get()
             val beforeBytes = bytes.get()
+            var seenPressure = pressure.get()
             maxCall.set(0)
             maxQueue.set(0)
             val hits = cached(ranges)
@@ -165,7 +205,7 @@ internal class MatroskaText(
             try {
                 var remaining = missing
                 // Determine multipart support once, using actual required ranges, not
-                // an extra test request on every batch. Also sample origin latency.
+                // an extra test request on every batch.
                 if (batch == 0 && missing.isNotEmpty()) {
                     var probeCount = minOf(8, missing.size)
                     var reduced = false
@@ -179,7 +219,6 @@ internal class MatroskaText(
                             batch = if (probe.size > 1) {
                                 if (reduced) probe.size else 32
                             } else 1
-                            gap = if (reply.totalMs >= 700) 512 * 1024L else if (reply.totalMs >= 250) 256 * 1024L else 64 * 1024L
                             break
                         } catch (e: UnsupportedBatch) {
                             if (probe.size == 1) throw e
@@ -188,14 +227,13 @@ internal class MatroskaText(
                             android.util.Log.i(TAG, "RANGE_MODE source=$sourceId requested=${probe.size} next=$next reason=${e.reason}")
                             if (next == 1) {
                                 batch = 1
-                                gap = if (now() - started >= 700) 512 * 1024L else 128 * 1024L
                                 break
                             }
                             probeCount = next
                         }
                     }
                 }
-                val spans = plan(ranges, remaining, if (batch == 1) gap else 32768)
+                val spans = plan(ranges, remaining, MERGE_GAP)
                 mergedCount += spans.size
                 var group = ArrayList<Span>()
                 var groupBytes = 0L
@@ -243,6 +281,7 @@ internal class MatroskaText(
                     }
                     for ((i, span) in spans.withIndex()) deliver(span, reply.data[i])
                 }
+                val networkStart = jobs.size
                 for (item in work) jobs.add {
                     readWork(item.spans)
                     item.spans.sumOf { it.indices.size }
@@ -251,56 +290,97 @@ internal class MatroskaText(
                 var next = 0
                 var active = 0
                 var limit = if (batch > 1) 4 else parallel
-                val levels = intArrayOf(16, 24, 32)
-                val rates = DoubleArray(levels.size)
                 var phase = levels.indexOf(limit).coerceAtLeast(0)
+                var bestLimit = parallel
+                var bestRate = 0.0
                 var sampled = 0
-                var sampleStart = now()
-                var compare = batch == 1 && jobs.size >= 192 && parallel == 16
+                var launched = 0
+                var sampleStart = 0L
+                // Measure network work only; neither cache hits nor the probe are
+                // representative. Never add requests just to finish a benchmark.
+                var compare = batch == 1 && work.size >= maxOf(64, limit)
+                fun choose(reason: String) {
+                    limit = bestLimit
+                    parallel = bestLimit
+                    compare = false
+                    android.util.Log.i(TAG, "RANGE_PARALLEL_CHOSEN source=$sourceId limit=$limit jobsPerSec=$bestRate reason=$reason")
+                }
+                fun backoff(reason: String) {
+                    val previous = limit
+                    limit = minOf(parallel, levels.lastOrNull { it < limit } ?: 16)
+                    parallel = limit
+                    // A rate measured before server pressure is no longer a safe choice.
+                    bestLimit = parallel
+                    compare = false
+                    android.util.Log.i(TAG, "RANGE_PARALLEL_BACKOFF source=$sourceId from=$previous limit=$limit reason=$reason")
+                }
                 fun launchNext() {
+                    val network = next >= networkStart
                     val job = jobs[next++]
+                    val level = if (network && compare) limit else 0
+                    if (level != 0) {
+                        if (sampleStart == 0L) sampleStart = now()
+                        launched++
+                    }
                     active++
                     launch {
                         val t = now()
-                        results.send(Done(job(), now() - t))
+                        results.send(Done(job(), now() - t, network, level))
                     }
                 }
                 while (completed < ranges.size) {
+                    val currentPressure = pressure.get()
+                    if (currentPressure != seenPressure) {
+                        seenPressure = currentPressure
+                        if (batch == 1) backoff("http-or-timeout")
+                    }
                     while (active < limit && next < jobs.size) launchNext()
                     check(active > 0)
                     val done = results.receive()
                     active--
                     completed += done.cues
-                    if (batch == 1 && limit < 16) limit = 16
-                    sampled++
-                    // Compare throughput of actual work at 16/24/32 without a
-                    // drain barrier; warm-up/overlap means these are live samples.
-                    if (compare && sampled >= 64) {
-                        val elapsed = (now() - sampleStart).coerceAtLeast(1)
-                        rates[phase] = sampled * 1000.0 / elapsed
-                        android.util.Log.i(TAG, "RANGE_PARALLEL_SAMPLE source=$sourceId limit=$limit jobs=$sampled ms=$elapsed jobsPerSec=${rates[phase]}")
-                        if (phase == levels.lastIndex) {
-                            phase = rates.indices.maxByOrNull { rates[it] } ?: 0
-                            limit = levels[phase]
-                            parallel = limit
-                            compare = false
-                            android.util.Log.i(TAG, "RANGE_PARALLEL_CHOSEN source=$sourceId limit=$limit")
-                        } else {
-                            phase++
-                            limit = levels[phase]
-                        }
-                        sampled = 0
-                        sampleStart = now()
-                    }
+                    if (batch == 1 && limit < 16) limit = parallel
                     if (done.elapsed >= 10000 && limit > 16) {
-                        limit = 16
-                        parallel = limit
-                        compare = false
-                        android.util.Log.i(TAG, "RANGE_PARALLEL_BACKOFF source=$sourceId limit=$limit slowMs=${done.elapsed}")
+                        backoff("slow-${done.elapsed}ms")
+                        continue
+                    }
+                    if (pressure.get() != seenPressure) continue
+                    if (compare && done.network && done.level == limit) {
+                        sampled++
+                        val minimum = maxOf(32, limit / 2)
+                        // Require at least one full launch window and enough actual
+                        // completions; overlapping earlier work is not counted.
+                        if (launched >= limit && sampled >= minimum) {
+                            val elapsed = (now() - sampleStart).coerceAtLeast(1)
+                            val rate = sampled * 1000.0 / elapsed
+                            android.util.Log.i(TAG, "RANGE_PARALLEL_SAMPLE source=$sourceId limit=$limit jobs=$sampled launched=$launched ms=$elapsed jobsPerSec=$rate")
+                            val previousBest = bestRate
+                            if (rate > bestRate) {
+                                bestRate = rate
+                                bestLimit = limit
+                                parallel = limit
+                            }
+                            if (phase == levels.lastIndex) choose("ceiling")
+                            else if (previousBest > 0 && rate < previousBest * 0.95) choose("throughput-decreased")
+                            else if (jobs.size - next < levels[phase + 1]) choose("insufficient-remaining")
+                            else {
+                                phase++
+                                limit = levels[phase]
+                                sampled = 0
+                                launched = 0
+                                sampleStart = 0L
+                            }
+                        }
                     }
                 }
+                if (compare) choose("incomplete-sample")
                 results.close()
             } finally {
+                if (pressure.get() != seenPressure && parallel > 16) {
+                    val previous = parallel
+                    parallel = levels.lastOrNull { it < parallel } ?: 16
+                    android.util.Log.i(TAG, "RANGE_PARALLEL_BACKOFF source=$sourceId from=$previous limit=$parallel reason=terminal-pressure")
+                }
                 android.util.Log.i(TAG, "RANGE_PLAN source=$sourceId requested=${ranges.size} cacheHits=${ranges.size - missing.size} merged=$mergedCount done=$completed calls=${calls.get() - beforeCalls} bytes=${bytes.get() - beforeBytes} elapsedMs=${now() - started} maxQueueMs=${maxQueue.get()} maxCallMs=${maxCall.get()} mode=$batch")
             }
         }
@@ -325,7 +405,7 @@ internal class MatroskaText(
                             (timing.started - timing.queued).coerceAtLeast(0L), now() - timing.queued) }
                     }
                     parsed.exceptionOrNull()?.let {
-                        android.util.Log.w(TAG, "RANGE_RESPONSE_FAILED source=$sourceId code=${response.code} ranges=${group.size} queueMs=${(timing.started - timing.queued).coerceAtLeast(0L)} elapsedMs=${now() - timing.queued} type=${it.javaClass.simpleName} reason=${(it as? UnsupportedBatch)?.reason ?: "validation-or-read"}")
+                        android.util.Log.w(TAG, "RANGE_RESPONSE_FAILED source=$sourceId code=${response.code} ranges=${group.size} queueMs=${(timing.started - timing.queued).coerceAtLeast(0L)} elapsedMs=${now() - timing.queued} type=${it.javaClass.simpleName} reason=${(it as? UnsupportedBatch)?.reason ?: if (it is Busy) "server-pressure" else "validation-or-read"}")
                     }
                     result.resumeWith(parsed)
                 }
@@ -335,6 +415,18 @@ internal class MatroskaText(
         private fun parse(response: Response, group: List<LongRange>): List<ByteArray> {
             if (group.size > 1 && response.code in listOf(200, 400, 416, 431, 501))
                 throw UnsupportedBatch("http-${response.code}", response.code == 200)
+            if (response.code == 429 || response.code == 503) {
+                val retryAfter = response.header("Retry-After")
+                val wait = retryAfter?.toLongOrNull()?.let { it.coerceIn(0L, 11L) * 1000L }
+                    ?: retryAfter?.let {
+                        runCatching {
+                            val date = java.text.SimpleDateFormat("EEE, dd MMM yyyy HH:mm:ss zzz", Locale.US)
+                            date.isLenient = false
+                            (checkNotNull(date.parse(it)).time - System.currentTimeMillis()).coerceAtLeast(0L)
+                        }.getOrNull()
+                    } ?: 1000L
+                throw Busy(response.code, wait)
+            }
             check(response.code == 206) { "http-${response.code}" }
             val tag = response.header("ETag")?.takeUnless { it.startsWith("W/") }
             synchronized(identity) {
