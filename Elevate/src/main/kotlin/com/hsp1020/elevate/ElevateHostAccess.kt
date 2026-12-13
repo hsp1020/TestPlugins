@@ -52,6 +52,45 @@ internal object ElevateHostAccess {
         return result
     }
 
+    // CloudStream builds CacheDataSource with its default URI key and no custom
+    // cache-key factory. Only read complete existing spans; never lock a hole,
+    // write to the host cache, or create an upstream request through it.
+    private val mkvCacheField by lazy {
+        field(com.lagradost.cloudstream3.ui.player.CS3IPlayer::class.java, "simpleCache")
+    }
+
+    fun cachedMkvRanges(location: String, ranges: List<LongRange>): List<ByteArray?> {
+        val spans = runCatching {
+            val cache = mkvCacheField?.get(null) as? androidx.media3.datasource.cache.Cache
+            cache?.getCachedSpans(location)?.toList()
+        }.getOrNull().orEmpty()
+        if (spans.isEmpty()) return List(ranges.size) { null }
+        return ranges.map { range ->
+            runCatching {
+                val length = range.last - range.first + 1
+                require(length in 1L..65536L)
+                val bytes = ByteArray(length.toInt())
+                var position = range.first
+                var written = 0
+                while (written < bytes.size) {
+                    val i = spans.binarySearch { it.position.compareTo(position) }
+                    val span = spans.getOrNull(if (i >= 0) i else -i - 2)
+                        ?: return@runCatching null
+                    val offset = position - span.position
+                    if (!span.isCached || offset !in 0 until span.length) return@runCatching null
+                    val count = minOf((bytes.size - written).toLong(), span.length - offset).toInt()
+                    java.io.RandomAccessFile(span.file ?: return@runCatching null, "r").use {
+                        it.seek(offset)
+                        it.readFully(bytes, written, count)
+                    }
+                    written += count
+                    position += count
+                }
+                bytes
+            }.getOrNull()
+        }
+    }
+
     private fun indexMiss(track: Int, reason: String): MatroskaText.TrackIndex? {
         android.util.Log.w("ElevateMkvSub", "INDEX_MISS track=$track reason=$reason")
         return null

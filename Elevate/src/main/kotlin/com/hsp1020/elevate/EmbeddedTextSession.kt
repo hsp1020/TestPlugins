@@ -21,6 +21,74 @@ import java.io.IOException
 /** Main-thread ownership. A track number is only meaningful within one video source. */
 internal class EmbeddedTextSession(private val onProgress: (String) -> Unit = {}) {
     companion object {
+        private const val CACHE_MAX = 4 * 1024 * 1024
+        private const val CACHE_TTL = 24 * 60 * 60 * 1000L
+        private val diskLock = Any()
+
+        // Include request identity and the complete native index, not just track number
+        // or title. The hashed key contains no plaintext URL or credentials.
+        private fun cacheKey(request: Request, track: Int, native: MatroskaText.TrackIndex): String {
+            val digest = java.security.MessageDigest.getInstance("SHA-256")
+            fun add(value: String) {
+                val bytes = value.toByteArray(Charsets.UTF_8)
+                digest.update(java.nio.ByteBuffer.allocate(4).putInt(bytes.size).array())
+                digest.update(bytes)
+            }
+            add("mkv-srt-v1")
+            add(request.url.toString())
+            val names = request.headers.names().sorted()
+            add(names.size.toString())
+            for (name in names) {
+                add(name)
+                val values = request.headers.values(name)
+                add(values.size.toString())
+                values.forEach(::add)
+            }
+            add(track.toString())
+            add(native.codec)
+            add(native.scale.toString())
+            add(native.points.size.toString())
+            for (point in native.points) {
+                add("${point.time}:${point.cluster}:${point.relative}")
+            }
+            return digest.digest().joinToString("") { "%02x".format(it.toInt() and 255) }
+        }
+
+        private fun readStored(ctx: Context, key: String): ByteArray? = synchronized(diskLock) {
+            runCatching {
+                val file = File(ctx.cacheDir, "elevate-mkv-srt/$key.srt")
+                if (file.length() !in 1L..CACHE_MAX.toLong() ||
+                    System.currentTimeMillis() - file.lastModified() !in 0L..CACHE_TTL) return@runCatching null
+                file.readBytes().takeIf { it.isNotEmpty() && it.size <= CACHE_MAX }
+            }.getOrNull()
+        }
+
+        private fun store(ctx: Context, key: String, bytes: ByteArray) = synchronized(diskLock) {
+            runCatching {
+                if (bytes.size !in 1..CACHE_MAX) return@runCatching
+                val dir = File(ctx.cacheDir, "elevate-mkv-srt").apply { mkdirs() }
+                val target = File(dir, "$key.srt")
+                val temp = File.createTempFile("write-", ".tmp", dir)
+                try {
+                    temp.writeBytes(bytes)
+                    check(temp.renameTo(target))
+                } finally {
+                    temp.delete()
+                }
+                var total = 0L
+                val now = System.currentTimeMillis()
+                for ((i, file) in dir.listFiles().orEmpty().filter { it.extension == "srt" }
+                    .sortedByDescending { it.lastModified() }.withIndex()) {
+                    total += file.length()
+                    if (i >= 32 || total > 16L * 1024 * 1024 ||
+                        now - file.lastModified() !in 0L..CACHE_TTL) file.delete()
+                }
+            }.onFailure {
+                android.util.Log.w("ElevateMkvSub", "EXTRACT_DISK_WRITE_FAILED type=${it.javaClass.simpleName}")
+            }
+            Unit
+        }
+
         private val textTypes = setOf("application/x-subrip", "text/x-ssa", "text/vtt", "application/x-media3-cues")
         fun supports(sub: SubtitleData) = sub.origin == SubtitleOrigin.EMBEDDED_IN_VIDEO &&
             sub.url.toIntOrNull() != null && sub.mimeType in textTypes
@@ -28,7 +96,7 @@ internal class EmbeddedTextSession(private val onProgress: (String) -> Unit = {}
 
     private data class Key(val source: String, val track: Int)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
-    private class Reader(val remote: MatroskaText?) {
+    private class Reader(val remote: MatroskaText?, val request: Request? = null) {
         val gate = Mutex()
     }
     private val rangeClient by lazy { MatroskaText.rangeClient(app.baseClient) }
@@ -157,12 +225,14 @@ internal class EmbeddedTextSession(private val onProgress: (String) -> Unit = {}
                 check(epoch == session && sourceGeneration == generation && episode == vm.state.instance &&
                     ElevateHostAccess.currentLink(f)?.location() == uri) { "source-changed-before-index" }
                 android.util.Log.i("ElevateMkvSub", "INDEX_READY track=${key.track} source=$sourceId codec=${native.codec} points=${native.points.size} ms=${android.os.SystemClock.elapsedRealtime() - started}")
-                val sourceReader = reader ?: Reader(if (remote == null) null else {
+                val sourceReader = reader ?: (if (remote == null) Reader(null) else {
                     val request = Request.Builder().url(remote.url).apply {
                         app.defaultHeaders.forEach { (k, v) -> header(k, v) }
                         remote.getAllHeaders().forEach { (k, v) -> header(k, v) }
                     }.build()
-                    MatroskaText.remote(rangeClient, request)
+                    Reader(MatroskaText.remote(rangeClient, request) { ranges ->
+                        ElevateHostAccess.cachedMkvRanges(uri, ranges)
+                    }, request)
                 }).also { reader = it }
                 captured.add(key)
                 progress[key] = 0
@@ -182,11 +252,23 @@ internal class EmbeddedTextSession(private val onProgress: (String) -> Unit = {}
                                 }
                             }
                         }
-                        val bytes = withTimeoutOrNull(90000L) {
-                            val extractor = sourceReader.remote
-                            if (extractor != null) extractor.extract(key.track, native, report)
-                            else local(ctx, uri, key.track, native, report)
-                        } ?: throw IOException("extraction-timeout")
+                        val diskKey = sourceReader.request?.let { cacheKey(it, key.track, native) }
+                        val stored = diskKey?.let { readStored(ctx, it) }
+                        val bytes = if (stored != null) {
+                            android.util.Log.i("ElevateMkvSub", "EXTRACT_DISK_HIT track=${key.track} source=$sourceId bytes=${stored.size}")
+                            report(100)
+                            stored
+                        } else {
+                            if (diskKey != null) android.util.Log.i("ElevateMkvSub", "EXTRACT_DISK_MISS track=${key.track} source=$sourceId")
+                            val extracted = withTimeoutOrNull(90000L) {
+                                val extractor = sourceReader.remote
+                                if (extractor != null) extractor.extract(key.track, native, report)
+                                else local(ctx, uri, key.track, native, report)
+                            } ?: throw IOException("extraction-timeout")
+                            ensureActive()
+                            diskKey?.let { store(ctx, it, extracted) }
+                            extracted
+                        }
                         ensureActive()
                         dir.mkdirs()
                         File.createTempFile("track-", ".srt", dir).apply { writeBytes(bytes) }
