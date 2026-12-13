@@ -29,13 +29,45 @@ internal class MatroskaText(
 ) {
     companion object {
         private const val MAX = 4 * 1024 * 1024
-        private const val PARALLEL = 128
+        private const val PARALLEL = 64
         private const val MERGE_GAP = 32 * 1024L
         private const val MERGE_MAX = 128 * 1024
         private const val GAP_BUDGET = 1024 * 1024L
-        private val levels = intArrayOf(16, 24, 32, 48, 64, 96, 128)
+        private val levels = intArrayOf(16, 24, 32, 48, 64)
         private const val TAG = "ElevateMkvSub"
         private fun now() = System.nanoTime() / 1_000_000L
+
+        // Origin-scoped, process-wide and bounded. Successful samples expire
+        // independently of source/episode changes; pressure entries cannot be
+        // overwritten by another reader finishing a successful measurement.
+        private data class RangeProfile(val limit: Int, val expires: Long, val blockedAt: Int? = null)
+        private val profiles = object : LinkedHashMap<String, RangeProfile>(32, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, RangeProfile>?) =
+                size > 64
+        }
+
+        private fun profile(origin: String): RangeProfile? = synchronized(profiles) {
+            profiles[origin]?.takeIf { it.expires > now() }.also {
+                if (it == null) profiles.remove(origin)
+            }
+        }
+
+        private fun remember(origin: String, limit: Int): RangeProfile = synchronized(profiles) {
+            val existing = profile(origin)
+            if (existing?.blockedAt != null) existing
+            else RangeProfile(limit, now() + 10 * 60_000L).also { profiles[origin] = it }
+        }
+
+        private fun rememberPressure(origin: String, failed: Int, safe: Int): RangeProfile =
+            synchronized(profiles) {
+                val existing = profile(origin)
+                val limit = minOf(safe, existing?.limit ?: safe)
+                val blocked = minOf(failed, existing?.blockedAt ?: failed)
+                RangeProfile(limit, now() + 30 * 60_000L, blocked).also { profiles[origin] = it }
+            }
+
+        private fun lowerLimit(limit: Int): Int =
+            levels.lastOrNull { it < limit } ?: maxOf(4, limit / 2)
 
         // Keep the host connection pool, headers, cookies and interceptors, but not its busy dispatcher.
         fun rangeClient(base: OkHttpClient): OkHttpClient = base.newBuilder()
@@ -92,6 +124,8 @@ internal class MatroskaText(
         private var validator: String? = null
         private val identity = Any()
         private val sourceId = request.url.toString().hashCode()
+        private val origin = request.url.let { "${it.scheme}://${it.host}:${it.port}" }
+        private val originId = origin.hashCode()
         private data class Reply(val data: List<ByteArray>, val queueMs: Long, val totalMs: Long)
         private fun sizeNow() = synchronized(identity) { size }
         private fun clamp(range: LongRange): LongRange {
@@ -189,6 +223,11 @@ internal class MatroskaText(
             maxQueue.set(0)
             val hits = cached(ranges)
             val missing = ranges.indices.filter { hits[it] == null }
+            val prior = if (missing.isNotEmpty()) profile(origin) else null
+            parallel = prior?.limit ?: 16
+            if (prior != null) android.util.Log.i(TAG,
+                "RANGE_PROFILE_HIT source=$sourceId origin=$originId limit=$parallel blockedAt=${prior.blockedAt} ttlMs=${prior.expires - now()}")
+            var limit = parallel
             var mergedCount = 0
             var completed = 0
             suspend fun deliver(span: Span, data: ByteArray) {
@@ -289,7 +328,7 @@ internal class MatroskaText(
                 val results = Channel<Done>(PARALLEL)
                 var next = 0
                 var active = 0
-                var limit = if (batch > 1) 4 else parallel
+                limit = if (batch > 1) 4 else parallel
                 var phase = levels.indexOf(limit).coerceAtLeast(0)
                 var bestLimit = parallel
                 var bestRate = 0.0
@@ -298,7 +337,7 @@ internal class MatroskaText(
                 var sampleStart = 0L
                 // Measure network work only; neither cache hits nor the probe are
                 // representative. Never add requests just to finish a benchmark.
-                var compare = batch == 1 && work.size >= maxOf(64, limit)
+                var compare = batch == 1 && prior == null && work.size >= maxOf(64, limit)
                 fun choose(reason: String) {
                     limit = bestLimit
                     parallel = bestLimit
@@ -307,12 +346,15 @@ internal class MatroskaText(
                 }
                 fun backoff(reason: String) {
                     val previous = limit
-                    limit = minOf(parallel, levels.lastOrNull { it < limit } ?: 16)
+                    val saved = rememberPressure(origin, previous, minOf(parallel, lowerLimit(previous)))
+                    limit = saved.limit
                     parallel = limit
-                    // A rate measured before server pressure is no longer a safe choice.
+                    // Never retry a rejected level during this or another reader's
+                    // next extraction, until the pressure profile expires.
                     bestLimit = parallel
                     compare = false
                     android.util.Log.i(TAG, "RANGE_PARALLEL_BACKOFF source=$sourceId from=$previous limit=$limit reason=$reason")
+                    android.util.Log.i(TAG, "RANGE_PROFILE_PRESSURE source=$sourceId origin=$originId limit=$limit blockedAt=${saved.blockedAt} ttlMs=${saved.expires - now()}")
                 }
                 fun launchNext() {
                     val network = next >= networkStart
@@ -339,7 +381,7 @@ internal class MatroskaText(
                     val done = results.receive()
                     active--
                     completed += done.cues
-                    if (batch == 1 && limit < 16) limit = parallel
+                    if (batch == 1 && limit < parallel) limit = parallel
                     if (done.elapsed >= 10000 && limit > 16) {
                         backoff("slow-${done.elapsed}ms")
                         continue
@@ -374,12 +416,19 @@ internal class MatroskaText(
                     }
                 }
                 if (compare) choose("incomplete-sample")
+                if (batch == 1 && prior == null && bestRate > 0.0 &&
+                    pressure.get() == seenPressure) {
+                    val saved = remember(origin, bestLimit)
+                    android.util.Log.i(TAG, "RANGE_PROFILE_STORE source=$sourceId origin=$originId limit=${saved.limit} blockedAt=${saved.blockedAt} ttlMs=${saved.expires - now()}")
+                }
                 results.close()
             } finally {
-                if (pressure.get() != seenPressure && parallel > 16) {
-                    val previous = parallel
-                    parallel = levels.lastOrNull { it < parallel } ?: 16
+                if (pressure.get() != seenPressure && batch == 1) {
+                    val previous = limit
+                    val saved = rememberPressure(origin, previous, minOf(parallel, lowerLimit(previous)))
+                    parallel = saved.limit
                     android.util.Log.i(TAG, "RANGE_PARALLEL_BACKOFF source=$sourceId from=$previous limit=$parallel reason=terminal-pressure")
+                    android.util.Log.i(TAG, "RANGE_PROFILE_PRESSURE source=$sourceId origin=$originId limit=$parallel blockedAt=${saved.blockedAt} ttlMs=${saved.expires - now()}")
                 }
                 android.util.Log.i(TAG, "RANGE_PLAN source=$sourceId requested=${ranges.size} cacheHits=${ranges.size - missing.size} merged=$mergedCount done=$completed calls=${calls.get() - beforeCalls} bytes=${bytes.get() - beforeBytes} elapsedMs=${now() - started} maxQueueMs=${maxQueue.get()} maxCallMs=${maxCall.get()} mode=$batch")
             }
