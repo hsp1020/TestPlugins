@@ -151,11 +151,10 @@ internal object ElevateSubMaker {
         }
     }
     private fun prefs(context: Context) = context.getSharedPreferences(ElevateFeaturePrefs.FILE, Context.MODE_PRIVATE)
-    private fun enabled(context: Context, key: String) =
-        ElevateFeaturePrefs.enabled(context, ElevateFeature.SUBTITLE_SEARCH_TRANSLATION) &&
-            prefs(context).getBoolean(key, false)
-    fun searchEnabled(context: Context) = enabled(context, ElevateFeaturePrefs.SUBMAKER_SEARCH)
-    fun translationEnabled(context: Context) = enabled(context, ElevateFeaturePrefs.SUBMAKER_TRANSLATION)
+    // Direct subtitle search is retired; keep existing addon URL compatibility for imported tracks.
+    fun searchEnabled(@Suppress("UNUSED_PARAMETER") context: Context) = false
+    fun translationEnabled(context: Context) =
+        ElevateFeaturePrefs.enabled(context, ElevateFeature.SUBTITLE_TRANSLATION)
     // Match SubMaker's optional cache-buster alias, not a particular release number.
     private val versionSegment = Regex("""v[0-9]+(?:\.[0-9]+)*""")
 
@@ -247,16 +246,11 @@ internal object ElevateSubMaker {
         prefs(context).getString(ElevateFeaturePrefs.SUBTITLE_GEMINI_API_KEY, null).orEmpty().trim()
 
     fun targets(context: Context): List<String> {
-        val configured = prefs(context).getString(ElevateFeaturePrefs.SUBTITLE_TARGETS, "").orEmpty()
-        val raw = configured.ifBlank {
-            val appTag = getCurrentLocale(context)
-            SubtitleHelper.fromCodeToLangTagIETF(appTag) ?: appTag.substringBefore('-')
-        }
-        return raw.split(',').map { code ->
-            val locale = Locale.Builder().setLanguageTag(code.trim().replace('_', '-')).build()
-            require(locale.language.isNotBlank() && locale.language != "und")
-            locale.toLanguageTag()
-        }.distinct()
+        val appTag = getCurrentLocale(context)
+        val code = SubtitleHelper.fromCodeToLangTagIETF(appTag) ?: appTag.substringBefore('-')
+        val locale = Locale.Builder().setLanguageTag(code.trim().replace('_', '-')).build()
+        require(locale.language.isNotBlank() && locale.language != "und")
+        return listOf(locale.toLanguageTag())
     }
 
     private val geminiClient by lazy {
