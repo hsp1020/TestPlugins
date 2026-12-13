@@ -6,9 +6,7 @@ import android.app.Dialog
 import android.content.Context
 import android.content.SharedPreferences
 import android.os.Bundle
-import android.text.SpannableStringBuilder
 import android.view.View
-import android.view.ViewGroup
 import android.view.ViewTreeObserver
 import androidx.annotation.OptIn
 import androidx.fragment.app.Fragment
@@ -20,9 +18,7 @@ import androidx.media3.common.C
 import androidx.media3.common.Player as Media3Player
 import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.Tracks
-import androidx.media3.common.text.Cue
 import androidx.media3.common.util.UnstableApi
-import androidx.media3.ui.SubtitleView
 import com.lagradost.cloudstream3.CommonActivity
 import com.lagradost.cloudstream3.MainActivity
 import com.lagradost.cloudstream3.ui.player.CS3IPlayer
@@ -33,12 +29,9 @@ import com.lagradost.cloudstream3.ui.player.SubtitleOrigin
 import com.lagradost.cloudstream3.ui.player.VideoLink
 import com.lagradost.cloudstream3.ui.player.VideoLive
 import com.lagradost.cloudstream3.ui.subtitles.SUBTITLE_AUTO_SELECT_KEY
-import com.lagradost.cloudstream3.ui.subtitles.SaveCaptionStyle
-import com.lagradost.cloudstream3.ui.subtitles.SubtitlesFragment
 import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lagradost.cloudstream3.utils.PREFERENCES_NAME
 import java.lang.ref.WeakReference
-import java.lang.reflect.Proxy
 
 @OptIn(UnstableApi::class)
 internal class EmbeddedSubtitleController(private val application: Application, val manageEmbedded: Boolean) :
@@ -88,37 +81,6 @@ internal class EmbeddedSubtitleController(private val application: Application, 
     private var selectionBeforeDialog: SubtitleData? = null
     private var settings: SharedPreferences? = null
     private var preferredLanguage: String? = null
-    private val extraCaptionRegex = Regex(
-        """（[^（）]*）[ \t]*|^[ \t]*[♬♪♫~～]+[ \t]*(?:\r?\n|$)|[⸨⸩≪≫⚟《》＜＞｟｠📱🔊\u2190-\u21FF\u2794\u2798-\u27AF\u27B1-\u27BE\u27F0-\u27FF\u2900-\u297F\u2B00-\u2B11\u2B30-\u2B4C\u2B60-\u2B73\u2B76-\u2B95\u2B98-\u2BB9]""",
-        RegexOption.MULTILINE
-    )
-    private val captionOutputField = runCatching {
-        SubtitleView::class.java.getDeclaredField("output").apply { isAccessible = true }
-    }.getOrNull()
-    private val captionCuesField = runCatching {
-        SubtitleView::class.java.getDeclaredField("cues").apply { isAccessible = true }
-    }.getOrNull()
-    private var captionView: SubtitleView? = null
-    private var captionNativeOutput: Any? = null
-    private var captionWrappedOutput: Any? = null
-    private var captionFailedView: SubtitleView? = null
-    private var captionLayoutTree: ViewTreeObserver? = null
-    private val captionLayoutListener = ViewTreeObserver.OnGlobalLayoutListener {
-        if (cleanExtraCaptions) fragment?.let(::attachCaptionOutput)
-    }
-    private var cleanExtraCaptions = false
-    private val captionStyleListener: (SaveCaptionStyle) -> Unit = { style ->
-        cleanExtraCaptions = style.removeCaptions
-        monitorCaptionLayouts()
-        if (cleanExtraCaptions) {
-            fragment?.let(::attachCaptionOutput)
-            refreshCaptionOutput()
-        } else {
-            restoreCaptionOutput()
-            captionFailedView = null
-        }
-    }
-
     private val dialogField get() = ElevateHostAccess.sourceDialog
     private val selectedField get() = ElevateHostAccess.selected
     private val linkField = runCatching {
@@ -273,144 +235,6 @@ internal class EmbeddedSubtitleController(private val application: Application, 
     }
 
 
-    /** Run once per emitted cue batch, after CloudStream's native ASCII caption filtering. */
-    private fun cleanCaptionCues(cues: List<Cue>): List<Cue> {
-        var cleaned: ArrayList<Cue>? = null
-        cues.forEachIndexed { index, cue ->
-            val original = cue.text
-            val matches = if (cue.bitmap == null && original != null) {
-                extraCaptionRegex.findAll(original).toList()
-            } else emptyList()
-            if (matches.isEmpty()) {
-                cleaned?.add(cue)
-                return@forEachIndexed
-            }
-            val result = SpannableStringBuilder(original ?: return@forEachIndexed)
-            for (match in matches.asReversed()) {
-                result.delete(match.range.first, match.range.last + 1)
-            }
-            val output = cleaned ?: ArrayList<Cue>(cues.size).also {
-                it.addAll(cues.subList(0, index))
-                cleaned = it
-            }
-            if (result.isNotBlank()) output.add(cue.buildUpon().setText(result).build())
-        }
-        return cleaned ?: cues
-    }
-
-    /** Only monitor layouts when both caption removal and Embedded Subtitle Management are on. */
-    private fun monitorCaptionLayouts() {
-        val next = if (cleanExtraCaptions) {
-            host?.window?.decorView?.viewTreeObserver?.takeIf { it.isAlive }
-        } else null
-        if (next === captionLayoutTree) return
-        captionLayoutTree?.takeIf { it.isAlive }?.removeOnGlobalLayoutListener(captionLayoutListener)
-        captionLayoutTree = next
-        next?.addOnGlobalLayoutListener(captionLayoutListener)
-    }
-
-    private fun captionHookFailed(view: SubtitleView) {
-        captionFailedView = view
-    }
-
-    /** Intercept Media3's existing subtitle output; never add a renderer or modify playback. */
-    private fun attachCaptionOutput(f: GeneratorPlayer) {
-        if (!cleanExtraCaptions) return
-        val nativeView = f.subView ?: return
-        val holder = nativeView.parent as? ViewGroup
-        // The refreshed subtitle inherits native motion as a nested SubtitleView.
-        val nested = (nativeView.childCount - 1 downTo 0).firstNotNullOfOrNull { index ->
-            (nativeView.getChildAt(index) as? SubtitleView)?.takeIf { it.alpha > 0f }
-        }
-        val view = nested ?: (holder?.let { parent ->
-            (parent.childCount - 1 downTo 0).firstNotNullOfOrNull { index ->
-                (parent.getChildAt(index) as? SubtitleView)
-                    ?.takeIf { it !== nativeView && it.alpha > 0f }
-            }
-        }) ?: nativeView
-        if (captionFailedView === view) return
-        val field = captionOutputField ?: return
-        val currentOutput = runCatching { field.get(view) }.getOrElse {
-            captionHookFailed(view)
-            return
-        } ?: return
-        if (captionView === view && currentOutput === captionWrappedOutput) return
-        restoreCaptionOutput()
-        val update = runCatching {
-            field.type.declaredMethods.first { it.name == "update" }.apply { isAccessible = true }
-        }.getOrElse {
-            captionHookFailed(view)
-            return
-        }
-        val wrapper = runCatching {
-            Proxy.newProxyInstance(field.type.classLoader, arrayOf(field.type)) { proxy, method, args ->
-                when (method.name) {
-                    "update" -> {
-                        val parameters = args ?: return@newProxyInstance null
-                        if (cleanExtraCaptions) {
-                            @Suppress("UNCHECKED_CAST")
-                            val cues = parameters.getOrNull(0) as? List<Cue>
-                            if (cues != null) {
-                                parameters[0] = cleanCaptionCues(cues)
-                            }
-                        }
-                        runCatching { update.invoke(currentOutput, *parameters) }.getOrElse {
-                            captionHookFailed(view)
-                            view.post { if (captionView === view) restoreCaptionOutput() }
-                            null
-                        }
-                    }
-                    "equals" -> proxy === args?.getOrNull(0)
-                    "hashCode" -> System.identityHashCode(proxy)
-                    "toString" -> "ElevateCaptionOutput"
-                    else -> method.invoke(currentOutput, *(args ?: emptyArray()))
-                }
-            }
-        }.getOrElse {
-            captionHookFailed(view)
-            return
-        }
-        if (runCatching { field.set(view, wrapper) }.onFailure {
-                captionHookFailed(view)
-            }.isFailure) return
-        captionView = view
-        captionNativeOutput = currentOutput
-        captionWrappedOutput = wrapper
-        refreshCaptionOutput()
-    }
-
-    private fun refreshCaptionOutput() {
-        val view = captionView ?: return
-        @Suppress("UNCHECKED_CAST")
-        val cues = runCatching { captionCuesField?.get(view) as? List<Cue> }.getOrElse {
-            captionHookFailed(view)
-            return
-        } ?: return
-        if (runCatching { view.setCues(cues) }.onFailure {
-                captionHookFailed(view)
-            }.isFailure) restoreCaptionOutput()
-    }
-
-    private fun restoreCaptionOutput() {
-        val view = captionView
-        val native = captionNativeOutput
-        val wrapper = captionWrappedOutput
-        captionView = null
-        captionNativeOutput = null
-        captionWrappedOutput = null
-        if (view != null && native != null && wrapper != null) {
-            runCatching {
-                val field = captionOutputField ?: return@runCatching
-                if (field.get(view) === wrapper) {
-                    field.set(view, native)
-                    @Suppress("UNCHECKED_CAST")
-                    val cues = captionCuesField?.get(view) as? List<Cue>
-                    if (cues != null) view.setCues(cues)
-                }
-            }.onFailure { captionHookFailed(view) }
-        }
-    }
-
     private fun synchronizeSource() {
         val f = fragment ?: return
         val nextInstance = model?.state?.instance ?: return
@@ -438,14 +262,12 @@ internal class EmbeddedSubtitleController(private val application: Application, 
             current?.addListener(listener)
         }
         if ((changedSource || changedPlayer) && current != null) selectEmbedded(current.currentTracks)
-        attachCaptionOutput(f)
     }
 
 
     private fun inspectDialogs() {
         val f = fragment ?: return
         if (f.playerView?.player?.let { it !== player } == true) synchronizeSource()
-        attachCaptionOutput(f)
         trackDialog(f)
     }
 
@@ -550,17 +372,12 @@ internal class EmbeddedSubtitleController(private val application: Application, 
 
     fun start() {
         activeController = WeakReference(this)
-        if (manageEmbedded) {
-            cleanExtraCaptions = SubtitlesFragment.getCurrentSavedStyle().removeCaptions
-            SubtitlesFragment.applyStyleEvent += captionStyleListener
-        }
         application.registerActivityLifecycleCallbacks(this)
         PipLibraryNavigation.currentPlayerHost()?.let(::use)
     }
 
     fun stop() {
         if (activeController?.get() === this) activeController = null
-        if (manageEmbedded) SubtitlesFragment.applyStyleEvent -= captionStyleListener
         application.unregisterActivityLifecycleCallbacks(this)
         host?.supportFragmentManager?.unregisterFragmentLifecycleCallbacks(callbacks)
         detach()
@@ -628,17 +445,12 @@ internal class EmbeddedSubtitleController(private val application: Application, 
             }
         }
         synchronizeSource()
-        monitorCaptionLayouts()
         candidate.view?.post { inspectDialogs() }
     }
 
     private fun detach(candidate: Fragment? = null) {
         if (candidate != null && candidate !== fragment) return
         ElevateJavaAllocationProfile.traceHook("EmbeddedSubtitleController", "DETACH", host, fragment)
-        captionLayoutTree?.takeIf { it.isAlive }?.removeOnGlobalLayoutListener(captionLayoutListener)
-        captionLayoutTree = null
-        restoreCaptionOutput()
-        captionFailedView = null
         clearPendingPlayerAttach()
         focusTree?.takeIf { it.isAlive }?.removeOnWindowFocusChangeListener(focusListener)
         focusTree = null
