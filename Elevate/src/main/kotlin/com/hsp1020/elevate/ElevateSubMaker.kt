@@ -79,7 +79,6 @@ internal object ElevateSubMaker {
     data class TranslationBody(val bytes: ByteArray, val complete: Boolean)
     data class Result(val subtitle: SubtitleData, val progressive: Boolean)
     private data class Payload(val bytes: ByteArray, val disposition: String)
-    private class HttpFailure(val status: Int) : IOException("Subtitle HTTP " + status)
     private var clientBase: okhttp3.OkHttpClient? = null
     private var shortClient: okhttp3.OkHttpClient? = null
     private var animeClient: okhttp3.OkHttpClient? = null
@@ -262,18 +261,15 @@ internal object ElevateSubMaker {
 
     private val geminiClient by lazy {
         okhttp3.OkHttpClient.Builder().followRedirects(false).followSslRedirects(false)
-            .readTimeout(75, TimeUnit.SECONDS).callTimeout(90, TimeUnit.SECONDS).build()
+            // Match the existing long subtitle request timeouts. Do not replay a paid POST.
+            .retryOnConnectionFailure(false)
+            .readTimeout(480, TimeUnit.SECONDS).callTimeout(600, TimeUnit.SECONDS).build()
     }
 
     private suspend fun generate(apiKey: String, payload: JSONObject): String {
         val endpoint = checkNotNull(GEMINI_ENDPOINT.toHttpUrlOrNull())
-        suspend fun send() = geminiHttpGate.withPermit {
-            request(endpoint, payload, max = 1024 * 1024, geminiKey = apiKey).bytes.toString(Charsets.UTF_8)
-        }
-        return try { send() } catch (e: IOException) {
-            if (e is HttpFailure && e.status !in 500..599) throw e
-            delay(1000L)
-            send()
+        return geminiHttpGate.withPermit {
+            request(endpoint, payload, geminiKey = apiKey).bytes.toString(Charsets.UTF_8)
         }
     }
 
@@ -305,7 +301,7 @@ internal object ElevateSubMaker {
                 override fun onResponse(call: Call, response: Response) {
                     try {
                         val result = response.use {
-                            if (!it.isSuccessful) throw HttpFailure(it.code)
+                            if (!it.isSuccessful) throw IOException("Subtitle HTTP " + it.code)
                             val data = it.body ?: error("Empty subtitle response")
                             require(data.contentLength() <= max || data.contentLength() < 0)
                             val bytes = data.byteStream().use { input ->
