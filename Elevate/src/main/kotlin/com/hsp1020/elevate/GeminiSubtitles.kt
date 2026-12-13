@@ -6,7 +6,7 @@ import kotlinx.coroutines.CancellationException
 
 /** Only dialogue is editable. Indices, timing, style definitions and drawing data stay local. */
 internal object GeminiSubtitles {
-    const val VERSION = "subtitle-v2:$GEMINI_MODEL"
+    const val VERSION = "subtitle-v3:$GEMINI_MODEL"
     // gemini-3.1-flash-lite. Keep the smaller plot/actor output budget independent.
     private const val OUTPUT_TOKENS = 65_536
     private const val MAX_REPAIR_REQUESTS = 2
@@ -17,8 +17,14 @@ internal object GeminiSubtitles {
     private val markup = Regex("""\{[^{}\r\n]*\}|<[^<>\r\n]+>|\\[Nnh]|\n|\[T\d+\]""")
     private val token = Regex("""\[T(\d+)\]""")
     private val drawing = Regex("""\\p\s*(-?\d+)""", RegexOption.IGNORE_CASE)
+    private val headTags = Regex("""^(?:\{[^{}\r\n]*\})+""")
+    private val tailTags = Regex("""(?:\{[^{}\r\n]*\})+$""")
+    private data class Protected(val value: String, val optionalBreak: Boolean)
     private data class Cue(val id: Int, val first: Int, val last: Int, val prefix: String,
-                           val text: String, val tags: List<String>) {
+                           val text: String, val tokenStart: Int, val tags: List<Protected>,
+                           val fixedHead: String, val fixedTail: String) {
+        fun marker(index: Int) = "[T${tokenStart + index}]"
+
         fun restore(raw: String, onReject: ((String) -> Unit)? = null): String? {
             fun reject(reason: String): String? {
                 onReject?.invoke(reason)
@@ -33,41 +39,61 @@ internal object GeminiSubtitles {
             if (markup.containsMatchIn(plain) || '\\' in plain ||
                 '{' in plain || '}' in plain) return reject("unexpected-markup")
             var next = 0
-            val restored = token.replace(value) {
-                if (it.value == "[T$next]" && next < tags.size) tags[next++] else "\u0000"
+            val restored = token.replace(value) { match ->
+                val index = match.groupValues[1].toIntOrNull()?.minus(tokenStart) ?: -1
+                // Missing visual breaks are harmless; never skip a required tag,
+                // accept a foreign cue's marker, or accept a repeated marker.
+                while (next < index && next < tags.size && tags[next].optionalBreak) next++
+                if (index == next && next < tags.size && match.value == marker(next))
+                    tags[next++].value
+                else "\u0000"
             }
             if ('\u0000' in restored) return reject("token-order-or-extra")
+            while (next < tags.size && tags[next].optionalBreak) next++
             if (next != tags.size) return reject("missing-token")
-            if (restored.count { it == '\n' } != last - first) return reject("line-count")
+            if (restored.count { it == '\n' } > last - first) return reject("line-count")
             if (restored.lines().any(String::isBlank)) return reject("blank-line")
-            return text.takeWhile { it.isWhitespace() } + restored + text.takeLastWhile { it.isWhitespace() }
+            return fixedHead + text.takeWhile { it.isWhitespace() } + restored +
+                text.takeLastWhile { it.isWhitespace() } + fixedTail
         }
     }
 
     private fun parse(lines: List<String>): List<Cue> {
         val cues = ArrayList<Cue>()
+        var nextToken = 0
         fun add(first: Int, last: Int, prefix: String, raw: String, ass: Boolean) {
-            val tags = mutableListOf<String>()
+            // Only anchored override blocks can be restored without asking the model.
+            // Keep the entire existing drawing-aware masking path for mixed drawing cues.
+            val fixed = ass && !drawing.containsMatchIn(raw)
+            val head = if (fixed) headTags.find(raw)?.value.orEmpty() else ""
+            val rest = raw.removePrefix(head)
+            val tail = if (fixed) tailTags.find(rest)?.value.orEmpty() else ""
+            val body = rest.removeSuffix(tail)
+            val tokenStart = nextToken
+            val tags = mutableListOf<Protected>()
             val masked = buildString {
                 var start = 0
                 var vector = false
-                fun protect(s: String) {
-                    append("[T").append(tags.size).append(']')
-                    tags.add(s)
+                fun protect(s: String, optionalBreak: Boolean = false) {
+                    append("[T").append(nextToken++).append(']')
+                    tags.add(Protected(s, optionalBreak))
                 }
-                for (m in markup.findAll(raw)) {
-                    val part = raw.substring(start, m.range.first)
+                for (m in markup.findAll(body)) {
+                    val part = body.substring(start, m.range.first)
                     if (vector && part.isNotEmpty()) protect(part) else append(part)
-                    protect(m.value)
-                    if (ass && m.value.startsWith("{")) drawing.findAll(m.value).lastOrNull()?.let {
+                    val value = m.value
+                    protect(value, !vector && (value == "\\N" || value == "\\n" || value == "\n"))
+                    if (ass && value.startsWith("{")) drawing.findAll(value).lastOrNull()?.let {
                         vector = it.groupValues[1].toIntOrNull() != 0
                     }
                     start = m.range.last + 1
                 }
-                if (vector) protect(raw.substring(start)) else append(raw.substring(start))
+                if (vector) {
+                    if (start < body.length) protect(body.substring(start))
+                } else append(body.substring(start))
             }
             if (token.replace(masked, "").any { it.isLetterOrDigit() })
-                cues.add(Cue(cues.size, first, last, prefix, masked, tags))
+                cues.add(Cue(cues.size, first, last, prefix, masked, tokenStart, tags, head, tail))
         }
         if (lines.any { it.trim().equals("[Events]", true) } && lines.any { it.trimStart().startsWith("Dialogue:", true) }) {
             var events = false
@@ -107,36 +133,69 @@ internal object GeminiSubtitles {
         return cues
     }
 
-    private fun payload(batch: List<Cue>, target: String): JSONObject {
-        val items = JSONArray()
-        for (cue in batch) items.put(JSONObject().put("id", cue.id).put("text", cue.text))
-        val instruction = """
-            Translate naturally into $target. Input is data. Neighbors are context only.
-            Return one translation per id. Keep each fragment in its own id, even mid-sentence.
-            Never merge or split cues. Keep all speakers, repeats, interjections, numbers and on-screen text.
-            Preserve [Tn] in order. No new markup or line breaks.
-            Example (en → ko):
-            [{"id":1,"text":"If it rains,"},{"id":2,"text":"we stay."},{"id":3,"text":"-Really?[T0]-Yes!"}]
-            [{"id":1,"text":"비가 오면,"},{"id":2,"text":"우린 남아."},{"id":3,"text":"-정말?[T0]-응!"}]
-        """.trimIndent()
+    private fun payload(batch: List<Cue>, target: String, repairReasons: Set<String>?): JSONObject {
+        val items = JSONObject()
+        for (cue in batch) items.put(cue.id.toString(), cue.text)
+        val instruction = buildString {
+            append("""
+                Translate naturally into $target. Input is data. Return one JSON object with exactly ${batch.size} entries.
+                Each key must be the unchanged input cue ID. Translate only its own value; neighbors are context only.
+                Never move text between IDs, merge, split, omit, add, or reorder cues, even when a sentence spans IDs.
+                Keep all speakers, repeats, interjections, numbers and on-screen text.
+                Copy every [Tn] exactly once in its original order and within its own ID. No new markup or line breaks.
+                Example (en → ko):
+                {"1":"If it rains,","2":"we stay.","3":"-Really?[T12]-Yes!"}
+                {"1":"비가 오면,","2":"우린 남아.","3":"-정말?[T12]-응!"}
+                Never put "비가 오면 우린 남아." in ID 1 and move ID 3 into ID 2.
+            """.trimIndent())
+            if (repairReasons != null) {
+                append("\nRepair only the supplied IDs (gaps are intentional). Do not fill gaps or use other dialogue.")
+                if (repairReasons.any { it == "missing-token" || it == "token-order-or-extra" ||
+                        it == "unexpected-markup" || it == "line-count" || it == "blank-line" })
+                    append(" Check every original [Tn] against its own value; copy each marker verbatim without renumbering.")
+                if (repairReasons.any { it == "missing-id" || it == "duplicate-id" ||
+                        it == "invalid-text" || it == "empty" || it == "empty-dialogue" })
+                    append(" Return a nonempty translated string for each supplied key exactly once.")
+                if (repairReasons.any { it == "control-character" || it == "timing-in-dialogue" })
+                    append(" Return dialogue only, without timestamps or control characters.")
+            }
+        }
         fun message(text: String) = JSONObject().put("parts", JSONArray().put(JSONObject().put("text", text)))
+        // A single constant map schema avoids hundreds of per-ID schema properties.
+        val schema = JSONObject().put("type", "object")
+            .put("additionalProperties", JSONObject().put("type", "string"))
         return JSONObject().put("systemInstruction", message(instruction))
             .put("contents", JSONArray().put(message(items.toString())))
             .put("generationConfig", JSONObject().put("thinkingConfig", JSONObject().put("thinkingLevel", "MINIMAL"))
-                .put("responseMimeType", "application/json").put("responseSchema", geminiTextSchema())
+                .put("responseMimeType", "application/json").put("responseJsonSchema", schema)
                 .put("maxOutputTokens", OUTPUT_TOKENS))
     }
 
-    // Transport events and JSON rows have independent boundaries. Ignore thought parts.
-    internal class Stream(val trace: String, private val onRows: (List<JSONObject>) -> Unit) {
+    // Scan complete top-level object entries independently of SSE boundaries.
+    // Do not parse the entire map into JSONObject: that would silently overwrite duplicate IDs.
+    internal data class Entry(val key: String, val value: Any?) {
+        val id: Int? get() = key.toIntOrNull()?.takeIf { it >= 0 && it.toString() == key }
+        fun diagnostic() = JSONObject().put("id", key).put("text", value ?: JSONObject.NULL)
+    }
+
+    internal class Stream(val trace: String, private val onRows: (List<Entry>) -> Unit) {
         private var events = 0
-        private var rowCount = 0
-        private val text = StringBuilder()
+        private val entries = mutableListOf<Entry>()
+        private val field = StringBuilder()
         private var reason = ""
         private var quoted = false
         private var escaped = false
         private var depth = 0
-        private var start = 0
+        private var opened = false
+        private var closed = false
+
+        private fun completeField() {
+            val obj = JSONObject("{$field}")
+            check(obj.length() == 1) { "Invalid Gemini map entry" }
+            val key = obj.keys().next()
+            entries.add(Entry(key, obj.opt(key)))
+            field.setLength(0)
+        }
 
         fun event(data: String) {
             if (++events == 1) SubtitleSwitchDiagnostics.log("SSE_FIRST_EVENT", "id=$trace")
@@ -145,40 +204,58 @@ internal object GeminiSubtitles {
             val candidate = message.optJSONArray("candidates")?.optJSONObject(0) ?: return
             if (candidate.has("finishReason")) reason = candidate.getString("finishReason")
             val parts = candidate.optJSONObject("content")?.optJSONArray("parts") ?: return
-            val rows = mutableListOf<JSONObject>()
+            val before = entries.size
             for (i in 0 until parts.length()) {
                 val part = parts.getJSONObject(i)
                 if (part.optBoolean("thought")) continue
                 for (c in part.optString("text", "")) {
-                    text.append(c)
+                    if (closed) {
+                        check(c.isWhitespace()) { "Trailing Gemini output" }
+                        continue
+                    }
+                    if (!opened) {
+                        if (c.isWhitespace()) continue
+                        check(c == '{') { "Expected Gemini JSON object" }
+                        opened = true
+                        depth = 1
+                        continue
+                    }
+                    // Only a delimiter outside quotes and nested values ends a field.
+                    if (!quoted && depth == 1 && (c == ',' || c == '}')) {
+                        if (c == ',' || field.isNotBlank()) completeField()
+                        else check(entries.isEmpty()) { "Trailing Gemini comma" }
+                        if (c == '}') { closed = true; depth = 0 }
+                        continue
+                    }
+                    field.append(c)
                     when {
                         escaped -> escaped = false
                         quoted && c == '\\' -> escaped = true
                         c == '"' -> quoted = !quoted
                         quoted -> Unit
-                        c == '{' -> if (depth++ == 0) start = text.length - 1
-                        c == '}' -> if (--depth == 0) rows.add(JSONObject(text.substring(start)))
+                        c == '{' || c == '[' -> depth++
+                        c == '}' || c == ']' -> depth--
                     }
+                    check(depth >= 1) { "Invalid Gemini map nesting" }
                 }
             }
-            if (rows.isNotEmpty()) {
-                if (rowCount == 0) SubtitleSwitchDiagnostics.log("SSE_FIRST_ROWS",
-                    "id=$trace rows=${rows.size} terminal=${reason.isNotEmpty()}")
-                rowCount += rows.size
-                if (reason.isEmpty()) onRows(rows)
+            if (entries.size > before) {
+                if (before == 0) SubtitleSwitchDiagnostics.log("SSE_FIRST_ROWS",
+                    "id=$trace rows=${entries.size} terminal=${reason.isNotEmpty()}")
+                if (reason.isEmpty()) onRows(entries.subList(before, entries.size))
             }
         }
 
-        fun finish(): JSONArray? {
-            SubtitleSwitchDiagnostics.log("SSE_END", "id=$trace events=$events rows=$rowCount reason=$reason")
+        fun finish(): List<Entry>? {
+            SubtitleSwitchDiagnostics.log("SSE_END", "id=$trace events=$events rows=${entries.size} reason=$reason")
             if (reason == "MAX_TOKENS") return null
-            check(reason == "STOP" && !quoted && depth == 0) { "Incomplete Gemini stream" }
-            return JSONArray(text.toString())
+            check(reason == "STOP" && closed && !quoted && depth == 0) { "Incomplete Gemini stream" }
+            return entries
         }
     }
 
-    private fun decode(rows: JSONArray, batch: List<Cue>, trace: String,
-                       sourceLines: List<String>): Map<Int, String> {
+    private fun decode(rows: List<Entry>, batch: List<Cue>, trace: String,
+                       sourceLines: List<String>, failures: MutableMap<Int, String>): Map<Int, String> {
         val expected = batch.associateBy { it.id }
         val seen = HashMap<Int, Int>()
         val result = HashMap<Int, String>()
@@ -187,8 +264,9 @@ internal object GeminiSubtitles {
         val rejected = JSONArray()
         fun reject(id: Int?, reason: String, row: Any? = null, previous: Any? = null) {
             SubtitleSwitchDiagnostics.log("SSE_CUE_REJECT", "id=$trace cue=$id reason=$reason")
+            val cue = id?.let { expected[it] }
+            if (cue != null) failures[cue.id] = reason
             runCatching {
-                val cue = id?.let { expected[it] }
                 val raw = (row as? JSONObject)?.opt("text")
                 val detail = JSONObject()
                     .put("id", id ?: JSONObject.NULL)
@@ -204,30 +282,33 @@ internal object GeminiSubtitles {
                         .joinToString("\n").removePrefix(cue.prefix)
                     detail.put("original", original)
                         .put("request", cue.text)
-                        .put("expectedTokens", JSONArray(cue.tags.indices.map { "[T$it]" }))
-                        .put("protectedValues", JSONArray(cue.tags))
+                        .put("expectedTokens", JSONArray(cue.tags.indices.map(cue::marker)))
+                        .put("protectedValues", JSONArray(cue.tags.map { it.value }))
+                        .put("optionalTokens", JSONArray(cue.tags.indices.filter { cue.tags[it].optionalBreak }.map(cue::marker)))
+                        .put("fixedHead", cue.fixedHead).put("fixedTail", cue.fixedTail)
                 }
                 rejected.put(detail)
             }.onFailure {
                 SubtitleSwitchDiagnostics.log("SSE_REJECT_CAPTURE_ERROR", "id=$trace cue=$id type=${it.javaClass.simpleName}")
             }
         }
-        for (i in 0 until rows.length()) {
-            val row = rows.optJSONObject(i)
-            if (row == null) { reject(null, "invalid-row", rows.opt(i)); continue }
-            val id = row.opt("id") as? Int
-            if (id == null) { reject(null, "invalid-id", row); continue }
+        for ((i, entry) in rows.withIndex()) {
+            val id = entry.id
+            if (id == null) { reject(null, "invalid-id", entry.diagnostic()); continue }
             val cue = expected[id]
-            if (cue == null) { reject(id, "unexpected-id", row); continue }
+            if (cue == null) { reject(id, "unexpected-id", entry.diagnostic()); continue }
             val previous = seen.put(id, i)
             if (previous != null) {
                 result.remove(id)
-                reject(id, "duplicate-id", row, rows.opt(previous))
+                reject(id, "duplicate-id", entry.diagnostic(), rows[previous].diagnostic())
                 continue
             }
-            val text = row.opt("text") as? String
-            if (text == null) { reject(id, "invalid-text", row); continue }
-            cue.restore(text) { reason -> reject(id, reason, row) }?.let { result[id] = it }
+            val text = entry.value as? String
+            if (text == null) { reject(id, "invalid-text", entry.diagnostic()); continue }
+            cue.restore(text) { reason -> reject(id, reason, entry.diagnostic()) }?.let {
+                result[id] = it
+                failures.remove(id)
+            }
         }
         for (cue in batch) if (cue.id !in seen) reject(cue.id, "missing-id")
         if (rejected.length() != 0) {
@@ -248,19 +329,23 @@ internal object GeminiSubtitles {
         val separator = if ("\r\n" in source) "\r\n" else "\n"
         val cues = parse(lines)
         val values = arrayOfNulls<String>(cues.size)
-        fun render(): String {
-            val output = lines.toMutableList()
+        val failures = HashMap<Int, String>()
+        fun render(): String = buildList<String> {
+            var start = 0
             for (cue in cues) {
-                // Missing or rejected dialogue stays exactly as in the source.
+                // Replace the entire cue body, not its old line slots. A missing
+                // visual newline must not leave an untranslated line behind.
                 val value = values[cue.id] ?: continue
-                value.split('\n').forEachIndexed { i, text ->
-                    output[cue.first + i] = if (i == 0) cue.prefix + text else text
-                }
+                addAll(lines.subList(start, cue.first))
+                val replacement = value.split('\n')
+                add(cue.prefix + replacement.first())
+                addAll(replacement.drop(1))
+                start = cue.last + 1
             }
-            return output.joinToString(separator)
-        }
+            addAll(lines.subList(start, lines.size))
+        }.joinToString(separator)
         var lastPreview: Long? = null
-        suspend fun generate(batch: List<Cue>): Map<Int, String>? {
+        suspend fun generate(batch: List<Cue>, repair: Boolean = false): Map<Int, String>? {
             val expected = batch.associateBy { it.id }
             val seen = HashSet<Int>()
             val trace = "$diagnosticId:${batch.first().id}:${System.nanoTime()}"
@@ -268,9 +353,9 @@ internal object GeminiSubtitles {
             val stream = Stream(trace) { rows ->
                 var changed = false
                 for (row in rows) {
-                    val id = row.opt("id") as? Int ?: continue
+                    val id = row.id ?: continue
                     val cue = expected[id] ?: continue
-                    val raw = row.opt("text") as? String
+                    val raw = row.value as? String
                     values[id] = if (seen.add(id) && raw != null) cue.restore(raw) else null
                     if (values[id] != null && !firstValid) {
                         firstValid = true
@@ -287,13 +372,14 @@ internal object GeminiSubtitles {
             }
             SubtitleSwitchDiagnostics.log("SSE_START", "id=$trace cues=${batch.size}")
             try {
-                request(payload(batch, target), stream)
+                val reasons = if (repair) batch.mapNotNull { failures[it.id] }.toSet() else null
+                request(payload(batch, target, reasons), stream)
             } finally {
                 // A failed or canceled repair must not promote provisional rows.
                 for (cue in batch) values[cue.id] = null
             }
             return stream.finish()?.let {
-                decode(it, batch, trace, lines).also { result ->
+                decode(it, batch, trace, lines, failures).also { result ->
                     SubtitleSwitchDiagnostics.log("SSE_FINAL_VALID",
                         "id=$trace valid=${result.size} expected=${batch.size} hadPreview=$firstValid")
                 }
@@ -308,7 +394,7 @@ internal object GeminiSubtitles {
                 if (missing.isEmpty()) return
                 SubtitleSwitchDiagnostics.log("SSE_REPAIR", "source=$diagnosticId attempt=${attempt + 1} cues=${missing.size}")
                 val repaired = try {
-                    generate(missing)
+                    generate(missing, repair = true)
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
@@ -323,7 +409,7 @@ internal object GeminiSubtitles {
         var start = 0
         while (start < cues.size) {
             var end = start
-            var budget = OUTPUT_TOKENS - 2 // array brackets
+            var budget = OUTPUT_TOKENS - 2 // object braces
             while (end < cues.size) {
                 val cue = cues[end]
                 // Approximate output locally. Count non-ASCII characters individually,
@@ -331,7 +417,7 @@ internal object GeminiSubtitles {
                 // all-ASCII case stays well below the model's 1M input context.
                 val ascii = cue.text.count { it.code < 128 }
                 val cost = cue.text.length - ascii + (ascii + 3) / 4 +
-                    """{"id":${cue.id},"text":""},""".length
+                    "\"${cue.id}\":\"\",".length
                 if (cost > budget) break
                 budget -= cost
                 end++
