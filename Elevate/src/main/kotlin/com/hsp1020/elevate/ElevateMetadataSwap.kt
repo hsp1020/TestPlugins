@@ -118,7 +118,7 @@ internal class ElevateMetadataSwap(
             )
         }
 
-        fun presentationData(): Map<String, String> {
+        fun presentationData(providerTitle: String?): Map<String, String> {
             val sync = HashMap<String, String>()
             sync["metadata_swap_source"] = source
             sync["logo_expected"] = (!logo.isNullOrBlank()).toString()
@@ -136,6 +136,7 @@ internal class ElevateMetadataSwap(
             people?.let { sync["tmdb_people"] = it }
             originalLanguage?.takeIf { it.matches(Regex("[a-zA-Z]{2,3}")) && !it.equals("und", true) }
                 ?.let { sync["original_language"] = it.lowercase(Locale.ROOT) }
+            providerTitle?.takeIf(String::isNotBlank)?.let { sync["metadata_swap_provider_title"] = it }
             originalTitle?.let { sync["metadata_swap_original_title"] = it }
             englishTitle?.let { sync["metadata_swap_english_title"] = it }
             return sync
@@ -478,9 +479,8 @@ internal class ElevateMetadataSwap(
             copy(name = source.name, description = source.description, poster = source.poster,
                 score = source.score, airDate = source.airDate, runTime = source.runTime)
 
-        private data class Presentation(val url: String, val api: String?, val data: Map<String, String>)
+        private data class Presentation(val url: String, val data: Map<String, String>)
         private val presentations = java.util.WeakHashMap<ResultViewModel2, Presentation>()
-        private var playerSync: Presentation? = null
 
         fun presentationValue(model: ResultViewModel2, page: ResultData?, key: String): String? {
             if (page == null) return null
@@ -496,30 +496,11 @@ internal class ElevateMetadataSwap(
             }
             return if (extra == null) page.syncData else page.syncData + extra
         }
+    }
 
-        fun presentationSync(response: LoadResponse?): Map<String, String>? {
-            if (response == null) return null
-            val extra = synchronized(presentations) {
-                playerSync?.takeIf { it.url == response.url && it.api == response.apiName }?.data
-            }
-            return if (extra == null) response.syncData else response.syncData + extra
-        }
-
-        private fun putPresentation(model: ResultViewModel2, page: ResultData,
-            response: LoadResponse?, data: Map<String, String>) = synchronized(presentations) {
-            val entry = Presentation(page.url, response?.takeIf { it.url == page.url }?.apiName, data)
-            presentations[model] = entry
-            if (entry.api != null) playerSync = entry
-        }
-
-        private fun clearPresentation(model: ResultViewModel2, clearPlayer: Boolean) =
-            synchronized(presentations) {
-                val removed = presentations.remove(model)
-                if (clearPlayer && removed != null && playerSync === removed)
-                    playerSync = null
-            }
-
-        private fun clearPlayerPresentation() = synchronized(presentations) { playerSync = null }
+    private fun clearPresentation(model: ResultViewModel2, clearPlayer: Boolean) {
+        val removed = synchronized(presentations) { presentations.remove(model) } ?: return
+        if (clearPlayer && lastPlayerPresentation?.sync === removed.data) lastPlayerPresentation = null
     }
 
     private val prefs = application.getSharedPreferences(ElevateFeaturePrefs.FILE, Context.MODE_PRIVATE)
@@ -527,7 +508,8 @@ internal class ElevateMetadataSwap(
     private val screens = mutableMapOf<Fragment, Screen>()
     // Keep only the last resolved work across the detail view's destruction on playback.
     internal data class PlayerPresentation(val url: String, val api: String, val locale: String,
-        val provider: String, val manifest: String, val text: String?,
+        val provider: String, val manifest: String, val title: String, val text: String?,
+        val sync: Map<String, String>,
         val episodes: Map<Pair<Int, String>, ResultEpisode> = emptyMap()) {
         fun present(row: ResultEpisode): ResultEpisode {
             val source = episodes[row.id to row.data] ?: return row
@@ -537,7 +519,8 @@ internal class ElevateMetadataSwap(
     private var lastPlayerPresentation: PlayerPresentation? = null
 
     private fun PlayerPresentation.matchesSettings() =
-        locale == tmdbAppLocale(application) &&
+        prefs.getBoolean(ElevateFeature.METADATA_SWAP.name, false) &&
+            locale == tmdbAppLocale(application) &&
             provider == prefs.getString(ElevateFeaturePrefs.METADATA_SWAP_PROVIDER, "TMDB") &&
             manifest == prefs.getString(ElevateFeaturePrefs.METADATA_SWAP_ADDON_URL, "").orEmpty()
 
@@ -746,15 +729,18 @@ internal class ElevateMetadataSwap(
             }
         }
         private fun publishSwap(page: ResultData) {
-            val source = metadata?.overview?.takeIf(String::isNotBlank)
-            val response = nativeResponse
-            metadata?.let { putPresentation(model, page, response, it.presentationData()) }
-            lastPlayerPresentation = if (response != null && response.url == page.url)
-                PlayerPresentation(page.url, response.apiName, detailLocale,
+            val resolved = metadata ?: return
+            val response = nativeResponse?.takeIf { it.url == page.url }
+            val sync = resolved.presentationData(response?.name)
+            // Only a republish by the same detail screen can reuse its episode index.
+            val previous = synchronized(presentations) { presentations.put(model, Presentation(page.url, sync)) }
+            lastPlayerPresentation = response?.let { source ->
+                val episodes = playerPresentation(source)?.takeIf { it.sync === previous?.data }?.episodes
+                PlayerPresentation(page.url, source.apiName, detailLocale,
                     prefs.getString(ElevateFeaturePrefs.METADATA_SWAP_PROVIDER, "TMDB") ?: "TMDB",
-                    prefs.getString(ElevateFeaturePrefs.METADATA_SWAP_ADDON_URL, "").orEmpty(), source,
-                    playerPresentation(response)?.episodes.orEmpty())
-            else null
+                    prefs.getString(ElevateFeaturePrefs.METADATA_SWAP_ADDON_URL, "").orEmpty(),
+                    page.title, resolved.overview?.takeIf(String::isNotBlank), sync, episodes.orEmpty())
+            }
             if (page.contentRatingText != null) {
                 fragment.view?.findViewById<android.widget.TextView>(R.id.result_meta_content_rating)
                     ?.takeIf { it.minWidth == 0 && it.maxWidth == 0 }
@@ -768,7 +754,6 @@ internal class ElevateMetadataSwap(
         private val observer = Observer<Resource<ResultData>?> { state ->
             when (state) {
                 is Resource.Loading -> if (state !== pendingPage) {
-                    if (lastPlayerPresentation?.url == original?.url) lastPlayerPresentation = null
                     clearPresentation(model, clearPlayer = true)
                     job?.cancel()
                     resetMappingPrefetch()
@@ -908,7 +893,8 @@ internal class ElevateMetadataSwap(
         private fun publishPlayerEpisodes(items: Map<Pair<Int, String>, ResultEpisode>) {
             val response = nativeResponse ?: return
             val current = playerPresentation(response) ?: return
-            if (current.episodes === items) return
+            if (current.episodes === items ||
+                synchronized(presentations) { presentations[model]?.data !== current.sync }) return
             lastPlayerPresentation = current.copy(episodes = items)
             onPlotReady(fragment)
         }
@@ -987,8 +973,8 @@ internal class ElevateMetadataSwap(
         }
 
         private fun update(page: ResultData) {
-            clearPresentation(model, clearPlayer = true)
-            clearPlayerPresentation()
+            // A fresh detail load can reuse the same URL after the old model was destroyed.
+            clearPresentation(model, clearPlayer = false)
             lastPlayerPresentation = null
             restoreHostEpisodePresentation()
             if (original?.url != page.url) {
@@ -1533,7 +1519,6 @@ internal class ElevateMetadataSwap(
     fun stop() {
         application.unregisterActivityLifecycleCallbacks(this)
         detach(restoreOriginal = true)
-        clearPlayerPresentation()
         lastPlayerPresentation = null
         scope.cancel()
     }

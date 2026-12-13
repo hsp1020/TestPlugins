@@ -73,10 +73,15 @@ internal class ElevatePlotTranslationHook(
     private data class WorkReference(val url: String, val api: String, val context: TranslationContext)
     private var lastWorkReference: WorkReference? = null
 
-    private fun workReference(title: String?, sync: Map<String, String>?,
-        data: String?, previous: List<String> = emptyList()): TranslationContext? {
+    private fun workReference(url: String, api: String, title: String, sync: Map<String, String>,
+        data: String?): TranslationContext? {
         if (!translator.usesContext) return null
-        return translationWorkTitles(title, sync, data, previous).takeIf { it.isNotEmpty() }
+        val previous = lastWorkReference?.takeIf { it.url == url && it.api == api }
+            ?.context?.workTitles.orEmpty()
+        // Both screens use the display title first, then the same alternate titles.
+        val provider = sync["metadata_swap_provider_title"]
+        val aliases = if (provider == null) previous else listOf(provider) + previous
+        return translationWorkTitles(title, sync, data, aliases).takeIf { it.isNotEmpty() }
             ?.let { TranslationContext(workTitles = it) }
     }
     private data class EpisodeKey(val id: Int, val data: String, val name: String?, val description: String?)
@@ -286,15 +291,20 @@ internal class ElevatePlotTranslationHook(
                 val limit = runCatching { limitField?.getInt(fragment) }.getOrNull() ?: 0
                 fun limited(value: String): String = if (limit > 0 && value.length - limit > 3)
                     value.substring(0, limit - 1) + "..." else value
-                // Preserve CloudStream's title prefix, hidden-title setting and truncation.
+                // Replace only the verified header and episode suffix. CloudStream
+                // owns the localized season/episode portion and the title limit.
                 if (full != null && full.isNotBlank() && limit >= 0 && raw == limited(full)) {
-                    val suffix = nativeName?.takeIf { it.isNotBlank() && it != episode?.headerName }
+                    val header = episode?.headerName ?: (state.meta as? ExtractorUri)?.headerName
+                    val suffix = nativeName?.takeIf { it.isNotBlank() && it != header }
                         ?.let { " - $it" }.orEmpty()
-                    if (full.endsWith(suffix)) {
-                        val shown = if (name.isNullOrBlank() || name == episode?.headerName) full else {
+                    if (!header.isNullOrBlank() && full.startsWith(header) && full.endsWith(suffix) &&
+                        full.length >= header.length + suffix.length) {
+                        val work = snapshot?.title?.takeIf(String::isNotBlank) ?: header
+                        val prefix = work + full.substring(header.length, full.length - suffix.length)
+                        val shown = if (name.isNullOrBlank() || name == header || name == work) prefix else {
                             val translated = translation(name, TranslationType.EPISODE_TITLE)
                             val label = translated?.let { formattedTitle(name, it) } ?: name
-                            full.removeSuffix(suffix) + " - " + label
+                            "$prefix - $label"
                         }
                         paint(titleView, raw, limited(shown))
                     }
@@ -349,11 +359,11 @@ internal class ElevatePlotTranslationHook(
             }
             if (locale == null || needed.isEmpty() || job?.isActive == true) return
             val epoch = generation
-            val previous = lastWorkReference?.takeIf {
-                response != null && it.url == response.url && it.api == response.apiName
-            }?.context?.workTitles.orEmpty()
-            val reference = workReference(response?.name, ElevateMetadataSwap.presentationSync(response),
-                (state.meta as? ResultEpisode)?.data ?: (response as? MovieLoadResponse)?.dataUrl, previous)
+            val reference = if (response != null && translator.usesContext) {
+                val sync = if (snapshot == null) response.syncData else response.syncData + snapshot.sync
+                workReference(response.url, response.apiName, snapshot?.title ?: response.name, sync,
+                    (state.meta as? ResultEpisode)?.data ?: (response as? MovieLoadResponse)?.dataUrl)
+            } else null
             job = scope.launch {
                 val translated = try {
                     translator.translateTyped(needed, locale, reference)
@@ -429,9 +439,8 @@ internal class ElevatePlotTranslationHook(
         private fun referenceFor(page: ResultData, rows: List<ResultEpisode>?): TranslationContext? {
             if (!translator.usesContext) return null
             val api = page.apiName.asString(root.context)
-            val previous = lastWorkReference?.takeIf { it.url == page.url && it.api == api }
-                ?.context?.workTitles.orEmpty()
-            return workReference(page.title, ElevateMetadataSwap.presentationSync(model, page), rows?.firstOrNull()?.data, previous)?.also {
+            return workReference(page.url, api, page.title, ElevateMetadataSwap.presentationSync(model, page),
+                rows?.firstOrNull()?.data)?.also {
                 lastWorkReference = WorkReference(page.url, api, it)
             }
         }

@@ -19,6 +19,7 @@ import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.Tracks
 import androidx.media3.common.util.UnstableApi
 import com.lagradost.cloudstream3.CommonActivity
+import com.lagradost.cloudstream3.LoadResponse
 import com.lagradost.cloudstream3.MainActivity
 import com.lagradost.cloudstream3.TvType
 import com.lagradost.cloudstream3.mvvm.Resource
@@ -43,7 +44,10 @@ import org.json.JSONObject
 import java.util.Locale
 
 @OptIn(UnstableApi::class)
-internal class ElevateAudioTrackSelector(private val application: Application) :
+internal class ElevateAudioTrackSelector(
+    private val application: Application,
+    private val presentation: (LoadResponse) -> ElevateMetadataSwap.PlayerPresentation?
+) :
     Application.ActivityLifecycleCallbacks {
     private var activity: FragmentActivity? = null
     private var fragment: GeneratorPlayer? = null
@@ -236,7 +240,8 @@ internal class ElevateAudioTrackSelector(private val application: Application) :
             ElevateOfflineMedia.identity(application, offline)
                 ?: ElevateOfflineMedia.titleIdentity(application, offline.parentId) else null
         unresolvedOffline = offline?.takeIf { response == null && offlineIdentity == null }
-        originLanguage = normalizedLanguage(ElevateMetadataSwap.presentationSync(response)?.get("original_language"))
+        originLanguage = normalizedLanguage(response?.let(presentation)?.sync?.get("original_language")
+            ?: response?.syncData?.get("original_language"))
             ?: normalizedLanguage(runCatching {
                 JSONObject(episode?.data.orEmpty()).optString("original_language")
             }.getOrNull())

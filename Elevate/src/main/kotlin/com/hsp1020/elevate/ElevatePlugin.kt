@@ -520,7 +520,7 @@ class ElevatePlugin : Plugin() {
         }
         if (enabled(ElevateFeature.AUDIO_TRACKS)) {
             if (audioSelector == null) {
-                audioSelector = ElevateAudioTrackSelector(application).also { it.start() }
+                audioSelector = ElevateAudioTrackSelector(application, ::playerPresentation).also { it.start() }
             }
         } else {
             audioSelector?.stop()
