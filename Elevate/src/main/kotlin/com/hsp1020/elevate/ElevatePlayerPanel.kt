@@ -1351,8 +1351,11 @@ internal class ElevatePlayerPanel(
                     val wasPlaying = fragment.playerView?.player?.playWhenReady == true
                     val loadLink = ElevateHostAccess.loadLink
                     if (link != currentLink()) EmbeddedSubtitleController.beforeSourceChange(fragment, link)
-                    loadLink.invoke(fragment, link, true)
-                    EmbeddedSubtitleController.afterSourceChange(fragment)
+                    try {
+                        loadLink.invoke(fragment, link, true)
+                    } finally {
+                        EmbeddedSubtitleController.afterSourceChange(fragment)
+                    }
                     if (fragment.playerView?.player?.playWhenReady != wasPlaying) {
                         fragment.player.handleEvent(
                             if (wasPlaying) CSPlayerEvent.Play else CSPlayerEvent.Pause,

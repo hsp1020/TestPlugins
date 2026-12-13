@@ -129,6 +129,8 @@ internal class EmbeddedTextSession(private val onProgress: (String) -> Unit = {}
         generation++
         session++
         val tasks = pending.values.toList()
+        if (tasks.isNotEmpty()) SubtitleSwitchDiagnostics.log("MKV_SESSION_RESET",
+            "instance=$episode reason=session-reset canceled=${pending.keys.joinToString(",") { "${SubtitleSwitchDiagnostics.key(it.source)}:${it.track}" }}")
         pending.clear()
         indexEvent = null
         translationOnly.clear()
@@ -153,6 +155,18 @@ internal class EmbeddedTextSession(private val onProgress: (String) -> Unit = {}
         }
     }
 
+    // Only reuse an extraction whose native index belongs to the outgoing mirror.
+    fun portableSelection(track: String?): Deferred<SubtitleData>? {
+        val key = Key(source ?: return null, track?.toIntOrNull() ?: return null)
+        return ready[key]?.let { CompletableDeferred(it) }
+            ?: pending[key]?.takeIf { key in captured }
+    }
+
+    fun willChange(f: GeneratorPlayer, vm: PlayerGeneratorViewModel, manage: Boolean): Boolean {
+        val next = ElevateHostAccess.currentLink(f)?.location() ?: return false
+        return episode == vm.state.instance && enabled == manage && source != null && source != next
+    }
+
     private fun publishPortable(f: GeneratorPlayer, vm: PlayerGeneratorViewModel) {
         if (!enabled || episode != vm.state.instance || ready.isEmpty()) return
         val selected = f.player.getCurrentPreferredSubtitle()?.url
@@ -161,6 +175,8 @@ internal class EmbeddedTextSession(private val onProgress: (String) -> Unit = {}
         val updated = vm.state.subtitles.filterNot { it.url in urls }.toSet() + portable
         if (updated != vm.state.subtitles) {
             vm.modifyState { set(updated) }
+            SubtitleSwitchDiagnostics.log("MKV_PORTABLE_PUBLISH",
+                "instance=$episode generation=$generation files=${portable.joinToString(",") { SubtitleSwitchDiagnostics.key(it.url) }}")
         }
     }
 
@@ -182,6 +198,10 @@ internal class EmbeddedTextSession(private val onProgress: (String) -> Unit = {}
         val abandoned = pending.filterKeys { it !in captured }
         abandoned.keys.forEach { pending.remove(it) }
         abandoned.values.forEach { it.cancel() }
+        SubtitleSwitchDiagnostics.log("MKV_SOURCE_SWITCH",
+            "instance=$episode generation=$generation from=${SubtitleSwitchDiagnostics.key(previous)} to=${SubtitleSwitchDiagnostics.key(next)} " +
+                "retained=${pending.keys.joinToString(",") { "${SubtitleSwitchDiagnostics.key(it.source)}:${it.track}" }} " +
+                "canceledBeforeIndex=${abandoned.keys.joinToString(",") { "${SubtitleSwitchDiagnostics.key(it.source)}:${it.track}" }}")
         if (enabled && managingOffsets) {
             offsets[previous] = f.player.getSubtitleOffset()
             val offset = offsets[next] ?: 0L
@@ -227,7 +247,10 @@ internal class EmbeddedTextSession(private val onProgress: (String) -> Unit = {}
             if (count > 1) translationUsers[work] = count - 1
             else {
                 translationUsers.remove(work)
-                if (translationOnly.remove(work) && work.isActive) work.cancel()
+                // A captured outgoing-mirror extraction remains portable. Keep
+                // the existing cancellation policy for the current mirror.
+                if (translationOnly.remove(work) && work.isActive &&
+                    pending.none { (key, value) -> value === work && key in captured && key.source != source }) work.cancel()
             }
         }
     }
@@ -275,7 +298,7 @@ internal class EmbeddedTextSession(private val onProgress: (String) -> Unit = {}
         task = scope.async(start = CoroutineStart.LAZY) {
             val start = System.nanoTime()
             fun elapsed() = (System.nanoTime() - start) / 1_000_000L
-            val id = "track=${key.track} generation=$sourceGeneration"
+            val id = "track=${key.track} generation=$sourceGeneration source=${SubtitleSwitchDiagnostics.key(key.source)}"
             var stage = "index"
             try {
                 val native = index(f, key)
@@ -341,6 +364,8 @@ internal class EmbeddedTextSession(private val onProgress: (String) -> Unit = {}
                         headers = emptyMap()).also {
                         stage = "ready"
                         ready[key] = it
+                        SubtitleSwitchDiagnostics.log("MKV_PORTABLE_READY",
+                            "$id file=${SubtitleSwitchDiagnostics.key(it.url)} currentGeneration=$generation carried=${source != uri}")
                         if (source != uri) publishPortable(f, vm)
                     }
                 }

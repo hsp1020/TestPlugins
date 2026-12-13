@@ -47,11 +47,13 @@ internal class EmbeddedSubtitleController(private val application: Application, 
         private var activeController: WeakReference<EmbeddedSubtitleController>? = null
 
         fun beforeSourceChange(candidate: GeneratorPlayer, nextLink: VideoLink) {
+            ElevateSubtitleRefreshHook.active()?.prepareMirrorChange(candidate)
             activeController?.get()?.prepareSourceChange(candidate, nextLink)
         }
 
         fun afterSourceChange(candidate: GeneratorPlayer) {
             activeController?.get()?.takeIf { it.fragment === candidate }?.synchronizeSource()
+            ElevateSubtitleRefreshHook.active()?.finishMirrorChange(candidate)
         }
     }
 
