@@ -29,6 +29,7 @@ import com.lagradost.cloudstream3.ui.result.ResultFragmentTv
 import com.lagradost.cloudstream3.ui.result.ResultViewModel2
 import com.lagradost.cloudstream3.utils.AtomicList
 import com.lagradost.cloudstream3.utils.ExtractorLink
+import com.lagradost.cloudstream3.utils.SubtitleHelper
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
@@ -336,7 +337,9 @@ internal object ElevateSubMakerHook {
         // cached file and HTTP payload retain the native format.
         val name = EMBEDDED + hash + ".srt"
         val meta = JSONObject(index(ctx).getString(name, null) ?: "{}").put("extension", extension)
-        bindCached(ctx, key, name, track, meta)
+        val languageName = SubtitleLanguageNormalizer.languageTag(track)
+            ?.let { SubtitleHelper.fromTagToEnglishLanguageName(it) } ?: track.originalName
+        bindCached(ctx, key, name, track.copy(originalName = languageName), meta)
     }
 
     private fun embeddedFile(ctx: Context, name: String, meta: JSONObject): File? {
