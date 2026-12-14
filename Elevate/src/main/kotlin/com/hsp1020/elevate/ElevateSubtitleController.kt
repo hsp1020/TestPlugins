@@ -519,9 +519,9 @@ internal class ElevateSubtitleController(
                         cue.copy(startTimeMs = fit.time(cue.startTimeMs, i), endTimeMs = fit.time(cue.endTimeMs, i))
                     }
                     raw.copy(cues = cues, timeline = SubtitleTimeline(
-                        LongArray(cues.size) { cues[it].startTimeMs }, LongArray(cues.size) { cues[it].endTimeMs })) to fit
+                        LongArray(cues.size) { cues[it].startTimeMs }, LongArray(cues.size) { cues[it].endTimeMs }))
                 } ?: return@launch
-                val (prepared, fit) = result
+                val prepared = result
                 if (!current() || cachedCues(url, analysis = true) !== raw || !prepared.matchesDrawingPolicy())
                     return@launch trace("STOP", "reason=stale-result")
                 correctedFit = fit
