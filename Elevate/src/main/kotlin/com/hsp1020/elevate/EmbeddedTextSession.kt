@@ -27,14 +27,17 @@ internal class EmbeddedTextSession(private val onProgress: (String) -> Unit = {}
 
         // Include request identity and the complete native index, not just track number
         // or title. The hashed key contains no plaintext URL or credentials.
-        private fun cacheKey(request: Request, track: Int, native: MatroskaText.TrackIndex): String {
+        private fun cacheKey(request: Request, track: Int, native: EmbeddedTextIndex): String {
             val digest = java.security.MessageDigest.getInstance("SHA-256")
             fun add(value: String) {
                 val bytes = value.toByteArray(Charsets.UTF_8)
                 digest.update(java.nio.ByteBuffer.allocate(4).putInt(bytes.size).array())
                 digest.update(bytes)
             }
-            add(if (native.ass) "mkv-ass-v2" else "mkv-srt-v1")
+            add(when (native) {
+                is MatroskaText.TrackIndex -> if (native.ass) "mkv-ass-v2" else "mkv-srt-v1"
+                is Mp4Text.Index -> "mp4-srt-v1"
+            })
             add(request.url.toString())
             val names = request.headers.names().sorted()
             add(names.size.toString())
@@ -45,15 +48,31 @@ internal class EmbeddedTextSession(private val onProgress: (String) -> Unit = {}
                 values.forEach(::add)
             }
             add(track.toString())
-            add(native.codec)
-            native.codecPrivate?.let {
-                add(it.size.toString())
-                digest.update(it)
-            }
-            add(native.scale.toString())
-            add(native.points.size.toString())
-            for (point in native.points) {
-                add("${point.time}:${point.cluster}:${point.relative}")
+            when (native) {
+                is MatroskaText.TrackIndex -> {
+                    add(native.codec)
+                    native.codecPrivate?.let {
+                        add(it.size.toString())
+                        digest.update(it)
+                    }
+                    add(native.scale.toString())
+                    add(native.points.size.toString())
+                    for (point in native.points) {
+                        add("${point.time}:${point.cluster}:${point.relative}")
+                    }
+                }
+                is Mp4Text.Index -> {
+                    add(native.codec)
+                    add(native.subsampleOffsetUs.toString())
+                    add(native.initializationData.size.toString())
+                    for (bytes in native.initializationData) {
+                        add(bytes.size.toString())
+                        digest.update(bytes)
+                    }
+                    add(native.samples.size.toString())
+                    for (sample in native.samples)
+                        add("${sample.startUs}:${sample.endUs}:${sample.offset}:${sample.size}")
+                }
             }
             return digest.digest().joinToString("") { "%02x".format(it.toInt() and 255) }
         }
@@ -97,7 +116,8 @@ internal class EmbeddedTextSession(private val onProgress: (String) -> Unit = {}
             Unit
         }
 
-        private val textTypes = setOf("application/x-subrip", "text/x-ssa", "text/vtt", "application/x-media3-cues")
+        private val textTypes = setOf("application/x-subrip", "text/x-ssa", "text/vtt", "application/x-media3-cues",
+            "application/x-quicktime-tx3g", "application/x-mp4-vtt", "application/ttml+xml")
         fun supports(sub: SubtitleData) = sub.origin == SubtitleOrigin.EMBEDDED_IN_VIDEO &&
             sub.url.toIntOrNull() != null && sub.mimeType in textTypes
     }
@@ -228,11 +248,11 @@ internal class EmbeddedTextSession(private val onProgress: (String) -> Unit = {}
         event.complete(Unit)
     }
 
-    private suspend fun index(f: GeneratorPlayer, key: Key): MatroskaText.TrackIndex {
+    private suspend fun index(f: GeneratorPlayer, key: Key): EmbeddedTextIndex {
         // Arm before posting to playbackLooper so a concurrent track event isn't lost.
         val signal = indexEvent ?: CompletableDeferred<Unit>().also { indexEvent = it }
-        suspend fun read() = checkNotNull(ElevateHostAccess.matroskaIndex(
-            f.playerView?.player, key.source, key.track)) { "Native MKV subtitle index unavailable" }
+        suspend fun read() = checkNotNull(ElevateHostAccess.embeddedIndex(
+            f.playerView?.player, key.source, key.track)) { "Native embedded subtitle index unavailable" }
         return try {
             read()
         } catch (pending: ElevateHostAccess.IndexPending) {
@@ -347,7 +367,7 @@ internal class EmbeddedTextSession(private val onProgress: (String) -> Unit = {}
                         val diskKey = sourceReader.request?.let { cacheKey(it, key.track, native) }
                         val stored = diskKey?.let { readStored(ctx, it, native.extension) }
                         val beforeRead = elapsed()
-                        SubtitleSwitchDiagnostics.log("MKV_SOURCE", "$id points=${native.points.size} indexMs=$indexMs " +
+                        SubtitleSwitchDiagnostics.log("MKV_SOURCE", "$id points=${native.count} indexMs=$indexMs " +
                             "queueMs=$queueMs diskMs=${beforeRead - indexMs - queueMs} diskHit=${stored != null} remote=${remote != null}")
                         stage = "extract"
                         val bytes = if (stored != null) {
@@ -429,7 +449,7 @@ internal class EmbeddedTextSession(private val onProgress: (String) -> Unit = {}
     }
 
     private suspend fun local(ctx: Context, location: String, track: Int,
-                              native: MatroskaText.TrackIndex, progress: suspend (Int) -> Unit): ByteArray {
+                              native: EmbeddedTextIndex, progress: suspend (Int) -> Unit): ByteArray {
         val uri = Uri.parse(location)
         require(uri.scheme == "file" || uri.scheme == "content")
         return checkNotNull(ctx.contentResolver.openFileDescriptor(uri, "r")).use { fd ->

@@ -70,7 +70,7 @@ internal class MatroskaText(
         private val contentRange = Regex("""bytes (\d+)-(\d+)/(\d+)""", RegexOption.IGNORE_CASE)
 
         private val clock = "%02d:%02d:%02d,%03d"
-        private fun stamp(ms: Long) = String.format(Locale.ROOT, clock, ms / 3600000,
+        internal fun stamp(ms: Long) = String.format(Locale.ROOT, clock, ms / 3600000,
             ms / 60000 % 60, ms / 1000 % 60, ms % 1000)
 
         fun local(channel: FileChannel) = MatroskaText { ranges ->
@@ -538,14 +538,15 @@ internal class MatroskaText(
     internal data class Point(val time: Long, val cluster: Long, val relative: Long)
     internal data class TrackIndex(
         val codec: String, val scale: Long, val points: List<Point>, val codecPrivate: ByteArray? = null
-    ) {
+    ) : EmbeddedTextIndex {
         val ass: Boolean get() = codec == "S_TEXT/ASS" || codec == "S_TEXT/SSA"
-        val extension: String get() = when (codec) {
+        override val count: Int get() = points.size
+        override val extension: String get() = when (codec) {
             "S_TEXT/ASS" -> "ass"
             "S_TEXT/SSA" -> "ssa"
             else -> "srt"
         }
-        val mimeType: String get() = if (ass) "text/x-ssa" else "application/x-subrip"
+        override val mimeType: String get() = if (ass) "text/x-ssa" else "application/x-subrip"
     }
 
     // Matroska stores ReadOrder/Layer separately from timing. Restore a standalone
@@ -574,7 +575,13 @@ internal class MatroskaText(
         }
     }
 
-    suspend fun extract(track: Int, index: TrackIndex, progress: suspend (Int) -> Unit = {}): ByteArray {
+    suspend fun extract(track: Int, index: EmbeddedTextIndex, progress: suspend (Int) -> Unit = {}): ByteArray =
+        when (index) {
+            is TrackIndex -> extractMatroska(track, index, progress)
+            is Mp4Text.Index -> Mp4Text.extract(index, read, stream, progress)
+        }
+
+    private suspend fun extractMatroska(track: Int, index: TrackIndex, progress: suspend (Int) -> Unit): ByteArray {
         var lastProgress = -5
         suspend fun report(percent: Int) {
             if (percent == 100 || percent - lastProgress >= 5) {

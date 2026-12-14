@@ -5,6 +5,8 @@ import android.os.Handler
 import android.util.SparseArray
 import androidx.media3.common.Player
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.extractor.mp4.TrackSampleTable
+import androidx.media3.extractor.mp4.TrackEncryptionBox
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withTimeoutOrNull
 import com.lagradost.cloudstream3.APIHolder
@@ -33,11 +35,22 @@ internal object ElevateHostAccess {
     class IndexPending : java.io.IOException("MKV index pending")
 
     /**
-     * Read the already-parsed MKV index on Media3's playback thread. Never replace
+     * Read the already-parsed container index on Media3's playback thread. Never replace
      * the extractor, seek the player, or retain the host's mutable track/cue objects.
      */
-    suspend fun matroskaIndex(player: Player?, location: String, track: Int): MatroskaText.TrackIndex? =
-        readMatroska(player, location, track) { snapshotMatroska(it, track) }
+    suspend fun embeddedIndex(player: Player?, location: String, track: Int): EmbeddedTextIndex? =
+        readEmbeddedIndex(player, location, track) { extractor ->
+            if (isMp4(extractor)) {
+                val tables = mp4Tables(extractor, track) ?: return@readEmbeddedIndex null
+                val table = tables.firstOrNull { it.track.id == track }
+                    ?: return@readEmbeddedIndex indexReject(track, "stage=mp4 reason=track-not-found")
+                if (!clearMp4Track(table)) return@readEmbeddedIndex indexReject(track, "stage=mp4 reason=encrypted-or-transformed-track")
+                Mp4Text.snapshot(table) { reason -> indexReject(track, "stage=mp4 reason=$reason") }
+                    ?.also {
+                        SubtitleSwitchDiagnostics.log("MP4_INDEX", "track=$track mime=${it.codec} samples=${it.count}")
+                    }
+            } else snapshotMatroska(extractor, track)
+        }
 
     data class SyncTrackInfo(val language: String?, val sdh: Boolean, val forced: Boolean)
     class SyncTrack(val id: Int, val info: SyncTrackInfo, val starts: LongArray) {
@@ -47,9 +60,18 @@ internal object ElevateHostAccess {
 
     // Only copy timestamps. No subtitle blocks, codec headers or range requests.
     suspend fun subtitleStarts(player: Player, location: String, ids: Map<Int, SyncTrackInfo>): List<SyncTrack>? =
-        readMatroska(player, location) { extractor ->
+        readEmbeddedIndex(player, location) { extractor ->
+            if (isMp4(extractor)) {
+                val tables = mp4Tables(extractor, null) ?: return@readEmbeddedIndex null
+                return@readEmbeddedIndex tables.mapNotNull { table ->
+                    val id = table.track.id
+                    val info = ids[id] ?: return@mapNotNull null
+                    if (!clearMp4Track(table)) return@mapNotNull null
+                    Mp4Text.starts(table)?.let { SyncTrack(id, info, it) }
+                }
+            }
             val index = field(extractor.javaClass, "perTrackCues")?.get(extractor) as? SparseArray<*>
-                ?: return@readMatroska null
+                ?: return@readEmbeddedIndex null
             ids.keys.mapNotNull { id -> (index.get(id) as? List<*>)?.let { id to it } }
                 .filter { it.second.size in 40..10000 }
                 .mapNotNull { (id, cues) ->
@@ -68,7 +90,7 @@ internal object ElevateHostAccess {
         return null
     }
 
-    private suspend fun <T : Any> readMatroska(
+    private suspend fun <T : Any> readEmbeddedIndex(
         player: Player?, location: String, track: Int? = null, readIndex: (Any) -> T?
     ): T? {
         if (player == null) throw IndexPending()
@@ -78,7 +100,7 @@ internal object ElevateHostAccess {
         val snapshot = withTimeoutOrNull(500L) {
             suspendCancellableCoroutine<Result<T?>> { result ->
                 val read = Runnable {
-                    if (result.isActive) result.resume(runCatching { activeMatroska(exo, location, track)?.let(readIndex) })
+                    if (result.isActive) result.resume(runCatching { activeExtractor(exo, location, track)?.let(readIndex) })
                 }
                 result.invokeOnCancellation { handler.removeCallbacks(read) }
                 if (!handler.post(read)) {
@@ -153,7 +175,7 @@ internal object ElevateHostAccess {
         }
     }
 
-    private fun activeMatroska(player: ExoPlayer, location: String, track: Int?): Any? {
+    private fun activeExtractor(player: ExoPlayer, location: String, track: Int?): Any? {
         fun get(obj: Any?, name: String): Any? =
             obj?.let { field(it.javaClass, name)?.get(it) }
 
@@ -190,6 +212,7 @@ internal object ElevateHostAccess {
 
         val extractor = findExtractor(get(playing, "mediaPeriod"))
             ?: return indexReject(track, "stage=extractor reason=$failures")
+        if (isMp4(extractor)) return extractor
         if (extractor.javaClass.name != "androidx.media3.extractor.mkv.UpdatedMatroskaExtractor" &&
             extractor.javaClass.name != "androidx.media3.extractor.mkv.MatroskaExtractor")
             return indexReject(track, "stage=extractor reason=unsupported-extractor type=" + extractor.javaClass.simpleName)
@@ -197,6 +220,31 @@ internal object ElevateHostAccess {
             ?: return indexReject(track, "stage=extractor reason=sent-seek-map-unavailable")
         if (!sent) throw IndexPending()
         return extractor
+    }
+
+    private fun isMp4(extractor: Any) =
+        extractor.javaClass.name == "androidx.media3.extractor.mp4.Mp4Extractor"
+
+    // Match the original tkhd track ID exposed in Format.id, not array position.
+    // Keep host table references only inside the playback-thread snapshot.
+    private fun mp4Tables(extractor: Any, track: Int?): List<TrackSampleTable>? {
+        val tracks = field(extractor.javaClass, "tracks")?.get(extractor) as? Array<*>
+            ?: return indexReject(track, "stage=mp4 reason=tracks-unavailable")
+        if (tracks.isEmpty()) throw IndexPending()
+        val auxiliaryOffset = field(extractor.javaClass, "sampleOffsetForAuxiliaryTracks")?.get(extractor) as? Long
+        if (auxiliaryOffset != 0L) return indexReject(track, "stage=mp4 reason=auxiliary-offset-unavailable-or-nonzero")
+        return tracks.mapNotNull { item ->
+            item?.let { field(it.javaClass, "sampleTable")?.get(it) as? TrackSampleTable }
+        }
+    }
+
+    private fun clearMp4Track(table: TrackSampleTable): Boolean {
+        val track = table.track
+        if (track.type != androidx.media3.common.C.TRACK_TYPE_TEXT ||
+            track.sampleTransformation != 0 || track.format.drmInitData != null) return false
+        val member = field(track.javaClass, "sampleDescriptionEncryptionBoxes") ?: return false
+        val boxes = member.get(track) ?: return true
+        return boxes is Array<*> && boxes.all { it == null || (it is TrackEncryptionBox && !it.isEncrypted) }
     }
 
     private fun snapshotMatroska(extractor: Any, track: Int): MatroskaText.TrackIndex? {

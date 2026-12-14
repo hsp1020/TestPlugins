@@ -44,7 +44,7 @@ internal object SubtitleSwitchDiagnostics {
             message in setOf("etag-changed", "range-size-changed", "content-range",
                 "range-coverage", "missing-parts", "multipart-boundary", "single-part-206",
                 "source-changed-before-index", "source-or-track-invalid", "extraction-timeout",
-                "Native MKV subtitle index unavailable", "Check failed.", "Failed requirement.",
+                "Native MKV subtitle index unavailable", "Native embedded subtitle index unavailable", "Check failed.", "Failed requirement.",
                 "Required value was null.", "Missing ASS/SSA header") -> message
             else -> "(redacted)"
         }
