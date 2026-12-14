@@ -37,7 +37,7 @@ internal object ElevateHostAccess {
      * the extractor, seek the player, or retain the host's mutable track/cue objects.
      */
     suspend fun matroskaIndex(player: Player?, location: String, track: Int): MatroskaText.TrackIndex? =
-        readMatroska(player, location) { snapshotMatroska(it, track) }
+        readMatroska(player, location, track) { snapshotMatroska(it, track) }
 
     data class SyncTrackInfo(val language: String?, val sdh: Boolean, val forced: Boolean)
     class SyncTrack(val id: Int, val info: SyncTrackInfo, val starts: LongArray) {
@@ -59,21 +59,42 @@ internal object ElevateHostAccess {
                 }
         }
 
-    private suspend fun <T : Any> readMatroska(player: Player?, location: String, readIndex: (Any) -> T?): T? {
+    // Report the failed branch of native extraction without exposing the source URI.
+    // Timestamp-only automatic sync shares the reader but does not emit extraction diagnostics.
+    private fun indexReject(track: Int?, reason: String): Nothing? {
+        if (track != null) runCatching {
+            SubtitleSwitchDiagnostics.log("MKV_INDEX_REJECT", "track=$track $reason")
+        }
+        return null
+    }
+
+    private suspend fun <T : Any> readMatroska(
+        player: Player?, location: String, track: Int? = null, readIndex: (Any) -> T?
+    ): T? {
         if (player == null) throw IndexPending()
-        val exo = player as? ExoPlayer ?: return null
+        val exo = player as? ExoPlayer ?: return indexReject(track, "stage=reader reason=not-exoplayer")
         val handler = runCatching { Handler(exo.playbackLooper) }.getOrNull()
-            ?: return null
+            ?: return indexReject(track, "stage=reader reason=playback-handler-unavailable")
         val snapshot = withTimeoutOrNull(500L) {
             suspendCancellableCoroutine<Result<T?>> { result ->
                 val read = Runnable {
-                    if (result.isActive) result.resume(runCatching { activeMatroska(exo, location)?.let(readIndex) })
+                    if (result.isActive) result.resume(runCatching { activeMatroska(exo, location, track)?.let(readIndex) })
                 }
                 result.invokeOnCancellation { handler.removeCallbacks(read) }
-                if (!handler.post(read)) result.resume(Result.success(null))
+                if (!handler.post(read)) {
+                    indexReject(track, "stage=reader reason=playback-post-rejected")
+                    result.resume(Result.success(null))
+                }
             }
         } ?: throw IndexPending()
-        return snapshot.getOrElse { if (it is IndexPending) throw it else null }
+        return snapshot.getOrElse {
+            if (it is IndexPending) throw it
+            if (track != null) runCatching {
+                SubtitleSwitchDiagnostics.log("MKV_INDEX_REJECT",
+                    "track=$track stage=reader " + SubtitleSwitchDiagnostics.failure(it))
+            }
+            null
+        }
     }
 
     // CloudStream builds CacheDataSource with its default URI key and no custom
@@ -132,15 +153,25 @@ internal object ElevateHostAccess {
         }
     }
 
-    private fun activeMatroska(player: ExoPlayer, location: String): Any? {
+    private fun activeMatroska(player: ExoPlayer, location: String, track: Int?): Any? {
         fun get(obj: Any?, name: String): Any? =
             obj?.let { field(it.javaClass, name)?.get(it) }
 
         // Resolve only the active period, never a preloaded or previous source.
         val queue = get(get(player, "internalPlayer"), "queue")
         val playing = get(queue, "playing") ?: throw IndexPending()
+        var failures = ""
+        fun miss(reason: String): Nothing? {
+            // Multiple merged periods can fail before a valid one is found.
+            // Log only if the complete search fails; bound diagnostic size.
+            if (track != null && failures.length < 512) {
+                failures += if (failures.isEmpty()) reason else ",$reason"
+            }
+            return null
+        }
         fun findExtractor(period: Any?, depth: Int = 0): Any? {
-            if (period == null || depth > 8) return null
+            if (period == null) return miss("period-null")
+            if (depth > 8) return miss("period-depth")
             return when (period.javaClass.name) {
                 "androidx.media3.exoplayer.source.MaskingMediaPeriod",
                 "androidx.media3.exoplayer.source.ClippingMediaPeriod" ->
@@ -148,21 +179,22 @@ internal object ElevateHostAccess {
                 "androidx.media3.exoplayer.source.MergingMediaPeriod" ->
                     (get(period, "periods") as? Array<*>)?.firstNotNullOfOrNull {
                         findExtractor(it, depth + 1)
-                    }
+                    } ?: miss("merged-periods-no-extractor")
                 "androidx.media3.exoplayer.source.ProgressiveMediaPeriod" ->
                     if (get(period, "uri")?.toString() == location)
                         get(get(period, "progressiveMediaExtractor"), "extractor") ?: throw IndexPending()
-                    else null
-                else -> null
+                    else miss("period-uri-mismatch")
+                else -> miss("period-type:" + period.javaClass.simpleName)
             }
         }
 
         val extractor = findExtractor(get(playing, "mediaPeriod"))
-            ?: return null
+            ?: return indexReject(track, "stage=extractor reason=$failures")
         if (extractor.javaClass.name != "androidx.media3.extractor.mkv.UpdatedMatroskaExtractor" &&
             extractor.javaClass.name != "androidx.media3.extractor.mkv.MatroskaExtractor")
-            return null
-        val sent = get(extractor, "sentSeekMap") as? Boolean ?: return null
+            return indexReject(track, "stage=extractor reason=unsupported-extractor type=" + extractor.javaClass.simpleName)
+        val sent = get(extractor, "sentSeekMap") as? Boolean
+            ?: return indexReject(track, "stage=extractor reason=sent-seek-map-unavailable")
         if (!sent) throw IndexPending()
         return extractor
     }
@@ -170,34 +202,47 @@ internal object ElevateHostAccess {
     private fun snapshotMatroska(extractor: Any, track: Int): MatroskaText.TrackIndex? {
         fun get(obj: Any?, name: String): Any? =
             obj?.let { field(it.javaClass, name)?.get(it) }
-        val tracks = get(extractor, "tracks") as? SparseArray<*> ?: return null
-        val info = tracks.get(track) ?: return null
-        val codec = get(info, "codecId") as? String ?: return null
-        if (codec !in setOf("S_TEXT/UTF8", "S_TEXT/ASS", "S_TEXT/SSA", "S_TEXT/WEBVTT") ||
-            get(info, "hasContentEncryption") != false || get(info, "sampleStrippedBytes") != null)
-            return null
-        val scale = get(extractor, "timecodeScale") as? Long ?: return null
-        if (scale !in 1..1000000000L) return null
-        val cues = (get(extractor, "perTrackCues") as? SparseArray<*>)?.get(track) as? List<*>
-            ?: return null
-        if (cues.size !in 1..10000) return null
-        val type = cues.first()?.javaClass ?: return null
-        val time = field(type, "timeUs") ?: return null
-        val cluster = field(type, "clusterPosition") ?: return null
-        val relative = field(type, "relativePosition") ?: return null
+        fun reject(reason: String): Nothing? = indexReject(track, "stage=snapshot reason=$reason")
+        val tracks = get(extractor, "tracks") as? SparseArray<*> ?: return reject("tracks-unavailable")
+        val info = tracks.get(track) ?: return reject("track-not-found count=${tracks.size()}")
+        val codec = get(info, "codecId") as? String ?: return reject("codec-unavailable")
+        if (codec !in setOf("S_TEXT/UTF8", "S_TEXT/ASS", "S_TEXT/SSA", "S_TEXT/WEBVTT")) {
+            val knownCodec = codec.takeIf { it in setOf("S_HDMV/PGS", "S_VOBSUB", "S_DVBSUB", "S_TEXT/ASCII") }
+            return reject("unsupported-codec codec=${knownCodec ?: "other"}")
+        }
+        val encrypted = get(info, "hasContentEncryption")
+        if (encrypted != false) return reject(if (encrypted == true) "encrypted-track" else "encryption-flag-unavailable")
+        if (get(info, "sampleStrippedBytes") != null) return reject("stripped-sample")
+        val scale = get(extractor, "timecodeScale") as? Long ?: return reject("timecode-scale-unavailable")
+        if (scale !in 1..1000000000L) return reject("invalid-timecode-scale")
+        val cueField = field(extractor.javaClass, "perTrackCues") ?: return reject("per-track-cues-field-missing")
+        val cueIndex = cueField.get(extractor) as? SparseArray<*> ?: return reject("per-track-cues-unavailable")
+        val cues = cueIndex.get(track) as? List<*> ?: return reject("track-cues-unavailable indexedTracks=${cueIndex.size()}")
+        if (cues.size !in 1..10000) return reject("invalid-cue-count count=${cues.size}")
+        val type = cues.first()?.javaClass ?: return reject("first-cue-null")
+        val time = field(type, "timeUs") ?: return reject("cue-time-field-missing")
+        val cluster = field(type, "clusterPosition") ?: return reject("cue-cluster-field-missing")
+        val relative = field(type, "relativePosition") ?: return reject("cue-relative-field-missing")
         val points = ArrayList<MatroskaText.Point>(cues.size)
         for (cue in cues) {
-            if (cue == null || cue.javaClass != type) return null
+            if (cue == null || cue.javaClass != type) return reject("invalid-cue-type index=${points.size}")
             val us = time.getLong(cue)
             val pos = cluster.getLong(cue)
             val offset = relative.getLong(cue)
             // An unset relative position is not the start of a subtitle block.
-            if (us < 0 || pos <= 0 || offset < 0) return null
+            if (us < 0 || pos <= 0 || offset < 0) {
+                val reason = when {
+                    us < 0 -> "invalid-cue-time"
+                    pos <= 0 -> "invalid-cluster-position"
+                    else -> "missing-relative-position"
+                }
+                return reject("$reason index=${points.size} count=${cues.size}")
+            }
             points.add(MatroskaText.Point(us / 1000, pos, offset))
         }
         val codecPrivate = if (codec == "S_TEXT/ASS" || codec == "S_TEXT/SSA") {
             (get(info, "codecPrivate") as? ByteArray)?.takeIf { it.isNotEmpty() && it.size <= 4 * 1024 * 1024 }
-                ?.copyOf() ?: return null
+                ?.copyOf() ?: return reject("invalid-ass-codec-private")
         } else null
         return MatroskaText.TrackIndex(codec, scale, points, codecPrivate)
     }
