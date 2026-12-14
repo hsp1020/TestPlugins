@@ -24,6 +24,12 @@ import com.lagradost.cloudstream3.ui.player.GeneratorPlayer
 import com.lagradost.cloudstream3.ui.subtitles.SubtitlesFragment
 import com.lagradost.cloudstream3.ui.subtitles.SubtitlesFragment.Companion.applyStyle
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -33,6 +39,9 @@ import okhttp3.Call
 import okhttp3.Callback
 import okhttp3.Response
 import java.io.IOException
+import java.net.SocketTimeoutException
+import java.util.Locale
+import java.util.concurrent.TimeUnit
 import okhttp3.CacheControl
 import okhttp3.Request
 import okhttp3.OkHttpClient
@@ -89,13 +98,21 @@ internal object ElevateSubtitleRefreshRegistry {
     private fun noCacheClient(): OkHttpClient {
         val base = app.baseClient
         refreshClient?.takeIf { refreshBaseClient === base }?.let { return it }
-        return base.newBuilder().cache(null).build().also {
+        return base.newBuilder().cache(null).readTimeout(30, TimeUnit.SECONDS).build().also {
             refreshBaseClient = base
             refreshClient = it
         }
     }
     private val cacheControl = CacheControl.Builder().noCache().noStore().build()
     private const val MAX_SUB_BYTES = 4 * 1024 * 1024
+
+    // Share only identical in-flight HTTP requests, not completed downloads.
+    private data class DownloadKey(
+        val client: OkHttpClient, val url: String, val headers: Map<String, List<String>>, val max: Int
+    )
+    private class Download(val task: Deferred<ByteArray>, var users: Int = 0)
+    private val downloadScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val downloads = mutableMapOf<DownloadKey, Download>()
 
     internal suspend fun readBytes(url: String, headers: Map<String, String>, max: Int): ByteArray {
         val requestUrl = subtitleRequestUrl(url)
@@ -125,8 +142,38 @@ internal object ElevateSubtitleRefreshRegistry {
             app.defaultHeaders.forEach { (name, value) -> header(name, value) }
             headers.forEach { (name, value) -> header(name, value) }
         }.build()
-        return suspendCancellableCoroutine { continuation ->
-            val call = noCacheClient().newCall(request)
+        val client = noCacheClient()
+        val key = DownloadKey(client, request.url.toString(), request.headers.names().associate {
+            it.lowercase(Locale.ROOT) to request.headers.values(it)
+        }, max)
+        val download = synchronized(downloads) {
+            downloads.getOrPut(key) {
+                Download(downloadScope.async(start = CoroutineStart.LAZY) {
+                    try {
+                        fetchBytes(client, request, max)
+                    } catch (_: SocketTimeoutException) {
+                        currentCoroutineContext().ensureActive()
+                        fetchBytes(client, request, max)
+                    }
+                })
+            }.also { it.users++ }
+        }
+        try {
+            return download.task.await()
+        } finally {
+            val unused = synchronized(downloads) {
+                if (--download.users == 0) {
+                    if (downloads[key] === download) downloads.remove(key)
+                    true
+                } else false
+            }
+            if (unused) download.task.cancel()
+        }
+    }
+
+    private suspend fun fetchBytes(client: OkHttpClient, request: Request, max: Int): ByteArray =
+        suspendCancellableCoroutine { continuation ->
+            val call = client.newCall(request)
             continuation.invokeOnCancellation { call.cancel() }
             call.enqueue(object : Callback {
                 override fun onFailure(call: Call, e: IOException) {
@@ -158,7 +205,6 @@ internal object ElevateSubtitleRefreshRegistry {
                 }
             })
         }
-    }
 
     suspend fun refresh(entry: Entry): Prepared = withContext(Dispatchers.IO) {
         val bytes = readBytes(entry.originalUrl, entry.headers, MAX_SUB_BYTES)
