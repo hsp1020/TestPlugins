@@ -116,28 +116,11 @@ internal class ElevateSubtitleController(
         fragment?.view?.post { inspectDialogs() }
     }
     private var lastInstance = -1
-    private var lastContextPreview: Triple<Int, Int?, String>? = null
 
     private fun translationContext(vm: PlayerGeneratorViewModel): String =
         runCatching { SubtitleTranslationContext.build(vm, presentation, cast) }
             .onFailure { android.util.Log.w("ElevateSubContext", "Context unavailable", it) }
             .getOrDefault("")
-
-    // Temporary preview: the exact serialized metadata used by translation, without any request.
-    fun logContextPreview() {
-        val vm = model ?: return
-        val ctx = fragment?.context ?: return
-        if (!ElevateSubtitleTranslation.translationEnabled(ctx) || vm.state.generatorState == null) return
-        val data = translationContext(vm)
-        val identity = Triple(vm.state.instance, vm.state.generatorState?.id, data)
-        if (identity == lastContextPreview) return
-        lastContextPreview = identity
-        val parts = data.ifEmpty { "(none)" }.chunked(700)
-        for ((index, part) in parts.withIndex()) {
-            SubtitleSwitchDiagnostics.log("GEMINI_CONTEXT_PREVIEW",
-                "instance=${identity.first} video=${identity.second} part=${index + 1}/${parts.size} metadata=$part")
-        }
-    }
 
     private var sortedDialog: Dialog? = null
     private var pendingDialog: Dialog? = null
@@ -154,7 +137,7 @@ internal class ElevateSubtitleController(
     private val refreshScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var refreshJob: Job? = null
     private var activeRefreshUrl: String? = null
-    private var refreshGeneration = 0L
+    @Volatile private var refreshGeneration = 0L
     private var autoRefreshUrl: String? = null
     private val spins = mutableMapOf<ImageButton, ObjectAnimator>()
     // Main-thread only. A foreground choice owns selection, not the lifetime
@@ -168,13 +151,13 @@ internal class ElevateSubtitleController(
         var output: String? = null
     }
     private val translations = mutableSetOf<Translation>()
-    private var foregroundTask: Translation? = null
+    @Volatile private var foregroundTask: Translation? = null
     private fun running(url: String?) = translations.firstOrNull {
         url != null && (it.output == url || (it.source == url &&
             (it.sourceGeneration == embedded.generation)))
     }
 
-    private var previewRevision = 0L
+    @Volatile private var previewRevision = 0L
 
     private fun revokeSelection() {
         foregroundTask = null
@@ -407,7 +390,6 @@ internal class ElevateSubtitleController(
             }
             "onPlaybackStateChanged" -> {
                 if (observedPlayer?.playbackState == Player.STATE_READY) {
-                    logContextPreview()
                     embedded.onIndexEvent()
                     if (!mirrorTransition) {
                         mirrorReady = true
@@ -878,12 +860,10 @@ internal class ElevateSubtitleController(
                 syncPlayerObservers()
             }
             bindPlayer()
-            logContextPreview()
         }
         currentModel.loadingLinks.observe(candidate.viewLifecycleOwner.isolatedElevateOwner(), observer)
         removeStateObserver = { currentModel.loadingLinks.removeObserver(observer) }
         inspectDialogs()
-        logContextPreview()
     }
 
     /**
@@ -1175,7 +1155,7 @@ internal class ElevateSubtitleController(
             var applying = false
             var requestedTranslation: String? = null
             var displayed: Preview? = null
-            val updates = Channel<Pair<String, String>>(Channel.CONFLATED)
+            val updates = Channel<String>(Channel.CONFLATED)
             val initialChoice = selected(target)
             val initialPreferred = target.player.getCurrentPreferredSubtitle()?.url
             val initialPlayer = target.playerView?.player
@@ -1194,49 +1174,16 @@ internal class ElevateSubtitleController(
             }
             val allowed = { previewRejection() == null }
             val renderer = launch {
-                var baseline: ElevateSubtitleRefreshRegistry.Prepared? = null
-                var baselineTried = false
-                var firstVisible = false
-                var firstChanged = false
                 var lastDecision: String? = null
                 fun decision(reason: String) {
                     if (lastDecision == reason) return
                     lastDecision = reason
                     SubtitleSwitchDiagnostics.log("PREVIEW_DECISION", "id=$diagnosticId reason=$reason")
                 }
-                val rendered: (Long, List<androidx.media3.common.text.Cue>) -> Unit = { time, active ->
-                    if (!firstVisible || (!firstChanged && baseline != null)) {
-                        val visible = active.mapNotNull { it.text?.toString()?.takeIf(String::isNotBlank) }
-                        if (visible.isNotEmpty() && !firstVisible) {
-                            firstVisible = true
-                            SubtitleSwitchDiagnostics.log("PREVIEW_FIRST_CUE", "id=$diagnosticId position=$time count=${visible.size}")
-                        }
-                        val original = baseline
-                        if (!firstChanged && visible.isNotEmpty() && original != null) {
-                            val native = original.timeline.activeAt(time).flatMap { original.cues[it].cues }
-                                .mapNotNull { it.text?.toString()?.takeIf(String::isNotBlank) }
-                            if (native != visible) {
-                                firstChanged = true
-                                baseline = null
-                                SubtitleSwitchDiagnostics.log("PREVIEW_FIRST_TRANSLATED_CUE",
-                                    "id=$diagnosticId position=$time count=${visible.size}")
-                            }
-                        }
-                    }
-                }
-                for ((text, source) in updates) {
+                for (text in updates) {
                     val rejected = previewRejection()
                     if (rejected != null) { decision(rejected); continue }
                     val prepared = try {
-                        if (!baselineTried) {
-                            baselineTried = true
-                            baseline = try { ElevateSubtitleRefreshRegistry.preview(source) }
-                            catch (e: CancellationException) { throw e }
-                            catch (_: Exception) {
-                                SubtitleSwitchDiagnostics.log("PREVIEW_BASELINE_UNAVAILABLE", "id=$diagnosticId")
-                                null
-                            }
-                        }
                         ElevateSubtitleRefreshRegistry.preview(text)
                     } catch (e: CancellationException) { throw e }
                     catch (_: Exception) { decision("decode-failed"); continue }
@@ -1244,7 +1191,7 @@ internal class ElevateSubtitleController(
                     if (afterDecode != null) { decision(afterDecode); continue }
                     val next = Preview(sub.url, prepared, allowed)
                     try {
-                        refreshedOverlay.attach(target, sub.url, prepared, allowed, rendered)
+                        refreshedOverlay.attach(target, sub.url, prepared, allowed)
                     } catch (_: Exception) {
                         // A transient renderer failure must not abort the paid request.
                         decision("attach-error")
@@ -1320,7 +1267,11 @@ internal class ElevateSubtitleController(
                     protectedUrls = vm.state.subtitles.map { it.url }.toSet(), media = key,
                     sourceBytes = if (!internalTrack && !embeddedAlias) refreshedCues[original.url]?.sourceBytes else null,
                     embeddedSource = internalTrack || embeddedAlias, promptContext = promptContext,
-                    preview = { text, source -> updates.trySend(text to source) })
+                    previewEnabled = {
+                        if (task != null) foregroundTask === task
+                        else revision == previewRevision && foregroundTask == null && generation == refreshGeneration
+                    },
+                    preview = { text -> updates.trySend(text) })
                 renderer.cancel()
                 if (!current()) return@launch
                 val translated = translationTrack(target, vm, result)
@@ -1374,8 +1325,8 @@ internal class ElevateSubtitleController(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                task?.let { runCatching { SubtitleSwitchDiagnostics.log("TRANSLATION_TASK_FAILED",
-                    "job=${it.id} generation=${embedded.generation} " + SubtitleSwitchDiagnostics.failure(e)) } }
+                runCatching { SubtitleSwitchDiagnostics.log("TRANSLATION_TASK_FAILED",
+                    "job=${task?.id ?: generation} generation=${embedded.generation} " + SubtitleSwitchDiagnostics.failure(e)) }
                 if (current() || (internalTrack && applying && fragment === target &&
                         vm.state.instance == instance && selected(target) == requestedTranslation))
                     CommonActivity.showToast(target.activity, "Subtitle translation failed", android.widget.Toast.LENGTH_SHORT)
@@ -1999,7 +1950,6 @@ internal class ElevateSubtitleController(
         fragment = null
         model = null
         lastInstance = -1
-        lastContextPreview = null
         sortedDialog = null
         pendingDialog = null
     }
@@ -2014,7 +1964,6 @@ internal class ElevateSubtitleRefreshHook(
     cast: (LoadResponse, Int?) -> List<String>?
 ) : Application.ActivityLifecycleCallbacks {
     private val controller = ElevateSubtitleController(pluginResources, onManualSubtitle, presentation, cast)
-    fun logContextPreview() = controller.logContextPreview()
     private var activity: FragmentActivity? = null
     private val lifecycle = object : FragmentManager.FragmentLifecycleCallbacks() {
         override fun onFragmentViewCreated(

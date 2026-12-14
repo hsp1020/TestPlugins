@@ -364,8 +364,6 @@ internal class EmbeddedTextSession(private val onProgress: (String) -> Unit = {}
                         }
                         ensureActive()
                         stage = "write"
-                        SubtitleSwitchDiagnostics.trPayload("EXTRACT", SubtitleSwitchDiagnostics.key(uri), bytes,
-                            "track=${key.track} diskHit=${stored != null} format=${native.extension}")
                         // Offline sources have no HTTP request key. Give only their extracted
                         // bytes a bounded disk-cache entry when an episode can be identified.
                         if (media != null) {
@@ -380,8 +378,6 @@ internal class EmbeddedTextSession(private val onProgress: (String) -> Unit = {}
                         dir.mkdirs()
                         File.createTempFile("track-", ".${native.extension}", dir).apply {
                             writeBytes(bytes)
-                            SubtitleSwitchDiagnostics.trFile("EXTRACT_FILE",
-                                SubtitleSwitchDiagnostics.key(Uri.fromFile(this).toString()), this)
                         }
                     }
                     ensureActive()

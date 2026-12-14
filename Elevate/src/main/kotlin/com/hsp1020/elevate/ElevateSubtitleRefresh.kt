@@ -167,7 +167,6 @@ internal object ElevateSubtitleRefreshRegistry {
 
     suspend fun fromTranslation(fileUrl: String): Prepared = withContext(Dispatchers.IO) {
         val bytes = readBytes(fileUrl, emptyMap(), MAX_SUB_BYTES)
-        SubtitleSwitchDiagnostics.trPayload("PLAYBACK_FILE", SubtitleSwitchDiagnostics.key(fileUrl), bytes)
         decode(bytes).copy(sourceEntry = Entry(fileUrl, emptyMap(), false))
     }
 
@@ -231,7 +230,6 @@ internal class ElevateRefreshedSubtitleOverlay {
     private var host: FragmentActivity? = null
     private var targetUrl: String? = null
     private var previewAllowed: (() -> Boolean)? = null
-    private var previewRendered: ((Long, List<Cue>) -> Unit)? = null
     private fun outputAllowed(candidate: GeneratorPlayer, url: String?) =
         previewAllowed?.invoke() ?: (candidate.player.getCurrentPreferredSubtitle()?.url == url)
     private var cues: List<ElevateSubtitleRefreshRegistry.TimedCues> = emptyList()
@@ -292,8 +290,7 @@ internal class ElevateRefreshedSubtitleOverlay {
 
     fun attach(candidate: GeneratorPlayer, subtitleUrl: String,
                prepared: ElevateSubtitleRefreshRegistry.Prepared,
-               allowed: (() -> Boolean)? = null,
-               onRendered: ((Long, List<Cue>) -> Unit)? = null) {
+               allowed: (() -> Boolean)? = null) {
         val parsed = prepared.cues
         val player = candidate.playerView?.player
         val native = candidate.subView
@@ -306,7 +303,6 @@ internal class ElevateRefreshedSubtitleOverlay {
         if (fragment === candidate && mediaPlayer === player &&
             original === native && targetUrl == subtitleUrl && overlay != null) {
             previewAllowed = allowed
-            previewRendered = onRendered
             if (cues !== parsed) {
                 cues = parsed
                 timeline = prepared.timeline
@@ -324,7 +320,6 @@ internal class ElevateRefreshedSubtitleOverlay {
         originalOutputAlpha = nativeOutput.alpha
         targetUrl = subtitleUrl
         previewAllowed = allowed
-        previewRendered = onRendered
         cues = parsed
         timeline = prepared.timeline
         preserveAssLayout = prepared.preserveAssLayout
@@ -403,7 +398,6 @@ internal class ElevateRefreshedSubtitleOverlay {
             }
             view.setCues(visible)
             rendered = indexes
-            previewRendered?.invoke(time, active)
         }
         if (!player.isPlaying) return
         val next = timeline?.nextAfter(time) ?: return
@@ -440,7 +434,6 @@ internal class ElevateRefreshedSubtitleOverlay {
         host = null
         targetUrl = null
         previewAllowed = null
-        previewRendered = null
         cues = emptyList()
         timeline = null
         preserveAssLayout = false

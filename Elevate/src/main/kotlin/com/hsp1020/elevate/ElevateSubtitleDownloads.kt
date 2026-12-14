@@ -32,8 +32,6 @@ internal object ElevateSubtitleDownloads {
             if (track == null) throw IOException("Embedded subtitle expired")
             java.io.File(java.net.URI(track.url)).readBytes().also {
                 SubtitleSwitchDiagnostics.log("DL_BYTES_READY", "alias=${SubtitleSwitchDiagnostics.key(url)} bytes=${it.size}")
-                SubtitleSwitchDiagnostics.trPayload("DOWNLOAD_ORIGINAL", SubtitleSwitchDiagnostics.key(url), it,
-                    "local=${SubtitleSwitchDiagnostics.key(track.url)}")
             }
         }
         check(ElevateSubtitleTranslation.translationEnabled(ctx))
@@ -55,7 +53,6 @@ internal object ElevateSubtitleDownloads {
     // ADM and 1DM run in another process. Give them only an expiring, random loopback URL.
     suspend fun externalUrl(ctx: Context, url: String, filename: String): String {
         val data = bytes(ctx, url)
-        SubtitleSwitchDiagnostics.trPayload("DELIVERY_EXTERNAL", SubtitleSwitchDiagnostics.key(url), data)
         return Relay.publish(data, filename)
     }
 
@@ -169,8 +166,6 @@ internal object ElevateSubtitleDownloads {
         val data = try { runBlocking { bytes(ctx, url) } }
         catch (e: Exception) { throw IOException("Local subtitle unavailable", e) }
         if (chain.call().isCanceled()) throw IOException("Cancelled")
-        if (request.method == "GET") SubtitleSwitchDiagnostics.trPayload("DELIVERY_HTTP",
-            SubtitleSwitchDiagnostics.key(url), data, "local=true")
         Response.Builder().request(request).protocol(Protocol.HTTP_1_1).code(200).message("OK")
             .header("Cache-Control", "no-store").header("Accept-Ranges", "none")
             .header("Content-Length", data.size.toString())

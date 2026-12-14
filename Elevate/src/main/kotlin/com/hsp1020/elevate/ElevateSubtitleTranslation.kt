@@ -117,8 +117,11 @@ internal object ElevateSubtitleTranslation {
                 override fun onResponse(call: Call, response: Response) {
                     try {
                         response.use {
-                            if (!it.isSuccessful) throw IOException("Subtitle HTTP " + it.code)
-                            SubtitleSwitchDiagnostics.log("SSE_HEADERS", "id=${stream.trace} code=${it.code}")
+                            if (!it.isSuccessful) {
+                                SubtitleSwitchDiagnostics.log("GEMINI_HTTP_ERROR", "id=${stream.trace} code=${it.code}")
+                                throw IOException("http-${it.code}")
+                            }
+                            stream.headersReceived = true
                             val source = (it.body ?: error("Empty subtitle response")).source()
                             var remaining = MAX_BYTES.toLong()
                             val event = StringBuilder()
@@ -212,7 +215,8 @@ internal object ElevateSubtitleTranslation {
                           protectedUrls: Set<String> = emptySet(), media: Pair<String, Int>? = null,
                           sourceBytes: ByteArray? = null, embeddedSource: Boolean = false,
                           promptContext: String = "",
-                          preview: (String, String) -> Unit = { _, _ -> }): SubtitleData = withContext(Dispatchers.IO) {
+                          previewEnabled: () -> Boolean = { false },
+                          preview: (String) -> Unit = {}): SubtitleData = withContext(Dispatchers.IO) {
         SubtitleSwitchDiagnostics.log("TRANSLATE_ENGINE", SubtitleSwitchDiagnostics.sub(sub) + " target=$lang")
         val geminiKey = apiKey(context)
         check(geminiKey.isNotBlank() && lang == targetLanguage(context))
@@ -221,7 +225,6 @@ internal object ElevateSubtitleTranslation {
             ?: ElevateSubtitleRefreshRegistry.readBytes(sub.getFixedUrl(), sub.headers, MAX_BYTES)
         val original = withContext(Dispatchers.Default) { readSourceText(context, bytes, embeddedSource) }
         val sourceId = SubtitleSwitchDiagnostics.key(sub.url)
-        SubtitleSwitchDiagnostics.trPayload("SOURCE_READ", sourceId, bytes, "embedded=$embeddedSource")
         val key = digest(GeminiSubtitles.VERSION + "|" + digest(original) + "|" + lang + "|" + digest(promptContext))
         withTranslationKey(key) {
             val dir = File(context.cacheDir, "elevate-gemini-subtitles").apply { mkdirs() }
@@ -242,11 +245,11 @@ internal object ElevateSubtitleTranslation {
                 System.currentTimeMillis() - marker.lastModified() < 7L * 86_400_000L) {
                 path.setLastModified(System.currentTimeMillis())
                 SubtitleSwitchDiagnostics.log("TRANSLATE_CACHE", "id=${SubtitleSwitchDiagnostics.key(sub.url)} complete=true")
-                SubtitleSwitchDiagnostics.trFile("CACHE_HIT", localId, path, "complete=true")
                 return@withTranslationKey remember(fileTrack(path, lang, suffix))
             }
             marker.delete()
-            val translated = GeminiSubtitles.translate(original, lang, sourceId, promptContext, preview) { payload, stream ->
+            val translated = GeminiSubtitles.translate(original, lang, sourceId, promptContext,
+                sourceLang, previewEnabled, preview) { payload, stream ->
                 geminiHttpGate.withPermit { request(geminiKey, payload, stream) }
             }
             SubtitleSwitchDiagnostics.log(
@@ -256,17 +259,14 @@ internal object ElevateSubtitleTranslation {
             // Partial output is playable in the current episode, but must never
             // replace a completed file or enter its persistent download index.
             val outputPath = if (translated.complete) path else File(dir, "$key-partial.srt")
-            val outputId = SubtitleSwitchDiagnostics.key(Uri.fromFile(outputPath).toString())
             check(output.size <= MAX_BYTES)
             ensureActive()
             val file = withContext(Dispatchers.IO) {
                 val tmp = File.createTempFile("subtitle-", ".tmp", dir)
                 try {
-                    SubtitleSwitchDiagnostics.trPayload("CACHE_INPUT", outputId, output, "complete=${translated.complete}")
                     tmp.writeBytes(output)
                     ensureActive()
                     check(tmp.renameTo(outputPath)) { "Unable to store subtitle" }
-                    SubtitleSwitchDiagnostics.trFile("CACHE_STORED", outputId, outputPath, "complete=${translated.complete}")
                     outputPath
                 } finally { tmp.delete() }
             }
@@ -303,7 +303,6 @@ internal object ElevateSubtitleTranslation {
         if (file != null && file.isFile && File(file.parentFile, file.name + ".complete").isFile) {
             val bytes = file.readBytes()
             checkedText(bytes)
-            SubtitleSwitchDiagnostics.trPayload("DOWNLOAD_CACHE", SubtitleSwitchDiagnostics.key(sub.url), bytes)
             return@withContext bytes
         }
         error("Translation is not complete")

@@ -19,9 +19,10 @@ internal object SubtitleTranslationContext {
     private val crewRoles = setOf("director", "writer", "creator", "original creator", "original story",
         "original character design", "character design", "screenplay", "producer", "executive producer",
         "author", "music", "composer", "story", "staff", "screenwriter", "series composition")
+    private val horizontalSpace = Regex("""[ \t]+""")
 
     private fun clean(value: String?): String? =
-        value?.trim()?.takeIf { it.isNotEmpty() && !it.equals("null", true) }
+        value?.trim()?.replace(horizontalSpace, " ")?.takeIf { it.isNotEmpty() && !it.equals("null", true) }
 
     private fun limit(value: String): String {
         if (value.length <= MAX_FIELD) return value
@@ -50,7 +51,7 @@ internal object SubtitleTranslationContext {
                 ref?.source == ElevateActorSource.ANILIST_CHARACTER -> clean(row.actor.name)
                 ref == null && native == null && crewLabel(role) -> null
                 role != null -> role
-                row.role != null || row.voiceActor != null -> clean(row.actor.name)
+                row.voiceActor != null -> clean(row.actor.name)
                 else -> null
             } ?: continue
             if (name in names) continue
@@ -97,10 +98,10 @@ internal object SubtitleTranslationContext {
             field("Episode title", episode?.name ?: offline?.name)
             field("Episode synopsis", episode?.description?.html()?.toString())
         }
-        field("Genres", (swap?.genres ?: response?.tags).orEmpty().mapNotNull(::clean).distinct().joinToString(", "))
+        field("Genres", (swap?.genres ?: response?.tags).orEmpty().mapNotNull(::clean).distinct().sorted().joinToString(", "))
         val seasonKey = if (movie == true) null else episode?.seasonIndex ?: offline?.season
-        val actorNames = response?.let { cast(it, seasonKey) }
-            ?: swap?.characters
+        val actorNames = response?.let { cast(it, seasonKey) }?.takeIf { it.isNotEmpty() }
+            ?: swap?.characters?.takeIf { it.isNotEmpty() }
             ?: characters(response?.actors, nativePeople = response?.syncData?.get("tmdb_people"))
         field("Characters", actorNames.joinToString("\n"))
         return if (out.length() == 0) "" else out.toString()
