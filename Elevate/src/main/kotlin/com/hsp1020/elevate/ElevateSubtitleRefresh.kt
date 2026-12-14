@@ -274,6 +274,9 @@ internal class ElevateRefreshedSubtitleOverlay {
         if (view.alpha != 1f) view.alpha = 1f
     }
 
+    fun usesTimeline(candidate: GeneratorPlayer, url: String, expected: SubtitleTimeline): Boolean =
+        isAttached(candidate, url) && timeline === expected
+
     fun isAttached(candidate: GeneratorPlayer, url: String): Boolean =
         fragment === candidate && candidate.playerView?.player === mediaPlayer &&
             targetUrl == url && overlay != null && overlay?.parent === original

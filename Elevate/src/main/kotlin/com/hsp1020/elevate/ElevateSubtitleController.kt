@@ -346,10 +346,12 @@ internal class ElevateSubtitleController(
     private var autoEnabled = false
     private var autoJob: Job? = null
     private var attemptedUrl: String? = null
-    private var references: List<LongArray>? = null
+    private var references: List<ElevateHostAccess.SyncTrack>? = null
     private var corrected: ElevateSubtitleRefreshRegistry.Prepared? = null
 
     private fun resetAlignment(sourceChanged: Boolean = false) {
+        if (corrected != null) SubtitleSwitchDiagnostics.log("AUTO_SYNC_RESET",
+            "id=${SubtitleSwitchDiagnostics.key(attemptedUrl)} sourceChanged=$sourceChanged")
         autoJob?.cancel()
         autoJob = null
         attemptedUrl = null
@@ -358,6 +360,7 @@ internal class ElevateSubtitleController(
     }
 
     fun enableAlignment(enabled: Boolean) {
+        SubtitleSwitchDiagnostics.changed("AUTO_SYNC_SETTING", "alignment", "enabled=$enabled")
         if (enabled == autoEnabled) return
         autoEnabled = enabled
         val restore = corrected != null
@@ -367,69 +370,117 @@ internal class ElevateSubtitleController(
     }
 
     private fun alignSelected(f: GeneratorPlayer) {
-        if (!autoEnabled || mirrorTransition || preview != null || lateSelectionJob?.isActive == true) return
-        val sub = f.player.getCurrentPreferredSubtitle() ?: return
+        fun skip(reason: String) {
+            SubtitleSwitchDiagnostics.changed("AUTO_SYNC_SKIP", "selection",
+                "id=${SubtitleSwitchDiagnostics.key(selectedUrl)} generation=${embedded.generation} reason=$reason")
+        }
+        if (!autoEnabled) return
+        if (mirrorTransition) return skip("mirror")
+        if (preview != null) return skip("preview")
+        if (lateSelectionJob?.isActive == true) return skip("late-selection")
+        val sub = f.player.getCurrentPreferredSubtitle() ?: return skip("no-selection")
         val url = sub.url
-        if (attemptedUrl == url || url != selectedUrl || sub.origin == SubtitleOrigin.EMBEDDED_IN_VIDEO) return
-        val media = observedPlayer ?: return
-        if (media !== f.playerView?.player || media.playbackState != Player.STATE_READY) return
-        val location = embedded.source ?: return
-        val vm = model ?: return
+        if (attemptedUrl == url) return
+        if (url != selectedUrl) return skip("selection-pending")
+        if (sub.origin == SubtitleOrigin.EMBEDDED_IN_VIDEO) return skip("embedded")
+        val media = observedPlayer ?: return skip("no-player")
+        if (media !== f.playerView?.player || media.playbackState != Player.STATE_READY) return skip("not-ready")
+        val location = embedded.source ?: return skip("no-source")
+        val vm = model ?: return skip("no-model")
         val instance = vm.state.instance
         val epoch = embedded.generation
-        val entry = ElevateSubtitleRefreshRegistry.entryFor(sub) ?: return
+        val entry = ElevateSubtitleRefreshRegistry.entryFor(sub) ?: return skip("no-entry")
+        val started = SystemClock.elapsedRealtime()
+        val key = SubtitleSwitchDiagnostics.key(url)
+        fun trace(event: String, data: String) = SubtitleSwitchDiagnostics.log("AUTO_SYNC_$event",
+            "id=$key generation=$epoch elapsedMs=${SystemClock.elapsedRealtime() - started} $data")
         val ids = if (references == null) SubtitleLanguageNormalizer.textTracks(media.currentTracks)
-            .keys.mapNotNull { it.toIntOrNull() } else emptyList()
+            .mapNotNull { (id, track) -> id.toIntOrNull()?.let {
+                it to track.first.getTrackFormat(track.second).language
+            } }.toMap() else emptyMap()
+        trace("START", "lang=${sub.languageCode} cachedRefs=${references != null} tracks=$ids")
         attemptedUrl = url
-        if (references == null && ids.isEmpty()) return
+        if (references == null && ids.isEmpty()) return trace("STOP", "reason=no-tracks")
         fun current() = autoEnabled && fragment === f && model === vm && vm.state.instance == instance &&
             embedded.generation == epoch && f.playerView?.player === media && !mirrorTransition &&
             selected(f) == url && f.player.getCurrentPreferredSubtitle()?.url == url
         autoJob = refreshScope.launch {
             try {
                 val refs = references ?: ElevateHostAccess.subtitleStarts(media, location, ids)?.let { arrays ->
-                    kotlinx.coroutines.withContext(Dispatchers.Default) { arrays.onEach { it.sort() } }
+                    kotlinx.coroutines.withContext(Dispatchers.Default) { arrays.onEach { it.starts.sort() } }
                         .also { if (current()) references = it }
-                } ?: return@launch
-                if (!current() || refs.isEmpty()) return@launch
+                } ?: return@launch trace("STOP", "reason=index-unavailable")
+                if (!current()) return@launch trace("STOP", "reason=stale-index")
+                if (refs.isEmpty()) return@launch trace("STOP", "reason=no-eligible-tracks")
+                trace("REFS", "tracks=" + refs.joinToString { "${it.id}:${it.language}:${it.starts.size}" })
                 val cached = cachedCues(url, analysis = true)
                 val raw = cached ?: loadExternal(f, sub, entry).copy(analysisOnly = true)
-                if (!current() || raw.cues.size !in 40..10000) return@launch
-                if (cachedCues(url, analysis = true) !== cached) return@launch
+                trace("INPUT", "cues=${raw.cues.size} cached=${cached != null}")
+                if (!current() || cachedCues(url, analysis = true) !== cached)
+                    return@launch trace("STOP", "reason=stale-input")
+                if (raw.cues.size !in 40..10000) return@launch trace("STOP", "reason=cue-count")
                 if (cached == null) cacheResult(url, raw)
                 val result = kotlinx.coroutines.withContext(Dispatchers.Default) {
                     val starts = LongArray(raw.cues.size) { raw.cues[it].startTimeMs }
                     var best: AutomaticSubtitleSync.Fit? = null
                     var conflict = false
+                    var chosen = -1
                     for ((i, ref) in refs.withIndex()) {
-                        if ((0 until i).any { refs[it].contentEquals(ref) }) continue
-                        val fit = AutomaticSubtitleSync.align(starts, ref) ?: continue
+                        if ((0 until i).any { refs[it].starts.contentEquals(ref.starts) }) {
+                            trace("TRACK", "track=${ref.id} reason=duplicate")
+                            continue
+                        }
+                        val fit = AutomaticSubtitleSync.align(starts, ref.starts) { reason ->
+                            trace("TRACK", "track=${ref.id} rejected=$reason")
+                        } ?: continue
+                        trace("TRACK", "track=${ref.id} score=${fit.score} rate=${fit.rate}")
                         val previous = best
                         if (previous == null || fit.score > previous.score + .05) {
                             best = fit
+                            chosen = ref.id
                             conflict = false
                         } else if (fit.score >= previous.score - .05 && starts.indices.any {
                                 kotlin.math.abs(fit.time(starts[it], it) - previous.time(starts[it], it)) > 900
                             }) conflict = true
                         if (fit.score >= .85 && !conflict) break
                     }
-                    if (conflict) return@withContext null
-                    val fit = best ?: return@withContext null
-                    if (fit.rate == 1.0 && fit.shifts.all { kotlin.math.abs(it) < 250 }) return@withContext null
+                    if (conflict || best == null) {
+                        trace("STOP", if (conflict) "reason=conflict" else "reason=no-match")
+                        return@withContext null
+                    }
+                    val fit = best
+                    val sections = buildString {
+                        for (i in starts.indices) if (i == 0 || fit.shifts[i] != fit.shifts[i - 1]) {
+                            append(" ${starts[i]}:${fit.shifts[i]}")
+                        }
+                    }
+                    trace("FIT", "track=$chosen score=${fit.score} rate=${fit.rate} sourceMs:shiftMs=$sections")
+                    if (fit.rate == 1.0 && fit.shifts.all { kotlin.math.abs(it) < 250 }) {
+                        trace("STOP", "reason=within-tolerance")
+                        return@withContext null
+                    }
                     val cues = raw.cues.mapIndexed { i, cue ->
                         cue.copy(startTimeMs = fit.time(cue.startTimeMs, i), endTimeMs = fit.time(cue.endTimeMs, i))
                     }
                     raw.copy(cues = cues, timeline = SubtitleTimeline(
                         LongArray(cues.size) { cues[it].startTimeMs }, LongArray(cues.size) { cues[it].endTimeMs }))
                 } ?: return@launch
-                if (!current() || cachedCues(url, analysis = true) !== raw || !result.matchesDrawingPolicy()) return@launch
+                if (!current() || cachedCues(url, analysis = true) !== raw || !result.matchesDrawingPolicy())
+                    return@launch trace("STOP", "reason=stale-result")
                 corrected = result
                 applyOutput(f, url, result)
+                trace("OUTPUT", "timelineActive=${refreshedOverlay.usesTimeline(f, url, result.timeline)} " +
+                    "positionMs=${media.currentPosition} manualMs=${f.player.getSubtitleOffset()}")
                 panelListener?.invoke(f, url)
                 refreshedOffsetDialog?.takeIf { it.isShowing }?.let(::showRefreshedCuesInOffsetDialog)
-            } catch (e: CancellationException) { throw e }
-            catch (_: Exception) { /* Keep the selected track and manual offset intact. */ }
-            catch (_: LinkageError) { }
+            } catch (e: CancellationException) {
+                trace("STOP", "reason=cancelled")
+                throw e
+            } catch (e: Exception) {
+                trace("STOP", SubtitleSwitchDiagnostics.failure(e))
+            } catch (e: LinkageError) {
+                trace("STOP", SubtitleSwitchDiagnostics.failure(e))
+            }
         }
     }
 
@@ -797,7 +848,7 @@ internal class ElevateSubtitleController(
         resetPlayerOutput()
         SubtitleSwitchDiagnostics.log("PLAYER_BIND", "fragment=${System.identityHashCode(fragment)} " +
             "instance=$lastInstance old=${System.identityHashCode(observedPlayer)} new=${System.identityHashCode(current)} " +
-            "lifecycle=${fragment?.lifecycle?.currentState} source=${embedded.generation}")
+            "lifecycle=${fragment?.lifecycle?.currentState} source=${embedded.generation} autoSync=$autoEnabled")
         observedPlayer = current
         current?.addListener(playerListener)
         if (!mirrorTransition && current != null && current !== mirrorPreviousPlayer &&
@@ -1318,6 +1369,8 @@ internal class ElevateSubtitleController(
                         decision("attach-unavailable")
                         continue
                     }
+                    if (displayed == null && autoEnabled) SubtitleSwitchDiagnostics.log("AUTO_SYNC_SKIP",
+                        "id=${SubtitleSwitchDiagnostics.key(sub.url)} reason=preview")
                     decision("attached")
                     preview = next
                     displayed = next

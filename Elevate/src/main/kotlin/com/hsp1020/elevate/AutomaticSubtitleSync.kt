@@ -26,12 +26,16 @@ internal object AutomaticSubtitleSync {
         return out.copyOf(n)
     }
 
-    suspend fun align(raw: LongArray, starts: LongArray): Fit? {
+    suspend fun align(raw: LongArray, starts: LongArray, rejected: ((String) -> Unit)? = null): Fit? {
+        fun reject(reason: String): Fit? {
+            rejected?.invoke(reason)
+            return null
+        }
         val target = onsets(raw)
         val reference = onsets(starts)
-        if (minOf(target.size, reference.size) * 3 < maxOf(target.size, reference.size)) return null
+        if (minOf(target.size, reference.size) * 3 < maxOf(target.size, reference.size)) return reject("count-ratio")
         if (target.size !in 40..10000 || reference.size !in 40..10000 ||
-            target.last() - target.first() < 90_000) return null
+            target.last() - target.first() < 90_000) return reject("onsets-or-duration")
         val bins = IntArray(2 * RANGE / BIN + 3)
         val residuals = LongArray(target.size)
         val scaled = LongArray(target.size)
@@ -86,6 +90,8 @@ internal object AutomaticSubtitleSync {
         val breaks = (1 until target.size).filter { target[it] - target[it - 1] >= 12_000 }
             .sortedByDescending { target[it] - target[it - 1] }.take(12)
         var winner: Fit? = null
+        var bestRejected = -1.0
+        var rejectedSections = 0
         for (rate in rates) {
             context.ensureActive()
             for (i in target.indices) scaled[i] = (target[i] * rate).roundToLong()
@@ -179,19 +185,30 @@ internal object AutomaticSubtitleSync {
                 start = end
             }
             score /= minOf(reference.size, target.size)
-            if (sections > 5 || score < .46) continue
+            if (sections > 5 || score < .46) {
+                if (score > bestRejected) {
+                    bestRejected = score
+                    rejectedSections = sections
+                }
+                continue
+            }
             // Favor unit speed when tiny frame-rate differences are inconclusive.
             if (score <= (winner?.score ?: 0.0) + .025) continue
             winner = Fit(rate, score, shifts)
             if (rate == 1.0 && sections == 1 && score > .83) break
         }
-        val fit = winner ?: return null
+        val fit = winner ?: return reject(when {
+            bestRejected < 0 -> "no-anchor"
+            rejectedSections > 5 -> "sections=$rejectedSections score=$bestRejected"
+            bestRejected == 0.0 -> "insufficient-section-hits"
+            else -> "low-score score=$bestRejected"
+        })
         var k = 0
         val mapped = LongArray(raw.size) { i ->
             while (k < target.lastIndex && target[k + 1] <= raw[i]) k++
             fit.shifts[k]
         }
-        if ((1 until raw.size).any { raw[it] * fit.rate + mapped[it] < raw[it - 1] * fit.rate + mapped[it - 1] }) return null
+        if ((1 until raw.size).any { raw[it] * fit.rate + mapped[it] < raw[it - 1] * fit.rate + mapped[it - 1] }) return reject("time-reversal")
         return Fit(fit.rate, fit.score, mapped)
     }
 }
