@@ -36,25 +36,6 @@ internal class MatroskaText(
         private val levels = intArrayOf(16, 24, 32, 48)
         private fun now() = System.nanoTime() / 1_000_000L
 
-        // Retain server pressure limits across readers for 30 minutes.
-        private data class RangeProfile(val limit: Int, val expires: Long)
-        private val profiles = object : LinkedHashMap<String, RangeProfile>(32, 0.75f, true) {
-            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, RangeProfile>?) =
-                size > 64
-        }
-
-        private fun profile(origin: String): RangeProfile? = synchronized(profiles) {
-            profiles[origin]?.takeIf { it.expires > now() }.also {
-                if (it == null) profiles.remove(origin)
-            }
-        }
-
-        private fun rememberPressure(origin: String, safe: Int): RangeProfile =
-            synchronized(profiles) {
-                val limit = minOf(safe, profile(origin)?.limit ?: safe)
-                RangeProfile(limit, now() + 30 * 60_000L).also { profiles[origin] = it }
-            }
-
         private fun lowerLimit(limit: Int): Int =
             levels.lastOrNull { it < limit } ?: maxOf(4, limit / 2)
 
@@ -215,12 +196,11 @@ internal class MatroskaText(
                 val previous = control
                 if (failed.generation != previous.generation || failed.limit <= 1)
                     return@synchronized null
-                // Never store a multipart worker limit in the single-range origin profile.
+                // Keep multipart pressure separate from the single-range limit.
                 val limit = if (!failed.single) {
                     multipartLimit = maxOf(1, failed.limit / 2)
                     if (batch > 1) multipartLimit else safe
-                } else rememberPressure(origin,
-                    minOf(safe, previous.limit, lowerLimit(failed.limit))).limit
+                } else minOf(safe, previous.limit, lowerLimit(failed.limit))
                 control = Attempt(previous.generation + 1, limit, batch == 1)
                 if (batch == 1) parallel = limit
                 limit
@@ -241,7 +221,6 @@ internal class MatroskaText(
         }
         private var validator: String? = null
         private val identity = Any()
-        private val origin = request.url.let { "${it.scheme}://${it.host}:${it.port}" }
         private fun sizeNow() = synchronized(identity) { size }
         private fun clamp(range: LongRange): LongRange {
             val end = sizeNow()
@@ -299,7 +278,7 @@ internal class MatroskaText(
                     synchronized(controlLock) {
                         // Close admission before releasing the failed call's slot.
                         // Old-generation failures extend cooldown but cannot
-                        // repeatedly lower the learned limit.
+                        // repeatedly lower the current extraction's limit.
                         draining = true
                         recordMax(cooldown, now() + wait.coerceIn(1000L, 11000L))
                         takeBackoff(parallel, submitted)
@@ -379,7 +358,7 @@ internal class MatroskaText(
             val hits = ranges.indices.map { resumed[it] ?: nativeHits[it] }
             val cacheMs = now() - started
             val missing = ranges.indices.filter { hits[it] == null }
-            parallel = profile(origin)?.limit ?: PARALLEL
+            parallel = PARALLEL
             var limit = parallel
             var completed = 0
             suspend fun deliver(span: Span, data: ByteArray) {
