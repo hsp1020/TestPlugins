@@ -39,19 +39,23 @@ internal object ElevateHostAccess {
     suspend fun matroskaIndex(player: Player?, location: String, track: Int): MatroskaText.TrackIndex? =
         readMatroska(player, location) { snapshotMatroska(it, track) }
 
-    class SyncTrack(val id: Int, val language: String?, val starts: LongArray)
+    data class SyncTrackInfo(val language: String?, val sdh: Boolean, val forced: Boolean)
+    class SyncTrack(val id: Int, val info: SyncTrackInfo, val starts: LongArray) {
+        val language get() = info.language
+        val onsets by lazy { AutomaticSubtitleSync.onsets(starts) }
+    }
 
     // Only copy timestamps. No subtitle blocks, codec headers or range requests.
-    suspend fun subtitleStarts(player: Player, location: String, ids: Map<Int, String?>): List<SyncTrack>? =
+    suspend fun subtitleStarts(player: Player, location: String, ids: Map<Int, SyncTrackInfo>): List<SyncTrack>? =
         readMatroska(player, location) { extractor ->
             val index = field(extractor.javaClass, "perTrackCues")?.get(extractor) as? SparseArray<*>
                 ?: return@readMatroska null
             ids.keys.mapNotNull { id -> (index.get(id) as? List<*>)?.let { id to it } }
-                .filter { it.second.size in 40..10000 }.sortedByDescending { it.second.size }.take(3)
+                .filter { it.second.size in 40..10000 }
                 .mapNotNull { (id, cues) ->
                     val type = cues.first()?.javaClass ?: return@mapNotNull null
                     val time = field(type, "timeUs") ?: return@mapNotNull null
-                    SyncTrack(id, ids[id], LongArray(cues.size) { i -> time.getLong(cues[i]) / 1000 })
+                    SyncTrack(id, ids.getValue(id), LongArray(cues.size) { i -> time.getLong(cues[i]) / 1000 })
                 }
         }
 

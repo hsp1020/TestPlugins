@@ -19,20 +19,164 @@ internal object AutomaticSubtitleSync {
     }
 
     // Ignore stacked typesetting/karaoke when voting, then map every styled cue.
-    private fun onsets(times: LongArray): LongArray {
+    fun onsets(times: LongArray): LongArray {
         val out = LongArray(times.size)
         var n = 0
         for (t in times) if (n == 0 || t - out[n - 1] >= 300) out[n++] = t
         return out.copyOf(n)
     }
 
-    suspend fun align(raw: LongArray, starts: LongArray, rejected: ((String) -> Unit)? = null): Fit? {
+
+    private data class Candidate(
+        val track: ElevateHostAccess.SyncTrack, val tier: Int, val suitability: Double
+    )
+
+    // One-to-one onset matching: correlated copies cannot vote independently.
+    private fun overlap(a: LongArray, b: LongArray, shift: Long = 0, tolerance: Long = 150): Int {
+        var i = 0
+        var j = 0
+        var count = 0
+        while (i < a.size && j < b.size) {
+            val delta = a[i] + shift - b[j]
+            when {
+                delta < -tolerance -> i++
+                delta > tolerance -> j++
+                else -> { i++; j++; count++ }
+            }
+        }
+        return count
+    }
+
+    private fun sameSource(a: LongArray, b: LongArray): Boolean {
+        if (a.contentEquals(b)) return true
+        if (minOf(a.size, b.size) < maxOf(a.size, b.size) * .90) return false
+        val shared = overlap(a, b)
+        return shared >= (a.size + b.size - shared) * .90
+    }
+
+    private fun agrees(a: LongArray, b: LongArray): Boolean {
+        val smaller = minOf(a.size, b.size)
+        if (smaller * 3 < maxOf(a.size, b.size)) return false
+        for (shift in -1000L..1000L step 200L) {
+            if (overlap(a, b, shift, 300) >= smaller * .55) return true
+        }
+        return false
+    }
+
+    suspend fun choose(raw: LongArray, refs: List<ElevateHostAccess.SyncTrack>,
+                       trace: (String) -> Unit): Pair<ElevateHostAccess.SyncTrack, Fit>? {
+        val target = onsets(raw)
+        if (target.size !in 40..10000) {
+            trace("reason=target-onsets")
+            return null
+        }
+        val span = (target.last() - target.first()).coerceAtLeast(1L).toDouble()
+        if (span < 90_000) {
+            trace("reason=target-duration")
+            return null
+        }
+        val context = currentCoroutineContext()
+        fun ratio(a: Double, b: Double) = minOf(a, b) / maxOf(a, b).coerceAtLeast(1e-9)
+        val ranked = refs.mapNotNull { track ->
+            context.ensureActive()
+            val a = track.onsets
+            if (a.size !in 40..10000) return@mapNotNull null
+            val count = ratio(a.size.toDouble(), target.size.toDouble())
+            if (count < 1.0 / 3) return@mapNotNull null
+            val duration = (a.last() - a.first()).toDouble()
+            val density = ratio(a.size / duration, target.size / span)
+            // Rank by cheap timing agreement at several plausible anchors,
+            // not just zero delay (the selected file may need a large shift).
+            val anchors = longArrayOf(0, a.first() - target.first(),
+                a[a.size / 2] - target[target.size / 2], a.last() - target.last())
+            val timing = anchors.filter { abs(it) <= RANGE }.distinct().maxOf { shift ->
+                overlap(target, a, shift, 300)
+            }.toDouble() / minOf(a.size, target.size)
+            val tier = when {
+                track.info.forced -> 2
+                duration < 90_000 || a.size < target.size * .55 || a.size / duration < target.size / span * .55 -> 1
+                else -> 0
+            }
+            Candidate(track, tier, .40 * count + .25 * ratio(duration, span) +
+                .20 * density + .15 * timing - (if (track.info.sdh) .05 else 0.0))
+        }.sortedWith(compareBy<Candidate> { it.tier }.thenByDescending { it.suitability }
+            .thenBy { it.track.info.sdh })
+
+        val groups = mutableListOf<Candidate>()
+        for (candidate in ranked) {
+            context.ensureActive()
+            if (groups.any { sameSource(it.track.onsets, candidate.track.onsets) }) {
+                trace("track=${candidate.track.id} reason=duplicate-source")
+            } else groups += candidate
+        }
+
+        val regular = groups.filter { it.tier == 0 }
+        // Only reject isolated full-dialogue sources if independent peers agree.
+        val confirmed = hashSetOf<Int>()
+        for (i in regular.indices) {
+            for (j in i + 1 until regular.size) {
+                context.ensureActive()
+                val a = regular[i].track
+                val b = regular[j].track
+                if (a.id in confirmed && b.id in confirmed) continue
+                if (agrees(a.onsets, b.onsets)) {
+                    confirmed.add(a.id)
+                    confirmed.add(b.id)
+                }
+            }
+        }
+        val rejected = if (regular.size >= 3 && confirmed.size >= 2)
+            regular.filter { it.track.id !in confirmed }.mapTo(hashSetOf()) { it.track.id }
+        else emptySet()
+        rejected.forEach { trace("track=$it reason=reference-outlier") }
+
+        for (tier in 0..2) {
+            val candidates = groups.filter { it.tier == tier && it.track.id !in rejected }
+            val fits = mutableListOf<Pair<Candidate, Fit>>()
+            for ((index, candidate) in candidates.withIndex()) {
+                context.ensureActive()
+                val track = candidate.track
+                val fit = alignPrepared(raw, target, track.onsets) { reason ->
+                    trace("track=${track.id} rejected=$reason")
+                } ?: continue
+                trace("track=${track.id} tier=$tier sdh=${track.info.sdh} score=${fit.score} rate=${fit.rate}")
+                fits += candidate to fit
+                // Do not bypass conflicting sources merely because one fit is strong.
+                // Cheaply confirm the mapped target against every untested source first.
+                if (fit.score >= .90 && index < candidates.lastIndex && !track.info.sdh) {
+                    val mapped = onsets(LongArray(raw.size) { fit.time(raw[it], it) })
+                    if ((index + 1..candidates.lastIndex).all { i ->
+                            context.ensureActive()
+                            sameSource(mapped, candidates[i].track.onsets)
+                        }) break
+                }
+            }
+            if (fits.isEmpty()) continue
+            fun quality(pair: Pair<Candidate, Fit>) = pair.second.score -
+                (if (pair.first.track.info.sdh) .010 else 0.0)
+            val best = fits.maxWithOrNull(compareBy<Pair<Candidate, Fit>> { quality(it) }
+                .thenBy { !it.first.track.info.sdh }.thenBy { it.first.suitability }) ?: continue
+            if (fits.any { other -> other !== best && quality(other) >= quality(best) - .05 &&
+                    raw.indices.any { i -> abs(other.second.time(raw[i], i) - best.second.time(raw[i], i)) > 900 }
+                }) {
+                trace("reason=conflict")
+                return null
+            }
+            return best.first.track to best.second
+        }
+        trace("reason=no-match")
+        return null
+    }
+
+    suspend fun align(raw: LongArray, starts: LongArray, rejected: ((String) -> Unit)? = null): Fit? =
+        alignPrepared(raw, onsets(raw), onsets(starts), rejected)
+
+    private suspend fun alignPrepared(raw: LongArray, target: LongArray, reference: LongArray,
+                                      rejected: ((String) -> Unit)? = null): Fit? {
         fun reject(reason: String): Fit? {
             rejected?.invoke(reason)
             return null
         }
-        val target = onsets(raw)
-        val reference = onsets(starts)
         if (minOf(target.size, reference.size) * 3 < maxOf(target.size, reference.size)) return reject("count-ratio")
         if (target.size !in 40..10000 || reference.size !in 40..10000 ||
             target.last() - target.first() < 90_000) return reject("onsets-or-duration")

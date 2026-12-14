@@ -183,6 +183,15 @@ internal class SubtitleLanguageNormalizer(private val application: Application) 
             return index
         }
 
+        internal fun embeddedFlags(format: androidx.media3.common.Format?, description: String): Pair<Boolean, Boolean> {
+            val sdh = (format?.roleFlags?.and(
+                C.ROLE_FLAG_CAPTION or C.ROLE_FLAG_DESCRIBES_MUSIC_AND_SOUND
+            ) ?: 0) != 0 || embeddedSdhLabel.containsMatchIn(description)
+            val forced = (format?.selectionFlags?.and(C.SELECTION_FLAG_FORCED) ?: 0) != 0 ||
+                embeddedForcedLabel.containsMatchIn(description)
+            return sdh to forced
+        }
+
         internal fun subtitlePriority(
             sub: SubtitleData, stremioRanks: Map<*, *>?,
             tracks: Map<String, Pair<Tracks.Group, Int>> = emptyMap()
@@ -192,11 +201,7 @@ internal class SubtitleLanguageNormalizer(private val application: Application) 
             }
             val format = tracks[sub.url]?.let { (group, index) -> group.getTrackFormat(index) }
             val description = listOfNotNull(sub.nameSuffix, format?.label).joinToString(" ")
-            val sdh = (format?.roleFlags?.and(
-                C.ROLE_FLAG_CAPTION or C.ROLE_FLAG_DESCRIBES_MUSIC_AND_SOUND
-            ) ?: 0) != 0 || embeddedSdhLabel.containsMatchIn(description)
-            val forced = (format?.selectionFlags?.and(C.SELECTION_FLAG_FORCED) ?: 0) != 0 ||
-                embeddedForcedLabel.containsMatchIn(description)
+            val (sdh, forced) = embeddedFlags(format, description)
             return when {
                 sdh -> 2L
                 forced -> 1L

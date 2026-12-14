@@ -699,9 +699,25 @@ internal class ElevatePlayerPanel(
         // Account for 1000 ms of reaction time at the current playback speed.
         val reactionMs = if (player?.isPlaying == true) (1_000L * player.playbackParameters.speed).toLong() else 0L
         val heardAt = (position - reactionMs).coerceAtLeast(0L)
-        offsetInput.setText((cue.startTimeMs - heardAt).toString())
+        updateDisplayedOffset()
+        offsetInput.setText((cue.startTimeMs - heardAt + displayedAuto).toString())
     }
     private var syncActiveCue = -1
+    private var displayedAuto = 0L
+    private var writingSyncOffset = false
+    private fun autoOffset() = ElevateSubtitleRefreshHook.active()?.autoOffset(fragment) ?: 0L
+
+    private fun updateDisplayedOffset(force: Boolean = false) {
+        val auto = autoOffset()
+        if (!force && displayedAuto == auto) return
+        if (!force && offsetInput.text.toString().toLongOrNull() == null) return
+        displayedAuto = auto
+        val total = fragment.player.getSubtitleOffset() + auto
+        if (offsetInput.text.toString() == total.toString()) return
+        writingSyncOffset = true
+        try { offsetInput.setText(total.toString()) } finally { writingSyncOffset = false }
+    }
+
     private val syncProgressTick = object : Runnable {
         override fun run() {
             if (!inSync || !syncList.isShown || fragment.view !== root ||
@@ -711,7 +727,9 @@ internal class ElevatePlayerPanel(
         }
     }
     private fun updateSyncPosition() {
-        if (!inSync || syncAdapter.itemCount == 0) return
+        if (!inSync) return
+        updateDisplayedOffset()
+        if (syncAdapter.itemCount == 0) return
         val time = (fragment.player.getPosition() ?: 0L) + fragment.player.getSubtitleOffset()
         syncAdapter.updateTime(time)
         val active = syncAdapter.getLatestActiveItem(time)
@@ -751,19 +769,24 @@ internal class ElevatePlayerPanel(
         override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
         override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
             val amount = s?.toString()?.toLongOrNull() ?: return
-            if (fragment.player.getSubtitleOffset() != amount) {
-                fragment.player.setSubtitleOffset(amount)
+            val manual = amount - displayedAuto
+            if (!writingSyncOffset && fragment.player.getSubtitleOffset() != manual) {
+                fragment.player.setSubtitleOffset(manual)
                 ElevateSubtitleRefreshHook.active()?.refreshAppearance()
                 refreshNativeSubtitleOutput()
             }
-            val time = (fragment.player.getPosition() ?: 0L) + amount
+            val time = (fragment.player.getPosition() ?: 0L) + fragment.player.getSubtitleOffset()
             offsetHint.text = when {
                 amount > 0 -> ctx.getString(R.string.subtitle_offset_extra_hint_before_format, amount)
                 amount < 0 -> ctx.getString(R.string.subtitle_offset_extra_hint_later_format, -amount)
                 else -> ctx.getString(R.string.subtitle_offset_extra_hint_none_format)
             }
-            syncAdapter.updateTime(time)
-            syncList.scrollToPosition(syncAdapter.getLatestActiveItem(time))
+            // The existing progress/seek callbacks already update the list
+            // after a programmatic display change; do not scroll it twice.
+            if (!writingSyncOffset) {
+                syncAdapter.updateTime(time)
+                syncList.scrollToPosition(syncAdapter.getLatestActiveItem(time))
+            }
         }
         override fun afterTextChanged(s: Editable?) = Unit
     }
@@ -801,7 +824,9 @@ internal class ElevatePlayerPanel(
             ?.supportsChangeAnimations = false
         fun increment(id: Int, millis: Long) {
             nativeSync.findViewById<View>(id)?.setOnClickListener {
-                val current = offsetInput.text.toString().toLongOrNull() ?: 0L
+                updateDisplayedOffset()
+                val current = offsetInput.text.toString().toLongOrNull()
+                    ?: (fragment.player.getSubtitleOffset() + displayedAuto)
                 offsetInput.setText((current + millis).toString())
             }
         }
@@ -814,7 +839,8 @@ internal class ElevatePlayerPanel(
         (nativeSync.findViewById<View>(R.id.reset_btt)?.parent as? LinearLayout)
             ?.gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
         nativeSync.findViewById<View>(R.id.reset_btt)?.setOnClickListener {
-            offsetInput.setText("0")
+            updateDisplayedOffset(force = true)
+            offsetInput.setText(displayedAuto.toString())
         }
         nativeSync.findViewById<View>(R.id.cancel_btt)?.setOnClickListener {
             if (fragment.player.getSubtitleOffset() != offsetBeforeSync) {
@@ -1580,7 +1606,8 @@ internal class ElevatePlayerPanel(
 
     private fun updateSyncCues() {
         if (!inSync) return
-        val refreshed = ElevateSubtitleRefreshHook.active()?.refreshedCues()
+        updateDisplayedOffset()
+        val refreshed = ElevateSubtitleRefreshHook.active()?.refreshedCues(fragment)
         val selected = fragment.player.getCurrentPreferredSubtitle()
         val activePlayer = fragment.playerView?.player
         if (syncCueRetryUrl != selected?.url || syncCueRetryPlayer !== activePlayer) {
@@ -1649,7 +1676,7 @@ internal class ElevatePlayerPanel(
                 if (body.paddingBottom != inset) body.setPadding(0, 0, 0, inset)
             }
         }
-        offsetInput.setText(fragment.player.getSubtitleOffset().toString())
+        updateDisplayedOffset(force = true)
         updateSyncCues()
     }
 

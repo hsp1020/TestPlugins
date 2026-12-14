@@ -89,6 +89,7 @@ import com.lagradost.cloudstream3.ui.settings.Globals.isLayout
 import com.lagradost.cloudstream3.utils.UIHelper.navigate
 import com.lagradost.cloudstream3.utils.UIHelper.colorFromAttribute
 import kotlin.math.roundToInt
+import kotlin.math.roundToLong
 import android.widget.AdapterView
 import android.widget.ArrayAdapter
 import android.widget.HeaderViewListAdapter
@@ -348,6 +349,29 @@ internal class ElevateSubtitleController(
     private var attemptedUrl: String? = null
     private var references: List<ElevateHostAccess.SyncTrack>? = null
     private var corrected: ElevateSubtitleRefreshRegistry.Prepared? = null
+    private var correctedFit: AutomaticSubtitleSync.Fit? = null
+
+    // Retimed cues already contain the automatic correction. The host offset
+    // always stays manual-only; the UI uses the inverse timeline displacement.
+    fun autoOffset(candidate: GeneratorPlayer): Long? {
+        if (candidate !== fragment || !autoEnabled) return null
+        val result = corrected ?: return null
+        val fit = correctedFit ?: return null
+        val url = candidate.player.getCurrentPreferredSubtitle()?.url ?: return null
+        if (attemptedUrl != url || !refreshedOverlay.usesTimeline(candidate, url, result.timeline)) return null
+        if (preview?.let { it.allowed() && refreshedOverlay.isAttached(candidate, it.url) } == true) return null
+        val position = (candidate.player.getPosition() ?: return null) + candidate.player.getSubtitleOffset()
+        val cues = result.cues
+        if (cues.isEmpty()) return null
+        var lo = 0
+        var hi = cues.size
+        while (lo < hi) {
+            val mid = (lo + hi) ushr 1
+            if (cues[mid].startTimeMs <= position) lo = mid + 1 else hi = mid
+        }
+        val shift = fit.shifts[(lo - 1).coerceAtLeast(0)]
+        return ((position - shift) / fit.rate - position).roundToLong()
+    }
 
     private fun resetAlignment(sourceChanged: Boolean = false) {
         if (corrected != null) SubtitleSwitchDiagnostics.log("AUTO_SYNC_RESET",
@@ -356,6 +380,7 @@ internal class ElevateSubtitleController(
         autoJob = null
         attemptedUrl = null
         corrected = null
+        correctedFit = null
         if (sourceChanged) references = null
     }
 
@@ -366,7 +391,13 @@ internal class ElevateSubtitleController(
         val restore = corrected != null
         resetAlignment(true)
         if (restore) refreshedOverlay.detach()
-        if (fragment != null) updateRefreshedSubtitle()
+        fragment?.let { target ->
+            updateRefreshedSubtitle()
+            if (restore) {
+                selected(target)?.let { panelListener?.invoke(target, it) }
+                refreshedOffsetDialog?.takeIf { it.isShowing }?.let(::showRefreshedCuesInOffsetDialog)
+            }
+        }
     }
 
     private fun alignSelected(f: GeneratorPlayer) {
@@ -396,7 +427,13 @@ internal class ElevateSubtitleController(
             "id=$key generation=$epoch elapsedMs=${SystemClock.elapsedRealtime() - started} $data")
         val ids = if (references == null) SubtitleLanguageNormalizer.textTracks(media.currentTracks)
             .mapNotNull { (id, track) -> id.toIntOrNull()?.let {
-                it to track.first.getTrackFormat(track.second).language
+                val format = track.first.getTrackFormat(track.second)
+                val suffix = vm.state.subtitles.firstOrNull { sub ->
+                    sub.origin == SubtitleOrigin.EMBEDDED_IN_VIDEO && sub.url == id
+                }?.nameSuffix
+                val (sdh, forced) = SubtitleLanguageNormalizer.embeddedFlags(format,
+                    listOfNotNull(suffix, format.label).joinToString(" "))
+                it to ElevateHostAccess.SyncTrackInfo(format.language, sdh, forced)
             } }.toMap() else emptyMap()
         trace("START", "lang=${sub.languageCode} cachedRefs=${references != null} tracks=$ids")
         attemptedUrl = url
@@ -422,33 +459,10 @@ internal class ElevateSubtitleController(
                 if (cached == null) cacheResult(url, raw)
                 val result = kotlinx.coroutines.withContext(Dispatchers.Default) {
                     val starts = LongArray(raw.cues.size) { raw.cues[it].startTimeMs }
-                    var best: AutomaticSubtitleSync.Fit? = null
-                    var conflict = false
-                    var chosen = -1
-                    for ((i, ref) in refs.withIndex()) {
-                        if ((0 until i).any { refs[it].starts.contentEquals(ref.starts) }) {
-                            trace("TRACK", "track=${ref.id} reason=duplicate")
-                            continue
-                        }
-                        val fit = AutomaticSubtitleSync.align(starts, ref.starts) { reason ->
-                            trace("TRACK", "track=${ref.id} rejected=$reason")
-                        } ?: continue
-                        trace("TRACK", "track=${ref.id} score=${fit.score} rate=${fit.rate}")
-                        val previous = best
-                        if (previous == null || fit.score > previous.score + .05) {
-                            best = fit
-                            chosen = ref.id
-                            conflict = false
-                        } else if (fit.score >= previous.score - .05 && starts.indices.any {
-                                kotlin.math.abs(fit.time(starts[it], it) - previous.time(starts[it], it)) > 900
-                            }) conflict = true
-                        if (fit.score >= .85 && !conflict) break
-                    }
-                    if (conflict || best == null) {
-                        trace("STOP", if (conflict) "reason=conflict" else "reason=no-match")
-                        return@withContext null
-                    }
-                    val fit = best
+                    val (reference, fit) = AutomaticSubtitleSync.choose(starts, refs) {
+                        trace("TRACK", it)
+                    } ?: return@withContext null
+                    val chosen = reference.id
                     val sections = buildString {
                         for (i in starts.indices) if (i == 0 || fit.shifts[i] != fit.shifts[i - 1]) {
                             append(" ${starts[i]}:${fit.shifts[i]}")
@@ -463,13 +477,15 @@ internal class ElevateSubtitleController(
                         cue.copy(startTimeMs = fit.time(cue.startTimeMs, i), endTimeMs = fit.time(cue.endTimeMs, i))
                     }
                     raw.copy(cues = cues, timeline = SubtitleTimeline(
-                        LongArray(cues.size) { cues[it].startTimeMs }, LongArray(cues.size) { cues[it].endTimeMs }))
+                        LongArray(cues.size) { cues[it].startTimeMs }, LongArray(cues.size) { cues[it].endTimeMs })) to fit
                 } ?: return@launch
-                if (!current() || cachedCues(url, analysis = true) !== raw || !result.matchesDrawingPolicy())
+                val (prepared, fit) = result
+                if (!current() || cachedCues(url, analysis = true) !== raw || !prepared.matchesDrawingPolicy())
                     return@launch trace("STOP", "reason=stale-result")
-                corrected = result
-                applyOutput(f, url, result)
-                trace("OUTPUT", "timelineActive=${refreshedOverlay.usesTimeline(f, url, result.timeline)} " +
+                correctedFit = fit
+                corrected = prepared
+                applyOutput(f, url, prepared)
+                trace("OUTPUT", "timelineActive=${refreshedOverlay.usesTimeline(f, url, prepared.timeline)} " +
                     "positionMs=${media.currentPosition} manualMs=${f.player.getSubtitleOffset()}")
                 panelListener?.invoke(f, url)
                 refreshedOffsetDialog?.takeIf { it.isShowing }?.let(::showRefreshedCuesInOffsetDialog)
@@ -525,6 +541,14 @@ internal class ElevateSubtitleController(
         when (method.name) {
             "onEvents" -> {
                 updateRefreshedSubtitle()
+                refreshedOffsetDialog?.takeIf { it.isShowing }?.let { dialog ->
+                    val previous = nativeSyncState?.takeIf { it.dialog.get() === dialog }
+                        ?.let { it.auto.takeIf { _ -> it.active } }
+                    syncNativeOffset(dialog)
+                    val next = nativeSyncState?.takeIf { it.dialog.get() === dialog }
+                        ?.let { it.auto.takeIf { _ -> it.active } }
+                    if (previous != next) showRefreshedCuesInOffsetDialog(dialog)
+                }
                 switchProbe.sample("EVENTS")
                 null
             }
@@ -928,17 +952,69 @@ internal class ElevateSubtitleController(
     private val dialogField get() = ElevateHostAccess.sourceDialog
     private val offsetDialogField get() = ElevateHostAccess.subtitleDialog
 
+    private class NativeSyncState(val dialog: java.lang.ref.WeakReference<Dialog>,
+                                  var auto: Long = 0L, var active: Boolean = false)
+    private var nativeSyncState: NativeSyncState? = null
+
+    // The native dialog is paused and applies its edit only on Apply.
+    // Keep its existing watcher, buttons and dismiss callback.
+    private fun syncNativeOffset(dialog: Dialog) {
+        val target = fragment ?: return
+        val input = dialog.findViewById<android.widget.EditText>(R.id.subtitle_offset_input) ?: return
+        val auto = autoOffset(target)
+        var state = nativeSyncState?.takeIf { it.dialog.get() === dialog }
+        if (state == null) {
+            if (auto == null) return
+            val apply = dialog.findViewById<View>(R.id.apply_btt) ?: return
+            val reset = dialog.findViewById<View>(R.id.reset_btt) ?: return
+            val binding = NativeSyncState(java.lang.ref.WeakReference(dialog))
+            state = binding
+            nativeSyncState = binding
+            fun commit(manual: Long) {
+                if (fragment !== target || !dialog.isShowing) return
+                target.player.setSubtitleOffset(manual)
+                refreshAppearance()
+                dialog.dismiss()
+                target.player.seekTime(1L)
+            }
+            apply.setOnClickListener {
+                val total = input.text.toString().toLongOrNull()
+                commit(total?.minus(binding.auto) ?: target.player.getSubtitleOffset())
+            }
+            reset.setOnClickListener { commit(0L) }
+        }
+        val total = input.text.toString().toLongOrNull() ?: return
+        val next = auto ?: 0L
+        if (state.auto != next || state.active != (auto != null)) {
+            val manual = total - state.auto
+            state.auto = next
+            state.active = auto != null
+            input.setText((manual + next).toString())
+        }
+    }
+
     // Reuse the native offset adapter so its seek/offset and progress behavior stays intact.
     private fun showRefreshedCuesInOffsetDialog(dialog: Dialog) {
         val target = fragment ?: return
         val list = dialog.findViewById<RecyclerView>(R.id.subtitle_offset_recyclerview) ?: return
         val adapter = list.adapter as? SubtitleOffsetItemAdapter ?: return
-        val items = refreshedCues() ?: return
+        syncNativeOffset(dialog)
+        val active = autoOffset(target)
+        // The native adapter expects position + the displayed total. Express
+        // all corrected cues in that same coordinate space, so even clicking a
+        // cue in a different retimed section computes the right manual offset.
+        val hadAlignment = nativeSyncState?.dialog?.get() === dialog
+        val cues = refreshedCues(allowAnalysis = hadAlignment) ?: return
+        val items = if (active == null || active == 0L) cues
+            else cues.map { it.copy(startTimeMs = it.startTimeMs + active) }
         if (items.isEmpty()) return
         adapter.submitList(items)
         list.visibility = View.VISIBLE
         dialog.findViewById<View>(R.id.no_subtitles_loaded_notice)?.visibility = View.GONE
-        val position = (target.player.getPosition() ?: 0L) + target.player.getSubtitleOffset()
+        val offset = dialog.findViewById<android.widget.EditText>(R.id.subtitle_offset_input)
+            ?.text?.toString()?.toLongOrNull() ?: (target.player.getSubtitleOffset() + (active ?: 0L))
+        val position = (target.player.getPosition() ?: 0L) + offset
+        adapter.updateTime(position)
         val index = items.indexOfLast { it.startTimeMs <= position }.coerceAtLeast(0)
         list.post { if (dialog.isShowing && list.adapter === adapter) list.scrollToPosition(index) }
     }
@@ -1939,10 +2015,14 @@ internal class ElevateSubtitleController(
         return requestSubtitleRefresh(entry, button, retranslate)
     }
 
-    fun refreshedCues(candidate: GeneratorPlayer? = null): List<SubtitleCue>? {
+    fun refreshedCues(candidate: GeneratorPlayer? = null, allowAnalysis: Boolean = false): List<SubtitleCue>? {
         if (candidate != null && fragment !== candidate) return null
-        val url = fragment?.player?.getCurrentPreferredSubtitle()?.url ?: return null
-        return visibleCues(url)?.cues?.mapNotNull { segment ->
+        val target = fragment ?: return null
+        val url = target.player.getCurrentPreferredSubtitle()?.url ?: return null
+        val prepared = preview?.takeIf { it.url == url && it.allowed() && it.cues.matchesDrawingPolicy() }?.cues
+            ?: corrected?.takeIf { attemptedUrl == url && it.matchesDrawingPolicy() && autoOffset(target) != null }
+            ?: cachedCues(url, analysis = allowAnalysis)
+        return prepared?.cues?.mapNotNull { segment ->
             val lines = segment.cues.mapNotNull { it.text?.toString()?.takeIf(String::isNotBlank) }
             if (lines.isEmpty()) null else SubtitleCue(
                 segment.startTimeMs, (segment.endTimeMs - segment.startTimeMs).coerceAtLeast(1L), lines
@@ -1969,6 +2049,7 @@ internal class ElevateSubtitleController(
         observedPlayer = null
         selectedUrl = null
         clearRefreshState("player-detach")
+        nativeSyncState = null
         fragment = null
         model = null
         lastInstance = -1
@@ -2058,6 +2139,7 @@ internal class ElevateSubtitleRefreshHook(
     fun selectLateExternal(player: GeneratorPlayer, sub: SubtitleData) = controller.selectLateExternal(player, sub)
     fun releaseTranslationOverlay() = controller.releaseTranslationOverlay()
     fun refreshedCues(candidate: GeneratorPlayer? = null): List<SubtitleCue>? = controller.refreshedCues(candidate)
+    fun autoOffset(candidate: GeneratorPlayer) = controller.autoOffset(candidate)
     fun refreshAppearance() = controller.refreshAppearance()
     fun drawingFixChanged() = controller.drawingFixChanged()
     companion object {
