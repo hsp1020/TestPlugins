@@ -141,7 +141,7 @@ internal object AutomaticSubtitleSync {
                 } ?: continue
                 trace("track=${track.id} tier=$tier sdh=${track.info.sdh} score=${fit.score} rate=${fit.rate}")
                 fits += candidate to fit
-                // Do not bypass conflicting sources merely because one fit is strong.
+                // Only skip remaining comparisons when their onsets corroborate a strong fit.
                 // Cheaply confirm the mapped target against every untested source first.
                 if (fit.score >= .90 && index < candidates.lastIndex && !track.info.sdh) {
                     val mapped = onsets(LongArray(raw.size) { fit.time(raw[it], it) })
@@ -156,12 +156,6 @@ internal object AutomaticSubtitleSync {
                 (if (pair.first.track.info.sdh) .010 else 0.0)
             val best = fits.maxWithOrNull(compareBy<Pair<Candidate, Fit>> { quality(it) }
                 .thenBy { !it.first.track.info.sdh }.thenBy { it.first.suitability }) ?: continue
-            if (fits.any { other -> other !== best && quality(other) >= quality(best) - .05 &&
-                    raw.indices.any { i -> abs(other.second.time(raw[i], i) - best.second.time(raw[i], i)) > 900 }
-                }) {
-                trace("reason=conflict")
-                return null
-            }
             return best.first.track to best.second
         }
         trace("reason=no-match")
