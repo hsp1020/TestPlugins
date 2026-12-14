@@ -41,7 +41,7 @@ internal object AutomaticSubtitleSync {
         fun peak(from: Int, to: Int, center: Long, radius: Int, global: Boolean = false): Long? {
             val count = 2 * radius / BIN + 3
             bins.fill(0, 0, count)
-            var left = 0
+            var left = reference.binarySearch(scaled[from] + center - radius).let { if (it < 0) -it - 1 else it }
             val stride = maxOf(1, (to - from) / 180)
             for (i in from until to step stride) {
                 val low = scaled[i] + center - radius
@@ -82,72 +82,87 @@ internal object AutomaticSubtitleSync {
             return residuals[n / 2]
         }
 
+        // A short pre-title scene can be outvoted by the dialogue after a break.
+        val breaks = (1 until target.size).filter { target[it] - target[it - 1] >= 12_000 }
+            .sortedByDescending { target[it] - target[it - 1] }.take(12)
         var winner: Fit? = null
         for (rate in rates) {
             context.ensureActive()
             for (i in target.indices) scaled[i] = (target[i] * rate).roundToLong()
-            val delay = peak(0, target.size, 0, RANGE, global = true) ?: continue
-            val hits = matches(0, target.size, delay)
-            if (hits < maxOf(16, minOf(reference.size, target.size) / 4)) continue
-            val base = delay + median(hits)
-            val shifts = LongArray(target.size) { base }
+            val delay = peak(0, target.size, 0, RANGE, global = true)
+            val hits = if (delay == null) 0 else matches(0, target.size, delay)
+            val anchored = delay != null && hits >= maxOf(16, minOf(reference.size, target.size) / 4)
+            val candidates = mutableListOf<Long>()
+            if (delay != null && anchored) candidates.add(delay + median(hits))
+            if (!anchored && breaks.isEmpty()) continue
             val blocks = maxOf(1, target.size / BLOCK)
 
-            // Pool evidence across blocks before classifying weak or split dialogue.
-            val candidates = mutableListOf(base)
+            // Seek evidence on each side of long silences as well as in regular
+            // windows. A silence alone never causes a timing change.
+            fun consider(lo: Int, hi: Int, wide: Boolean = false) {
+                if (hi - lo < 16 || candidates.size >= 5) return
+                val base = candidates.firstOrNull()
+                fun probe(center: Long, radius: Int): Boolean {
+                    val local = peak(lo, hi, center, radius) ?: return false
+                    if (candidates.any { abs(local - it) < 650 }) return true
+                    val n = matches(lo, hi, local)
+                    if (n < maxOf(10, (hi - lo) / 3)) return false
+                    val shift = local + median(n)
+                    if (base == null || n >= matches(lo, hi, base) + 5) candidates.add(shift)
+                    return true
+                }
+                if (base != null && probe(base, 120_000)) return
+                if (base == null || wide) probe(0, RANGE)
+            }
+            for (edge in breaks) {
+                context.ensureActive()
+                val wide = target[edge] - target[edge - 1] >= 45_000
+                if (!anchored && !wide) continue
+                consider(maxOf(0, edge - BLOCK), edge, wide)
+                consider(edge, minOf(target.size, edge + BLOCK), wide)
+            }
+            if (!anchored && candidates.size < 2) continue
+            val shifts = LongArray(target.size) { candidates.first() }
             for (b in 0 until blocks) {
                 context.ensureActive()
-                val lo = maxOf(0, b * target.size / blocks - 24)
-                val hi = minOf(target.size, (b + 1) * target.size / blocks + 24)
-                val local = peak(lo, hi, base, 120_000) ?: continue
-                if (candidates.any { abs(local - it) < 650 }) continue
-                val n = matches(lo, hi, local)
-                if (n < 14) continue
-                val shift = local + median(n)
-                if (n >= matches(lo, hi, base) + 5 && candidates.size < 5) candidates.add(shift)
+                consider(maxOf(0, b * target.size / blocks - 24),
+                    minOf(target.size, (b + 1) * target.size / blocks + 24))
             }
-            if (candidates.size > 1) for (b in 0 until blocks) {
-                val start = b * target.size / blocks
-                val end = (b + 1) * target.size / blocks
-                val lo = maxOf(0, start - 12)
-                val hi = minOf(target.size, end + 12)
-                var best = matches(lo, hi, base) + 3
-                for (k in 1 until candidates.size) {
-                    val n = matches(lo, hi, candidates[k])
-                    if (n > best) {
-                        best = n
-                        shifts.fill(candidates[k], start, end)
+            if (candidates.size > 1) {
+                // Best cumulative onset support for each possible offset. Penalize
+                // switching to keep isolated sound effects from creating cuts.
+                val count = candidates.size
+                val path = ByteArray(target.size * count)
+                val scores = IntArray(count)
+                val next = IntArray(count)
+                for (i in target.indices) {
+                    if (i % 256 == 0) context.ensureActive()
+                    val gap = if (i == 0) 0L else scaled[i] - scaled[i - 1]
+                    val cost = if (gap >= 12_000) 900 else 2100
+                    for (k in candidates.indices) {
+                        val t = scaled[i] + candidates[k]
+                        var best = scores[k]
+                        var prev = k
+                        for (p in candidates.indices) {
+                            if (scores[p] - cost > best && candidates[p] - candidates[k] <= gap) {
+                                best = scores[p] - cost
+                                prev = p
+                            }
+                        }
+                        val j = reference.binarySearch(t)
+                        val pos = if (j >= 0) j else -j - 1
+                        val distance = minOf(reference.getOrNull(pos)?.minus(t) ?: 300L,
+                            t - (reference.getOrNull(pos - 1) ?: (t - 300)))
+                        next[k] = best + (300 - distance).coerceAtLeast(0).toInt()
+                        path[i * count + k] = prev.toByte()
                     }
+                    next.copyInto(scores)
                 }
-            }
-            // Move each provisional block edge to the strongest change in onset support.
-            fun support(i: Int, shift: Long): Int {
-                val t = scaled[i] + shift
-                val j = reference.binarySearch(t)
-                if (j >= 0) return 300
-                val k = -j - 1
-                val d = minOf(reference.getOrNull(k)?.minus(t) ?: 300L,
-                    t - (reference.getOrNull(k - 1) ?: (t - 300)))
-                return (300 - d).coerceAtLeast(0).toInt()
-            }
-            for (b in 1 until blocks) {
-                val edge = b * target.size / blocks
-                val left = shifts[edge - 1]
-                val right = shifts[edge]
-                if (left == right) continue
-                val lo = maxOf(0, edge - 40)
-                val hi = minOf(target.size, edge + 40)
-                var sum = 0
-                var best = Int.MIN_VALUE
-                var cut = edge
-                for (i in lo until hi) {
-                    sum += support(i, left) - support(i, right)
-                    // A negative step must fit in a real gap in the external track.
-                    if (i + 1 < target.size && scaled[i] + left > scaled[i + 1] + right) continue
-                    if (sum > best) { best = sum; cut = i + 1 }
+                var k = scores.indices.maxBy { scores[it] }
+                for (i in target.indices.reversed()) {
+                    shifts[i] = candidates[k]
+                    k = path[i * count + k].toInt()
                 }
-                shifts.fill(left, lo, cut)
-                shifts.fill(right, cut, hi)
             }
             if ((1 until target.size).any { scaled[it] + shifts[it] < scaled[it - 1] + shifts[it - 1] }) continue
             var score = 0.0
@@ -158,7 +173,7 @@ internal object AutomaticSubtitleSync {
                 var end = start + 1
                 while (end < target.size && shifts[end] == shift) end++
                 val n = matches(start, end, shift)
-                if (n < 12) { score = 0.0; break }
+                if (n < 10) { score = 0.0; break }
                 for (i in 0 until n) score += 1.0 - abs(residuals[i]) / 750.0
                 sections++
                 start = end
