@@ -369,7 +369,7 @@ internal class ElevateMetadataSwap(
             ?.let { "https://image.tmdb.org/t/p/w780$it" }
         val backdrop = json.string("backdrop_path")?.takeIf { it.startsWith("/") }
             ?.let { "https://image.tmdb.org/t/p/original$it" }
-        val (logo, foreign) = MetaTrace.timed("SWAP_LOGO_TOTAL", id) { tmdbLogo(json, id, movie, locale, addonLogoPreferred) }
+        val (logo, foreign) = tmdbLogo(json, id, movie, locale, addonLogoPreferred)
         val year = json.string("release_date", "first_air_date")?.take(4)
             ?.takeIf { it.length == 4 && it.all(Char::isDigit) }
         val rating = json.optDouble("vote_average", Double.NaN).takeIf {
@@ -675,6 +675,8 @@ internal class ElevateMetadataSwap(
         private var rebuildingHost = false
         private val suppressedTrailers = emptyList<ExtractedTrailerData>()
         private var nativeTrailerBackup: List<ExtractedTrailerData>? = null
+        private var swappedNativeTrailers: List<ExtractedTrailerData>? = null
+        private var trailerJob: Job? = null
         private var metadata: Metadata? = null
         private var detailId: String? = null
         private var detailLocale: String = ""
@@ -754,6 +756,11 @@ internal class ElevateMetadataSwap(
         private val observer = Observer<Resource<ResultData>?> { state ->
             when (state) {
                 is Resource.Loading -> if (state !== pendingPage) {
+                    cancelTrailerPresentation()
+                    if (swappedNativeTrailers != null && model.trailers.value === swappedNativeTrailers)
+                        publishNativeTrailers(suppressedTrailers)
+                    swappedNativeTrailers = null
+                    nativeTrailerBackup = null
                     clearPresentation(model, clearPlayer = true)
                     job?.cancel()
                     resetMappingPrefetch()
@@ -799,9 +806,9 @@ internal class ElevateMetadataSwap(
             }
         }
         private val trailerObserver = Observer<List<ExtractedTrailerData>> { list ->
-            if (list === suppressedTrailers) return@Observer
+            if (list === suppressedTrailers || list === swappedNativeTrailers) return@Observer
             nativeTrailerBackup = list
-            if (metadata != null && swapped != null) suppressNativeTrailers()
+            if (metadata != null && swapped != null) publishNativeTrailers(swappedNativeTrailers ?: suppressedTrailers)
         }
         private val episodeObserver = Observer<Resource<List<ResultEpisode>>?> { state ->
             when (state) {
@@ -900,7 +907,7 @@ internal class ElevateMetadataSwap(
         }
 
         private fun publishHostEpisodes(items: Map<Pair<Int, String>, ResultEpisode>) {
-            MetaTrace.timed("SWAP_HOST_INDEX_UPDATE", original?.url?.hashCode().toString()) { applyHostEpisodePresentation(items) }
+            applyHostEpisodePresentation(items)
             // Preserve the host's current page, season, sort order and watch state.
             val visible = originalEpisodes.orEmpty().map { episode ->
                 items[episode.id to episode.data]?.let { episode.withPresentation(it) } ?: episode
@@ -936,7 +943,6 @@ internal class ElevateMetadataSwap(
                 MutableLiveData<Resource<List<ResultEpisode>>?> ?: return
             finalPlotEpisodes = items.takeIf { finalForTranslation }
             live.value = Resource.Success(items)
-            MetaTrace.log("SWAP_UI", "key=${original?.url?.hashCode()} event=EPISODES_PUBLISHED count=${items.size} final=$finalForTranslation")
         }
 
         fun plotReady(episodes: Boolean): Boolean {
@@ -955,15 +961,61 @@ internal class ElevateMetadataSwap(
             live.value = items
         }
 
-        private fun suppressNativeTrailers() {
-            if (model.trailers.value !== suppressedTrailers)
-                nativeTrailers(suppressedTrailers)
+        private fun publishNativeTrailers(items: List<ExtractedTrailerData>) {
+            if (model.trailers.value !== items) nativeTrailers(items)
+        }
+
+        private fun cancelTrailerPresentation() {
+            trailerJob?.cancel()
+            trailerJob = null
+        }
+
+        fun refreshTrailerPresentation() {
+            cancelTrailerPresentation()
+            val resolved = metadata ?: return
+            val page = swapped ?: return
+            val generation = serial
+            val artwork = ElevateFeaturePrefs.enabled(application, ElevateFeature.ARTWORK_TRAILERS)
+            if (artwork || !LoadResponse.isTrailersEnabled) {
+                swappedNativeTrailers = null
+                publishNativeTrailers(suppressedTrailers)
+                return
+            }
+            swappedNativeTrailers?.let {
+                publishNativeTrailers(it)
+                return
+            }
+            publishNativeTrailers(suppressedTrailers)
+            val choices = resolved.trailers.distinctBy { it.url }.take(3)
+            if (choices.isEmpty()) return
+            trailerJob = scope.launch {
+                val extracted = choices.map { choice ->
+                    async {
+                        try {
+                            extractNativeTrailer(choice)
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (_: Exception) {
+                            null
+                        }
+                    }
+                }.awaitAll().filterNotNull().filter { it.mirros.isNotEmpty() }
+                if (generation != serial || swapped !== page || metadata !== resolved ||
+                    !fragment.isAdded || fragment.view == null ||
+                    ElevateFeaturePrefs.enabled(application, ElevateFeature.ARTWORK_TRAILERS) ||
+                    !LoadResponse.isTrailersEnabled) return@launch
+                swappedNativeTrailers = extracted
+                publishNativeTrailers(extracted)
+            }
         }
 
         private fun restoreNativeTrailers() {
+            cancelTrailerPresentation()
+            val owned = model.trailers.value === suppressedTrailers ||
+                model.trailers.value === swappedNativeTrailers
             val backup = nativeTrailerBackup
-            if (model.trailers.value === suppressedTrailers && backup != null)
-                nativeTrailers(backup)
+            swappedNativeTrailers = null
+            if (owned) nativeTrailers(backup ?: emptyList())
         }
 
         fun start() {
@@ -974,6 +1026,10 @@ internal class ElevateMetadataSwap(
 
         private fun update(page: ResultData) {
             // A fresh detail load can reuse the same URL after the old model was destroyed.
+            cancelTrailerPresentation()
+            if (swappedNativeTrailers != null && model.trailers.value === swappedNativeTrailers)
+                publishNativeTrailers(suppressedTrailers)
+            swappedNativeTrailers = null
             clearPresentation(model, clearPlayer = false)
             lastPlayerPresentation = null
             restoreHostEpisodePresentation()
@@ -1082,9 +1138,9 @@ internal class ElevateMetadataSwap(
                             !ids.animeIds && ids.simkl != null)
                             ElevateMediaIdentity.enrichSimkl(ids, movie) else ids
                         val aioTask = if (provider == "AIO") async {
-                            val raw = MetaTrace.timed("SWAP_AIO_LOAD", page.url.hashCode().toString()) { Addon.load(
+                            val raw = run { Addon.load(
                                 manifest, movie, aioIds, page.url, locale, policy == "true") }
-                            raw to MetaTrace.timed("SWAP_AIO_PARSE", page.url.hashCode().toString()) {
+                            raw to run {
                                 raw?.let { metadataFromAddon(it, includeActors, locale, preserveCrew) }
                             }
                         } else null
@@ -1092,9 +1148,9 @@ internal class ElevateMetadataSwap(
                             it.toLongOrNull()?.let { number -> number > 0 } == true &&
                                 page.syncData["metadata_tmdb_type"] == (if (movie) "movie" else "tv")
                         }
-                        val id = MetaTrace.timed("SWAP_ID_RESOLVE", page.url.hashCode().toString()) { aioIds.tmdb ?: hint ?: tmdbId(aioIds, movie) }
+                        val id = aioIds.tmdb ?: hint ?: tmdbId(aioIds, movie)
                         val tmdbTask = async {
-                            MetaTrace.timed("SWAP_TMDB_RAW", page.url.hashCode().toString()) {
+                            run {
                                 id?.let { ElevateTmdbMetadata.details(it, movie, locale,
                                     includeCredits = includeActors,
                                     requireCreators = includeActors && !movie && !preserveCrew) }
@@ -1157,8 +1213,7 @@ internal class ElevateMetadataSwap(
                 swapped = current.toPage(page, movie, includeActors)
                 pendingPage = null
                 swapped?.let(::publishSwap)
-                MetaTrace.log("SWAP_UI", "key=${page.url.hashCode()} id=$detailId provider=$provider event=PAGE_PUBLISHED")
-                suppressNativeTrailers()
+                refreshTrailerPresentation()
                 updateEpisodes()
             }
         }
@@ -1317,7 +1372,7 @@ internal class ElevateMetadataSwap(
                 base, nativeResponse, original?.syncData.orEmpty(), original?.url.orEmpty(),
                 detailId, detailLocale, fragment.context?.let(::tmdbAppLocale).orEmpty(), completeAio)
             episodeJob = scope.launch {
-                val resolution = MetaTrace.timed("SWAP_EPISODE_MAPPING", input.url.hashCode().toString()) {
+                val resolution = run {
                     ElevateEpisodeMapping.resolve(input, directPrefetch = directPrefetch, seasonPrefetch = seasonPrefetch)
                 }
                 val tmdbEpisodes = resolution.tmdbEpisodes
@@ -1449,6 +1504,7 @@ internal class ElevateMetadataSwap(
             clearPresentation(model, clearPlayer = restoreOriginal)
             ElevateEpisodeMapping.clear(model)
             job?.cancel()
+            cancelTrailerPresentation()
             resetMappingPrefetch()
             episodeJob?.cancel()
             serial++
@@ -1507,6 +1563,10 @@ internal class ElevateMetadataSwap(
 
     fun plotReady(fragment: Fragment, episodes: Boolean): Boolean =
         screens[fragment]?.plotReady(episodes) ?: false
+
+    fun refreshTrailerPresentation() {
+        screens.values.toList().forEach { it.refreshTrailerPresentation() }
+    }
 
     fun refresh() {
         if (lastPlayerPresentation?.matchesSettings() == false) lastPlayerPresentation = null

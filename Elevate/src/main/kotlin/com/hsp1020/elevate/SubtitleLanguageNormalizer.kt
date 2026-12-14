@@ -277,9 +277,9 @@ internal class SubtitleLanguageNormalizer(private val application: Application) 
         }
 
         // A temporary Media3 default must not block a late preferred subtitle.
-        private fun currentSelection(f: GeneratorPlayer, preferred: String, embedded: Boolean) =
+        private fun currentSelection(f: GeneratorPlayer, preferred: String) =
             f.player.getCurrentPreferredSubtitle()?.takeUnless {
-                embedded && it.origin == SubtitleOrigin.EMBEDDED_IN_VIDEO && !matchesPreference(it, preferred)
+                it.origin == SubtitleOrigin.EMBEDDED_IN_VIDEO && !matchesPreference(it, preferred)
             }
 
         internal fun supportedEmbedded(
@@ -438,7 +438,7 @@ internal class SubtitleLanguageNormalizer(private val application: Application) 
         internal fun nativeOptions(group: List<SubtitleData>) =
             group.sortedBy { it.nameSuffix.toIntOrNull() ?: 0 }
 
-        internal fun sortPopup(dialog: Dialog, vm: PlayerGeneratorViewModel, mediaTracks: Tracks?): Boolean {
+        internal fun sortPopup(dialog: Dialog, vm: PlayerGeneratorViewModel, mediaTracks: Tracks?, reorder: Boolean = true): Boolean {
             val list = dialog.findViewById<ListView>(R.id.sort_subtitles) ?: return false
             if (list.getTag(R.id.sort_subtitles) is PopupGroups) return true
             val wrapper = list.adapter
@@ -460,7 +460,7 @@ internal class SubtitleLanguageNormalizer(private val application: Application) 
             val activeRanks = activeStremioRanks(vm)
             val trackIndex = textTracks(mediaTracks)
             val ranks = grouped.map { group -> group.minOf { subtitlePriority(it, activeRanks, trackIndex) } }
-            val order = picker.order(rows, ranks)
+            val order = if (reorder) picker.order(rows, ranks) else rows.indices.toList()
             val titles = order.map { index ->
                 val old = texts[index + 1]
                 if (!picker.enabled || rows[index].name == old.toString()) old else rows[index].name.html()
@@ -627,9 +627,11 @@ internal class SubtitleLanguageNormalizer(private val application: Application) 
         val list = dialog.findViewById<ListView>(R.id.sort_subtitles) ?: return
         val options = dialog.findViewById<ListView>(R.id.sort_subtitles_options) ?: return
         if (options.adapter == null) return
-        if (ElevateFeaturePrefs.enabled(application, ElevateFeature.SUBTITLE_LANGUAGE_NAMES)) {
-            sortPopup(dialog, vm, f.playerView?.player?.currentTracks)
+        val panel = ElevateFeaturePrefs.enabled(application, ElevateFeature.PLAYER_PANEL)
+        if (panel || ElevateFeaturePrefs.enabled(application, ElevateFeature.SUBTITLE_LANGUAGE_NAMES)) {
+            sortPopup(dialog, vm, f.playerView?.player?.currentTracks, panel)
         }
+        if (!panel) return
         val originalClick = list.onItemClickListener ?: return
         clearSingleOptionDialog()
         singleDialog = dialog
@@ -844,15 +846,15 @@ internal class SubtitleLanguageNormalizer(private val application: Application) 
         onlineSelection?.cancel()
         if (vm.generator !is RepoLinkGenerator || vm.state.loading !is Resource.Success ||
             vm.state.subtitles.none { it.origin == SubtitleOrigin.URL }) return
-        if (!ElevateFeaturePrefs.enabled(application, ElevateFeature.SUBTITLE_LANGUAGE_NAMES) &&
-            !ElevateFeaturePrefs.enabled(application, ElevateFeature.PLAYER_PANEL)) return
+        if (!ElevateFeaturePrefs.enabled(application, ElevateFeature.PLAYER_PANEL)) return
         val instance = vm.state.instance
         onlineSelection = f.viewLifecycleOwner.lifecycleScope.launch {
             delay(150)
             // Source discovery may precede player creation. Wait for the initial tracks.
             for (attempt in 0 until 36) {
                 if (fragment !== f || model !== vm || vm.state.instance != instance ||
-                    manuallyChanged(f, instance)) return@launch
+                    manuallyChanged(f, instance) ||
+                    !ElevateFeaturePrefs.enabled(application, ElevateFeature.PLAYER_PANEL)) return@launch
                 val media = f.playerView?.player
                 if (media == null || media.currentTracks.groups.isEmpty()) {
                     delay(if (attempt < 8) 250L else 1000L)
@@ -862,14 +864,13 @@ internal class SubtitleLanguageNormalizer(private val application: Application) 
                     (ElevateHostAccess.subtitleDialog?.get(f) as? Dialog)?.isShowing == true) return@launch
                 val preferred = getAutoSelectLanguageTagIETF().trim().replace('_', '-')
                 if (preferred.isBlank() || preferred.equals("und", true)) return@launch
-                val embedded = ElevateFeaturePrefs.enabled(application, ElevateFeature.EMBEDDED_SUBTITLES)
-                val current = currentSelection(f, preferred, embedded)
+                val current = currentSelection(f, preferred)
                 if (current != null && (current.origin != SubtitleOrigin.URL ||
                         !matchesPreference(current, preferred))) return@launch
                 val ranks = activeStremioRanks(vm)
                 val tracks = textTracks(media.currentTracks)
                 val candidates = vm.state.subtitles.asSequence().filter { sub ->
-                    sub.origin == SubtitleOrigin.URL || (embedded && supportedEmbedded(sub, tracks))
+                    sub.origin == SubtitleOrigin.URL || supportedEmbedded(sub, tracks)
                 }
                 val best = automaticSubtitle(candidates, preferred, ranks, tracks) ?: return@launch
                 // EmbeddedSubtitleController owns the actual Media3 override.
@@ -896,7 +897,7 @@ internal class SubtitleLanguageNormalizer(private val application: Application) 
         vm: PlayerGeneratorViewModel, playerFragment: GeneratorPlayer,
         subtitles: Set<SubtitleData>, instance: Int
     ) {
-        if (vm.generator !is DownloadFileGenerator) return
+        if (!ElevateFeaturePrefs.enabled(application, ElevateFeature.PLAYER_PANEL) || vm.generator !is DownloadFileGenerator) return
         if (trackedSubtitleInstance != instance) {
             trackedSubtitleInstance = instance
             trackedDownloadedUrls = emptySet()
@@ -917,18 +918,19 @@ internal class SubtitleLanguageNormalizer(private val application: Application) 
         attempts: Int = 4
     ) {
         if (fragment !== playerFragment || vm.state.instance != instance ||
-            manuallyChanged(playerFragment, instance)) return
+            manuallyChanged(playerFragment, instance) ||
+            !ElevateFeaturePrefs.enabled(application, ElevateFeature.PLAYER_PANEL)) return
 
         val preferred = getAutoSelectLanguageTagIETF().trim().replace('_', '-')
         if (preferred.isBlank() || preferred.equals("und", true)) return
-        val embedded = ElevateFeaturePrefs.enabled(application, ElevateFeature.EMBEDDED_SUBTITLES)
-        if (currentSelection(playerFragment, preferred, embedded) != null) return
+        if (currentSelection(playerFragment, preferred) != null) return
         val tracks = textTracks(playerFragment.playerView?.player?.currentTracks)
         val candidates = vm.state.subtitles.asSequence().filter { sub ->
             sub.origin == SubtitleOrigin.DOWNLOADED_FILE ||
-                (embedded && sub.origin == SubtitleOrigin.EMBEDDED_IN_VIDEO)
+                supportedEmbedded(sub, tracks)
         }
         val chosen = automaticSubtitle(candidates, preferred, null, tracks) ?: return
+        if (chosen.origin == SubtitleOrigin.EMBEDDED_IN_VIDEO) return
         if (playerFragment.playerView?.player == null) {
             if (attempts > 0) playerFragment.view?.postDelayed({
                 selectLateOfflineSubtitle(vm, playerFragment, instance, attempts - 1)
@@ -940,9 +942,10 @@ internal class SubtitleLanguageNormalizer(private val application: Application) 
         }.getOrNull() ?: return
         if (selected) {
             val player = playerFragment.player
+            val wasPlaying = playerFragment.playerView?.player?.playWhenReady == true
             player.saveData()
             player.reloadPlayer(playerFragment.requireContext())
-            player.handleEvent(CSPlayerEvent.Play)
+            if (wasPlaying) player.handleEvent(CSPlayerEvent.Play)
         } else if (attempts > 0 &&
             playerFragment.player.getCurrentPreferredSubtitle() == null) {
             playerFragment.view?.postDelayed({
@@ -953,7 +956,8 @@ internal class SubtitleLanguageNormalizer(private val application: Application) 
 
     /** Discover external-download [CS-ID] subtitles for offline playback. */
     private fun scanExternalOfflineSubtitles(vm: PlayerGeneratorViewModel) {
-        if (vm.generator !is DownloadFileGenerator) return
+        if (!ElevateFeaturePrefs.enabled(application, ElevateFeature.EXTERNAL_DOWNLOADS) ||
+            vm.generator !is DownloadFileGenerator) return
         val meta = vm.state.generatorState?.meta as? ExtractorUri ?: return
         val id = meta.id ?: return
         val display = meta.displayName ?: return
@@ -994,7 +998,8 @@ internal class SubtitleLanguageNormalizer(private val application: Application) 
                             emptyMap(), SubtitleHelper.fromLanguageToTagIETF(language))
                     }
             }
-            if (found.isNotEmpty() && fragment === playerFragment && vm.state.instance == instance) {
+            if (found.isNotEmpty() && fragment === playerFragment && vm.state.instance == instance &&
+                ElevateFeaturePrefs.enabled(application, ElevateFeature.EXTERNAL_DOWNLOADS)) {
                 val existing = vm.state.subtitles.map { it.url }.toSet()
                 val fresh = found.filter { it.url !in existing }
                 if (fresh.isNotEmpty()) {
@@ -1019,7 +1024,9 @@ internal class SubtitleLanguageNormalizer(private val application: Application) 
         val state = vm.state
         scheduleOnlineSelection(vm, f)
         scanExternalOfflineSubtitles(vm)
-        if (state.subtitles.isEmpty()) return
+        val panel = ElevateFeaturePrefs.enabled(application, ElevateFeature.PLAYER_PANEL)
+        val localize = ElevateFeaturePrefs.enabled(application, ElevateFeature.SUBTITLE_LANGUAGE_NAMES)
+        if ((!panel && !localize) || state.subtitles.isEmpty()) return
         val ranks = stremioRanks()
         val stremio = ElevateHostAccess.isStremio(state.generatorState?.response?.apiName)
         val details = if (stremio) stremioDetailCache() else null
@@ -1047,11 +1054,13 @@ internal class SubtitleLanguageNormalizer(private val application: Application) 
                     }
                 }
                 localized
-            }.filter { selectableInPlayer(it, picker.enabled) }.distinctBy {
-                if (it.origin == SubtitleOrigin.EMBEDDED_IN_VIDEO) it.origin to it.url else it
+            }.let { items ->
+                if (!panel) items else items.filter { selectableInPlayer(it, picker.enabled) }.distinctBy {
+                    if (it.origin == SubtitleOrigin.EMBEDDED_IN_VIDEO) it.origin to it.url else it
+                }
             }
 
-            val changed = if (stremio) normalized else {
+            val changed = if (!panel || stremio) normalized else {
                 // Preserve the existing Elevate-only and other-provider behavior.
                 val replacements = HashMap<SubtitleData, SubtitleData>()
                 normalized.groupBy { it.originalName }.values.forEach { group ->

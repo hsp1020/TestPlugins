@@ -88,14 +88,13 @@ internal class ElevateActorHook(
     private suspend fun anilist(id: String): CastResult? {
         val now = System.currentTimeMillis()
         val flight = synchronized(anilistCache) {
-            MetaTrace.log("CAST_CACHE", "source=ANILIST id=$id state=${if (anilistCache[id]?.let { now - it.at in 0 until 43_200_000L } == true) "RAM" else if (anilistFlights[id] != null) "JOIN" else "MISS"}")
             anilistCache[id]?.takeIf { now - it.at in 0 until 43_200_000L }
                 ?.let {
                     return it.result
                 }
             anilistFlights[id] ?: io.async(start = CoroutineStart.LAZY) {
                 val rows = try {
-                    MetaTrace.timed("CAST_ANILIST", id) { id.toIntOrNull()?.let { ElevateAniListActors.cast(it) }.orEmpty() }
+                    run { id.toIntOrNull()?.let { ElevateAniListActors.cast(it) }.orEmpty() }
                 } catch (cancelled: CancellationException) { throw cancelled }
                   catch (_: ElevateAniListActors.RateLimited) {
                     return@async synchronized(anilistCache) { anilistCache[id]?.result }
@@ -109,7 +108,7 @@ internal class ElevateActorHook(
                     }
                 } else {
                     val cast = try {
-                        MetaTrace.timed("CAST_ANILIST_NATIVE_FALLBACK", id) { AccountManager.aniListApi.load(null, id)?.actors }
+                        AccountManager.aniListApi.load(null, id)?.actors
                     }
                     catch (cancelled: CancellationException) { throw cancelled }
                     catch (_: Exception) { null }
@@ -147,7 +146,7 @@ internal class ElevateActorHook(
                     ElevateTmdbMetadata.details(id, false, locale, requireCreators = true)
                         ?.optJSONArray("created_by")
                 } else null
-                val credits = MetaTrace.timed("CAST_TMDB_CREDITS", "$id:$season:$locale") {
+                val credits = run {
                     if (movie) ElevateTmdbMetadata.credits(id, true, locale)
                     else season?.let { ElevateTmdbMetadata.aggregateCredits(id, it, locale) }
                         ?: ElevateTmdbMetadata.aggregateCredits(id, null, locale)
@@ -155,7 +154,7 @@ internal class ElevateActorHook(
                 credits to (knownCreators ?: creatorTask?.await())
             }
             if (json == null) return null
-            MetaTrace.timed("CAST_TMDB_PARSE", "$id:$season") { withContext(Dispatchers.Default) {
+            run { withContext(Dispatchers.Default) {
                 val pairs = ArrayList<Pair<ActorData, ElevateActorPersonRef>>()
                 for ((obj, job) in ElevateTmdbMetadata.representativeCrew(json, creators, movie, !movie)) {
                     val name = creditPersonName(obj) ?: continue
@@ -208,7 +207,7 @@ internal class ElevateActorHook(
         }
         suspend fun lookupAnimeMapped(source: String, id: String): CastResult? {
             if (!attemptedAnimeIds.add(source to id)) return null
-            val mapped = MetaTrace.timed("CAST_ID_MAP", "$source:$id") {
+            val mapped = run {
                 ElevateAnimeIdResolver.resolve(source, id, "CAST")
             }
             return mapped?.anilist?.let { lookupAniList(it) }
@@ -254,7 +253,6 @@ internal class ElevateActorHook(
             ?.takeIf { it.anilist != null || it.mal != null }
         if (!movie && supplied?.anilist != null)
             lookupAniList(supplied.anilist)?.let { return it }
-        MetaTrace.log("CAST_ROUTE", "key=${page.url.hashCode()} season=$selectedSeason nativeAnime=$nativeAnime supplied=${supplied != null} localAnilist=$seasonAnilist localMal=$seasonMal localKitsu=$seasonKitsu")
         val simklMapping = if (!nativeAnime && supplied == null)
             ElevateMediaIdentity.simklMapping(
                 ElevateMediaIdentity.Ids(imdb = ids.imdb, tmdb = ids.tmdb, simkl = ids.simkl), movie)
@@ -339,7 +337,6 @@ internal class ElevateActorHook(
             return tmdb(id, movie, locale, tmdbSeason, creators)
         }
         for (candidate in options) {
-            val candidateStarted = MetaTrace.now()
             val result = when (candidate) {
                 "anilist" -> ids.anilist?.let { lookupAniList(it) }
                 "imdbSeason" -> if (!movie && selectedSeason != null && ids.imdb != null) {
@@ -359,7 +356,6 @@ internal class ElevateActorHook(
                 else -> if (candidate in ElevateMediaIdentity.animePrefixes)
                     sourceIds[candidate]?.let { lookupAnimeMapped(candidate, it) } else null
             }
-            MetaTrace.log("CAST_ROUTE", "key=${page.url.hashCode()} season=$selectedSeason source=$candidate result=${result != null} ms=${MetaTrace.now() - candidateStarted}")
             if (result != null) return result
         }
         return null
@@ -632,7 +628,7 @@ internal class ElevateActorHook(
             }
             loadJob = main.launch {
                 val loaded = try {
-                    MetaTrace.timed("CAST_RESOLVE", "${page.url.hashCode()}:$season") { resolve(page, response, ids, season, multiSeason,
+                    run { resolve(page, response, ids, season, multiSeason,
                         tmdbAppLocale(fragment.requireContext())) }
                 } catch (cancelled: CancellationException) {
                     throw cancelled
@@ -643,7 +639,6 @@ internal class ElevateActorHook(
                 val fallback = page.actors?.takeIf { it.isNotEmpty() }
                     ?: response?.actors.orEmpty()
                 val resolved = loaded ?: CastResult(fallback, null)
-                MetaTrace.log("CAST_APPLY", "key=${page.url.hashCode()} season=$season route=${if (loaded != null) "ENHANCED" else "NATIVE_FALLBACK"} count=${resolved.actors.size}")
                 val actors = resolved.actors.map { row ->
                     val actor = row.actor.takeIf { !it.image.isNullOrBlank() }
                         ?: row.actor.copy(image = noActorImage)
@@ -675,7 +670,7 @@ internal class ElevateActorHook(
                 castText?.visibility = if (castEnabled() && loaded == null &&
                     actors.isEmpty() && page.actorsText != null)
                     View.VISIBLE else View.GONE
-                list.post { attachClicks(); MetaTrace.log("CAST_UI_POST", "key=${page.url.hashCode()} season=$season count=${actors.size}") }
+                list.post { attachClicks() }
             }
         }
         fun render() = attachClicks()

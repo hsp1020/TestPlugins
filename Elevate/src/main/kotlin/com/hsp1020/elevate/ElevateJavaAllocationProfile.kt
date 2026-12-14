@@ -1,5 +1,7 @@
 package com.hsp1020.elevate
 
+import android.app.Activity
+import android.app.Application
 import android.app.ActivityManager
 import android.content.Context
 import android.os.Build
@@ -62,7 +64,37 @@ internal object ElevateJavaAllocationProfile {
     private var sampleIndex = 0
     private var lastGc: LongArray? = null
 
-    fun initialize(context: Context) {
+    private var samplingApplication: Application? = null
+    private val samplingLifecycle = object : Application.ActivityLifecycleCallbacks {
+        override fun onActivityPreDestroyed(activity: Activity) {
+            ReceiverRegistrationTrace.snapshot(activity, "PRE_DESTROY")
+        }
+        override fun onActivityDestroyed(activity: Activity) {
+            ReceiverRegistrationTrace.snapshot(activity, "DESTROYED")
+            checkpoint(activity.applicationContext, "ACTIVITY_DESTROY")
+        }
+        override fun onActivityResumed(activity: Activity) {
+            ReceiverRegistrationTrace.snapshot(activity, "RESUMED")
+        }
+        override fun onActivityStopped(activity: Activity) {
+            checkpoint(activity.applicationContext, "ACTIVITY_STOP")
+        }
+        override fun onActivityCreated(activity: Activity, state: Bundle?) = Unit
+        override fun onActivityStarted(activity: Activity) = Unit
+        override fun onActivityPaused(activity: Activity) = Unit
+        override fun onActivitySaveInstanceState(activity: Activity, state: Bundle) = Unit
+    }
+
+    private fun releaseRegistration() {
+        val manager = service
+        val callback = listener
+        if (manager != null && callback != null)
+            runCatching { manager.unregisterForAllProfilingResults(callback) }
+        service = null
+        listener = null
+    }
+
+    private fun initialize(context: Context) {
         if (Build.VERSION.SDK_INT < 35) return
         synchronized(lock) {
             if (service != null) return
@@ -127,6 +159,10 @@ internal object ElevateJavaAllocationProfile {
         lastGc = null
         System.setProperty(RUN_PROPERTY, tag)
         ReceiverRegistrationTrace.start(tag)
+        (context.applicationContext as? Application)?.let {
+            it.registerActivityLifecycleCallbacks(samplingLifecycle)
+            samplingApplication = it
+        }
         logHeap("PROFILE_START", tag, context)
         val executor = Executors.newSingleThreadScheduledExecutor { task ->
             Thread(task, "ElevateMemorySampler").apply { isDaemon = true }
@@ -143,6 +179,8 @@ internal object ElevateJavaAllocationProfile {
     }
 
     private fun stopSampling() {
+        samplingApplication?.unregisterActivityLifecycleCallbacks(samplingLifecycle)
+        samplingApplication = null
         sampler?.shutdownNow()
         sampler = null
         ReceiverRegistrationTrace.stop()
@@ -203,6 +241,7 @@ internal object ElevateJavaAllocationProfile {
                 stopRequested = false
                 traceFile = null
                 dumping = false
+                releaseRegistration()
                 state = "Request failed: " + error.javaClass.simpleName
                 Log.w(TAG, state, error)
                 state
@@ -315,6 +354,7 @@ internal object ElevateJavaAllocationProfile {
             awaitingResult = false
             stopSignal = null
             dumping = false
+            releaseRegistration()
             Triple(state, timing, traceOk || heapOk)
         }
         val (message, timing, anyFile) = summary
@@ -546,13 +586,7 @@ internal object ElevateJavaAllocationProfile {
         synchronized(lock) {
             stopSignal?.cancel()
             stopSignal = null
-            val manager = service
-            val callback = listener
-            if (manager != null && callback != null) {
-                runCatching { manager.unregisterForAllProfilingResults(callback) }
-            }
-            service = null
-            listener = null
+            releaseRegistration()
             requestTag = null
             awaitingResult = false
             stopRequested = false

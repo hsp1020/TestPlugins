@@ -124,6 +124,12 @@ internal object DownloadedPlayerLeakCleanup {
             scan(activity.supportFragmentManager)
         }
 
+        fun detach(activity: FragmentActivity) {
+            activity.supportFragmentManager.unregisterFragmentLifecycleCallbacks(callbacks)
+            fragments.values.forEach { it.detach() }
+            fragments.clear()
+        }
+
         fun close(activity: FragmentActivity) {
             activity.supportFragmentManager.unregisterFragmentLifecycleCallbacks(callbacks)
             fragments.values.forEach { it.release("ACTIVITY_PRE_DESTROY", activityId) }
@@ -139,6 +145,13 @@ internal object DownloadedPlayerLeakCleanup {
         val tracker = LiveTracker(System.identityHashCode(activity))
         liveTrackers[activity] = tracker
         tracker.start(host)
+    }
+
+    fun stopTracking() {
+        liveTrackers.toList().forEach { (activity, tracker) ->
+            (activity as? FragmentActivity)?.let(tracker::detach)
+        }
+        liveTrackers.clear()
     }
 
     private fun field(instance: Any, name: String): java.lang.reflect.Field? {

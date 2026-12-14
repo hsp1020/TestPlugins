@@ -44,7 +44,7 @@ internal object ElevateMetadataDiskCache {
         return File(dir, kind + "_" + hash + ".gz")
     }
 
-    suspend fun read(kind: String, key: String): Entry? = MetaTrace.timed("ELEVATE_DISK_READ_$kind", key.hashCode().toString()) { withContext(Dispatchers.IO) {
+    suspend fun read(kind: String, key: String): Entry? = withContext(Dispatchers.IO) {
         val target = directory()?.takeIf { it.isDirectory }?.let { file(it, kind, key) }
             ?: return@withContext null
         if (!target.isFile || target.length() > MAX_FILE_BYTES) return@withContext null
@@ -69,31 +69,17 @@ internal object ElevateMetadataDiskCache {
                 Entry(value, at, ttl)
             }
         } catch (_: Exception) { null }
-    } }
-
+    }
     suspend fun write(kind: String, key: String, body: String, ttlMs: Long,
         at: Long = System.currentTimeMillis()) {
         if (ttlMs <= 0L || body.contains("data:image/", true) ||
             body.toByteArray(Charsets.UTF_8).size > MAX_RAW_BYTES) return
-        val ioQueued = MetaTrace.now()
-        MetaTrace.timed("ELEVATE_DISK_WRITE_$kind", key.hashCode().toString()) { withContext(Dispatchers.IO) {
-            val ioStarted = MetaTrace.now()
-            val operation = MetaTrace.next()
-            var compressMs = -1L
-            var acquiredAt = -1L
-            var lockQueued = -1L
-            var lockHoldMs = -1L
-            var renameMs = -1L
-            var quotaMs = -1L
-            var quotaFiles = -1
-            var cleanupMs = -1L
-            var result = "SKIPPED"
+        withContext(Dispatchers.IO) {
             val dir = directory()?.apply { mkdirs() }?.takeIf { it.isDirectory }
                 ?: return@withContext
             val temp = runCatching { File.createTempFile("elevate_", ".tmp", dir) }
                 .getOrNull() ?: return@withContext
             try {
-                val compressStarted = MetaTrace.now()
                 GZIPOutputStream(temp.outputStream()).bufferedWriter(Charsets.UTF_8).use {
                     it.write(at.toString())
                     it.newLine()
@@ -101,16 +87,10 @@ internal object ElevateMetadataDiskCache {
                     it.newLine()
                     it.write(body)
                 }
-                compressMs = MetaTrace.now() - compressStarted
                 if (temp.length() > MAX_FILE_BYTES) return@withContext
-                lockQueued = MetaTrace.now()
                 synchronized(lock) {
-                    acquiredAt = MetaTrace.now()
-                    val renameStarted = MetaTrace.now()
                     val destination = file(dir, kind, key)
                     val renamed = temp.renameTo(destination)
-                    renameMs = MetaTrace.now() - renameStarted
-                    result = if (renamed) "STORED" else "RENAME_FAILED"
                     if (renamed) {
                         if (quotaRunning) changedDuringQuota.add(destination)
                         writesSinceQuota++
@@ -123,21 +103,16 @@ internal object ElevateMetadataDiskCache {
                             quotaScope.launch { pruneQuota(dir) }
                         }
                     }
-                    lockHoldMs = MetaTrace.now() - acquiredAt
                 }
             } catch (error: Exception) {
-                result = error.javaClass.simpleName
             } finally {
                 temp.delete()
-                MetaTrace.log("DISK_WRITE_DETAIL", "id=$operation kind=$kind key=${key.hashCode()} result=$result ioWaitMs=${ioStarted - ioQueued} compressMs=$compressMs lockWaitMs=${if (acquiredAt < 0) -1 else acquiredAt - lockQueued} lockHoldMs=$lockHoldMs renameMs=$renameMs cleanupMs=$cleanupMs quotaMs=$quotaMs quotaFiles=$quotaFiles totalMs=${MetaTrace.now() - ioQueued}")
             }
-        } }
+        }
     }
 
     private fun pruneQuota(dir: File) {
-        val started = MetaTrace.now()
-        var count = 0
-        var success = false
+
         try {
             val cleanTemps = synchronized(lock) {
                 if (cleanedOldTemps) false else { cleanedOldTemps = true; true }
@@ -151,7 +126,7 @@ internal object ElevateMetadataDiskCache {
             val files = dir.listFiles() ?: throw java.io.IOException("Cache directory listing failed")
             val entries = files.filter { it.isFile && it.name.endsWith(".gz") }
                 .map { Snapshot(it, it.length(), it.lastModified()) }
-            count = entries.size
+
             var total = entries.sumOf { it.bytes }
             val removed = HashSet<File>()
             fun evict(entry: Snapshot) {
@@ -171,20 +146,18 @@ internal object ElevateMetadataDiskCache {
                     if (entry.file !in removed) evict(entry)
                 }
             }
-            success = total <= MAX_TOTAL_BYTES && entries.groupBy { it.file.name.substringBeforeLast('_') }
-                .all { (kind, group) -> group.count { it.file !in removed } <= (limits[kind] ?: Int.MAX_VALUE) }
+
         } catch (_: Exception) {
             // Cache maintenance is best effort; a subsequent write retries.
         }
         synchronized(lock) {
-            val changed = changedDuringQuota.isNotEmpty()
+
             // An attempted pass is throttled even if a concurrent write changed its snapshot.
             // Keep writes accumulated during the pass for the next normal quota trigger.
             quotaChecked = true
             lastQuotaCheckMs = SystemClock.elapsedRealtime()
             changedDuringQuota.clear()
             quotaRunning = false
-            MetaTrace.log("DISK_QUOTA", "files=$count ms=${MetaTrace.now() - started} success=${success && !changed} snapshotWithinQuota=$success changed=$changed")
         }
     }
 

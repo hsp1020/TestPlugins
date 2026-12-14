@@ -34,7 +34,7 @@ import com.lagradost.cloudstream3.utils.PREFERENCES_NAME
 import java.lang.ref.WeakReference
 
 @OptIn(UnstableApi::class)
-internal class EmbeddedSubtitleController(private val application: Application, val manageEmbedded: Boolean) :
+internal class EmbeddedSubtitleController(private val application: Application) :
     Application.ActivityLifecycleCallbacks {
     companion object {
         private var activeController: WeakReference<EmbeddedSubtitleController>? = null
@@ -138,7 +138,7 @@ internal class EmbeddedSubtitleController(private val application: Application, 
         if (candidate !== fragment) return
         synchronizeSource()
         // Keep embedded tracks active for the native picker before it checks for reload.
-        if (manageEmbedded) player?.currentTracks?.let { tracks ->
+        player?.currentTracks?.let { tracks ->
             val available = SubtitleLanguageNormalizer.textTracks(tracks)
             activeEmbedded(candidate, available)
         }
@@ -199,7 +199,6 @@ internal class EmbeddedSubtitleController(private val application: Application, 
             if (manual?.origin == SubtitleOrigin.EMBEDDED_IN_VIDEO && stale.any { it.url == manual.url })
                 SubtitleLanguageNormalizer.restoreAutomatic(f)
         }
-        if (!manageEmbedded) return
         if (f != null) {
             if (selectedByHost(f)?.let {
                     it.origin == SubtitleOrigin.EMBEDDED_IN_VIDEO && it in stale
@@ -299,10 +298,9 @@ internal class EmbeddedSubtitleController(private val application: Application, 
         if (selectionDialog?.isShowing == true ||
             ElevateSubtitleRefreshHook.active()?.isOverlaySelection(f) == true) return
         val choice = SubtitleLanguageNormalizer.manualChoice(f, instance)
-        if (!manageEmbedded && choice == null) return
         val available = SubtitleLanguageNormalizer.textTracks(tracks)
         if (available.isEmpty()) return
-        val embedded = if (manageEmbedded) activeEmbedded(f, available) else emptySet()
+        val embedded = activeEmbedded(f, available)
         val target = if (choice != null) {
             // Keep the exact ID used when the media source was built, even if
             // later localization or suffix numbering changed the display name.
@@ -418,7 +416,7 @@ internal class EmbeddedSubtitleController(private val application: Application, 
                 inspectDialogs()
             }
         }
-        if (manageEmbedded) settings = candidate.context?.getSharedPreferences(PREFERENCES_NAME, Context.MODE_PRIVATE)
+        settings = candidate.context?.getSharedPreferences(PREFERENCES_NAME, Context.MODE_PRIVATE)
         preferredLanguage = readPreferredLanguage()
         settings?.registerOnSharedPreferenceChangeListener(settingsListener)
         val observerOwner = candidate.viewLifecycleOwner.isolatedElevateOwner()

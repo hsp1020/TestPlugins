@@ -227,13 +227,10 @@ internal object ElevateActorInformation {
     private suspend fun cached(personId: Int, endpoint: String, lang: String, apiKey: String,
         source: ElevateActorSource = ElevateActorSource.TMDB): JSONObject {
         val cacheKey = cacheKey(personId, endpoint, lang, apiKey, source)
-        val traceKey = "$source:$personId:$endpoint"
-        MetaTrace.timed("ACTOR_CACHE_READ", traceKey) { readCache(cacheKey) }?.let {
-            MetaTrace.log("ACTOR_CACHE", "key=$traceKey state=RAM")
+        readCache(cacheKey)?.let {
             return it
         }
         val task = synchronized(flights) {
-            MetaTrace.log("ACTOR_CACHE", "key=$traceKey state=${if (flights[cacheKey] != null) "JOIN" else "MISS"}")
             flights[cacheKey] ?: sharedScope.async(start = CoroutineStart.LAZY) {
                 // Recheck after acquiring the flight in case another request just populated the cache.
                 readCache(cacheKey)?.let {
@@ -269,7 +266,7 @@ internal object ElevateActorInformation {
             }
         }
         task.start()
-        return MetaTrace.timed("ACTOR_FETCH_AWAIT", traceKey) { task.await() }
+        return task.await()
     }
 
     private suspend fun initialAniList(personId: Int, language: String,
@@ -837,7 +834,7 @@ internal object ElevateActorInformation {
                         .httpHeaders(NetworkHeaders.Builder().apply {
                             this["User-Agent"] = USER_AGENT
                         }.build()).build()
-                    val result = MetaTrace.timed("ACTOR_POSTER_DECODE", url.hashCode().toString()) { SingletonImageLoader.get(activity.applicationContext)
+                    val result = run { SingletonImageLoader.get(activity.applicationContext)
                         .execute(request) as? SuccessResult }
                     result?.image
                 }.also { flight ->
@@ -1260,9 +1257,7 @@ internal object ElevateActorInformation {
                 filmArea.tag = null
                 filmArea.addView(label("Loading credits…"))
                 requestJob = scope.launch {
-                    val personTrace = "${actor.source}:${actor.id}:$generation"
-                    MetaTrace.log("ACTOR_DIALOG", "key=$personTrace event=START")
-                    val initial = if (anilist) MetaTrace.timed("ACTOR_INITIAL", personTrace) { initialAniList(actor.id, language, actor.source) } else null
+                    val initial = if (anilist) initialAniList(actor.id, language, actor.source) else null
                     suspend fun loadProfile(initialResult: Result<JSONObject>? = null): Result<JSONObject> {
                         return try {
                             val first = if (initialResult != null)
@@ -1450,8 +1445,8 @@ internal object ElevateActorInformation {
                     }
                     val personResult = profile.await()
                     if (!isCurrent() || generation != ticket) return@launch
-                    MetaTrace.timed("ACTOR_PROFILE_RENDER", personTrace) { renderProfile(personResult) }
-                    val workResult = MetaTrace.timed("ACTOR_WORK_WAIT", personTrace) { work.await() }
+                    renderProfile(personResult)
+                    val workResult = work.await()
                     if (!isCurrent() || generation != ticket) return@launch
                     filmArea.removeAllViews()
                     val sectionUpdates = linkedMapOf<String, (List<Credit>) -> Unit>()
@@ -1755,7 +1750,7 @@ internal object ElevateActorInformation {
                                     }
                                     val result = creditPage(merged, more[0], more[1])
                                     save()
-                                    MetaTrace.timed("ACTOR_PAGE_RENDER", "$personTrace:$order:$page") { renderWork(result, order) }
+                                    renderWork(result, order)
                                     val target = fillTargets[order]
                                     if (!more[order] || (if (target > 0) rowCounts[order] >= target else extendsRow)) {
                                         fillTargets[order] = 0
@@ -1824,9 +1819,8 @@ internal object ElevateActorInformation {
                             }
                         }
                     }
-                    MetaTrace.timed("ACTOR_CREDITS_RENDER", personTrace) { renderCredits(workResult) }
+                    renderCredits(workResult)
                     revealBody()
-                    MetaTrace.log("ACTOR_DIALOG", "key=$personTrace event=REVEAL")
                 }
             }
             begin()

@@ -230,7 +230,6 @@ internal class ElevateEnhancedRatings(
                         ref.season >= 0 && ref.number > 0 &&
                             (ref.season to ref.number) !in previous?.matches.orEmpty()
                     } ?: true
-                    MetaTrace.log("RATINGS_MAPPING", "key=${input.url.hashCode()} published=${published != null} previous=${previous != null} missing=$missing route=${if (previous != null && !missing) "REUSE" else "RESOLVE"}")
                     val resolution = if (previous != null && !missing) previous else try {
                         ElevateEpisodeMapping.resolve(input, includeOmitted = true,
                             includeText = false, previous = previous)
@@ -269,7 +268,7 @@ internal class ElevateEnhancedRatings(
                     prefs.getBoolean(ElevateFeature.ENHANCED_RATINGS.name, false)
                 // Publish both completed provider results together, including empty/failed results.
                 val scores = if (inputs.isEmpty()) emptyMap() else try {
-                    MetaTrace.timed("RATINGS_EPISODES", response.url.hashCode().toString()) { ElevateEpisodeRatings.fetch(inputs,
+                    run { ElevateEpisodeRatings.fetch(inputs,
                         resolution.ids.copy(imdb = resolution.ids.imdb ?: resolution.resolvedImdb), resolution.localTitle,
                         resolution.mappings, resolution.anime, resolution.sourceExactSeasons,
                         syncData["metadata_kitsu_imdb_episodes"]) }
@@ -283,7 +282,6 @@ internal class ElevateEnhancedRatings(
                         lastScores = PlayerScores(response.url, response.apiName, scores, tmdbScores,
                             published?.originalToRebuilt.orEmpty())
                         players.values.forEach { it.update() }
-                        MetaTrace.log("RATINGS_UI", "key=${response.url.hashCode()} imdb=${scores.size} tmdb=${tmdbScores.size}")
                     }
                 }
             }
@@ -400,7 +398,7 @@ internal class ElevateEnhancedRatings(
                 return emptyList()
             }
             if (response.code !in 200..299) return emptyList()
-            val rows = MetaTrace.timed("PMDB_JSON", "$id:$page") { JSONObject(response.text).optJSONArray("items") } ?: return emptyList()
+            val rows = JSONObject(response.text).optJSONArray("items") ?: return emptyList()
             for (i in 0 until rows.length()) {
                 val row = rows.optJSONObject(i) ?: continue
                 val rowId = row.optLong("tmdb_id", -1L)
@@ -440,7 +438,7 @@ internal class ElevateEnhancedRatings(
         val flight = synchronized(inflight) {
             inflight[key] ?: io.async(start = CoroutineStart.LAZY) {
                 val result = try {
-                    MetaTrace.timed("PMDB_QUERY", key.id) { withTimeoutOrNull(32_000L) { semaphore.withPermit { query(key) } } }
+                    run { withTimeoutOrNull(32_000L) { semaphore.withPermit { query(key) } } }
                         ?: emptyList()
                 } catch (e: CancellationException) { throw e }
                   catch (e: Exception) { emptyList() }
@@ -457,7 +455,7 @@ internal class ElevateEnhancedRatings(
                 started.start()
             }
         }
-        return MetaTrace.timed("PMDB_AWAIT", key.id) { flight.await() }
+        return flight.await()
     }
 
     // Reuse one verified Simkl ID mapping across PMDB, history and poster features.

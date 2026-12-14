@@ -108,10 +108,6 @@ internal class ElevateEpisodeRatings(private val fragment: Fragment, private val
             return Lookup(input, null, n, imdb, s)
         }
 
-        // Temporary rating diagnostics. Never log URLs, credentials or full playback payloads.
-        private fun diag(stage: String, fields: String) = MetaTrace.log("ER_DIAG", "step=$stage $fields")
-        private fun episodeKey(input: Input): String =
-            "ep=${input.season}:${input.number} data=${input.data.hashCode()} target=${input.target}"
 
         private val graphMalUrl = Regex("""^https?://(?:www\.)?myanimelist\.net/anime/([1-9][0-9]*)(?:/[^/?#]+)?/episode/([1-9][0-9]*)/?(?:[?#].*)?$""",
             RegexOption.IGNORE_CASE)
@@ -133,7 +129,7 @@ internal class ElevateEpisodeRatings(private val fragment: Fragment, private val
             val task = synchronized(graphCache) {
                 graphCache[tmdb]?.takeIf {
                     System.currentTimeMillis() - it.at in 0 until 1_800_000L
-                }?.let { diag("GRAPH_CACHE", "tmdb=$tmdb rows=${it.rows.size}"); return it.rows }
+                }?.let { return it.rows }
                 graphCache.remove(tmdb)
                 graphFlights[tmdb] ?: graphScope.async(start = CoroutineStart.LAZY) {
                     val rows = try {
@@ -141,7 +137,6 @@ internal class ElevateEpisodeRatings(private val fragment: Fragment, private val
                             graphGate.withPermit {
                                 val response = app.get("https://seriesgraph.com/api/shows/$tmdb/season-ratings",
                                     timeout = 2L)
-                                diag("GRAPH_HTTP", "tmdb=$tmdb code=${response.code}")
                                 if (response.code != 200 || response.text.length > 2 * 1024 * 1024)
                                     return@withPermit null
                                 val seasons = JSONArray(response.text)
@@ -152,7 +147,6 @@ internal class ElevateEpisodeRatings(private val fragment: Fragment, private val
                                         val ep = episodes.optJSONObject(j) ?: continue
                                         val season = ep.optInt("season_number", -1)
                                         val number = ep.optInt("episode_number", -1)
-                                        diag("GRAPH_RAW", "tmdb=$tmdb row=$i:$j imdb=${ep.opt("tconst")} s=$season e=$number ts=${ep.opt("tmdb_season_number")} te=${ep.opt("tmdb_episode_number")} mal=${ep.optString("mal_url").substringBefore('?').substringBefore('#').take(200)} imdbRating=${ep.opt("imdb_rating")} hasImdbRating=${ep.has("imdb_rating")} voteAverage=${ep.opt("vote_average")} date=${ep.opt("air_date")}")
                                         if (season <= 0 || number <= 0) continue
                                         val imdb = ep.optString("tconst")
                                         val tmdbSeason = ep.optInt("tmdb_season_number", -1)
@@ -180,7 +174,6 @@ internal class ElevateEpisodeRatings(private val fragment: Fragment, private val
                                 val malCounts = rows.mapNotNull { it.third.mal }.groupingBy { it }.eachCount()
                                 val byMal = mutableMapOf<Pair<String, Int>, GraphRow>()
                                 for ((key, imdb, row) in rows) {
-                                    diag("GRAPH_INDEX_ROW", "tmdb=$tmdb imdb=$imdb coord=$key target=${row.tmdb} mal=${row.mal} rating=${row.rating} validId=${imdbId.matches(imdb)} idCount=${identities[imdb]} imdbCount=${imdbCounts[key]} tmdbCount=${row.tmdb?.let { tmdbCounts[it] }} malCount=${row.mal?.let { malCounts[it] }}")
                                     if (!imdbId.matches(imdb) || identities[imdb] != 1) continue
                                     if (imdbCounts[key] == 1) byImdb[key] = row
                                     val target = row.tmdb
@@ -188,13 +181,11 @@ internal class ElevateEpisodeRatings(private val fragment: Fragment, private val
                                     val mal = row.mal
                                     if (mal != null && malCounts[mal] == 1) byMal[mal] = row
                                 }
-                                diag("GRAPH_INDEX", "tmdb=$tmdb rows=${rows.size} imdb=${byImdb.size} tmdbKeys=${byTmdb.size} mal=${byMal.size} ratedImdb=${byImdb.values.count { validScore(it.rating) }}")
                                 GraphIndex(byImdb, byTmdb, byMal, rows.size)
                             }
                         }
                     } catch (e: CancellationException) { throw e }
-                    catch (e: Exception) { diag("GRAPH_ERROR", "tmdb=$tmdb type=${e.javaClass.simpleName}"); null }
-                    if (rows == null) diag("GRAPH_EMPTY", "tmdb=$tmdb")
+                    catch (e: Exception) { null }
                     if (rows != null && (rows.imdb.values.any { validScore(it.rating) } ||
                             rows.tmdb.values.any { validScore(it.rating) } ||
                             rows.mal.values.any { validScore(it.rating) })) synchronized(graphCache) {
@@ -234,17 +225,14 @@ internal class ElevateEpisodeRatings(private val fragment: Fragment, private val
             val format = EpisodeDates()
             fun accept(input: Input, row: GraphRow, route: String) {
                 val score = row.rating ?: run {
-                    diag("GRAPH_REJECT", "${episodeKey(input)} route=$route reason=UNRATED row=$row")
                     return
                 }
                 val expected = input.date?.take(10)
                 val actual = row.date?.take(10)
                 val days = format.mismatch(expected, actual)
                 if (days != null) {
-                    diag("GRAPH_REJECT", "${episodeKey(input)} route=$route reason=DATE days=$days expected=$expected actual=$actual row=$row")
                     return
                 }
-                diag("GRAPH_ACCEPT", "${episodeKey(input)} route=$route rating=$score row=$row")
                 result[input.data] = score
             }
 
@@ -279,8 +267,6 @@ internal class ElevateEpisodeRatings(private val fragment: Fragment, private val
             }
             val allLookups = inputs.mapNotNull { input ->
                 val item = lookup(input, ids, titleId)
-                val json = runCatching { JSONObject(input.data) }.getOrNull()
-                diag("INPUT", "${episodeKey(input)} rawId=${json?.optString("id")?.takeIf { localId.matches(it) || imdbEpisode.matches(it) || imdbId.matches(it) || it.matches(Regex("tmdb:[0-9:]+")) }} original=${json?.optString("originalAnimeId")} imdbId=${json?.optString("imdbId")} imdbSeason=${json?.opt("imdbSeason")} imdbEpisode=${json?.opt("imdbEpisode")} streamImdb=${json?.optString("streamImdbEpisodeId")} local=${item?.key} number=${item?.number} lookupImdb=${item?.imdb} lookupSeason=${item?.season} explicit=${item?.let { imdbCoordinate(it, true) }} date=${input.date} sourceDate=${input.sourceDate}")
                 item
             }
             val localClaims = allLookups.mapNotNull { item ->
@@ -290,7 +276,6 @@ internal class ElevateEpisodeRatings(private val fragment: Fragment, private val
                 if (claims.map { it.first.input.season to it.first.input.number }.distinct().size == 1) claims
                 else emptyList()
             }.toMap()
-            for ((item, mal) in localClaims) diag("MAL_CLAIM", "${episodeKey(item.input)} mal=$mal retained=${item in malCoordinates}")
             val malByData = malCoordinates.entries.associate { it.key.input.data to it.value }
             fun malBelongsToTitle(mal: Pair<String, Int>, tmdb: String): Boolean {
                 val claims = (mappings.filter { it.mal == mal.first }.mapNotNull { it.tmdb } +
@@ -314,11 +299,9 @@ internal class ElevateEpisodeRatings(private val fragment: Fragment, private val
                             val local = mal?.takeIf { malBelongsToTitle(it, tmdb) }
                                 ?.let { index?.mal?.get(it) }
                             // A proven local identity is independent of provider season layout.
-                            diag("GRAPH_DIRECT", "${episodeKey(input)} mal=$mal malBelongs=${mal?.let { malBelongsToTitle(it, tmdb) }} localRow=$local tmdbRow=$row")
                             if (local != null) accept(input, local, "MAL_DIRECT")
                             else if (row != null && (mal == null || row.mal == null || row.mal == mal))
                                 accept(input, row, "TMDB_DIRECT")
-                            else diag("GRAPH_REJECT", "${episodeKey(input)} reason=${if (row == null) "NO_TMDB_ROW" else "MAL_CONFLICT"} mal=$mal row=$row")
                         }
                     }
                 }
@@ -339,9 +322,6 @@ internal class ElevateEpisodeRatings(private val fragment: Fragment, private val
                     } == true)
             }
 
-            val pendingSet = lookups.toHashSet()
-            for (item in allLookups) if (item.input.data !in result)
-                diag("GRAPH_PENDING", "${episodeKey(item.input)} eligible=${item in pendingSet} mal=${malCoordinates[item]} unmapped=${item.input.target?.first?.let { it in unmapped }}")
             val malGroups = lookups.mapNotNull { item ->
                 val mal = malCoordinates[item] ?: return@mapNotNull null
                 val target = item.input.target?.first
@@ -393,7 +373,6 @@ internal class ElevateEpisodeRatings(private val fragment: Fragment, private val
                 }
             }.awaitAll().flatten()
             reversed.forEach { (item, coordinate) -> coordinates[item] = coordinate }
-            for (item in lookups) diag("GRAPH_COORD", "${episodeKey(item.input)} local=${item.key} number=${item.number} malMatched=${item in malMatched} imdb=${coordinates[item]}")
 
             fun title(item: Lookup, imdb: String): String? {
                 val key = item.key
@@ -416,7 +395,6 @@ internal class ElevateEpisodeRatings(private val fragment: Fragment, private val
             val groups = coordinates.mapNotNull { (item, coordinate) ->
                 title(item, coordinate.first)?.let { it to (item to coordinate) }
             }.groupBy({ it.first }, { it.second })
-            for ((item, coord) in coordinates) diag("GRAPH_TITLE", "${episodeKey(item.input)} imdb=$coord tmdb=${title(item, coord.first)}")
             loadTitles(groups.keys)
             for ((tmdb, items) in groups) {
                 val index = indexes[tmdb] ?: continue
@@ -435,7 +413,6 @@ internal class ElevateEpisodeRatings(private val fragment: Fragment, private val
                 for ((item, coord) in items) {
                     val knownParent = parents.singleOrNull()
                         ?: ids.imdb?.takeIf { parents.isEmpty() && item.input.target?.first == tmdb }
-                    diag("GRAPH_IMDB", "${episodeKey(item.input)} coord=$coord parent=$knownParent parents=$parents conflicting=$conflictingParents row=${index.imdb[coord.second to coord.third]} mal=${malCoordinates[item]}")
                     if (knownParent != coord.first || coord.first in conflictingParents) continue
                     val row = index.imdb[coord.second to coord.third] ?: continue
                     // Never override an explicit (including conflicting) TMDB mapping.
@@ -453,16 +430,13 @@ internal class ElevateEpisodeRatings(private val fragment: Fragment, private val
             mappings: List<ElevateAnimeIdResolver.Mapping>, anime: Boolean,
             sourceExactSeasons: Set<Int> = emptySet(),
             sourceKitsuData: String? = null): Map<String, Double?> {
-            diag("START", "ids=$ids title=$titleId anime=$anime inputs=${inputs.size} exactSeasons=$sourceExactSeasons mappings=${mappings.size}")
-            for (m in mappings) diag("MAPPING", "mal=${m.mal} kitsu=${m.kitsu} al=${m.anilist} simkl=${m.simkl} imdb=${m.imdb} episodeImdb=${m.episodeImdb} imdbSeason=${m.imdbSeason} imdbStart=${m.imdbFromEpisode} tmdb=${m.tmdb} tmdbSeason=${m.tmdbSeason} tmdbStart=${m.tmdbFromEpisode} tvdb=${m.tvdb} tvdbSeason=${m.tvdbSeason} tvdbStart=${m.tvdbFromEpisode} absolute=${m.tvdbAbsoluteOrder} tvdbRanges=${m.tvdbRanges} tmdbRanges=${m.tmdbRanges}")
             val primary = mutableMapOf<String, Double?>()
             try {
                 val completed = withTimeoutOrNull(2_000L) {
                     fetchGraph(inputs, ids, titleId, mappings, sourceKitsuData, primary)
                 }
-                diag("GRAPH_STATUS", "tmdb=${ids.tmdb} timeout=${completed == null} rated=${primary.size}")
             } catch (e: CancellationException) { throw e }
-            catch (e: Exception) { diag("GRAPH_ERROR", "tmdb=${ids.tmdb} type=${e.javaClass.simpleName}") }
+            catch (e: Exception) { Unit }
             // A source date strictly beyond the next UTC day is unambiguously
             // future across time zones. Missing or contradictory dates retain the legacy lookup.
             val format = EpisodeDates()
@@ -475,17 +449,12 @@ internal class ElevateEpisodeRatings(private val fragment: Fragment, private val
                         (day(input.sourceDate)?.let { it > tomorrow } == true &&
                             (input.date == null || day(input.date)?.let { it > tomorrow } == true))
                 }) {
-                diag("END", "tmdb=${ids.tmdb} requested=${inputs.size} graph=${primary.size} fallback=SKIPPED")
-                for (input in inputs) diag("FINAL", "${episodeKey(input)} graph=${primary[input.data]} simkl=SKIPPED result=${primary[input.data]} sourceDate=${input.sourceDate}")
                 return primary
             }
-            diag("GRAPH_END", "tmdb=${ids.tmdb} requested=${inputs.size} rated=${primary.values.count { validScore(it) }} fallback=true")
             val fallback = try {
                 fetchSimkl(inputs, ids, titleId, mappings, anime, sourceExactSeasons, sourceKitsuData)
             } catch (e: CancellationException) { throw e }
-            catch (e: Exception) { diag("SIMKL_ERROR", "tmdb=${ids.tmdb} type=${e.javaClass.simpleName}"); emptyMap() }
-            for (input in inputs) diag("FINAL", "${episodeKey(input)} graph=${primary[input.data]} graphPresent=${input.data in primary} simkl=${fallback[input.data]} simklPresent=${input.data in fallback} result=${if (input.data in primary) primary[input.data] else fallback[input.data]}")
-            diag("END", "tmdb=${ids.tmdb} requested=${inputs.size} graph=${primary.values.count { validScore(it) }} simkl=${fallback.values.count { validScore(it) }}")
+            catch (e: Exception) { emptyMap() }
             return fallback + primary
         }
 
@@ -509,12 +478,9 @@ internal class ElevateEpisodeRatings(private val fragment: Fragment, private val
                         val identities = if (source != null && lookups.all { item ->
                                 item.imdb != imdb || source.containsKey((item.season ?: 0) to item.number)
                             }) {
-                            MetaTrace.log("KITSU_CACHE", "key=$imdb state=SOURCE_DATA origin=EPISODE_RATINGS")
                             source
                         } else ElevateAnimeIdResolver.kitsuApiImdbIdentities(imdb)
-                        diag("KITSU_COORDS", "imdb=$imdb count=${identities.size}")
-                        for ((coordinate, local) in identities)
-                            diag("KITSU_ROW", "imdb=$imdb coordinate=$coordinate local=$local")
+
                         imdb to identities
                     }
                 }.awaitAll().toMap()
@@ -534,7 +500,6 @@ internal class ElevateEpisodeRatings(private val fragment: Fragment, private val
                 val localByData = local.associateBy { it.first }
                 for (item in lookups) {
                     val selected = localByData[item.input.data]
-                    diag("SIMKL_LOCAL", "${episodeKey(item.input)} lookup=${item.key}:${item.number} imdb=${item.imdb}:${item.season} selected=${selected?.second}:${selected?.third}")
                 }
                 val groups = local.groupBy { it.second }
                 if (groups.size > 48) {
@@ -558,9 +523,7 @@ internal class ElevateEpisodeRatings(private val fragment: Fragment, private val
                                         ?: ElevateAnimeIdResolver.resolve(kind, id)
                                 val title = relation ?: mapped?.takeIf { mappingKey(it, kind) == id }
                                     ?.simkl?.let { SimklCatalog.detail(it)?.title }
-                                diag("SIMKL_TITLE", "key=$key requested=${requested.size} relation=${relation?.id} mappedSimkl=${mapped?.simkl} title=${title?.ids}")
                                 if (title == null || !matchesCatalogTitle(title, kind, id, mapped)) {
-                                    diag("SIMKL_REJECT", "key=$key reason=TITLE_IDENTITY")
                                     return@withPermit emptyList<Pair<String, SimklCatalog.Hit>>()
                                 }
                                 val rows = SimklCatalog.rows(title.id).orEmpty()
@@ -569,7 +532,6 @@ internal class ElevateEpisodeRatings(private val fragment: Fragment, private val
                                     }.toMap()
                                 val result = requested.mapNotNull { (data, _, n) ->
                                     val row = rows[n]
-                                    diag("SIMKL_ROW", "key=$key data=${data.hashCode()} local=$n simkl=${title.id} row=$row")
                                     row?.let { data to SimklCatalog.Hit(title, it) }
                                 }
                                 result
@@ -648,7 +610,7 @@ internal class ElevateEpisodeRatings(private val fragment: Fragment, private val
                     }
                 }
                 completed
-            } ?: completed.also { diag("SIMKL_TIMEOUT", "tmdb=${ids.tmdb} completed=${it.size}") }
+            } ?: completed
         }
 
         // Preserve the source identity; use the Kitsu API's own ID only for its episode table.
@@ -678,7 +640,6 @@ internal class ElevateEpisodeRatings(private val fragment: Fragment, private val
                 val key = item.key ?: return@mapNotNull null
                 val kitsu = sourceIds[key] ?: return@mapNotNull null
                 val coords = reverse[kitsu to item.number]?.distinct()
-                diag("REVERSE", "${episodeKey(item.input)} imdb=$imdb key=$key kitsu=$kitsu local=${item.number} coords=$coords")
                 val coord = coords?.singleOrNull() ?: return@mapNotNull null
                 Triple(item, coord.first, coord.second)
             }
@@ -694,7 +655,6 @@ internal class ElevateEpisodeRatings(private val fragment: Fragment, private val
             for ((key, items) in groups) {
                 val first = items.minOf { it.third }
                 val candidateMapping = ElevateAnimeIdResolver.resolveImdbCatalogEpisode(imdb, key.second, first)
-                diag("SPLIT_MAPPING", "imdb=$imdb key=$key first=$first mapping=$candidateMapping")
                 val mapping = candidateMapping ?: continue
                 val simkl = mapping.simkl ?: continue
                 val parent = mapping.tvdb ?: continue
@@ -714,7 +674,6 @@ internal class ElevateEpisodeRatings(private val fragment: Fragment, private val
                     val number = tvdbStart.toLong() + episode - imdbStart
                     if (number !in 1L..Int.MAX_VALUE.toLong()) continue
                     val row = rows[tvdbSeason to number.toInt()]?.singleOrNull()
-                    diag("SPLIT_ROW", "${episodeKey(item.input)} simkl=$simkl tvdb=$parent:$tvdbSeason:$number row=$row")
                     if (row == null) continue
                     result[item.input.data] = row.rating
                 }
@@ -802,10 +761,8 @@ internal class ElevateEpisodeRatings(private val fragment: Fragment, private val
                     Coordinate(parent, imdb, season, number.toInt())
                 }.distinct().singleOrNull()
             }
-            diag("SIMKL_ANCHORS", "seed=${seed.title.id} anchors=$anchors")
             val pending = lookups.filter { it.input.data !in direct }.mapNotNull { item ->
                 val coord = coordinate(item)
-                diag("SIMKL_COORD", "${episodeKey(item.input)} imdb=${imdbCoordinate(item)} local=${item.key}:${item.number} coordinate=$coord")
                 coord?.let { item.input.data to it }
             }.groupBy { it.second.tvdb to it.second.imdb }
             val result = mutableMapOf<String, Double?>()
@@ -822,13 +779,11 @@ internal class ElevateEpisodeRatings(private val fragment: Fragment, private val
                 val index = SimklCatalog.ratingIndex(seed, parent.first, parent.second, wanted)
                 for ((data, key) in items) {
                     val hit = index[key.season to key.episode]
-                    diag("SIMKL_FRANCHISE", "data=${data.hashCode()} coord=$key hit=$hit")
                     if (hit == null) continue
                     val expected = day(dates[data])
                     val actual = day(hit.row.date)
                     if (expected != null && actual != null &&
                         kotlin.math.abs(expected - actual) >= 30L) {
-                        diag("SIMKL_REJECT", "data=${data.hashCode()} reason=DATE expected=$expected actual=$actual")
                         continue
                     }
                     result[data] = hit.row.rating
@@ -859,7 +814,6 @@ internal class ElevateEpisodeRatings(private val fragment: Fragment, private val
                         if (format.mismatch(input.date, row.date) != null) continue
                         matched[input.data] = row.rating
                     }
-                    MetaTrace.log("RATINGS_TV_MATCH", "tmdb=$tmdb simkl=$simkl requested=${items.size} matched=${matched.size} rated=${matched.values.count { it != null }}")
                     checked[simkl] = matched
                     return matched
                 }

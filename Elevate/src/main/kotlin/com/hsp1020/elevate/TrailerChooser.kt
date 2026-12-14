@@ -49,6 +49,7 @@ import com.lagradost.cloudstream3.TvType
 import com.lagradost.cloudstream3.ui.player.ExtractorUri
 import com.lagradost.cloudstream3.ui.player.SubtitleData
 import com.lagradost.cloudstream3.ui.player.VideoGenerator
+import com.lagradost.cloudstream3.ui.result.ExtractedTrailerData
 import com.lagradost.cloudstream3.ui.result.ResultEpisode
 import com.lagradost.cloudstream3.ui.result.VideoWatchState
 import com.lagradost.cloudstream3.ui.result.ResultViewModel2
@@ -75,10 +76,10 @@ private fun installedYouTubeExtractor(): ExtractorApi? {
     return null
 }
 
-private suspend fun extractTrailerMedia(youtubeId: String): Pair<List<ExtractorLink>, List<SubtitleData>> =
+private suspend fun extractTrailerFiles(youtubeId: String): Pair<List<ExtractorLink>, List<SubtitleFile>> =
     withContext(Dispatchers.IO) {
         val registered = installedYouTubeExtractor()
-            ?: return@withContext emptyList<ExtractorLink>() to emptyList<SubtitleData>()
+            ?: return@withContext emptyList<ExtractorLink>() to emptyList<SubtitleFile>()
         // Preserve the previous per-playback extractor instance rather than sharing mutable state.
         val extractor = runCatching {
             registered.javaClass.getDeclaredConstructor().newInstance() as ExtractorApi
@@ -94,7 +95,7 @@ private suspend fun extractTrailerMedia(youtubeId: String): Pair<List<ExtractorL
         synchronized(links) { links.toList() }
             .distinctBy { it.url } to
             synchronized(subtitles) { subtitles.toList() }
-                .distinctBy { it.url }.map { PlayerSubtitleHelper.getSubtitleData(it) }
+                .distinctBy { it.url }
     }
 
 
@@ -126,9 +127,9 @@ internal data class TrailerChoice(
         }
 }
 
-private suspend fun extractTrailerMedia(entry: TrailerChoice): Pair<List<ExtractorLink>, List<SubtitleData>> {
+private suspend fun extractTrailerFiles(entry: TrailerChoice): Pair<List<ExtractorLink>, List<SubtitleFile>> {
     val youtubeId = entry.youtubeId
-    if (youtubeId != null && installedYouTubeExtractor() != null) return extractTrailerMedia(youtubeId)
+    if (youtubeId != null && installedYouTubeExtractor() != null) return extractTrailerFiles(youtubeId)
     return withContext(Dispatchers.IO) {
         val links = Collections.synchronizedList(mutableListOf<ExtractorLink>())
         val subtitles = Collections.synchronizedList(mutableListOf<SubtitleFile>())
@@ -142,8 +143,18 @@ private suspend fun extractTrailerMedia(entry: TrailerChoice): Pair<List<Extract
         })
         synchronized(links) { links.toList() }.distinctBy { it.url } to
             synchronized(subtitles) { subtitles.toList() }
-                .distinctBy { it.url }.map { PlayerSubtitleHelper.getSubtitleData(it) }
+                .distinctBy { it.url }
     }
+}
+
+private suspend fun extractTrailerMedia(entry: TrailerChoice): Pair<List<ExtractorLink>, List<SubtitleData>> {
+    val (links, subtitles) = extractTrailerFiles(entry)
+    return links to subtitles.map { PlayerSubtitleHelper.getSubtitleData(it) }
+}
+
+internal suspend fun extractNativeTrailer(entry: TrailerChoice): ExtractedTrailerData {
+    val (links, subtitles) = extractTrailerFiles(entry)
+    return ExtractedTrailerData(links.map { it to entry.url }, subtitles)
 }
 
 internal class TrailerChooser(
@@ -169,7 +180,7 @@ internal class TrailerChooser(
             }.orEmpty()
         // An explicit swap owns the trailer source, even when it has no trailers.
         if (ElevateMetadataSwap.presentationValue(model, page, "metadata_swap_source") != null)
-            return extras.distinctBy { it.url }.take(30)
+            return if (LoadResponse.isTrailersEnabled) extras.distinctBy { it.url }.take(30) else emptyList()
         if (extras.isNotEmpty()) return extras.distinctBy { it.url }.take(30)
         val response = runCatching { responseField?.get(model) as? LoadResponse }.getOrNull()
         if (page == null) return emptyList()
@@ -292,7 +303,7 @@ internal class TrailerChooser(
     fun refresh() {
         if (!fragment.isAdded) return
         val context = root.context
-        val next = MetaTrace.timed("TRAILER_CHOICES", detailUrl.hashCode().toString()) { choices() }
+        val next = choices()
         if (next == items && (isTv || button != null || next.isEmpty())) {
             if (!isTv && button != null) updatePhoneLabel()
             reopenPickerIfReady()
@@ -526,7 +537,7 @@ internal class TrailerChooser(
         extractionProgress?.visibility = View.VISIBLE
         extractionJob = scope.launch {
             try {
-                val (playable, subtitles) = MetaTrace.timed("TRAILER_EXTRACT", entry.url.hashCode().toString()) { extractTrailerMedia(entry) }
+                val (playable, subtitles) = extractTrailerMedia(entry)
                 if (!fragment.isResumed || fragment.view !== root || dialog !== picker || !picker.isShowing)
                     return@launch
                 if (playable.isEmpty()) {

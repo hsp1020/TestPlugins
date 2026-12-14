@@ -223,7 +223,7 @@ internal object ElevateTmdbMetadata {
             }
         }
         task.start()
-        return MetaTrace.timed("TMDB_LOGO_AWAIT", key) { task.await() }
+        return task.await()
     }
 
     /** Reuse a season without initiating a new HTTP request. */
@@ -231,20 +231,17 @@ internal object ElevateTmdbMetadata {
         val number = id.toLongOrNull()?.takeIf { it > 0 } ?: return null
         if (season !in 0..99) return null
         val key = "$number:$season:${locale.lowercase(Locale.ROOT)}"
-        MetaTrace.log("TMDB_SEASON_CACHE_ONLY", "key=$key origin=${MetaTrace.caller()} event=START")
         val flight = synchronized(seasonCache) {
             seasonCache[key]?.takeIf {
                 System.currentTimeMillis() - it.first in 0 until SEASON_TTL
-            }?.let { MetaTrace.log("TMDB_SEASON_CACHE_ONLY", "key=$key state=RAM"); return it.second }
+            }?.let { return it.second }
             seasonFlights[key]
         }
         if (flight != null) {
-            MetaTrace.log("TMDB_SEASON_CACHE_ONLY", "key=$key state=JOIN")
             flight.start()
             return flight.await()
         }
         val entry = ElevateMetadataDiskCache.read("tmdb_season", key)
-        MetaTrace.log("TMDB_SEASON_CACHE_ONLY", "key=$key state=${if (entry == null) "MISS" else "DISK"}")
         if (entry == null) return null
         val json = runCatching { JSONObject(entry.body) }.getOrNull() ?: return null
         synchronized(seasonCache) {
@@ -258,25 +255,18 @@ internal object ElevateTmdbMetadata {
     }
 
     /** Shared season response, cached by title, season and locale. */
-    suspend fun season(id: String, season: Int, locale: String, origin: String = MetaTrace.caller()): JSONObject? {
+    suspend fun season(id: String, season: Int, locale: String, origin: String = "UNSPECIFIED"): JSONObject? {
         val number = id.toLongOrNull()?.takeIf { it > 0 } ?: return null
         if (season !in 0..99) return null
         val key = "$number:$season:${locale.lowercase(Locale.ROOT)}"
-        val callStarted = SystemClock.elapsedRealtime()
-        MetaTrace.log("TMDB_SEASON_REQUEST", "key=$key origin=$origin event=START")
         val now = System.currentTimeMillis()
         val task = synchronized(seasonCache) {
             seasonCache[key]?.takeIf {
                  now - it.first in 0 until SEASON_TTL
             }?.let {
-                Log.i("ElevateMetaTiming", "phase=TMDB_SEASON id=$number season=$season cache=RAM origin=$origin elapsedMs=${SystemClock.elapsedRealtime() - callStarted} success=true")
                 return it.second
             }
-            seasonFlights[key]?.also { MetaTrace.log("TMDB_SEASON_CACHE", "key=$key origin=$origin state=JOIN flight=${System.identityHashCode(it)}") } ?: scope.async(start = CoroutineStart.LAZY) {
-                val requestStarted = SystemClock.elapsedRealtime()
-                var cacheSource = "MISS"
-                var httpMs = -1L
-                var status = "EMPTY"
+            seasonFlights[key] ?: scope.async(start = CoroutineStart.LAZY) {
                 try {
                     ElevateMetadataDiskCache.read("tmdb_season", key)?.let { entry ->
                         runCatching { JSONObject(entry.body) }.getOrNull()?.let { json ->
@@ -285,24 +275,14 @@ internal object ElevateTmdbMetadata {
                                 if (seasonCache.size > 128)
                                     seasonCache.remove(seasonCache.keys.first())
                             }
-                            cacheSource = "DISK"
-                            MetaTrace.log("TMDB_SEASON_CACHE", "key=$key origin=$origin state=DISK")
-                            status = "OK"
                             return@async json
                         }
                     }
                     val apiKey = ElevateIdResolver.tmdbApiKey() ?: return@async null
-                    MetaTrace.log("TMDB_SEASON_CACHE", "key=$key origin=$origin state=MISS")
-                    val httpStarted = SystemClock.elapsedRealtime()
-                    val response = try {
-                        app.get("https://api.themoviedb.org/3/tv/$number/season/$season",
+                    val response = app.get("https://api.themoviedb.org/3/tv/$number/season/$season",
                             params = mapOf("api_key" to apiKey, "language" to locale),
                              timeout = 12L)
-                    } finally {
-                        httpMs = SystemClock.elapsedRealtime() - httpStarted
-                    }
                     if (response.code !in 200..299) {
-                        status = "HTTP_${response.code}"
                         return@async null
                     }
                     JSONObject(response.text).also { json ->
@@ -311,17 +291,11 @@ internal object ElevateTmdbMetadata {
                             if (seasonCache.size > 128) seasonCache.remove(seasonCache.keys.first())
                         }
                         ElevateMetadataDiskCache.write("tmdb_season", key, json.toString(), SEASON_TTL)
-                        status = "OK"
                     }
                 } catch (cancelled: CancellationException) {
-                    status = "CANCELLED"
                     throw cancelled
                 } catch (error: Exception) {
-                    status = error.javaClass.simpleName
                     null
-                } finally {
-                    Log.i("ElevateMetaTiming",
-                        "phase=TMDB_SEASON_REQUEST id=$number season=$season cache=$cacheSource httpMs=$httpMs elapsedMs=${SystemClock.elapsedRealtime() - requestStarted} status=$status")
                 }
             }.also { active ->
                 seasonFlights[key] = active
@@ -333,10 +307,7 @@ internal object ElevateTmdbMetadata {
             }
         }
         task.start()
-        val result = task.await()
-        Log.i("ElevateMetaTiming",
-            "phase=TMDB_SEASON_AWAIT id=$number season=$season origin=$origin elapsedMs=${SystemClock.elapsedRealtime() - callStarted} success=${result != null}")
-        return result
+        return task.await()
     }
 
     private suspend fun resolve(
@@ -383,11 +354,9 @@ internal object ElevateTmdbMetadata {
                     (!requireCreators || previous.details.has("created_by"))
                 if (hasDetails && (!needsCredits || hasCredits) &&
                     (!needsDetails || hasFullDetails)) {
-                    MetaTrace.log("TMDB_DETAIL_CACHE", "key=$key state=RAM details=$needsDetails credits=$needsCredits")
                     return previous
                 }
                 val active = flights[key]
-                MetaTrace.log("TMDB_DETAIL_CACHE", "key=$key state=${if (active != null) "JOIN" else "MISS"} details=$needsDetails credits=$needsCredits")
                 if (active != null) active to true
                 else {
                     val fetchDetails = !hasDetails || needsDetails && !hasFullDetails
@@ -420,7 +389,7 @@ internal object ElevateTmdbMetadata {
                             val response = app.get(endpoint, params = params,
                                  timeout = 12L)
                             if (response.code !in 200..299) return@async null
-                            val json = MetaTrace.timed("TMDB_DETAIL_JSON", key) { JSONObject(response.text) }
+                            val json = JSONObject(response.text)
                             if (fetchDetails) rememberAnimation(id, movie, animationFromGenres(json.optJSONArray("genres")))
                             val original = if (fetchDetails) language(json.optString("original_language"))
                                 else null
@@ -479,7 +448,7 @@ internal object ElevateTmdbMetadata {
                 }
             }
             job.start()
-            val result = MetaTrace.timed("TMDB_DETAIL_AWAIT", key) { job.await() }
+            val result = job.await()
             if (!joining || result == null) return result
             // A concurrent request may have fetched only the language; fetch missing credits.
         }

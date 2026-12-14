@@ -119,16 +119,14 @@ internal object ElevateAnimeIdResolver {
                 ?: (CompletableDeferred<Pair<Int, String>?>().also { rawFlights[url] = it } to true)
         }
         suspend fun request(): Pair<Int, String> {
-            val response = MetaTrace.timed("AIO_HTTP", url.hashCode().toString()) { app.get(url, timeout = 5L) }
+            val response = app.get(url, timeout = 5L)
             return response.code to response.text
         }
-        MetaTrace.log("AIO_TRANSPORT", "key=${url.hashCode()} state=${if (owner) "MISS" else "JOIN"} flight=${System.identityHashCode(flight)}")
         if (!owner) {
             val shared = flight.await()
             // Failed or malformed shared responses retain the independent host request.
             if (shared != null && shared.first in 200..299 &&
                 runCatching { JSONObject(shared.second) }.isSuccess) return shared
-            MetaTrace.log("AIO_TRANSPORT", "key=${url.hashCode()} state=REQUERY reason=SHARED_FAILED_OR_MALFORMED")
             return request()
         }
         var result: Pair<Int, String>? = null
@@ -391,20 +389,16 @@ internal object ElevateAnimeIdResolver {
         val key = "$baseKey|${requiredIds.sorted().joinToString(",")}"
         val now = System.currentTimeMillis()
         if (episode <= 0) return null
-        val started = MetaTrace.now()
-        MetaTrace.log("VERIFY_EPISODE", "key=$baseKey feature=$feature required=$requiredIds supplied=${provided != null} event=START")
         val flight = synchronized(verifiedCache) {
             verifiedCache[baseKey]?.takeIf { now - it.first < 3_600_000L }
                 ?.second?.takeIf { it.mapping.hasIds(requiredIds) }?.let {
-                    MetaTrace.log("VERIFY_EPISODE", "key=$baseKey feature=$feature result=RAM_SHARED via=${it.via}")
                     return it
                 }
             verifiedCache[key]?.takeIf { now - it.first < if (it.second == null) 120_000L else 3_600_000L }
                 ?.let {
-                    MetaTrace.log("VERIFY_EPISODE", "key=$baseKey feature=$feature result=RAM_POLICY via=${it.second?.via}")
                     return it.second
                 }
-            verifiedFlights[key]?.also { MetaTrace.log("VERIFY_EPISODE", "key=$baseKey feature=$feature result=JOIN") } ?: scope.async(start = CoroutineStart.LAZY) {
+            verifiedFlights[key] ?: scope.async(start = CoroutineStart.LAZY) {
                 val source = original?.let { Regex("^(${ElevateMediaIdentity.animePrefixPattern}):([0-9]+)$").matchEntire(it) }
                 // A supplied season mapping only replaces identity discovery. The
                 // original ID / Kitsu episode confirmation is still mandatory.
@@ -543,7 +537,7 @@ internal object ElevateAnimeIdResolver {
             }
         }
         flight.start()
-        return flight.await().also { MetaTrace.log("VERIFY_EPISODE", "key=$baseKey feature=$feature event=END via=${it?.via} ms=${MetaTrace.now() - started}") }
+        return flight.await()
     }
 
     private fun knownMissingMapping(key: String): Boolean = synchronized(cache) {
@@ -750,12 +744,10 @@ internal object ElevateAnimeIdResolver {
         if (!imdb && key.toLongOrNull()?.let { it > 0 } != true) return null
         val flight = synchronized(kitsuApiCache) {
             kitsuApiCache[key]?.takeIf { System.currentTimeMillis() - it.at in 0 until it.ttl }?.let {
-                MetaTrace.log("KITSU_CACHE", "key=$key state=RAM")
                 return it.root
             }
             kitsuApiFlights[key] ?: scope.async(start = CoroutineStart.LAZY) {
                 ElevateMetadataDiskCache.read("kitsuapi", key)?.let { disk ->
-                    MetaTrace.log("KITSU_CACHE", "key=$key state=DISK")
                     runCatching { compactKitsuApiResponse(JSONObject(disk.body), imdb) }.getOrNull()?.let { root ->
                         val body = root.toString()
                         if (body != disk.body)
@@ -769,9 +761,9 @@ internal object ElevateAnimeIdResolver {
                 try {
                     withTimeoutOrNull(10_000L) {
                         val source = if (imdb) key else "kitsu:$key"
-                        val response = MetaTrace.permit(kitsuLimiter, "KITSU", key) {
-                            MetaTrace.permit(limiter, "ANIME_RESOLVER", key) {
-                                MetaTrace.timed("KITSU_HTTP", key) { app.get("https://anime-kitsu.strem.fun/meta/series/$source.json", timeout = 8L) }
+                        val response = kitsuLimiter.withPermit {
+                            limiter.withPermit {
+                                app.get("https://anime-kitsu.strem.fun/meta/series/$source.json", timeout = 8L)
                             }
                         }
                         val root = compactKitsuApiResponse(JSONObject(response.text), imdb)
@@ -825,7 +817,7 @@ internal object ElevateAnimeIdResolver {
             }
         }
         flight.start()
-        return MetaTrace.timed("KITSU_AWAIT", key) { flight.await() }
+        return flight.await()
     }
 
     /** Kitsu Stremio metadata exposes per-episode absoluteEpisode; never infer offsets. */
@@ -872,14 +864,11 @@ internal object ElevateAnimeIdResolver {
         val key = queryKey + (if (allowTrackerOnly) ":watch-history" else "") +
             (if (allowSplitSeasons) ":episode-mapping" else "")
         val now = System.currentTimeMillis()
-        val requestedAt = MetaTrace.now()
-        val origin = trace ?: MetaTrace.caller("ElevateAnimeIdResolver")
-        MetaTrace.log("ANIME_MAPPING", "query=$queryKey policy=$key origin=$origin event=START")
+
         synchronized(cache) {
             cache[key]?.takeIf {
                  now - it.first in 0 until (if (it.second == null) MISSING_TTL else POSITIVE_TTL)
             }?.let {
-                MetaTrace.log("ANIME_MAPPING", "query=$queryKey policy=$key origin=$origin event=END cache=RAM result=${if (it.second == null) "NO_MAPPING" else "MATCH"} ms=${MetaTrace.now() - requestedAt}")
                 return it.second
             }
         }
@@ -890,10 +879,9 @@ internal object ElevateAnimeIdResolver {
                     (if (it.second == null) MISSING_TTL else POSITIVE_TTL)
             }?.let {
 
-                MetaTrace.log("ANIME_MAPPING", "query=$queryKey policy=$key origin=$origin event=END cache=RAM result=${if (it.second == null) "NO_MAPPING" else "MATCH"} ms=${MetaTrace.now() - requestedAt}")
                 return it.second
             }
-            flights[key]?.also { MetaTrace.log("ANIME_MAPPING", "query=$queryKey policy=$key origin=$origin event=JOIN flight=${System.identityHashCode(it)}") } ?: scope.async(start = CoroutineStart.LAZY) {
+            flights[key] ?: scope.async(start = CoroutineStart.LAZY) {
                 val raw = synchronized(rawMappings) {
                     rawMappings[queryKey]?.takeIf { System.currentTimeMillis() - it.at in 0 until POSITIVE_TTL }
                 }
@@ -904,61 +892,51 @@ internal object ElevateAnimeIdResolver {
                     ?: if (key != queryKey) ElevateMetadataDiskCache.read("anime_mapping", key) else shared
                 if (disk?.body == "null") {
                     synchronized(cache) { cache[key] = disk.at to null }
-                    MetaTrace.log("ANIME_MAPPING_CACHE", "query=$queryKey policy=$key origin=$origin state=DISK_NEGATIVE")
                     return@async null
                 }
-                MetaTrace.log("ANIME_MAPPING_CACHE", "query=$queryKey policy=$key origin=$origin state=${if (raw != null) "RAW_RAM" else if (disk != null) "DISK" else "MISS"}")
                 val diskRoot = disk?.let { runCatching { JSONObject(it.body) }.getOrNull() }
                 var noMapping = false
                 var acceptedBody: String? = null
                 var acceptedAt = 0L
                 val found = try {
             withTimeoutOrNull(15_000L) {
-                MetaTrace.permit(limiter, "AIO_MAPPING", queryKey) {
+                limiter.withPermit {
                     var result: Mapping? = null
                     for (host in (if (diskRoot != null) listOf("DISK") else emptyList()) + hosts) {
                         val url = "https://" + host + "/api/v1/anime?idType=" + field +
                             "&idValue=" + id + (season?.let { "&season=$it" } ?: "") +
                             (episode?.let { "&episode=$it" } ?: "")
 
-                        MetaTrace.log("ANIME_HOST", "query=$queryKey policy=$key origin=$origin host=$host key=${url.hashCode()} event=START")
                         val root = if (host == "DISK" && diskRoot != null) diskRoot else try {
                             val (code, body) = mappingHttp(url)
                             if (code !in 200..299) {
-                                MetaTrace.log("ANIME_HOST", "query=$queryKey host=$host result=HTTP_$code")
                                 continue
                             }
                             JSONObject(body)
                         } catch (e: CancellationException) { throw e }
                           catch (ex: Exception) {
-                              MetaTrace.log("ANIME_HOST", "query=$queryKey host=$host result=${ex.javaClass.simpleName}")
                               continue
                           }
                         if (!root.optBoolean("success") ||
                             root.optString("detail") != "OK") {
-                            MetaTrace.log("ANIME_HOST", "query=$queryKey host=$host result=API_REJECTED")
                             continue
                         }
                         if (root.opt("success") == true && root.has("data") && root.isNull("data") &&
                             root.has("error") && root.isNull("error")) {
                             if (host == "DISK") continue
                             noMapping = true
-                            MetaTrace.log("ANIME_HOST", "query=$queryKey host=$host result=NO_MAPPING")
                             break
                         }
                         val data = root.optJSONObject("data")
                         if (data == null) {
-                            MetaTrace.log("ANIME_HOST", "query=$queryKey host=$host result=NO_DATA")
                             continue
                         }
                         val ids = data.optJSONObject("mappings")
                         if (ids == null || ids.length() == 0) {
-                            MetaTrace.log("ANIME_HOST", "query=$queryKey host=$host result=NO_IDS")
                             continue
                         }
                         // An OK response ends host retries; mismatched IDs cannot be used.
                         if (ids.optString(field) != id) {
-                            MetaTrace.log("ANIME_HOST", "query=$queryKey host=$host result=ID_MISMATCH")
                             if (host == "DISK") continue
                             break
                         }
@@ -996,7 +974,6 @@ internal object ElevateAnimeIdResolver {
                             season > 1 && mappedSeason != season
                         if (seasonMismatch) {
                             if (!allowSplitSeasons) {
-                                MetaTrace.log("ANIME_HOST", "query=$queryKey host=$host result=SEASON_MISMATCH mapped=$mappedSeason requested=$season")
                                 if (host == "DISK") continue
                                 break
                             }
@@ -1010,7 +987,6 @@ internal object ElevateAnimeIdResolver {
                         val hasTrackingIds = positive("simklId") != null ||
                             positive("thetvdbId") != null
                         if (!hasAnimeIds && !(allowTrackerOnly && hasTrackingIds)) {
-                            MetaTrace.log("ANIME_HOST", "query=$queryKey host=$host result=INSUFFICIENT_IDS trackerOnly=$allowTrackerOnly")
                             if (host == "DISK") continue
                             break
                         }
@@ -1045,7 +1021,6 @@ internal object ElevateAnimeIdResolver {
                             data.optJSONObject("trakt")?.optInt("fromEpisode")?.takeIf { it > 0 },
                             data.optJSONObject("imdb")?.optString("id")?.takeIf { it.matches(Regex("tt[0-9]+")) }
                         )
-                        MetaTrace.log("ANIME_HOST", "query=$queryKey host=$host result=MATCH tmdbSeason=${result?.tmdbSeason} ranges=${result?.tmdbRanges?.size ?: 0}")
                         acceptedAt = if (host == "DISK") disk?.at ?: System.currentTimeMillis() else System.currentTimeMillis()
                         if (host != "DISK") acceptedBody = root.toString()
                         break
@@ -1082,7 +1057,6 @@ internal object ElevateAnimeIdResolver {
 
         flight.start()
         val result = flight.await()
-        MetaTrace.log("ANIME_MAPPING", "query=$queryKey policy=$key origin=$origin event=END result=${if (result == null) "EMPTY" else "MATCH"} tmdbSeason=${result?.tmdbSeason} ranges=${result?.tmdbRanges?.size ?: 0} ms=${MetaTrace.now() - requestedAt}")
         return result
     }
 }

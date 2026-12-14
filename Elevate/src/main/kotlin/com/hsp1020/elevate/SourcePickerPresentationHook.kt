@@ -15,6 +15,10 @@ import com.lagradost.cloudstream3.R
 import com.lagradost.cloudstream3.mvvm.Resource
 import com.lagradost.cloudstream3.sortUrls
 import com.lagradost.cloudstream3.ui.player.LOADTYPE_INAPP_DOWNLOAD
+import com.lagradost.cloudstream3.ui.player.LOADTYPE_CHROMECAST
+import com.lagradost.cloudstream3.actions.VideoClickActionHolder
+import com.lagradost.cloudstream3.utils.ExtractorLinkType
+import com.lagradost.cloudstream3.utils.AppContextUtils.isUsingMobileData
 import com.lagradost.cloudstream3.ui.player.RepoLinkGenerator
 import com.lagradost.cloudstream3.ui.result.LinkLoadingResult
 import com.lagradost.cloudstream3.ui.result.EpisodeClickEvent
@@ -30,8 +34,8 @@ import com.lagradost.cloudstream3.utils.Qualities
 import com.lagradost.cloudstream3.utils.SubtitleHelper
 import com.lagradost.cloudstream3.utils.txt
 
-/** Present native download pickers without changing their source or selection objects. */
-internal class DownloadPickerPresentationHook(private val app: Application) :
+/** Present native source and subtitle pickers without changing selection objects. */
+internal class SourcePickerPresentationHook(private val app: Application) :
     Application.ActivityLifecycleCallbacks {
     private var host: FragmentActivity? = null
     private data class Binding(
@@ -79,7 +83,7 @@ internal class DownloadPickerPresentationHook(private val app: Application) :
 
     /** A skipped popup may be a strict subset of the cached links. Never guess on score conflicts. */
     private fun cachedOrders(
-        model: ResultViewModel2, options: List<String>, profileId: Int
+        model: ResultViewModel2, options: List<String>, profileId: Int, sourceTypes: Set<ExtractorLinkType>
     ): List<Int>? {
         val episodeKeys = HashSet<Pair<String, Int>>()
         val episodes = model.episodes.value
@@ -96,7 +100,7 @@ internal class DownloadPickerPresentationHook(private val app: Application) :
                 if (episodeKeys.isNotEmpty() && key !in episodeKeys) return@mapNotNull null
                 key to synchronized(cached) {
                     sortUrls(cached.linkCache.filterTo(LinkedHashSet<ExtractorLink>()) {
-                        it.type in LOADTYPE_INAPP_DOWNLOAD
+                        it.type in sourceTypes
                     })
                 }
             }
@@ -132,17 +136,19 @@ internal class DownloadPickerPresentationHook(private val app: Application) :
         val ctx = fragment.context ?: return null
         val title = popup.getTitle(ctx)
         val external = ElevateFeaturePrefs.enabled(ctx, ElevateFeature.EXTERNAL_DOWNLOADS)
-        if (!external && title != ctx.getString(R.string.episode_action_download_subtitle)) return null
+        val panel = ElevateFeaturePrefs.enabled(ctx, ElevateFeature.PLAYER_PANEL)
+        val localize = ElevateFeaturePrefs.enabled(ctx, ElevateFeature.SUBTITLE_LANGUAGE_NAMES)
         return when (title) {
             ctx.getString(R.string.episode_action_download_subtitle) -> {
+                if (!external && !panel && !localize) return null
                 val captured = capturedResult(popup.callback)?.subs
-                val subs = captured?.takeIf { it.size == popup.options.size }
+                val subs = captured?.takeIf { rows -> rows.size == popup.options.size &&
+                    rows.indices.all { rows[it].name == popup.options[it].asString(ctx) } }
                 val episode = capturedEpisode(popup.callback)
                     ?: (model.movie.value as? Resource.Success)?.value?.second
                     ?: (model.episodes.value as? Resource.Success)?.value?.singleOrNull()
                 val diag = SubtitleSwitchDiagnostics
                 val popupId = System.identityHashCode(popup)
-                val localize = ElevateFeaturePrefs.enabled(ctx, ElevateFeature.SUBTITLE_LANGUAGE_NAMES)
                 diag.log("DL_POPUP_INPUT", "popup=$popupId episode=${episode?.let { it.apiName to it.id }} external=$external localize=$localize options=${popup.options.size} captured=${captured?.size} callback=${popup.callback.javaClass.name}")
                 popup.options.forEachIndexed { i, option ->
                     diag.log("DL_POPUP_RAW", "popup=$popupId index=$i title=[${diag.dlText(option.asString(ctx))}] ${diag.dlRow(subs?.getOrNull(i))}")
@@ -163,6 +169,7 @@ internal class DownloadPickerPresentationHook(private val app: Application) :
                 }
                 if (subs == null) {
                     diag.log("DL_POPUP_ROUTE", "popup=$popupId route=NATIVE_LABELS external=$external aligned=false episodeKnown=${episode != null}")
+                    if (!panel && !localize) return null
                     val options = popup.options.mapIndexed { index, label ->
                         val raw = label.asString(ctx)
                         val fixed = SubtitleLanguageNormalizer.displayName(raw)
@@ -171,17 +178,24 @@ internal class DownloadPickerPresentationHook(private val app: Application) :
                     if (options.indices.all { options[it].first == popup.options[it] }) null
                     else SelectPopup.SelectArray(popup.text, options, popup.callback)
                 } else {
-                    val options = SubtitleLanguageNormalizer.subtitleChoices(ctx, subs, includeUnclassified = true)
+                    val fileChoices = if (external || panel)
+                        SubtitleLanguageNormalizer.subtitleChoices(ctx, subs, includeUnclassified = true)
+                    else emptyList()
+                    val options = if (panel) fileChoices.map { txt(it.title) to it.originalIndex }
+                    else subs.mapIndexed { index, sub ->
+                        val label = if (localize) SubtitleLanguageNormalizer.localized(sub).name else null
+                        (label?.let { txt(it) } ?: popup.options[index]) to index
+                    }
                     diag.log("DL_POPUP_ROUTE", "popup=$popupId route=COMMON_CHOICES external=$external episodeKnown=${episode != null} count=${options.size}")
                     SelectPopup.SelectArray(
-                        popup.text, options.map { txt(it.title) to it.originalIndex }
+                        popup.text, options
                     ) { originalIndex ->
                         diag.log("DL_POPUP_SELECT", "popup=$popupId originalIndex=$originalIndex ${diag.dlRow(originalIndex?.let { subs.getOrNull(it) })}")
                         if (!external || episode == null || originalIndex == null) {
                             popup.callback(originalIndex)
                         } else {
                             val subtitle = subs.getOrNull(originalIndex)
-                            val label = options.firstOrNull { it.originalIndex == originalIndex }?.title
+                            val label = fileChoices.firstOrNull { it.originalIndex == originalIndex }?.title
                             if (subtitle == null || label == null) {
                                 popup.callback(originalIndex)
                             } else {
@@ -196,12 +210,23 @@ internal class DownloadPickerPresentationHook(private val app: Application) :
                     }
                 }
             }
-            ctx.getString(R.string.episode_action_download_mirror) -> {
-                val profile = QualityDataHelper.getProfiles().firstOrNull {
-                    QualityDataHelper.QualityProfileType.Download in it.types
-                } ?: run {
-                    return null
+            else -> {
+                if (!ElevateFeaturePrefs.enabled(ctx, ElevateFeature.SOURCE_ORDERING)) return null
+                val download = title == ctx.getString(R.string.episode_action_download_mirror)
+                val casting = title == ctx.getString(R.string.episode_action_chromecast_mirror)
+                val sourceTypes = when {
+                    download -> LOADTYPE_INAPP_DOWNLOAD
+                    casting -> LOADTYPE_CHROMECAST
+                    else -> VideoClickActionHolder.allVideoClickActions.filter {
+                        it.oneSource && it.isPlayer && it.name.asString(ctx) == title
+                    }.singleOrNull()?.sourceTypes ?: return null
                 }
+                val type = if (download) QualityDataHelper.QualityProfileType.Download
+                    else if (ctx.isUsingMobileData()) QualityDataHelper.QualityProfileType.Data
+                    else QualityDataHelper.QualityProfileType.WiFi
+                val profiles = QualityDataHelper.getProfiles()
+                val profile = profiles.firstOrNull { type in it.types }
+                    ?: (if (download) null else profiles.firstOrNull()) ?: return null
                 val labels = popup.options.map { it.asString(ctx) }
                 val captured = capturedResult(popup.callback)?.links
                 val direct = captured?.takeIf { links ->
@@ -214,7 +239,7 @@ internal class DownloadPickerPresentationHook(private val app: Application) :
                 val order = if (direct != null) {
                     scoreOrder(profile.id, direct)
                 } else {
-                    cachedOrders(model, labels, profile.id)
+                    cachedOrders(model, labels, profile.id, sourceTypes)
                 } ?: run {
                     return null
                 }
@@ -225,9 +250,6 @@ internal class DownloadPickerPresentationHook(private val app: Application) :
                 SelectPopup.SelectArray(
                     popup.text, order.map { popup.options[it] to it }, popup.callback
                 )
-            }
-            else -> {
-                null
             }
         }
     }

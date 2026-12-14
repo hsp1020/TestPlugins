@@ -82,7 +82,7 @@ class ElevatePlugin : Plugin() {
     private var playbackPositionHook: ElevatePlaybackPositionHook? = null
     private var watchHistoryHook: ElevateWatchHistoryHook? = null
     private var enhancedRatings: ElevateEnhancedRatings? = null
-    private var downloadPickerPresentation: DownloadPickerPresentationHook? = null
+    private var sourcePickerPresentation: SourcePickerPresentationHook? = null
     private var episodeProgress: EpisodeProgressHook? = null
     private var homeRecyclerGuard: HomeRecyclerCacheGuard? = null
     private var liveHomeAutoplay: LiveHomeAutoplayHook? = null
@@ -110,8 +110,7 @@ class ElevatePlugin : Plugin() {
     private var compactPlayerControls: CompactPlayerControls? = null
     private var nativePanelEnabled = false
     private var subtitleRefresh: ElevateSubtitleRefreshHook? = null
-    private var metadataDiagnostics: MetadataDiagnostics? = null
-    private var playbackTrace: ElevatePlaybackTrace? = null
+    private var downloadedPlayerStability: DownloadedPlayerStabilityHook? = null
     private var activeSettingsDialog: ElevateSettingsFragment? = null
     private var featurePrefs: SharedPreferences? = null
     private var featureListener: SharedPreferences.OnSharedPreferenceChangeListener? = null
@@ -142,9 +141,6 @@ class ElevatePlugin : Plugin() {
             if (generation.get() != token) return@post
             stopAll()
             app = application
-            ElevateJavaAllocationProfile.initialize(application)
-            playbackTrace = ElevatePlaybackTrace(application).also { it.start() }
-            metadataDiagnostics = MetadataDiagnostics(application).also { it.start() }
             try {
                 val preferences = application.getSharedPreferences(ElevateFeaturePrefs.FILE, Context.MODE_PRIVATE)
                 featurePrefs = preferences
@@ -181,6 +177,7 @@ class ElevatePlugin : Plugin() {
                                             subtitleRefresh = null
                                         }
                                         syncFeatures()
+                                        if (key == ElevateFeature.ARTWORK_TRAILERS.name) metadataSwap?.refreshTrailerPresentation()
                                     }
                                     if (key == ElevateFeaturePrefs.METADATA_SWAP_PROVIDER ||
                                         key == ElevateFeaturePrefs.METADATA_SWAP_ADDON_URL) {
@@ -325,9 +322,20 @@ class ElevatePlugin : Plugin() {
             externalDownloaderLifecycle?.stop()
             externalDownloaderLifecycle = null
         }
-        // Download subtitle presentation is independent of the download destination.
-        if (downloadPickerPresentation == null) {
-            downloadPickerPresentation = DownloadPickerPresentationHook(application).also { it.start() }
+        if (enabled(ElevateFeature.SOURCE_ORDERING) || enabled(ElevateFeature.SUBTITLE_LANGUAGE_NAMES) ||
+            enabled(ElevateFeature.PLAYER_PANEL) || enabled(ElevateFeature.EXTERNAL_DOWNLOADS)) {
+            if (sourcePickerPresentation == null)
+                sourcePickerPresentation = SourcePickerPresentationHook(application).also { it.start() }
+        } else {
+            sourcePickerPresentation?.stop()
+            sourcePickerPresentation = null
+        }
+        if (enabled(ElevateFeature.DOWNLOADED_PLAYER_STABILITY)) {
+            if (downloadedPlayerStability == null)
+                downloadedPlayerStability = DownloadedPlayerStabilityHook(application).also { it.start() }
+        } else {
+            downloadedPlayerStability?.stop()
+            downloadedPlayerStability = null
         }
         if (enabled(ElevateFeature.PIP_LIBRARY_BROWSE)) {
             if (pipLibrary == null) pipLibrary = PipLibraryNavigation(application)
@@ -417,10 +425,7 @@ class ElevatePlugin : Plugin() {
             homeHero?.stop()
             homeHero = null
         }
-        // Metadata Swap needs the existing StremioC-derived title/logo and trailer
-        // presentation even when the optional artwork picker toggle is OFF.
-        val detailArtworkEnabled = enabled(ElevateFeature.ARTWORK_TRAILERS) ||
-            enabled(ElevateFeature.METADATA_SWAP)
+        val detailArtworkEnabled = enabled(ElevateFeature.ARTWORK_TRAILERS)
         val phoneHeroLayoutEnabled = enabled(ElevateFeature.PHONE_HERO_LAYOUT) && !hideHomeHero
         if (detailArtworkEnabled || phoneHeroLayoutEnabled) {
             if (artworkHook == null) artworkHook = ElevateArtworkHook(application).also { it.start() }
@@ -537,11 +542,9 @@ class ElevatePlugin : Plugin() {
             subtitleLanguageNormalizer?.stop()
             subtitleLanguageNormalizer = null
         }
-        if (manageEmbedded || panelEnabled) {
-            if (embeddedSubtitles?.manageEmbedded != manageEmbedded) {
-                embeddedSubtitles?.stop()
-                embeddedSubtitles = EmbeddedSubtitleController(application, manageEmbedded).also { it.start() }
-            }
+        if (panelEnabled) {
+            if (embeddedSubtitles == null)
+                embeddedSubtitles = EmbeddedSubtitleController(application).also { it.start() }
         } else {
             embeddedSubtitles?.stop()
             embeddedSubtitles = null
@@ -565,8 +568,8 @@ class ElevatePlugin : Plugin() {
         activeSettingsDialog = null
         donationPopupBlocker?.stop()
         donationPopupBlocker = null
-        playbackTrace?.stop()
-        playbackTrace = null
+        downloadedPlayerStability?.stop()
+        downloadedPlayerStability = null
         featureListener?.let { featurePrefs?.unregisterOnSharedPreferenceChangeListener(it) }
         featureListener = null
         featurePrefs = null
@@ -574,8 +577,8 @@ class ElevatePlugin : Plugin() {
         hook = null
         pipLibrary?.stop()
         pipLibrary = null
-        downloadPickerPresentation?.stop()
-        downloadPickerPresentation = null
+        sourcePickerPresentation?.stop()
+        sourcePickerPresentation = null
         externalQueueBridge?.stop()
         externalQueueBridge = null
         watchHistoryHook?.stop()
@@ -635,8 +638,6 @@ class ElevatePlugin : Plugin() {
         thumbnailRatios = null
         httpResponseGuard?.stop()
         httpResponseGuard = null
-        metadataDiagnostics?.stop()
-        metadataDiagnostics = null
         nativeEpisodeOverlay?.stop()
         nativeEpisodeOverlay = null
         compactPlayerControls?.stop()

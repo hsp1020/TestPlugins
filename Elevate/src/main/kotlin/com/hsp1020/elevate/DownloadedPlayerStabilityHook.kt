@@ -4,8 +4,8 @@ import android.app.Activity
 import android.app.Application
 import android.os.Bundle
 
-/** Activity lifecycle evidence; optional memory checkpoints during a manual profile only. */
-internal class ElevatePlaybackTrace(private val application: Application) :
+/** Downloaded-player callback ownership and resource cleanup. */
+internal class DownloadedPlayerStabilityHook(private val application: Application) :
     Application.ActivityLifecycleCallbacks {
     private var running = false
     fun start() {
@@ -19,8 +19,8 @@ internal class ElevatePlaybackTrace(private val application: Application) :
         if (!running) return
         running = false
         application.unregisterActivityLifecycleCallbacks(this)
+        DownloadedPlayerLeakCleanup.stopTracking()
         ElevateActivityResultOwner.reset()
-
     }
 
     override fun onActivityCreated(activity: Activity, state: Bundle?) = Unit
@@ -32,7 +32,6 @@ internal class ElevatePlaybackTrace(private val application: Application) :
 
     override fun onActivityPreDestroyed(activity: Activity) {
         ElevateActivityResultOwner.onDestroy(activity)
-        ReceiverRegistrationTrace.snapshot(activity, "PRE_DESTROY")
         DownloadedPlayerLeakCleanup.onDestroy(activity)
     }
 
@@ -40,8 +39,6 @@ internal class ElevatePlaybackTrace(private val application: Application) :
         ElevateActivityResultOwner.onDestroy(activity)
         // Fallback on older Android versions; callback removal is idempotent.
         DownloadedPlayerLeakCleanup.onDestroy(activity)
-        ReceiverRegistrationTrace.snapshot(activity, "DESTROYED")
-        ElevateJavaAllocationProfile.checkpoint(application, "ACTIVITY_DESTROY")
     }
 
     override fun onActivityStarted(activity: Activity) {
@@ -49,12 +46,8 @@ internal class ElevatePlaybackTrace(private val application: Application) :
         ElevateActivityResultOwner.track(activity, "STARTED")
         DownloadedPlayerLeakCleanup.trackLivePlayers(activity)
     }
-    override fun onActivityResumed(activity: Activity) {
-        ReceiverRegistrationTrace.snapshot(activity, "RESUMED")
-    }
+    override fun onActivityResumed(activity: Activity) = Unit
     override fun onActivityPaused(activity: Activity) = Unit
-    override fun onActivityStopped(activity: Activity) {
-        ElevateJavaAllocationProfile.checkpoint(application, "ACTIVITY_STOP")
-    }
+    override fun onActivityStopped(activity: Activity) = Unit
     override fun onActivitySaveInstanceState(activity: Activity, state: Bundle) = Unit
 }
