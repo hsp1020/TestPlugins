@@ -64,6 +64,10 @@ internal object ElevateSubtitleTranslation {
         }
         if (!translationEnabled(context)) return decision(false, "TRANSLATION_DISABLED")
         if (apiKey(context).isEmpty()) return decision(false, "MISSING_GEMINI_KEY")
+        when (sub.mimeType.orEmpty().substringBefore(';').trim().lowercase()) {
+            "application/pgs", "application/x-pgs", "application/vobsub", "application/x-vobsub",
+            "application/dvbsubs" -> return decision(false, "BITMAP_SUBTITLE")
+        }
         if (sub.origin == SubtitleOrigin.EMBEDDED_IN_VIDEO)
             return decision(EmbeddedTextSession.supports(sub), "EMBEDDED_TRACK_ID_OR_MIME")
         if (ElevateSubtitleCacheHook.isEmbedded(sub.url))
