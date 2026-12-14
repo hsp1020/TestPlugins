@@ -405,8 +405,16 @@ internal class EmbeddedTextSession(private val onProgress: (String) -> Unit = {}
                         if (source != uri) publishPortable(f, vm)
                     }
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: LinkageError) {
+                runCatching { SubtitleSwitchDiagnostics.log("MKV_FAILED",
+                    "$id stage=$stage ms=${elapsed()} " + SubtitleSwitchDiagnostics.failure(e)) }
                 throw IOException("Embedded subtitle extractor unavailable", e)
+            } catch (e: Exception) {
+                runCatching { SubtitleSwitchDiagnostics.log("MKV_FAILED",
+                    "$id stage=$stage ms=${elapsed()} " + SubtitleSwitchDiagnostics.failure(e)) }
+                throw e
             } finally {
                 SubtitleSwitchDiagnostics.log("MKV_END", "$id stage=$stage ms=${elapsed()} cancelled=${!isActive}")
                 if (epoch == session && pending[key] === task) {

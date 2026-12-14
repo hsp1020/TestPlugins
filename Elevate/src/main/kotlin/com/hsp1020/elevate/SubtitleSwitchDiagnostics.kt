@@ -35,6 +35,24 @@ internal object SubtitleSwitchDiagnostics {
     fun log(event: String, data: String) {
         Log.i(TAG, "t=" + SystemClock.elapsedRealtime() + " event=" + event + " " + data)
     }
+    // Failure diagnostics must not expose exception messages containing URLs or credentials.
+    fun failure(error: Throwable): String {
+        val message = error.message
+        val reason = when {
+            message == null -> "-"
+            message.matches(Regex("http-[0-9]{3}")) -> message
+            message in setOf("etag-changed", "range-size-changed", "content-range",
+                "range-coverage", "missing-parts", "multipart-boundary", "single-part-206",
+                "source-changed-before-index", "source-or-track-invalid", "extraction-timeout",
+                "Native MKV subtitle index unavailable", "Check failed.", "Failed requirement.",
+                "Required value was null.", "Missing ASS/SSA header") -> message
+            else -> "(redacted)"
+        }
+        val frame = error.stackTrace.firstOrNull { it.className.startsWith("com.hsp1020.elevate.") }
+            ?: error.stackTrace.firstOrNull()
+        return "error=${error.javaClass.simpleName} reason=$reason at=${frame ?: "-"}"
+    }
+
     // Temporary translation integrity probe. Capture only subtitle payloads, never
     // request JSON, URLs, headers or configuration. Identical bytes are emitted once.
     private val trCaptured = LruCache<String, Boolean>(128)

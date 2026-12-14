@@ -417,6 +417,25 @@ internal class MatroskaText(
                 }
                 override fun onResponse(call: Call, response: Response) {
                     val parsed = runCatching { response.use { parse(it, group) } }
+                    parsed.exceptionOrNull()?.let { error ->
+                        // Normal multipart fallback and pressure retries already have aggregate counters.
+                        if (result.isActive && error !is Busy &&
+                            (error !is UnsupportedBatch || group.size == 1)) {
+                            runCatching {
+                                val range = response.header("Content-Range")?.let {
+                                    if (contentRange.matches(it) ||
+                                        (it.startsWith("bytes */") && it.substringAfter('/').toLongOrNull() != null))
+                                        it else "invalid"
+                                } ?: "missing"
+                                SubtitleSwitchDiagnostics.log("MKV_HTTP_REJECT",
+                                    "reader=${System.identityHashCode(this@HttpRanges)} status=${response.code} " +
+                                        "ranges=${group.size} requested=${group.firstOrNull()} " +
+                                        "contentRange=$range ifRange=${req.header("If-Range") != null} " +
+                                        "etagPresent=${response.header("ETag") != null} " +
+                                        SubtitleSwitchDiagnostics.failure(error))
+                            }
+                        }
+                    }
                     result.resumeWith(parsed)
                 }
             })

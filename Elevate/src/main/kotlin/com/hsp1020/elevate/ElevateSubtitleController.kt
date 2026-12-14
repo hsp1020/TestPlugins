@@ -1374,8 +1374,8 @@ internal class ElevateSubtitleController(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                task?.let { SubtitleSwitchDiagnostics.log("TRANSLATION_TASK_FAILED",
-                    "job=${it.id} generation=${embedded.generation} error=${e.javaClass.simpleName}") }
+                task?.let { runCatching { SubtitleSwitchDiagnostics.log("TRANSLATION_TASK_FAILED",
+                    "job=${it.id} generation=${embedded.generation} " + SubtitleSwitchDiagnostics.failure(e)) } }
                 if (current() || (internalTrack && applying && fragment === target &&
                         vm.state.instance == instance && selected(target) == requestedTranslation))
                     CommonActivity.showToast(target.activity, "Subtitle translation failed", android.widget.Toast.LENGTH_SHORT)
