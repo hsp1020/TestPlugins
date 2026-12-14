@@ -119,7 +119,8 @@ internal class EmbeddedTextSession(private val onProgress: (String) -> Unit = {}
     private val offsets = mutableMapOf<String, Long>()
     private var reader: Reader? = null
     private var session = 0
-    private var source: String? = null
+    var source: String? = null
+        private set
     private var episode = -1
     private var enabled = false
     private var directory: File? = null

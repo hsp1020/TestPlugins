@@ -153,7 +153,8 @@ internal class ElevateSubtitleController(
     private val switchProbe = SubtitleSwitchDiagnostics.Probe()
     private val refreshedCues = linkedMapOf<String, ElevateSubtitleRefreshRegistry.Prepared>()
     private var drawingReparseJob: Job? = null
-    private fun cachedCues(url: String) = refreshedCues[url]?.takeIf { it.matchesDrawingPolicy() }
+    private fun cachedCues(url: String, analysis: Boolean = false) =
+        refreshedCues[url]?.takeIf { (analysis || !it.analysisOnly) && it.matchesDrawingPolicy() }
     private val refreshScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val spins = mutableMapOf<ImageButton, ObjectAnimator>()
     // Main-thread only. A foreground choice owns selection, not the lifetime
@@ -342,8 +343,99 @@ internal class ElevateSubtitleController(
         preview = null
         refreshedOverlay.detach()
     }
+    private var autoEnabled = false
+    private var autoJob: Job? = null
+    private var attemptedUrl: String? = null
+    private var references: List<LongArray>? = null
+    private var corrected: ElevateSubtitleRefreshRegistry.Prepared? = null
+
+    private fun resetAlignment(sourceChanged: Boolean = false) {
+        autoJob?.cancel()
+        autoJob = null
+        attemptedUrl = null
+        corrected = null
+        if (sourceChanged) references = null
+    }
+
+    fun enableAlignment(enabled: Boolean) {
+        if (enabled == autoEnabled) return
+        autoEnabled = enabled
+        val restore = corrected != null
+        resetAlignment(true)
+        if (restore) refreshedOverlay.detach()
+        if (fragment != null) updateRefreshedSubtitle()
+    }
+
+    private fun alignSelected(f: GeneratorPlayer) {
+        if (!autoEnabled || mirrorTransition || preview != null || lateSelectionJob?.isActive == true) return
+        val sub = f.player.getCurrentPreferredSubtitle() ?: return
+        val url = sub.url
+        if (attemptedUrl == url || url != selectedUrl || sub.origin == SubtitleOrigin.EMBEDDED_IN_VIDEO) return
+        val media = observedPlayer ?: return
+        if (media !== f.playerView?.player || media.playbackState != Player.STATE_READY) return
+        val location = embedded.source ?: return
+        val vm = model ?: return
+        val instance = vm.state.instance
+        val epoch = embedded.generation
+        val entry = ElevateSubtitleRefreshRegistry.entryFor(sub) ?: return
+        val ids = if (references == null) SubtitleLanguageNormalizer.textTracks(media.currentTracks)
+            .keys.mapNotNull { it.toIntOrNull() } else emptyList()
+        attemptedUrl = url
+        if (references == null && ids.isEmpty()) return
+        fun current() = autoEnabled && fragment === f && model === vm && vm.state.instance == instance &&
+            embedded.generation == epoch && f.playerView?.player === media && !mirrorTransition &&
+            selected(f) == url && f.player.getCurrentPreferredSubtitle()?.url == url
+        autoJob = refreshScope.launch {
+            try {
+                val refs = references ?: ElevateHostAccess.subtitleStarts(media, location, ids)?.let { arrays ->
+                    kotlinx.coroutines.withContext(Dispatchers.Default) { arrays.onEach { it.sort() } }
+                        .also { if (current()) references = it }
+                } ?: return@launch
+                if (!current() || refs.isEmpty()) return@launch
+                val cached = cachedCues(url, analysis = true)
+                val raw = cached ?: loadExternal(f, sub, entry).copy(analysisOnly = true)
+                if (!current() || raw.cues.size !in 40..10000) return@launch
+                if (cachedCues(url, analysis = true) !== cached) return@launch
+                if (cached == null) cacheResult(url, raw)
+                val result = kotlinx.coroutines.withContext(Dispatchers.Default) {
+                    val starts = LongArray(raw.cues.size) { raw.cues[it].startTimeMs }
+                    var best: AutomaticSubtitleSync.Fit? = null
+                    var conflict = false
+                    for ((i, ref) in refs.withIndex()) {
+                        if ((0 until i).any { refs[it].contentEquals(ref) }) continue
+                        val fit = AutomaticSubtitleSync.align(starts, ref) ?: continue
+                        val previous = best
+                        if (previous == null || fit.score > previous.score + .05) {
+                            best = fit
+                            conflict = false
+                        } else if (fit.score >= previous.score - .05 && starts.indices.any {
+                                kotlin.math.abs(fit.time(starts[it], it) - previous.time(starts[it], it)) > 900
+                            }) conflict = true
+                        if (fit.score >= .85 && !conflict) break
+                    }
+                    if (conflict) return@withContext null
+                    val fit = best ?: return@withContext null
+                    if (fit.rate == 1.0 && fit.shifts.all { kotlin.math.abs(it) < 250 }) return@withContext null
+                    val cues = raw.cues.mapIndexed { i, cue ->
+                        cue.copy(startTimeMs = fit.time(cue.startTimeMs, i), endTimeMs = fit.time(cue.endTimeMs, i))
+                    }
+                    raw.copy(cues = cues, timeline = SubtitleTimeline(
+                        LongArray(cues.size) { cues[it].startTimeMs }, LongArray(cues.size) { cues[it].endTimeMs }))
+                } ?: return@launch
+                if (!current() || cachedCues(url, analysis = true) !== raw || !result.matchesDrawingPolicy()) return@launch
+                corrected = result
+                applyOutput(f, url, result)
+                panelListener?.invoke(f, url)
+                refreshedOffsetDialog?.takeIf { it.isShowing }?.let(::showRefreshedCuesInOffsetDialog)
+            } catch (e: CancellationException) { throw e }
+            catch (_: Exception) { /* Keep the selected track and manual offset intact. */ }
+            catch (_: LinkageError) { }
+        }
+    }
+
     private fun visibleCues(url: String) =
-        preview?.takeIf { it.url == url && it.allowed() && it.cues.matchesDrawingPolicy() }?.cues ?: cachedCues(url)
+        preview?.takeIf { it.url == url && it.allowed() && it.cues.matchesDrawingPolicy() }?.cues
+            ?: corrected?.takeIf { attemptedUrl == url && it.matchesDrawingPolicy() } ?: cachedCues(url)
 
     fun drawingFixChanged(force: Boolean = false) {
         drawingReparseJob?.cancel()
@@ -397,6 +489,7 @@ internal class ElevateSubtitleController(
                 bindSource()
                 fragment?.let(::refreshOverlaySelection)
                 embedded.onIndexEvent()
+                if (autoEnabled && references == null && autoJob?.isActive != true) attemptedUrl = null
                 if (!mirrorTransition && observedPlayer?.playbackState == Player.STATE_READY) {
                     mirrorReady = true
                     mirrorPreviousPlayer = null
@@ -472,7 +565,7 @@ internal class ElevateSubtitleController(
         if (sub.origin == SubtitleOrigin.EMBEDDED_IN_VIDEO || !isSubtitleRequestUrl(sub.url)) return false
         if (sub.mimeType !in setOf("application/x-subrip", "text/vtt", "text/x-ssa", "application/x-ssa")) return false
         if (ElevateSubtitleCacheHook.isEmbedded(sub.url)) return ElevateSubtitleCacheHook.embeddedEnabled(ctx)
-        return ElevateSubtitleTranslation.translationEnabled(ctx)
+        return autoEnabled || ElevateSubtitleTranslation.translationEnabled(ctx)
     }
 
     private fun projectionEnabled(target: GeneratorPlayer, sub: SubtitleData, external: Boolean) =
@@ -579,6 +672,7 @@ internal class ElevateSubtitleController(
 
     // Player replacement during the same episode invalidates only the display.
     private fun resetPlayerOutput() {
+        resetAlignment(true)
         drawingReparseJob?.cancel()
         drawingReparseJob = null
         if (model?.state?.instance != lastInstance) clearRefreshState()
@@ -595,6 +689,7 @@ internal class ElevateSubtitleController(
 
     private fun changeSelection(url: String?) {
         if (url == selectedUrl) return
+        resetAlignment()
         drawingReparseJob?.cancel()
         drawingReparseJob = null
         preview = null
@@ -615,6 +710,7 @@ internal class ElevateSubtitleController(
     }
 
     private fun clearRefreshState(reason: String = "episode-change") {
+        resetAlignment(true)
         cancelMirrorSelection()
         mirrorTransition = false
         mirrorReady = true
@@ -648,6 +744,7 @@ internal class ElevateSubtitleController(
         val manage = manageEmbedded(f)
         if (embedded.willChange(f, vm, manage)) prepareMirrorChange(f)
         if (!embedded.bind(f, vm, manage)) return
+        resetAlignment(true)
         mirrorTransition = false
         stopVerification()
         syncJob?.cancel()
@@ -709,6 +806,7 @@ internal class ElevateSubtitleController(
             mirrorPreviousPlayer = null
         }
         if (current != null) verifySelection?.invoke()
+        if (autoEnabled && current?.playbackState == Player.STATE_READY) updateRefreshedSubtitle()
         applyMirrorSelection()
         runAppliedRefresh()
         appliedRefresh?.let { pending ->
@@ -769,6 +867,7 @@ internal class ElevateSubtitleController(
             runAppliedRefresh()
             return
         }
+        alignSelected(target)
         refreshedOverlay.bind(target)
         currentUrl?.let { url -> visibleCues(url)?.let { applyOutput(target, url, it) } }
         refreshedOverlay.onPlayerEvent()
@@ -970,6 +1069,21 @@ internal class ElevateSubtitleController(
 
     // Shared by the integrated panel and the native popup after Apply. Keep
     // the old text hidden while the one selected file is fetched and decoded.
+    private suspend fun loadExternal(target: GeneratorPlayer, sub: SubtitleData,
+        entry: ElevateSubtitleRefreshRegistry.Entry): ElevateSubtitleRefreshRegistry.Prepared {
+        return when {
+            ElevateSubtitleCacheHook.isLocal(sub.url) -> {
+                val context = target.context ?: error("Player detached")
+                val local = ElevateSubtitleCacheHook.localTrack(context, sub.url)
+                    ?: error("Translation expired")
+                ElevateSubtitleRefreshRegistry.fromTranslation(local.url)
+            }
+            sub.origin == SubtitleOrigin.DOWNLOADED_FILE ->
+                ElevateSubtitleRefreshRegistry.fromTranslation(sub.url)
+            else -> ElevateSubtitleRefreshRegistry.refresh(entry)
+        }
+    }
+
     fun selectLateExternal(target: GeneratorPlayer, sub: SubtitleData): Boolean {
         val vm = model ?: return false
         val media = target.playerView?.player ?: return false
@@ -984,7 +1098,9 @@ internal class ElevateSubtitleController(
         if (SubtitleLanguageNormalizer.manualChoice(target, instance)?.subtitle?.url != sub.url)
             onManualSubtitle(target, instance, sub)
         cancelLateSelection()
-        val cached = cachedCues(sub.url)
+        val cached = cachedCues(sub.url, analysis = true)?.let {
+            if (it.analysisOnly) it.copy(analysisOnly = false) else it
+        }
         val empty = ElevateSubtitleRefreshRegistry.Prepared(
             emptyList(), SubtitleTimeline(longArrayOf(), longArrayOf()))
         if (!attachProjected(target, sub, cached ?: empty, external = true)) return false
@@ -1000,17 +1116,7 @@ internal class ElevateSubtitleController(
             selected(target) == sub.url && isOverlaySelection(target) && externalEnabled(target, sub)
         val job = refreshScope.launch(start = kotlinx.coroutines.CoroutineStart.LAZY) {
             try {
-                val result = when {
-                    ElevateSubtitleCacheHook.isLocal(sub.url) -> {
-                        val context = target.context ?: error("Player detached")
-                        val local = ElevateSubtitleCacheHook.localTrack(context, sub.url)
-                            ?: error("Translation expired")
-                        ElevateSubtitleRefreshRegistry.fromTranslation(local.url)
-                    }
-                    sub.origin == SubtitleOrigin.DOWNLOADED_FILE ->
-                        ElevateSubtitleRefreshRegistry.fromTranslation(sub.url)
-                    else -> ElevateSubtitleRefreshRegistry.refresh(entry)
-                }
+                val result = loadExternal(target, sub, entry)
                 if (!current()) return@launch
                 showResult(target, sub.url, result)
                 // A different track's live translation may temporarily own the renderer.
@@ -1038,6 +1144,7 @@ internal class ElevateSubtitleController(
             } finally {
                 if (lateSelectionJob === coroutineContext[Job]) {
                     lateSelectionJob = null
+                    if (autoEnabled && current()) alignSelected(target)
                     panelListener?.invoke(target, sub.url)
                     runAppliedRefresh()
                 }
@@ -1302,7 +1409,7 @@ internal class ElevateSubtitleController(
                 if (displayed != null && preview === displayed) {
                     clearPreview()
                     if (fragment === target) target.player.getCurrentPreferredSubtitle()?.url?.let { url ->
-                        cachedCues(url)?.let { applyOutput(target, url, it) }
+                        visibleCues(url)?.let { applyOutput(target, url, it) }
                     }
                 }
                 finishTranslation(target, task)
@@ -1669,13 +1776,19 @@ internal class ElevateSubtitleController(
         else refreshedOverlay.attach(target, url, result)
     }
 
-    private fun showResult(target: GeneratorPlayer, url: String, result: ElevateSubtitleRefreshRegistry.Prepared) {
+    private fun cacheResult(url: String, result: ElevateSubtitleRefreshRegistry.Prepared) {
         if (url !in refreshedCues && refreshedCues.size >= 4) {
             refreshedCues.keys.firstOrNull { it != selectedUrl }?.let(refreshedCues::remove)
         }
         refreshedCues[url] = result
+    }
+
+    private fun showResult(target: GeneratorPlayer, url: String, result: ElevateSubtitleRefreshRegistry.Prepared) {
+        if (attemptedUrl == url && refreshedCues[url] !== result) resetAlignment()
+        cacheResult(url, result)
         if (!result.matchesDrawingPolicy()) drawingFixChanged(force = true)
-        else applyOutput(target, url, result)
+        else applyOutput(target, url, corrected?.takeIf { attemptedUrl == url } ?: result)
+        if (autoEnabled && lateSelectionJob == null && url == selectedUrl) alignSelected(target)
         panelListener?.invoke(target, url)
     }
 
@@ -1821,6 +1934,7 @@ internal class ElevateSubtitleRefreshHook(
     cast: (LoadResponse, Int?) -> List<String>?
 ) : Application.ActivityLifecycleCallbacks {
     private val controller = ElevateSubtitleController(pluginResources, onManualSubtitle, presentation, cast)
+    fun enableAlignment(enabled: Boolean) = controller.enableAlignment(enabled)
     fun logContextPreview() = controller.logContextPreview()
     private var activity: FragmentActivity? = null
     private val lifecycle = object : FragmentManager.FragmentLifecycleCallbacks() {

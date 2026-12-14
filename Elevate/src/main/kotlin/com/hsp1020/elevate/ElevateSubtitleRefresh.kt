@@ -67,7 +67,9 @@ internal object ElevateSubtitleRefreshRegistry {
         val sourceBytes: ByteArray? = null,
         val mimeType: String = MimeTypes.APPLICATION_SUBRIP,
         val drawingFixEnabled: Boolean = false,
-        val sourceEntry: Entry? = null
+        val sourceEntry: Entry? = null,
+        // Native output stays in charge until alignment succeeds.
+        val analysisOnly: Boolean = false
     ) {
         fun matchesDrawingPolicy() = !preserveAssLayout || drawingFixEnabled == AssDrawingFix.enabled
     }

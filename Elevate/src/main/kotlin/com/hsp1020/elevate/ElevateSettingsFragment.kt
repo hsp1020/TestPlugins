@@ -95,6 +95,8 @@ internal enum class ElevateFeature(
         "Show compact icon-only player controls when player button names are hidden."),
     SUBTITLE_TRANSLATION("Playback & Subtitles", "Subtitle Translation",
         "Translate external and embedded text subtitles into the app language using Gemini."),
+    AUTOMATIC_SUBTITLE_SYNC("Playback & Subtitles", "Automatic Subtitle Sync",
+        "Align external subtitles across languages using indexed MKV subtitle tracks. Manual timing adjustments still apply."),
     EMBEDDED_SUBTITLES("Playback & Subtitles", "Embedded Subtitle Management",
         "Extract, cache and reuse embedded subtitles across video sources for the same episode."),
     SUBTITLE_LANGUAGE_NAMES("Playback & Subtitles", "Subtitle Language Names",

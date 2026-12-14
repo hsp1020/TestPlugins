@@ -36,15 +36,32 @@ internal object ElevateHostAccess {
      * Read the already-parsed MKV index on Media3's playback thread. Never replace
      * the extractor, seek the player, or retain the host's mutable track/cue objects.
      */
-    suspend fun matroskaIndex(player: Player?, location: String, track: Int): MatroskaText.TrackIndex? {
+    suspend fun matroskaIndex(player: Player?, location: String, track: Int): MatroskaText.TrackIndex? =
+        readMatroska(player, location) { snapshotMatroska(it, track) }
+
+    // Only copy timestamps. No subtitle blocks, codec headers or range requests.
+    suspend fun subtitleStarts(player: Player, location: String, ids: List<Int>): List<LongArray>? =
+        readMatroska(player, location) { extractor ->
+            val index = field(extractor.javaClass, "perTrackCues")?.get(extractor) as? SparseArray<*>
+                ?: return@readMatroska null
+            ids.mapNotNull { index.get(it) as? List<*> }
+                .filter { it.size in 40..10000 }.sortedByDescending { it.size }.take(3)
+                .mapNotNull { cues ->
+                    val type = cues.first()?.javaClass ?: return@mapNotNull null
+                    val time = field(type, "timeUs") ?: return@mapNotNull null
+                    LongArray(cues.size) { i -> time.getLong(cues[i]) / 1000 }
+                }
+        }
+
+    private suspend fun <T : Any> readMatroska(player: Player?, location: String, readIndex: (Any) -> T?): T? {
         if (player == null) throw IndexPending()
         val exo = player as? ExoPlayer ?: return null
         val handler = runCatching { Handler(exo.playbackLooper) }.getOrNull()
             ?: return null
         val snapshot = withTimeoutOrNull(500L) {
-            suspendCancellableCoroutine<Result<MatroskaText.TrackIndex?>> { result ->
+            suspendCancellableCoroutine<Result<T?>> { result ->
                 val read = Runnable {
-                    if (result.isActive) result.resume(runCatching { snapshotMatroska(exo, location, track) })
+                    if (result.isActive) result.resume(runCatching { activeMatroska(exo, location)?.let(readIndex) })
                 }
                 result.invokeOnCancellation { handler.removeCallbacks(read) }
                 if (!handler.post(read)) result.resume(Result.success(null))
@@ -109,7 +126,7 @@ internal object ElevateHostAccess {
         }
     }
 
-    private fun snapshotMatroska(player: ExoPlayer, location: String, track: Int): MatroskaText.TrackIndex? {
+    private fun activeMatroska(player: ExoPlayer, location: String): Any? {
         fun get(obj: Any?, name: String): Any? =
             obj?.let { field(it.javaClass, name)?.get(it) }
 
@@ -141,6 +158,12 @@ internal object ElevateHostAccess {
             return null
         val sent = get(extractor, "sentSeekMap") as? Boolean ?: return null
         if (!sent) throw IndexPending()
+        return extractor
+    }
+
+    private fun snapshotMatroska(extractor: Any, track: Int): MatroskaText.TrackIndex? {
+        fun get(obj: Any?, name: String): Any? =
+            obj?.let { field(it.javaClass, name)?.get(it) }
         val tracks = get(extractor, "tracks") as? SparseArray<*> ?: return null
         val info = tracks.get(track) ?: return null
         val codec = get(info, "codecId") as? String ?: return null

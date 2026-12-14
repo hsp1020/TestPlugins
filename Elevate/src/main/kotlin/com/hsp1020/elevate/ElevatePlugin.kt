@@ -509,13 +509,15 @@ class ElevatePlugin : Plugin() {
         }
         val manageEmbedded = enabled(ElevateFeature.EMBEDDED_SUBTITLES)
         if (!manageEmbedded && subtitleRefresh != null) ElevateSubtitleCacheHook.pruneEmbedded(application, include = false)
-        if (manageEmbedded || ElevateSubtitleTranslation.translationEnabled(application)) {
+        if (manageEmbedded || enabled(ElevateFeature.AUTOMATIC_SUBTITLE_SYNC) ||
+            ElevateSubtitleTranslation.translationEnabled(application)) {
             if (!ElevateSubtitleTranslation.translationEnabled(application)) subtitleRefresh?.releaseTranslationOverlay()
             if (subtitleRefresh == null) {
                 subtitleRefresh = ElevateSubtitleRefreshHook(application,
                     resources ?: application.resources, ::manualSubtitle, ::playerPresentation,
                     { response, season -> actorHook?.playerCharacters(response, season) }).also { it.start() }
             }
+            subtitleRefresh?.enableAlignment(enabled(ElevateFeature.AUTOMATIC_SUBTITLE_SYNC))
         } else {
             subtitleRefresh?.stop()
             subtitleRefresh = null
