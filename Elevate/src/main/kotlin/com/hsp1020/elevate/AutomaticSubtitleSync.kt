@@ -235,7 +235,6 @@ internal object AutomaticSubtitleSync {
             .sortedByDescending { target[it] - target[it - 1] }.take(12)
         var winner: Fit? = null
         var bestRejected = -1.0
-        var rejectedSections = 0
         for (rate in rates) {
             context.ensureActive()
             for (i in target.indices) scaled[i] = (target[i] * rate).roundToLong()
@@ -323,17 +322,13 @@ internal object AutomaticSubtitleSync {
                 var end = start + 1
                 while (end < target.size && shifts[end] == shift) end++
                 val n = matches(start, end, shift)
-                if (n < 10) { score = 0.0; break }
                 for (i in 0 until n) score += 1.0 - abs(residuals[i]) / 750.0
                 sections++
                 start = end
             }
             score /= minOf(reference.size, target.size)
-            if (sections > 5 || score < .40) {
-                if (score > bestRejected) {
-                    bestRejected = score
-                    rejectedSections = sections
-                }
+            if (score < .40) {
+                bestRejected = maxOf(bestRejected, score)
                 continue
             }
             // Favor unit speed when tiny frame-rate differences are inconclusive.
@@ -343,8 +338,6 @@ internal object AutomaticSubtitleSync {
         }
         val fit = winner ?: return reject(when {
             bestRejected < 0 -> "no-anchor"
-            rejectedSections > 5 -> "sections=$rejectedSections score=$bestRejected"
-            bestRejected == 0.0 -> "insufficient-section-hits"
             else -> "low-score score=$bestRejected"
         })
         var k = 0
