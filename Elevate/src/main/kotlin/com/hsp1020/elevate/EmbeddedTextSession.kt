@@ -116,10 +116,18 @@ internal class EmbeddedTextSession(private val onProgress: (String) -> Unit = {}
             Unit
         }
 
-        private val textTypes = setOf("application/x-subrip", "text/x-ssa", "text/vtt", "application/x-media3-cues",
+        private val textTypes = setOf("application/x-subrip", "text/x-ssa", "text/vtt",
             "application/x-quicktime-tx3g", "application/x-mp4-vtt", "application/ttml+xml")
-        fun supports(sub: SubtitleData) = sub.origin == SubtitleOrigin.EMBEDDED_IN_VIDEO &&
-            sub.url.toIntOrNull() != null && sub.mimeType in textTypes
+        internal fun originalMime(format: androidx.media3.common.Format?): String? =
+            if (format?.sampleMimeType == "application/x-media3-cues") format.codecs else format?.sampleMimeType
+
+        fun supports(sub: SubtitleData, player: androidx.media3.common.Player?): Boolean {
+            if (sub.origin != SubtitleOrigin.EMBEDDED_IN_VIDEO || sub.url.toIntOrNull() == null) return false
+            val format = SubtitleLanguageNormalizer.textTracks(player?.currentTracks)[sub.url]
+                ?.let { (group, i) -> group.getTrackFormat(i) }
+            val mime = originalMime(format) ?: sub.mimeType
+            return mime in textTypes
+        }
     }
 
     private data class Key(val source: String, val track: Int)
@@ -267,8 +275,9 @@ internal class EmbeddedTextSession(private val onProgress: (String) -> Unit = {}
             .values.filterNot { it in translationUsers }.forEach { it.cancel() }
     }
 
-    suspend fun translationSource(f: GeneratorPlayer, vm: PlayerGeneratorViewModel, sub: SubtitleData): SubtitleData {
-        val work = request(f, vm, sub, translation = true)
+    suspend fun translationSource(f: GeneratorPlayer, vm: PlayerGeneratorViewModel, sub: SubtitleData,
+                                  analysisOnly: Boolean = false): SubtitleData {
+        val work = request(f, vm, sub, translation = true, analysisOnly = analysisOnly)
         translationUsers[work] = (translationUsers[work] ?: 0) + 1
         try {
             return work.await()
@@ -302,13 +311,13 @@ internal class EmbeddedTextSession(private val onProgress: (String) -> Unit = {}
     }
 
     fun request(f: GeneratorPlayer, vm: PlayerGeneratorViewModel, sub: SubtitleData,
-                translation: Boolean = false): Deferred<SubtitleData> {
+                translation: Boolean = false, analysisOnly: Boolean = false): Deferred<SubtitleData> {
         val ctx = f.requireContext().applicationContext
         val link = checkNotNull(ElevateHostAccess.currentLink(f))
         val uri = checkNotNull(link.location())
-        require(episode == vm.state.instance && source == uri && supports(sub)) { "source-or-track-invalid" }
+        require(episode == vm.state.instance && source == uri && supports(sub, f.playerView?.player)) { "source-or-track-invalid" }
         val key = Key(uri, sub.url.toInt())
-        if (enabled) managingOffsets = true
+        if (enabled && !analysisOnly) managingOffsets = true
         ready[key]?.let {
             SubtitleSwitchDiagnostics.log("MKV_HIT", "track=${key.track} source=session")
             return CompletableDeferred(it)
@@ -376,7 +385,7 @@ internal class EmbeddedTextSession(private val onProgress: (String) -> Unit = {}
                         } else {
                             val extracted = withTimeoutOrNull(90000L) {
                                 val extractor = sourceReader.remote
-                                if (extractor != null) extractor.extract(key.track, native, report)
+                                if (extractor != null) extractor.extract(key.track, native, report, diskKey)
                                 else local(ctx, uri, key.track, native, report)
                             } ?: throw IOException("extraction-timeout")
                             ensureActive()

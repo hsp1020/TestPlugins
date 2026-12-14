@@ -1577,7 +1577,7 @@ internal class ElevatePlayerPanel(
             }
             val selected = sub.url == current
             val refreshHook = ElevateSubtitleRefreshHook.active()
-            val entry = if (refreshHook != null && ElevateSubtitleTranslation.canTranslate(ctx, sub))
+            val entry = if (refreshHook != null && ElevateSubtitleTranslation.canTranslate(ctx, sub, fragment.playerView?.player))
                 ElevateSubtitleRefreshRegistry.entryFor(sub) else null
             val refreshable = entry != null
             SubtitleSwitchDiagnostics.changed("PANEL_OPTION", "${System.identityHashCode(fragment)}:${SubtitleSwitchDiagnostics.key(sub.url)}",

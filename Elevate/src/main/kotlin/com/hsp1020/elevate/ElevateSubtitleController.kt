@@ -348,6 +348,7 @@ internal class ElevateSubtitleController(
     private var autoJob: Job? = null
     private var attemptedUrl: String? = null
     private var references: List<ElevateHostAccess.SyncTrack>? = null
+    private val ttmlReferences = mutableMapOf<Int, ElevateHostAccess.SyncTrack>()
     private var corrected: ElevateSubtitleRefreshRegistry.Prepared? = null
     private var correctedFit: AutomaticSubtitleSync.Fit? = null
 
@@ -381,7 +382,10 @@ internal class ElevateSubtitleController(
         attemptedUrl = null
         corrected = null
         correctedFit = null
-        if (sourceChanged) references = null
+        if (sourceChanged) {
+            references = null
+            ttmlReferences.clear()
+        }
     }
 
     fun enableAlignment(enabled: Boolean) {
@@ -425,8 +429,8 @@ internal class ElevateSubtitleController(
         val key = SubtitleSwitchDiagnostics.key(url)
         fun trace(event: String, data: String) = SubtitleSwitchDiagnostics.log("AUTO_SYNC_$event",
             "id=$key generation=$epoch elapsedMs=${SystemClock.elapsedRealtime() - started} $data")
-        val ids = if (references == null) SubtitleLanguageNormalizer.textTracks(media.currentTracks)
-            .mapNotNull { (id, track) -> id.toIntOrNull()?.let {
+        val tracks = SubtitleLanguageNormalizer.textTracks(media.currentTracks)
+        val ids = tracks.mapNotNull { (id, track) -> id.toIntOrNull()?.let {
                 val format = track.first.getTrackFormat(track.second)
                 val suffix = vm.state.subtitles.firstOrNull { sub ->
                     sub.origin == SubtitleOrigin.EMBEDDED_IN_VIDEO && sub.url == id
@@ -434,7 +438,12 @@ internal class ElevateSubtitleController(
                 val (sdh, forced) = SubtitleLanguageNormalizer.embeddedFlags(format,
                     listOfNotNull(suffix, format.label).joinToString(" "))
                 it to ElevateHostAccess.SyncTrackInfo(format.language, sdh, forced)
-            } }.toMap() else emptyMap()
+            } }.toMap()
+        val ttmlIds = ids.filterKeys { id ->
+            tracks[id.toString()]?.let { (group, i) ->
+                EmbeddedTextSession.originalMime(group.getTrackFormat(i)) == "application/ttml+xml"
+            } == true
+        }
         trace("START", "lang=${sub.languageCode} cachedRefs=${references != null} tracks=$ids")
         attemptedUrl = url
         if (references == null && ids.isEmpty()) return trace("STOP", "reason=no-tracks")
@@ -448,7 +457,7 @@ internal class ElevateSubtitleController(
                         .also { if (current()) references = it }
                 } ?: return@launch trace("STOP", "reason=index-unavailable")
                 if (!current()) return@launch trace("STOP", "reason=stale-index")
-                if (refs.isEmpty()) return@launch trace("STOP", "reason=no-eligible-tracks")
+                if (refs.isEmpty() && ttmlIds.isEmpty()) return@launch trace("STOP", "reason=no-eligible-tracks")
                 trace("REFS", "tracks=" + refs.joinToString { "${it.id}:${it.language}:${it.starts.size}" })
                 val cached = cachedCues(url, analysis = true)
                 val raw = cached ?: loadExternal(f, sub, entry).copy(analysisOnly = true)
@@ -457,11 +466,44 @@ internal class ElevateSubtitleController(
                     return@launch trace("STOP", "reason=stale-input")
                 if (raw.cues.size !in 40..10000) return@launch trace("STOP", "reason=cue-count")
                 if (cached == null) cacheResult(url, raw)
+                val starts = LongArray(raw.cues.size) { raw.cues[it].startTimeMs }
+                suspend fun choose(candidates: List<ElevateHostAccess.SyncTrack>) =
+                    kotlinx.coroutines.withContext(Dispatchers.Default) {
+                        AutomaticSubtitleSync.choose(starts, candidates) { trace("TRACK", it) }
+                    }
+                var match = if (refs.isNotEmpty()) choose(refs) else null
+                // TTML sample times identify documents, not actual dialogue. Read
+                // only when timestamp-only candidates could not produce a valid fit.
+                if (match == null && ttmlIds.isNotEmpty() && current()) {
+                    trace("TTML_FALLBACK", "tracks=${ttmlIds.keys}")
+                    fun cachedTtml() = ttmlReferences.filterKeys { it in ttmlIds }.values.toList()
+                    match = choose(cachedTtml())
+                    for ((id, info) in ttmlIds) {
+                        if (match != null) break
+                        if (!current()) return@launch
+                        if (id in ttmlReferences) continue
+                        val candidate = vm.state.subtitles.firstOrNull {
+                            it.origin == SubtitleOrigin.EMBEDDED_IN_VIDEO && it.url == id.toString()
+                        } ?: continue
+                        try {
+                            val file = embedded.translationSource(f, vm, candidate, analysisOnly = true)
+                            val parsed = ElevateSubtitleRefreshRegistry.fromTranslation(file.url)
+                            if (!current()) return@launch
+                            if (parsed.cues.size in 40..10000) {
+                                val times = LongArray(parsed.cues.size) { parsed.cues[it].startTimeMs }
+                                times.sort()
+                                ttmlReferences[id] = ElevateHostAccess.SyncTrack(id, info, times)
+                            }
+                            trace("TTML_REFERENCE", "track=$id cues=${parsed.cues.size}")
+                        } catch (e: CancellationException) { throw e }
+                        catch (e: Exception) { trace("TTML_FAILED", "track=$id " + SubtitleSwitchDiagnostics.failure(e)) }
+                        catch (e: LinkageError) { trace("TTML_FAILED", "track=$id " + SubtitleSwitchDiagnostics.failure(e)) }
+                        if (!current()) return@launch
+                        if (id in ttmlReferences) match = choose(cachedTtml())
+                    }
+                }
+                val (reference, fit) = match ?: return@launch trace("STOP", "reason=no-fit")
                 val result = kotlinx.coroutines.withContext(Dispatchers.Default) {
-                    val starts = LongArray(raw.cues.size) { raw.cues[it].startTimeMs }
-                    val (reference, fit) = AutomaticSubtitleSync.choose(starts, refs) {
-                        trace("TRACK", it)
-                    } ?: return@withContext null
                     val chosen = reference.id
                     val sections = buildString {
                         for (i in starts.indices) if (i == 0 || fit.shifts[i] != fit.shifts[i - 1]) {
@@ -624,7 +666,7 @@ internal class ElevateSubtitleController(
         cancelMirrorSelection()
         revokeSelection()
         changeSelection(url)
-        if (sub?.origin == SubtitleOrigin.EMBEDDED_IN_VIDEO && manageEmbedded(target)) {
+        if (sub != null && manageEmbedded(target) && EmbeddedTextSession.supports(sub, target.playerView?.player)) {
             bindSource()
             // Warming is best effort. A failed extraction never changes the playing track.
             runCatching { embedded.request(target, model ?: return, sub) }
@@ -845,7 +887,7 @@ internal class ElevateSubtitleController(
         val f = fragment ?: return
         val vm = model ?: return
         val sub = f.player.getCurrentPreferredSubtitle() ?: return
-        if (!manageEmbedded(f) || sub.origin != SubtitleOrigin.EMBEDDED_IN_VIDEO) return
+        if (!manageEmbedded(f) || !EmbeddedTextSession.supports(sub, f.playerView?.player)) return
         bindSource()
         if (sub.url in refreshedCues || (syncUrl == sub.url && syncJob?.isActive == true)) return
         syncJob?.cancel()
@@ -1107,7 +1149,7 @@ internal class ElevateSubtitleController(
         val context = fragment?.context ?: return null.also {
             SubtitleSwitchDiagnostics.changed("NATIVE_ENTRY", SubtitleSwitchDiagnostics.key(sub.url), SubtitleSwitchDiagnostics.sub(sub) + " reason=NO_CONTEXT")
         }
-        if (!ElevateSubtitleTranslation.canTranslate(context, sub)) return null.also {
+        if (!ElevateSubtitleTranslation.canTranslate(context, sub, fragment?.playerView?.player)) return null.also {
             SubtitleSwitchDiagnostics.changed("NATIVE_ENTRY", SubtitleSwitchDiagnostics.key(sub.url), SubtitleSwitchDiagnostics.sub(sub) + " reason=INELIGIBLE")
         }
         return ElevateSubtitleRefreshRegistry.entryFor(sub).also {
@@ -1372,7 +1414,7 @@ internal class ElevateSubtitleController(
         val sub = vm.state.subtitles.firstOrNull { it.url == entry.originalUrl } ?: return false.also {
             SubtitleSwitchDiagnostics.log("TRANSLATE_REJECT", "reason=SUBTITLE_NOT_FOUND id=${SubtitleSwitchDiagnostics.key(entry.originalUrl)}")
         }
-        if (!ElevateSubtitleTranslation.canTranslate(context, sub)) return false
+        if (!ElevateSubtitleTranslation.canTranslate(context, sub, target.playerView?.player)) return false
         SubtitleSwitchDiagnostics.log("TRANSLATE_START", SubtitleSwitchDiagnostics.sub(sub) + " retranslate=$retranslate instance=${vm.state.instance}")
         val instance = vm.state.instance
         val videoId = vm.state.generatorState?.id

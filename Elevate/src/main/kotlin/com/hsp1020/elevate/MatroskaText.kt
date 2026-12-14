@@ -87,15 +87,130 @@ internal class MatroskaText(
         fun remote(client: OkHttpClient, request: Request,
                    cached: (List<LongRange>) -> List<ByteArray?>): MatroskaText {
             val source = HttpRanges(client, request, cached)
-            return MatroskaText(cached, source::stream) { ranges ->
+            return MatroskaText(cached, source::stream, { ranges ->
                 // Follow-up headers and tails use the same client/worker budget.
                 ranges.map { source.single(it) }
-            }
+            }).also { it.remoteRanges = source }
         }
     }
 
+    private var remoteRanges: HttpRanges? = null
+
     private class HttpRanges(val client: OkHttpClient, val request: Request,
                              val cached: (List<LongRange>) -> List<ByteArray?>) {
+        // Keep only validated, consumed ranges of one exact native index and
+        // request identity. Bounded to the existing per-track payload budget.
+        private val memo = java.util.TreeMap<Long, ByteArray>()
+        private var memoBytes = 0
+        private var memoKey: String? = null
+        @Synchronized fun beginResume(key: String?) {
+            if (key == null || key != memoKey) {
+                memo.clear()
+                memoBytes = 0
+                memoKey = key
+            }
+        }
+        @Synchronized private fun memoRead(range: LongRange): ByteArray? {
+            val entry = memo.floorEntry(range.first) ?: return null
+            val offset = range.first - entry.key
+            val length = range.last - range.first + 1
+            if (offset < 0 || length <= 0 || offset > entry.value.size || length > entry.value.size - offset) return null
+            return entry.value.copyOfRange(offset.toInt(), (offset + length).toInt())
+        }
+        @Synchronized private fun memoStore(range: LongRange, data: ByteArray) {
+            if (memoKey == null || data.size.toLong() != range.last - range.first + 1 ||
+                memo.containsKey(range.first) || memo.size >= 15000 || memoBytes + data.size > MAX) return
+            memo[range.first] = data
+            memoBytes += data.size
+        }
+        @Synchronized private fun memoSummary() = "${memo.size}:$memoBytes"
+
+        private data class Probe(val finalRequest: Request, val range: String,
+                                 val bytes: ByteArray, val redirected: Boolean)
+        private val probeSlots = AtomicInteger()
+        private val directProbeClient by lazy {
+            // Replay the already observed final HTTP request. Never send the
+            // original wrapper credentials to another host or follow a new hop.
+            client.newBuilder().apply {
+                interceptors().clear()
+                networkInterceptors().clear()
+            }.cookieJar(okhttp3.CookieJar.NO_COOKIES).authenticator(okhttp3.Authenticator.NONE)
+                .followRedirects(false).followSslRedirects(false).build()
+        }
+        private class ProbeTime : kotlin.coroutines.AbstractCoroutineContextElement(Key) {
+            companion object Key : kotlin.coroutines.CoroutineContext.Key<ProbeTime>
+            var ms = 0L
+        }
+        private suspend fun compareProbe(probe: Probe, baseline: Long) {
+            // Four paired samples per reader, within the worker budget; no
+            // change to the production transport or range plan.
+            val direct = if (probe.redirected) {
+                val began = now()
+                val equal = try {
+                    withTimeoutOrNull(2500L) {
+                        suspendCancellableCoroutine<Boolean> { continuation ->
+                            val call = directProbeClient.newCall(probe.finalRequest)
+                            continuation.invokeOnCancellation { call.cancel() }
+                            call.enqueue(object : Callback {
+                                override fun onFailure(call: Call, e: IOException) {
+                                    if (continuation.isActive) continuation.resumeWith(Result.success(false))
+                                }
+                                override fun onResponse(call: Call, response: Response) {
+                                    val same = runCatching {
+                                        response.use {
+                                            it.code == 206 && it.priorResponse == null &&
+                                                it.header("Content-Range") == probe.range &&
+                                                checkNotNull(it.body).source().readByteArray(probe.bytes.size.toLong()).contentEquals(probe.bytes)
+                                        }
+                                    }.getOrDefault(false)
+                                    if (continuation.isActive) continuation.resumeWith(Result.success(same))
+                                }
+                            })
+                        }
+                    } == true
+                } catch (e: CancellationException) { throw e }
+                catch (_: Exception) { false }
+                "${now() - began}:$equal"
+            } else "no-redirect"
+            val cronetStart = now()
+            val probeContext = currentCoroutineContext()
+            // Compare the same final URL in both engines. On a redirect, the
+            // direct OkHttp sample is the transport baseline, not the wrapper.
+            val cronet = withTimeoutOrNull(3500L) {
+                runInterruptible(Dispatchers.IO) {
+                val connection = ElevateHostAccess.cronetConnection(java.net.URL(probe.finalRequest.url.toString()))
+                    ?: return@runInterruptible "unavailable"
+                try {
+                    connection.connectTimeout = 2000
+                    connection.readTimeout = 2000
+                    connection.useCaches = false
+                    connection.instanceFollowRedirects = false
+                    for (name in probe.finalRequest.headers.names()) {
+                        for (value in probe.finalRequest.headers.values(name)) connection.addRequestProperty(name, value)
+                    }
+                    if (connection.responseCode != 206 || connection.getHeaderField("Content-Range") != probe.range)
+                        "invalid-response"
+                    else {
+                        val bytes = ByteArray(probe.bytes.size)
+                        connection.inputStream.use { input ->
+                            var offset = 0
+                            while (offset < bytes.size) {
+                                probeContext.ensureActive()
+                                val read = input.read(bytes, offset, bytes.size - offset)
+                                if (read < 0) break
+                                offset += read
+                            }
+                            offset == bytes.size && bytes.contentEquals(probe.bytes)
+                        }.toString()
+                    }
+                } catch (e: CancellationException) { throw e }
+                catch (e: Exception) { "error:${e.javaClass.simpleName}" }
+                finally { runCatching { connection.disconnect() } }
+                }
+            } ?: "timeout"
+            SubtitleSwitchDiagnostics.log("RANGE_TRANSPORT_COMPARE",
+                "reader=${System.identityHashCode(this)} bytes=${probe.bytes.size} okhttpMs=$baseline directMs:equal=$direct cronetMs=${now() - cronetStart} cronetEqual=$cronet")
+        }
         private var size = Long.MAX_VALUE
         @Volatile private var batch = 0
         private var parallel = PARALLEL
@@ -112,6 +227,11 @@ internal class MatroskaText(
             val slowest = AtomicLong()
             val fallbacks = AtomicInteger()
             val firstReason = java.util.concurrent.atomic.AtomicReference<String>()
+            val redirects = AtomicInteger()
+            val redirectCalls = AtomicInteger()
+            val redirectMs = AtomicLong()
+            val resumeHits = AtomicInteger()
+            val probeMs = AtomicLong()
         }
         private var stats = Stats()
         private data class Attempt(val generation: Long, val limit: Int, val single: Boolean = true)
@@ -195,12 +315,29 @@ internal class MatroskaText(
                 val metrics = stats
                 metrics.requests.incrementAndGet()
                 recordMax(metrics.peak, metrics.inFlight.incrementAndGet().toLong())
-                try {
-                    return get(group.map(::clamp))
+                var probe: Probe? = null
+                val result = try {
+                    get(group.map(::clamp)) { candidate ->
+                        if (probeSlots.getAndIncrement() < 4) probe = candidate
+                    }
                 } finally {
                     metrics.inFlight.decrementAndGet()
                     recordMax(metrics.slowest, now() - started)
                 }
+                val elapsed = now() - started
+                probe?.let {
+                    val began = now()
+                    try { compareProbe(it, elapsed) }
+                    catch (e: CancellationException) { throw e }
+                    catch (e: Exception) { SubtitleSwitchDiagnostics.log("RANGE_TRANSPORT_ERROR", e.javaClass.simpleName) }
+                    catch (e: LinkageError) { SubtitleSwitchDiagnostics.log("RANGE_TRANSPORT_ERROR", e.javaClass.simpleName) }
+                    finally {
+                        val spent = now() - began
+                        metrics.probeMs.addAndGet(spent)
+                        currentCoroutineContext()[ProbeTime]?.let { timer -> timer.ms += spent }
+                    }
+                }
+                return result
             }
             var retry = false
             while (true) {
@@ -223,12 +360,14 @@ internal class MatroskaText(
         }
 
         suspend fun single(range: LongRange): ByteArray {
+            memoRead(range)?.let { stats.resumeHits.incrementAndGet(); return it }
             cached(listOf(range)).firstOrNull()?.let { return it }
             stats.followUps.incrementAndGet()
-            return fetch(listOf(range)).single()
+            return fetch(listOf(range)).single().also { memoStore(range, it) }
         }
 
-        private fun plan(ranges: List<LongRange>, ordered: List<Int>, gap: Long): List<Span> {
+        private fun plan(ranges: List<LongRange>, ordered: List<Int>, gap: Long,
+                         maxSpan: Int = MERGE_MAX, budget: Long = GAP_BUDGET): List<Span> {
             val spans = ArrayList<Span>()
             var overread = 0L
             for (i in ordered) {
@@ -237,8 +376,8 @@ internal class MatroskaText(
                 val distance = if (previous == null) Long.MAX_VALUE
                     else (range.first - previous.range.last - 1).coerceAtLeast(0L)
                 if (previous != null && distance <= gap &&
-                    overread + distance <= GAP_BUDGET &&
-                    maxOf(previous.range.last, range.last) - previous.range.first < MERGE_MAX) {
+                    overread + distance <= budget &&
+                    maxOf(previous.range.last, range.last) - previous.range.first < maxSpan) {
                     overread += distance
                     previous.range = previous.range.first..maxOf(previous.range.last, range.last)
                     previous.indices.add(i)
@@ -253,7 +392,10 @@ internal class MatroskaText(
             resetControl(1)
             stats = Stats()
             val started = now()
-            val hits = cached(ranges)
+            val resumed = ranges.map(::memoRead)
+            stats.resumeHits.set(resumed.count { it != null })
+            val nativeHits = cached(ranges)
+            val hits = ranges.indices.map { resumed[it] ?: nativeHits[it] }
             val cacheMs = now() - started
             val missing = ranges.indices.filter { hits[it] == null }
             parallel = profile(origin)?.limit ?: PARALLEL
@@ -266,6 +408,8 @@ internal class MatroskaText(
                     check(start in data.indices)
                     // Keep any block tail already present in the merged response.
                     consume(i, data, start)
+                    val length = (range.last - range.first + 1).toInt()
+                    if (start <= data.size - length) memoStore(range, data.copyOfRange(start, start + length))
                 }
             }
             fun backoff(slow: Attempt? = null): Boolean {
@@ -309,6 +453,17 @@ internal class MatroskaText(
                 }
                 val ordered = remaining.sortedBy { ranges[it].first }
                 val spans = plan(ranges, ordered, if (batch > 1) 0L else MERGE_GAP)
+                if (batch == 1 && ordered.size >= 1000) {
+                    fun summary(items: List<Span>) =
+                        "${items.size}:${items.sumOf { it.range.last - it.range.first + 1 }}"
+                    val a = plan(ranges, ordered, 64 * 1024L, 256 * 1024, 2 * 1024 * 1024L)
+                    val b = plan(ranges, ordered, 128 * 1024L, 512 * 1024, 4 * 1024 * 1024L)
+                    val c = plan(ranges, ordered, 256 * 1024L, 1024 * 1024, 8 * 1024 * 1024L)
+                    val d = plan(ranges, ordered, 512 * 1024L, 2 * 1024 * 1024, 32 * 1024 * 1024L)
+                    val e = plan(ranges, ordered, 1024 * 1024L, 4 * 1024 * 1024, 64 * 1024 * 1024L)
+                    SubtitleSwitchDiagnostics.log("RANGE_FILM_PLAN",
+                        "reader=${System.identityHashCode(this@HttpRanges)} input=${ordered.size} calls:bytes base=${summary(spans)} a=${summary(a)} b=${summary(b)} c=${summary(c)} d=${summary(d)} e=${summary(e)}")
+                }
                 var group = ArrayList<Span>()
                 var groupBytes = 0L
                 for (span in spans) {
@@ -371,9 +526,11 @@ internal class MatroskaText(
                     val job = jobs[next++]
                     val launchedAt = control
                     active++
-                    launch {
+                    val timing = ProbeTime()
+                    launch(timing) {
                         val t = now()
-                        results.send(Done(job(), now() - t, network, launchedAt))
+                        val count = job()
+                        results.send(Done(count, (now() - t - timing.ms).coerceAtLeast(0), network, launchedAt))
                     }
                 }
                 while (completed < ranges.size) {
@@ -400,12 +557,14 @@ internal class MatroskaText(
                     "ms=${now() - started} cacheMs=$cacheMs hits=${ranges.size - missing.size}/${ranges.size} " +
                     "batch=$batch limit=$limit peak=${stats.peak} calls=${stats.requests} extra=${stats.followUps} " +
                     "fallbacks=${stats.fallbacks} first=${stats.firstReason.get() ?: "-"} " +
-                    "payloadBytes=${stats.payload} busy=${stats.busy} timeouts=${stats.timeouts} maxMs=${stats.slowest}")
+                    "payloadBytes=${stats.payload} busy=${stats.busy} timeouts=${stats.timeouts} maxMs=${stats.slowest} " +
+                    "completed=$completed resumeHits=${stats.resumeHits} retained=${memoSummary()} " +
+                    "redirects=${stats.redirects} redirectCalls=${stats.redirectCalls} redirectMs=${stats.redirectMs} probeWorkerMs=${stats.probeMs}")
             }
         }
 
         private class UnsupportedBatch(val reason: String, val singleOnly: Boolean = false) : IOException(reason)
-        private suspend fun get(group: List<LongRange>): List<ByteArray> = suspendCancellableCoroutine { result ->
+        private suspend fun get(group: List<LongRange>, capture: (Probe) -> Unit): List<ByteArray> = suspendCancellableCoroutine { result ->
             val req = request.newBuilder().header("Accept-Encoding", "identity")
                 .header("Range", group.joinToString(",", "bytes=") { "${it.first}-${it.last}" })
                 .apply { synchronized(identity) { validator }?.let { header("If-Range", it) } }.build()
@@ -416,7 +575,29 @@ internal class MatroskaText(
                     result.resumeWith(Result.failure(e))
                 }
                 override fun onResponse(call: Call, response: Response) {
-                    val parsed = runCatching { response.use { parse(it, group) } }
+                    val parsed = runCatching {
+                        response.use {
+                            var prior = it.priorResponse
+                            var redirects = 0
+                            while (prior != null) {
+                                val hop = prior
+                                if (hop.code in 300..399) {
+                                    redirects++
+                                    stats.redirectMs.addAndGet((hop.receivedResponseAtMillis - hop.sentRequestAtMillis).coerceAtLeast(0))
+                                }
+                                prior = hop.priorResponse
+                            }
+                            if (redirects > 0) {
+                                stats.redirects.addAndGet(redirects)
+                                stats.redirectCalls.incrementAndGet()
+                            }
+                            val bytes = parse(it, group)
+                            val content = it.header("Content-Range")
+                            if (group.size == 1 && bytes.size == 1 && content != null && probeSlots.get() < 4)
+                                capture(Probe(it.networkResponse?.request ?: it.request, content, bytes.single(), redirects > 0))
+                            bytes
+                        }
+                    }
                     parsed.exceptionOrNull()?.let { error ->
                         // Normal multipart fallback and pressure retries already have aggregate counters.
                         if (result.isActive && error !is Busy &&
@@ -575,11 +756,24 @@ internal class MatroskaText(
         }
     }
 
-    suspend fun extract(track: Int, index: EmbeddedTextIndex, progress: suspend (Int) -> Unit = {}): ByteArray =
-        when (index) {
-            is TrackIndex -> extractMatroska(track, index, progress)
-            is Mp4Text.Index -> Mp4Text.extract(index, read, stream, progress)
+    suspend fun extract(track: Int, index: EmbeddedTextIndex, progress: suspend (Int) -> Unit = {},
+                        resumeKey: String? = null): ByteArray {
+        remoteRanges?.beginResume(resumeKey)
+        try {
+            val bytes = when (index) {
+                is TrackIndex -> extractMatroska(track, index, progress)
+                is Mp4Text.Index -> Mp4Text.extract(index, read, stream, progress)
+            }
+            remoteRanges?.beginResume(null)
+            return bytes
+        } catch (e: CancellationException) {
+            // The same reader/index may resume a timed-out or cancelled extraction.
+            throw e
+        } catch (e: Throwable) {
+            remoteRanges?.beginResume(null)
+            throw e
         }
+    }
 
     private suspend fun extractMatroska(track: Int, index: TrackIndex, progress: suspend (Int) -> Unit): ByteArray {
         var lastProgress = -5

@@ -56,7 +56,7 @@ internal object ElevateSubtitleTranslation {
             runCatching { File(java.net.URI(sub.url)).parentFile?.canonicalFile ==
                 File(context.cacheDir, "elevate-gemini-subtitles").canonicalFile }.getOrDefault(false)
 
-    fun canTranslate(context: Context, sub: SubtitleData): Boolean {
+    fun canTranslate(context: Context, sub: SubtitleData, player: androidx.media3.common.Player?): Boolean {
         fun decision(allowed: Boolean, reason: String): Boolean {
             SubtitleSwitchDiagnostics.changed("ELIGIBILITY", SubtitleSwitchDiagnostics.key(sub.url),
                 SubtitleSwitchDiagnostics.sub(sub) + " allowed=$allowed reason=$reason")
@@ -69,7 +69,7 @@ internal object ElevateSubtitleTranslation {
             "application/dvbsubs" -> return decision(false, "BITMAP_SUBTITLE")
         }
         if (sub.origin == SubtitleOrigin.EMBEDDED_IN_VIDEO)
-            return decision(EmbeddedTextSession.supports(sub), "EMBEDDED_TRACK_ID_OR_MIME")
+            return decision(EmbeddedTextSession.supports(sub, player), "EMBEDDED_TRACK_ID_OR_CODEC")
         if (ElevateSubtitleCacheHook.isEmbedded(sub.url))
             return decision(ElevateSubtitleCacheHook.embeddedEnabled(context), "EMBEDDED_CACHE")
         if (ElevateSubtitleCacheHook.isLocal(sub.url)) return decision(false, "LOCAL_ALIAS")

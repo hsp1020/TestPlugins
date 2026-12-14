@@ -119,6 +119,16 @@ internal object ElevateHostAccess {
         }
     }
 
+    // Diagnostics only: use an existing host Cronet engine; never create or
+    // shut down an engine, change the playback datasource, or log a signed URL.
+    internal fun cronetConnection(url: java.net.URL): java.net.HttpURLConnection? = runCatching {
+        val engine = field(com.lagradost.cloudstream3.ui.player.CS3IPlayer::class.java, "cronetEngine")
+            ?.get(null) ?: return@runCatching null
+        val type = Class.forName("org.chromium.net.CronetEngine", false, engine.javaClass.classLoader)
+        type.getMethod("openConnection", java.net.URL::class.java).invoke(engine, url)
+            as? java.net.HttpURLConnection
+    }.getOrNull()
+
     // CloudStream builds CacheDataSource with its default URI key and no custom
     // cache-key factory. Only read complete existing spans; never lock a hole,
     // write to the host cache, or create an upstream request through it.
