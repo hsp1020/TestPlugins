@@ -129,6 +129,7 @@ internal class MatroskaText(
         // destination's network request, never the wrapper's credentials.
         @Volatile private var directRequest: Request? = null
         private var directDisabled = false
+        @Volatile private var redirectObserved = false
         private val directClient by lazy {
             client.newBuilder().apply {
                 interceptors().clear()
@@ -164,7 +165,7 @@ internal class MatroskaText(
 
         private var size = Long.MAX_VALUE
         @Volatile private var batch = 0
-        private var parallel = PARALLEL
+        @Volatile private var parallel = PARALLEL
         private var multipartLimit = 4
         // The session serializes tracks per reader. Only aggregate once per extraction.
         private class Stats {
@@ -184,48 +185,60 @@ internal class MatroskaText(
             val resumeHits = AtomicInteger()
             val directCalls = AtomicInteger()
             val directFallbacks = AtomicInteger()
+            val original429 = AtomicInteger()
+            val original503 = AtomicInteger()
+            val direct429 = AtomicInteger()
+            val direct503 = AtomicInteger()
+            val retries = AtomicInteger()
+            val recovered = AtomicInteger()
+            val exhausted = AtomicInteger()
         }
         private var stats = Stats()
         private data class Attempt(val generation: Long, val limit: Int, val single: Boolean = true)
         private val controlLock = Any()
         @Volatile private var control = Attempt(0L, 1)
-        private var pendingPressure: Attempt? = null
-
         private fun resetControl(limit: Int) = synchronized(controlLock) {
             control = Attempt(control.generation + 1, limit, batch == 1)
-            pendingPressure = null
         }
 
         // Only a backoff invalidates errors from earlier requests.
-        private fun setLimit(limit: Int) = synchronized(controlLock) {
-            control = control.copy(limit = limit, single = true)
+        private fun promoteSingle(): Int = synchronized(controlLock) {
+            if (batch == 1 && !control.single) {
+                control = control.copy(limit = parallel, single = true)
+                if (!draining) wakeAdmission()
+            }
+            control.limit
         }
 
-        private fun recordPressure(attempt: Attempt) = synchronized(controlLock) {
-            if (attempt.generation == control.generation && attempt.limit > 1 &&
-                (pendingPressure == null || attempt.limit < checkNotNull(pendingPressure).limit))
-                pendingPressure = attempt
-        }
-
-        private fun takeBackoff(safe: Int, slow: Attempt? = null): Int? =
+        private fun takeBackoff(safe: Int, failed: Attempt): Int? =
             synchronized(controlLock) {
                 val previous = control
-                val failed = listOfNotNull(pendingPressure, slow)
-                    .filter { it.generation == previous.generation && it.limit > 1 }
-                    .minByOrNull { it.limit } ?: return@synchronized null
+                if (failed.generation != previous.generation || failed.limit <= 1)
+                    return@synchronized null
                 // Never store a multipart worker limit in the single-range origin profile.
                 val limit = if (!failed.single) {
                     multipartLimit = maxOf(1, failed.limit / 2)
                     if (batch > 1) multipartLimit else safe
                 } else rememberPressure(origin,
                     minOf(safe, previous.limit, lowerLimit(failed.limit))).limit
-                pendingPressure = null
                 control = Attempt(previous.generation + 1, limit, batch == 1)
+                if (batch == 1) parallel = limit
                 limit
             }
 
         private val cooldown = AtomicLong()
         private val retryGate = Semaphore(4)
+        // A pressure wave closes admission until submitted calls drain.
+        // Share one wakeup signal; no polling or second worker pool.
+        private var draining = false
+        private var admissionWaiter: CompletableDeferred<Unit>? = null
+
+        // Called under controlLock.
+        private fun wakeAdmission() {
+            val waiter = admissionWaiter
+            admissionWaiter = null
+            waiter?.complete(Unit)
+        }
         private var validator: String? = null
         private val identity = Any()
         private val origin = request.url.let { "${it.scheme}://${it.host}:${it.port}" }
@@ -247,49 +260,82 @@ internal class MatroskaText(
 
         private class Busy(val status: Int, val retryMs: Long) : IOException("http-$status")
 
-        private suspend fun waitCooldown() {
+        private suspend fun admit(metrics: Stats): Attempt {
             while (true) {
-                val remaining = cooldown.get() - now()
-                if (remaining <= 0) return
-                delay(remaining)
+                currentCoroutineContext().ensureActive()
+                var remaining = 0L
+                val waiter = synchronized(controlLock) {
+                    if (draining || metrics.inFlight.get() >= control.limit) {
+                        admissionWaiter ?: CompletableDeferred<Unit>().also { admissionWaiter = it }
+                    } else {
+                        remaining = cooldown.get() - now()
+                        if (remaining <= 0) {
+                            recordMax(metrics.peak, metrics.inFlight.incrementAndGet().toLong())
+                            return control
+                        }
+                        null
+                    }
+                }
+                if (waiter != null) waiter.await() else delay(remaining)
             }
         }
 
         private suspend fun fetch(group: List<LongRange>): List<ByteArray> {
-            var submitted = control
-            suspend fun attempt(): List<ByteArray> {
-                waitCooldown()
-                currentCoroutineContext().ensureActive()
-                // Capture after cooldown and retry-gate acquisition, immediately
-                // before enqueue. A retry is a new attempt, not an old response.
-                submitted = control
+            val metrics = stats
+            suspend fun attempt(retry: Boolean): List<ByteArray> {
+                val submitted = admit(metrics)
                 val started = now()
-                val metrics = stats
                 metrics.requests.incrementAndGet()
-                recordMax(metrics.peak, metrics.inFlight.incrementAndGet().toLong())
+                if (retry) metrics.retries.incrementAndGet()
                 return try {
                     get(group.map(::clamp))
-                } finally {
-                    metrics.inFlight.decrementAndGet()
-                    recordMax(metrics.slowest, now() - started)
-                }
-            }
-            var retry = false
-            while (true) {
-                try {
-                    return if (retry) retryGate.withPermit { attempt() } else attempt()
                 } catch (e: IOException) {
                     currentCoroutineContext().ensureActive()
                     val wait = when (e) {
-                        is Busy -> { stats.busy.incrementAndGet(); e.retryMs }
-                        is java.io.InterruptedIOException -> { stats.timeouts.incrementAndGet(); 1000L }
+                        is Busy -> { metrics.busy.incrementAndGet(); e.retryMs }
+                        is java.io.InterruptedIOException -> { metrics.timeouts.incrementAndGet(); 1000L }
                         else -> throw e
                     }
-                    recordPressure(submitted)
-                    // Retry at most once; a long Retry-After must not be shortened.
-                    if (retry || wait > 10000L) throw e
-                    recordMax(cooldown, now() + wait.coerceAtLeast(1000L))
-                    retry = true
+                    synchronized(controlLock) {
+                        // Close admission before releasing the failed call's slot.
+                        // Old-generation failures extend cooldown but cannot
+                        // repeatedly lower the learned limit.
+                        draining = true
+                        recordMax(cooldown, now() + wait.coerceIn(1000L, 11000L))
+                        takeBackoff(parallel, submitted)
+                    }
+                    throw e
+                } finally {
+                    synchronized(controlLock) {
+                        val active = metrics.inFlight.decrementAndGet()
+                        if (active == 0) draining = false
+                        if (!draining && active < control.limit) wakeAdmission()
+                    }
+                    recordMax(metrics.slowest, now() - started)
+                }
+            }
+            var busyRetries = 0
+            var timeoutRetries = 0
+            while (true) {
+                val retry = busyRetries + timeoutRetries > 0
+                try {
+                    val bytes = if (retry) retryGate.withPermit { attempt(true) } else attempt(false)
+                    if (retry) metrics.recovered.incrementAndGet()
+                    return bytes
+                } catch (e: IOException) {
+                    currentCoroutineContext().ensureActive()
+                    // Cover the full 48->32->24->16->8->4 descent, bounded by
+                    // the existing extraction deadline. Reject long Retry-After
+                    // as before; never replay consume() or a completed block.
+                    val allowed = when (e) {
+                        is Busy -> e.retryMs <= 10000L && busyRetries++ < 5
+                        is java.io.InterruptedIOException -> timeoutRetries++ < 1
+                        else -> throw e
+                    }
+                    if (!allowed) {
+                        metrics.exhausted.incrementAndGet()
+                        throw e
+                    }
                 }
             }
         }
@@ -348,10 +394,12 @@ internal class MatroskaText(
                 }
             }
             fun backoff(slow: Attempt? = null): Boolean {
-                val reduced = takeBackoff(parallel, slow) ?: return false
-                limit = reduced
-                if (batch == 1) parallel = reduced
-                return true
+                val previous = limit
+                synchronized(controlLock) {
+                    if (slow != null) takeBackoff(parallel, slow)
+                    limit = control.limit
+                }
+                return limit != previous
             }
             val work = ArrayList<Work>()
             val probes = ArrayList<Pair<Span, ByteArray>>()
@@ -412,6 +460,18 @@ internal class MatroskaText(
                     groupBytes += length
                 }
                 if (group.isNotEmpty()) work.add(Work(group))
+
+                // The multipart probe may observe a redirect without returning
+                // usable bytes. Resolve with the first required single span,
+                // then deliver that same response instead of downloading it again.
+                if (batch == 1 && work.isNotEmpty() && synchronized(identity) {
+                        redirectObserved && !directDisabled && directRequest == null
+                    }) {
+                    val span = work.first().spans.single()
+                    val bytes = fetch(listOf(span.range)).single()
+                    probes.add(span to bytes)
+                    work.removeAt(0)
+                }
 
                 // Cache hits and the probe result also join the pipeline. Each job
                 // holds at most a bounded merged response; follow-ups don't spawn
@@ -476,10 +536,7 @@ internal class MatroskaText(
                     completed += done.cues
                     if (backoff()) continue
                     if (batch == 1) {
-                        if (limit < parallel) {
-                            limit = parallel
-                            setLimit(limit)
-                        }
+                        limit = promoteSingle()
                         if (done.network && done.elapsed >= 10000 && limit > 16)
                             backoff(done.attempt)
                     }
@@ -493,7 +550,9 @@ internal class MatroskaText(
                     "fallbacks=${stats.fallbacks} first=${stats.firstReason.get() ?: "-"} " +
                     "payloadBytes=${stats.payload} busy=${stats.busy} timeouts=${stats.timeouts} maxMs=${stats.slowest} " +
                     "completed=$completed resumeHits=${stats.resumeHits} retained=${memoSummary()} " +
-                    "redirects=${stats.redirects} redirectCalls=${stats.redirectCalls} redirectMs=${stats.redirectMs} directCalls=${stats.directCalls} directFallbacks=${stats.directFallbacks}")
+                    "redirects=${stats.redirects} redirectCalls=${stats.redirectCalls} redirectMs=${stats.redirectMs} directCalls=${stats.directCalls} directFallbacks=${stats.directFallbacks} " +
+                    "original429=${stats.original429} original503=${stats.original503} direct429=${stats.direct429} direct503=${stats.direct503} " +
+                    "retries=${stats.retries} recovered=${stats.recovered} exhausted=${stats.exhausted}")
             }
         }
 
@@ -546,6 +605,7 @@ internal class MatroskaText(
                                 prior = hop.priorResponse
                             }
                             if (redirects > 0) {
+                                redirectObserved = true
                                 stats.redirects.addAndGet(redirects)
                                 stats.redirectCalls.incrementAndGet()
                             }
@@ -556,6 +616,14 @@ internal class MatroskaText(
                         }
                     }
                     parsed.exceptionOrNull()?.let { error ->
+                        if (error is Busy && result.isActive) {
+                            val counter = if (route == null) {
+                                if (error.status == 429) stats.original429 else stats.original503
+                            } else {
+                                if (error.status == 429) stats.direct429 else stats.direct503
+                            }
+                            counter.incrementAndGet()
+                        }
                         // Normal multipart fallback and pressure retries already have aggregate counters.
                         if (result.isActive && error !is Busy &&
                             (error !is UnsupportedBatch || group.size == 1)) {
