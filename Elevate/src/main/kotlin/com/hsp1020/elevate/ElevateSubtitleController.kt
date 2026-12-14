@@ -38,7 +38,7 @@ import android.app.Dialog
 import android.animation.ObjectAnimator
 import android.animation.ValueAnimator
 import android.os.SystemClock
-import android.view.animation.LinearInterpolator
+import android.animation.TimeInterpolator
 import android.content.Context
 import com.lagradost.cloudstream3.utils.DOWNLOAD_HEADER_CACHE
 import com.lagradost.cloudstream3.utils.downloader.DownloadObjects
@@ -102,6 +102,9 @@ import com.lagradost.cloudstream3.ui.player.SubtitleCue
 import com.lagradost.cloudstream3.ui.player.SubtitleOffsetItemAdapter
 import com.lagradost.cloudstream3.ui.player.SubtitleData
 import com.lagradost.cloudstream3.ui.player.SubtitleOrigin
+
+private const val SUBTITLE_SPIN_MS = 1_200L
+private const val SUBTITLE_CYCLE_MS = SUBTITLE_SPIN_MS + 300L
 
 internal class ElevateSubtitleController(
     private val pluginResources: Resources,
@@ -1386,7 +1389,7 @@ internal class ElevateSubtitleController(
             else if (!automatic) {
                 it.animate().cancel()
                 it.rotation = 0f
-                it.animate().rotation(360f).setDuration(800L).withEndAction { it.rotation = 0f }.start()
+                it.animate().rotation(360f).setDuration(SUBTITLE_SPIN_MS).withEndAction { it.rotation = 0f }.start()
             }
         }
         job.start()
@@ -1759,8 +1762,11 @@ internal class ElevateSubtitleController(
         button.animate().cancel()
         button.rotation = 0f
         spins[button] = ObjectAnimator.ofFloat(button, View.ROTATION, 0f, 360f).apply {
-            duration = 800L
-            interpolator = LinearInterpolator()
+            duration = SUBTITLE_CYCLE_MS
+            // Hold at 360 degrees for the last 300 ms of each cycle.
+            interpolator = TimeInterpolator { fraction ->
+                (fraction * SUBTITLE_CYCLE_MS / SUBTITLE_SPIN_MS).coerceAtMost(1f)
+            }
             repeatCount = ValueAnimator.INFINITE
             start()
         }
@@ -1794,7 +1800,7 @@ internal class ElevateSubtitleController(
                 if (automatic) {
                     if (button.isAttachedToWindow) startAutoSpin(button)
                 } else {
-                    button.animate().rotation(360f).setDuration(800L)
+                    button.animate().rotation(360f).setDuration(SUBTITLE_SPIN_MS)
                         .setInterpolator(android.view.animation.DecelerateInterpolator())
                         .withEndAction { button.rotation = 0f }
                         .start()
