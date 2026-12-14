@@ -53,7 +53,8 @@ import java.util.WeakHashMap
 /** Universal cast binding based on sync IDs, never on provider names or URL schemas. */
 internal class ElevateActorHook(
     private val appContext: Application,
-    pluginResources: android.content.res.Resources?
+    pluginResources: android.content.res.Resources?,
+    private val onCharactersChanged: () -> Unit = {}
 ) :
     Application.ActivityLifecycleCallbacks {
     private val noActorImage = runCatching {
@@ -676,6 +677,7 @@ internal class ElevateActorHook(
                     seasonCharacters[season] = SubtitleTranslationContext.characters(actors, resolved.people,
                         if (loaded == null) page.syncData["tmdb_people"] ?: response?.syncData?.get("tmdb_people") else null)
                     if (seasonCharacters.size > 32) seasonCharacters.remove(seasonCharacters.keys.first())
+                    runCatching { onCharactersChanged() }
                 }
                 (list.adapter as? ActorAdaptor)?.let { adapter ->
                     adapter.submitList(actors)

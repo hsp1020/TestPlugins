@@ -380,6 +380,7 @@ class ElevatePlugin : Plugin() {
                 metadataSwap = ElevateMetadataSwap(application) { fragment ->
                     nativeEpisodeOverlay?.refreshEpisodes()
                     plotTranslation?.refresh(fragment)
+                    subtitleRefresh?.logContextPreview()
                 }.also { it.start() }
             }
         } else if (metadataSwap != null) {
@@ -390,7 +391,7 @@ class ElevatePlugin : Plugin() {
         syncPlotTranslation(application)
         syncActorTranslation(application)
         if (enabled(ElevateFeature.ACTOR_INFORMATION)) {
-            if (actorHook == null) actorHook = ElevateActorHook(application, resources)
+            if (actorHook == null) actorHook = ElevateActorHook(application, resources) { subtitleRefresh?.logContextPreview() }
                 .also { it.start() }
         } else {
             actorHook?.stop()
