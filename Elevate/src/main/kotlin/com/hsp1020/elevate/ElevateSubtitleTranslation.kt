@@ -33,14 +33,14 @@ internal object ElevateSubtitleTranslation {
     private const val MAX_BYTES = 4 * 1024 * 1024
     // Waiters recheck the file under the same key. Keep the mutex until
     // the last waiter leaves, including cancellation before acquiring it.
-    private class Gate(val mutex: Mutex = Mutex(), var users: Int = 0)
+    private class Gate(val mutex: Mutex = Mutex(), var users: Int = 0, var published: Boolean = false)
     private val translationGates = mutableMapOf<String, Gate>()
-    private suspend fun <T> withTranslationKey(key: String, action: suspend () -> T): T {
+    private suspend fun <T> withTranslationKey(key: String, action: suspend (Gate) -> T): T {
         val gate = synchronized(translationGates) {
             translationGates.getOrPut(key) { Gate() }.also { it.users++ }
         }
         try {
-            return gate.mutex.withLock { action() }
+            return gate.mutex.withLock { action(gate) }
         } finally {
             synchronized(translationGates) {
                 if (--gate.users == 0) translationGates.remove(key)
@@ -218,7 +218,7 @@ internal object ElevateSubtitleTranslation {
     suspend fun translate(context: Context, sub: SubtitleData, lang: String,
                           protectedUrls: Set<String> = emptySet(), media: Pair<String, Int>? = null,
                           sourceBytes: ByteArray? = null, embeddedSource: Boolean = false,
-                          promptContext: String = "",
+                          promptContext: String = "", retranslate: Boolean = false,
                           previewEnabled: () -> Boolean = { false },
                           preview: (String) -> Unit = {}): SubtitleData = withContext(Dispatchers.IO) {
         SubtitleSwitchDiagnostics.log("TRANSLATE_ENGINE", SubtitleSwitchDiagnostics.sub(sub) + " target=$lang")
@@ -230,7 +230,7 @@ internal object ElevateSubtitleTranslation {
         val original = withContext(Dispatchers.Default) { readSourceText(context, bytes, embeddedSource) }
         val sourceId = SubtitleSwitchDiagnostics.key(sub.url)
         val key = digest(GeminiSubtitles.VERSION + "|" + digest(original) + "|" + lang + "|" + digest(promptContext))
-        withTranslationKey(key) {
+        withTranslationKey(key) { gate ->
             val dir = File(context.cacheDir, "elevate-gemini-subtitles").apply { mkdirs() }
             val path = File(dir, key + ".srt")
             val marker = File(dir, path.name + ".complete")
@@ -245,13 +245,15 @@ internal object ElevateSubtitleTranslation {
             val localId = SubtitleSwitchDiagnostics.key(Uri.fromFile(path).toString())
             val aliasId = SubtitleSwitchDiagnostics.key(ElevateSubtitleCacheHook.aliasForUrl(Uri.fromFile(path).toString()))
             SubtitleSwitchDiagnostics.log("TR_LINK", "source=$sourceId local=$localId alias=$aliasId media=$media sourceLang=$sourceLang target=$lang")
-            if (path.isFile && marker.isFile &&
+            // Concurrent aliases share one fresh result, even for a forced request.
+            val hasComplete = path.isFile && marker.isFile
+            if (hasComplete && (!retranslate || gate.published) &&
                 System.currentTimeMillis() - marker.lastModified() < 7L * 86_400_000L) {
                 path.setLastModified(System.currentTimeMillis())
                 SubtitleSwitchDiagnostics.log("TRANSLATE_CACHE", "id=${SubtitleSwitchDiagnostics.key(sub.url)} complete=true")
                 return@withTranslationKey remember(fileTrack(path, lang, suffix))
             }
-            marker.delete()
+            // Keep the last complete file and marker readable until atomic replacement.
             val translated = GeminiSubtitles.translate(original, lang, sourceId, promptContext,
                 sourceLang, previewEnabled, preview) { payload, stream ->
                 geminiHttpGate.withPermit { request(geminiKey, payload, stream) }
@@ -259,6 +261,7 @@ internal object ElevateSubtitleTranslation {
             SubtitleSwitchDiagnostics.log(
                 if (translated.complete) "SSE_TRANSLATION_COMPLETE" else "SSE_TRANSLATION_PARTIAL",
                 "source=$sourceId translated=${translated.translated} total=${translated.total}")
+            check(translated.complete || !retranslate || !hasComplete) { "Incomplete retranslation" }
             val output = translated.text.toByteArray(Charsets.UTF_8)
             // Partial output is playable in the current episode, but must never
             // replace a completed file or enter its persistent download index.
@@ -275,7 +278,10 @@ internal object ElevateSubtitleTranslation {
                 } finally { tmp.delete() }
             }
             val track = fileTrack(file, lang, if (translated.complete) suffix else "$suffix · Partial")
-            if (translated.complete) marker.writeText("1")
+            if (translated.complete) {
+                marker.writeText("1")
+                gate.published = true
+            }
             synchronized(translationGates) {
                 // Never remove files registered with the current video.
                 val protected = protectedUrls + track.url

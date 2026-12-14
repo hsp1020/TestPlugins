@@ -91,7 +91,7 @@ internal class ElevatePlayerPanel(
 ) {
     enum class Tab { SOURCES, AUDIO, SUBTITLES, EPISODES }
     private data class Row(val label: String, val action: () -> Unit,
-        val refresh: ((ImageButton) -> Unit)? = null, val autoRefresh: ((ImageButton) -> Unit)? = null,
+        val refresh: ((ImageButton) -> Unit)? = null, val retranslate: ((ImageButton) -> Unit)? = null,
         val richText: Boolean = false, val selected: Boolean = false,
         val header: Boolean = false, val refreshUrl: String? = null)
     private val ctx = overlay.context
@@ -283,7 +283,7 @@ internal class ElevatePlayerPanel(
     private fun bindRow(
         reuse: View?, parent: ViewGroup, position: Int, label: CharSequence, checked: Boolean,
         compact: Boolean, refresh: ((ImageButton) -> Unit)? = null,
-        longRefresh: ((ImageButton) -> Unit)? = null, refreshUrl: String? = null,
+        refreshUrl: String? = null,
         highlighted: Boolean = false
     ): View {
         val row = (reuse as? LinearLayout)?.takeIf { it.childCount == 3 }
@@ -376,7 +376,7 @@ internal class ElevatePlayerPanel(
             }
             return bindRow(convertView, parent, position,
                 if (value.richText) value.label.html() else value.label,
-                value.selected, false, value.refresh, value.autoRefresh,
+                value.selected, false, value.refresh,
                 value.refreshUrl)
         }
     }
@@ -421,16 +421,16 @@ internal class ElevatePlayerPanel(
             val value = rows[position]
             bindRow(holder.row, subtitleOptions, position,
                 if (value.richText) value.label.html() else value.label,
-                value.selected, false, value.refresh, value.autoRefresh, value.refreshUrl)
+                value.selected, false, value.refresh, value.refreshUrl)
             holder.row.setOnClickListener { value.action() }
             (holder.row.getChildAt(2) as ImageButton).apply {
                 setOnClickListener { if (isEnabled) value.refresh?.invoke(this) }
                 setOnLongClickListener {
-                    if (isEnabled) value.autoRefresh?.invoke(this)
+                    if (isEnabled) value.retranslate?.invoke(this)
                     true
                 }
                 isClickable = value.refresh != null
-                isLongClickable = value.autoRefresh != null
+                isLongClickable = value.retranslate != null
                 SubtitleSwitchDiagnostics.changed("PANEL_BUTTON_BIND", "${System.identityHashCode(fragment)}:${SubtitleSwitchDiagnostics.key(value.refreshUrl)}",
                     "id=${SubtitleSwitchDiagnostics.key(value.refreshUrl)} position=$position selected=${value.selected} " +
                         "visible=${visibility == View.VISIBLE} enabled=$isEnabled clickable=$isClickable longClickable=$isLongClickable")
@@ -1560,14 +1560,14 @@ internal class ElevatePlayerPanel(
                     "pending=${SubtitleSwitchDiagnostics.key(pendingSubtitleUrl)} hook=${refreshHook != null} entry=${entry != null} refreshable=$refreshable")
             Row(label, { setSubtitle(sub) },
                 if (refreshable) ({ button: ImageButton ->
-                    val accepted = ElevateSubtitleRefreshHook.active()?.refreshSelected(false, button, sub.url)
+                    val accepted = ElevateSubtitleRefreshHook.active()?.refreshSelected(retranslate = false, button = button, expectedUrl = sub.url)
                     if (accepted != true) {
                         ElevateSubtitleRefreshHook.active()?.syncPanelRefreshButton(sub.url, button)
                     }
                     Unit
                 }) else null,
                 if (refreshable) ({ button: ImageButton ->
-                    val accepted = ElevateSubtitleRefreshHook.active()?.refreshSelected(true, button, sub.url)
+                    val accepted = ElevateSubtitleRefreshHook.active()?.refreshSelected(retranslate = true, button = button, expectedUrl = sub.url)
                     if (accepted != true) {
                         ElevateSubtitleRefreshHook.active()?.syncPanelRefreshButton(sub.url, button)
                     }
