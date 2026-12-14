@@ -20,6 +20,34 @@ internal object SubtitleTranslationContext {
         "original character design", "character design", "screenplay", "producer", "executive producer",
         "author", "music", "composer", "story", "staff", "screenwriter", "series composition")
     private val horizontalSpace = Regex("""[ \t]+""")
+    private val tag = Regex("""<(/?)([A-Za-z][A-Za-z0-9:-]*)(?:\s++(?:[^<>"']++|"[^"]*"|'[^']*')*+)?/?>""")
+
+    // Android's HTML reader also consumes literal titles and item names. Only
+    // expose paired markup and explicit line breaks to it, leaving prose intact.
+    private fun synopsis(text: String?): String? {
+        if (text == null || ('<' !in text && '&' !in text)) return text
+        val open = mutableMapOf<String, MutableList<Int>>()
+        val markup = hashSetOf<Int>()
+        for (match in tag.findAll(text)) {
+            val name = match.groupValues[2].lowercase(Locale.ROOT)
+            val start = match.range.first
+            when {
+                name == "br" -> markup.add(start)
+                match.groupValues[1].isNotEmpty() -> {
+                    val opening = open[name]?.removeLastOrNull() ?: continue
+                    markup.add(opening)
+                    markup.add(start)
+                }
+                !match.value.endsWith("/>") -> open.getOrPut(name) { mutableListOf() }.add(start)
+            }
+        }
+        if (markup.isEmpty() && '&' !in text) return text
+        return buildString {
+            text.forEachIndexed { index, c ->
+                if (c == '<' && index !in markup) append("&lt;") else append(c)
+            }
+        }.html().toString()
+    }
 
     private fun clean(value: String?): String? =
         value?.trim()?.replace(horizontalSpace, " ")?.takeIf { it.isNotEmpty() && !it.equals("null", true) }
@@ -82,7 +110,7 @@ internal object SubtitleTranslationContext {
         }
         if (movie != null) out.put("Type", if (movie) "Movie" else "Series")
         field("Title", swap?.title ?: response?.name ?: episode?.headerName ?: offline?.headerName)
-        field("Synopsis", (swap?.text ?: response?.plot)?.html()?.toString())
+        field("Synopsis", synopsis(swap?.text ?: response?.plot))
         if (movie == false) {
             val seasonIndex = episode?.seasonIndex ?: offline?.season
             val season = episode?.season ?: offline?.season
@@ -96,7 +124,7 @@ internal object SubtitleTranslationContext {
             field("Season", seasonLabel)
             (episode?.episode ?: offline?.episode)?.takeIf { it > 0 }?.let { out.put("Episode", it) }
             field("Episode title", episode?.name ?: offline?.name)
-            field("Episode synopsis", episode?.description?.html()?.toString())
+            field("Episode synopsis", synopsis(episode?.description))
         }
         field("Genres", (swap?.genres ?: response?.tags).orEmpty().mapNotNull(::clean).distinct().sorted().joinToString(", "))
         val seasonKey = if (movie == true) null else episode?.seasonIndex ?: offline?.season
