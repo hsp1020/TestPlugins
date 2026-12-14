@@ -329,7 +329,7 @@ internal object AutomaticSubtitleSync {
                 start = end
             }
             score /= minOf(reference.size, target.size)
-            if (sections > 5 || score < .46) {
+            if (sections > 5 || score < .40) {
                 if (score > bestRejected) {
                     bestRejected = score
                     rejectedSections = sections
