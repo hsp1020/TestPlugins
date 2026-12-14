@@ -211,6 +211,7 @@ internal object ElevateSubtitleTranslation {
     suspend fun translate(context: Context, sub: SubtitleData, lang: String,
                           protectedUrls: Set<String> = emptySet(), media: Pair<String, Int>? = null,
                           sourceBytes: ByteArray? = null, embeddedSource: Boolean = false,
+                          promptContext: String = "",
                           preview: (String, String) -> Unit = { _, _ -> }): SubtitleData = withContext(Dispatchers.IO) {
         SubtitleSwitchDiagnostics.log("TRANSLATE_ENGINE", SubtitleSwitchDiagnostics.sub(sub) + " target=$lang")
         val geminiKey = apiKey(context)
@@ -221,7 +222,7 @@ internal object ElevateSubtitleTranslation {
         val original = withContext(Dispatchers.Default) { readSourceText(context, bytes, embeddedSource) }
         val sourceId = SubtitleSwitchDiagnostics.key(sub.url)
         SubtitleSwitchDiagnostics.trPayload("SOURCE_READ", sourceId, bytes, "embedded=$embeddedSource")
-        val key = digest(GeminiSubtitles.VERSION + "|" + digest(original) + "|" + lang)
+        val key = digest(GeminiSubtitles.VERSION + "|" + digest(original) + "|" + lang + "|" + digest(promptContext))
         withTranslationKey(key) {
             val dir = File(context.cacheDir, "elevate-gemini-subtitles").apply { mkdirs() }
             val path = File(dir, key + ".srt")
@@ -245,7 +246,7 @@ internal object ElevateSubtitleTranslation {
                 return@withTranslationKey remember(fileTrack(path, lang, suffix))
             }
             marker.delete()
-            val translated = GeminiSubtitles.translate(original, lang, sourceId, preview) { payload, stream ->
+            val translated = GeminiSubtitles.translate(original, lang, sourceId, promptContext, preview) { payload, stream ->
                 geminiHttpGate.withPermit { request(geminiKey, payload, stream) }
             }
             SubtitleSwitchDiagnostics.log(

@@ -510,7 +510,9 @@ internal class ElevateMetadataSwap(
     internal data class PlayerPresentation(val url: String, val api: String, val locale: String,
         val provider: String, val manifest: String, val title: String, val text: String?,
         val sync: Map<String, String>,
-        val episodes: Map<Pair<Int, String>, ResultEpisode> = emptyMap()) {
+        val episodes: Map<Pair<Int, String>, ResultEpisode> = emptyMap(),
+        val genres: List<String>? = null, val characters: List<String>? = null,
+        val specialSeasonIndex: Int? = null) {
         fun present(row: ResultEpisode): ResultEpisode {
             val source = episodes[row.id to row.data] ?: return row
             return if (row === source) row else row.withPresentation(source)
@@ -741,7 +743,10 @@ internal class ElevateMetadataSwap(
                 PlayerPresentation(page.url, source.apiName, detailLocale,
                     prefs.getString(ElevateFeaturePrefs.METADATA_SWAP_PROVIDER, "TMDB") ?: "TMDB",
                     prefs.getString(ElevateFeaturePrefs.METADATA_SWAP_ADDON_URL, "").orEmpty(),
-                    page.title, resolved.overview?.takeIf(String::isNotBlank), sync, episodes.orEmpty())
+                    page.title, resolved.overview?.takeIf(String::isNotBlank), sync, episodes.orEmpty(),
+                    page.tags, SubtitleTranslationContext.characters(page.actors,
+                        nativePeople = (if (resolved.actors != null) resolved.people else source.syncData["tmdb_people"])),
+                    playerPresentation(source)?.specialSeasonIndex)
             }
             if (page.contentRatingText != null) {
                 fragment.view?.findViewById<android.widget.TextView>(R.id.result_meta_content_rating)
@@ -902,7 +907,10 @@ internal class ElevateMetadataSwap(
             val current = playerPresentation(response) ?: return
             if (current.episodes === items ||
                 synchronized(presentations) { presentations[model]?.data !== current.sync }) return
-            lastPlayerPresentation = current.copy(episodes = items)
+            lastPlayerPresentation = current.copy(episodes = items,
+                specialSeasonIndex = rebuiltSeries?.seasonNames?.firstOrNull {
+                    it.displaySeason == null && it.name == "${fragment.getString(R.string.season)} S"
+                }?.season)
             onPlotReady(fragment)
         }
 

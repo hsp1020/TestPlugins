@@ -53,7 +53,8 @@ import java.util.WeakHashMap
 /** Universal cast binding based on sync IDs, never on provider names or URL schemas. */
 internal class ElevateActorHook(
     private val appContext: Application,
-    pluginResources: android.content.res.Resources?
+    pluginResources: android.content.res.Resources?,
+    private val onCharactersChanged: () -> Unit = {}
 ) :
     Application.ActivityLifecycleCallbacks {
     private val noActorImage = runCatching {
@@ -76,6 +77,16 @@ internal class ElevateActorHook(
     private data class Cached(val at: Long, val result: CastResult)
     private val anilistCache = LinkedHashMap<String, Cached>()
     private val anilistFlights = mutableMapOf<String, Deferred<CastResult?>>()
+    // Only the current work's already resolved display cast, indexed by host season.
+    // No extra lookups or retained fragment/actor/photo objects.
+    private var characterWork: Triple<String, String, String>? = null
+    private val seasonCharacters = LinkedHashMap<Int?, List<String>>()
+
+    fun playerCharacters(response: LoadResponse, season: Int?): List<String>? {
+        val work = Triple(response.url, response.apiName, tmdbAppLocale(appContext))
+        return seasonCharacters[season]?.takeIf { characterWork == work && it.isNotEmpty() }
+    }
+
 
     private fun positive(raw: String?): String? =
         raw?.substringBefore(':')?.toLongOrNull()?.takeIf { it > 0 }?.toString()
@@ -603,6 +614,12 @@ internal class ElevateActorHook(
             }
             pageIdentity = identity
             pageUrl = page.url
+            val characterKey = response?.let { Triple(it.url, it.apiName, tmdbAppLocale(appContext)) }
+            if (characterWork != characterKey) {
+                characterWork = characterKey
+                seasonCharacters.clear()
+            }
+            seasonCharacters.remove(season)
             loadJob?.cancel()
             restoringCast = false
             people = null
@@ -656,6 +673,12 @@ internal class ElevateActorHook(
                 }
                 people = resolved.people
                 lastActors = actors
+                if (characterKey != null && characterWork == characterKey) {
+                    seasonCharacters[season] = SubtitleTranslationContext.characters(actors, resolved.people,
+                        if (loaded == null) page.syncData["tmdb_people"] ?: response?.syncData?.get("tmdb_people") else null)
+                    if (seasonCharacters.size > 32) seasonCharacters.remove(seasonCharacters.keys.first())
+                    runCatching { onCharactersChanged() }
+                }
                 (list.adapter as? ActorAdaptor)?.let { adapter ->
                     adapter.submitList(actors)
                     list.post {
@@ -894,6 +917,8 @@ internal class ElevateActorHook(
         main.cancel()
         io.cancel()
         synchronized(anilistCache) { anilistCache.clear() }
+        seasonCharacters.clear()
+        characterWork = null
     }
     override fun onActivityResumed(activity: Activity) {
         if (activity is MainActivity) use(activity)

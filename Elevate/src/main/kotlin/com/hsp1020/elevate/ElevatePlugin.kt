@@ -380,6 +380,7 @@ class ElevatePlugin : Plugin() {
                 metadataSwap = ElevateMetadataSwap(application) { fragment ->
                     nativeEpisodeOverlay?.refreshEpisodes()
                     plotTranslation?.refresh(fragment)
+                    subtitleRefresh?.logContextPreview()
                 }.also { it.start() }
             }
         } else if (metadataSwap != null) {
@@ -390,7 +391,8 @@ class ElevatePlugin : Plugin() {
         syncPlotTranslation(application)
         syncActorTranslation(application)
         if (enabled(ElevateFeature.ACTOR_INFORMATION)) {
-            if (actorHook == null) actorHook = ElevateActorHook(application, resources).also { it.start() }
+            if (actorHook == null) actorHook = ElevateActorHook(application, resources) { subtitleRefresh?.logContextPreview() }
+                .also { it.start() }
         } else {
             actorHook?.stop()
             actorHook = null
@@ -511,7 +513,8 @@ class ElevatePlugin : Plugin() {
             if (!ElevateSubtitleTranslation.translationEnabled(application)) subtitleRefresh?.releaseTranslationOverlay()
             if (subtitleRefresh == null) {
                 subtitleRefresh = ElevateSubtitleRefreshHook(application,
-                    resources ?: application.resources, ::manualSubtitle).also { it.start() }
+                    resources ?: application.resources, ::manualSubtitle, ::playerPresentation,
+                    { response, season -> actorHook?.playerCharacters(response, season) }).also { it.start() }
             }
         } else {
             subtitleRefresh?.stop()

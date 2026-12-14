@@ -105,7 +105,9 @@ import com.lagradost.cloudstream3.ui.player.SubtitleOrigin
 
 internal class ElevateSubtitleController(
     private val pluginResources: Resources,
-    private val onManualSubtitle: (GeneratorPlayer, Int, SubtitleData?) -> Unit
+    private val onManualSubtitle: (GeneratorPlayer, Int, SubtitleData?) -> Unit,
+    private val presentation: (LoadResponse) -> ElevateMetadataSwap.PlayerPresentation?,
+    private val cast: (LoadResponse, Int?) -> List<String>?
 ) {
     private var fragment: GeneratorPlayer? = null
     private var model: PlayerGeneratorViewModel? = null
@@ -114,6 +116,29 @@ internal class ElevateSubtitleController(
         fragment?.view?.post { inspectDialogs() }
     }
     private var lastInstance = -1
+    private var lastContextPreview: Triple<Int, Int?, String>? = null
+
+    private fun translationContext(vm: PlayerGeneratorViewModel): String =
+        runCatching { SubtitleTranslationContext.build(vm, presentation, cast) }
+            .onFailure { android.util.Log.w("ElevateSubContext", "Context unavailable", it) }
+            .getOrDefault("")
+
+    // Temporary preview: the exact serialized metadata used by translation, without any request.
+    fun logContextPreview() {
+        val vm = model ?: return
+        val ctx = fragment?.context ?: return
+        if (!ElevateSubtitleTranslation.translationEnabled(ctx) || vm.state.generatorState == null) return
+        val data = translationContext(vm)
+        val identity = Triple(vm.state.instance, vm.state.generatorState?.id, data)
+        if (identity == lastContextPreview) return
+        lastContextPreview = identity
+        val parts = data.ifEmpty { "(none)" }.chunked(700)
+        for ((index, part) in parts.withIndex()) {
+            SubtitleSwitchDiagnostics.log("GEMINI_CONTEXT_PREVIEW",
+                "instance=${identity.first} video=${identity.second} part=${index + 1}/${parts.size} metadata=$part")
+        }
+    }
+
     private var sortedDialog: Dialog? = null
     private var pendingDialog: Dialog? = null
     private val refreshedOverlay = ElevateRefreshedSubtitleOverlay()
@@ -382,6 +407,7 @@ internal class ElevateSubtitleController(
             }
             "onPlaybackStateChanged" -> {
                 if (observedPlayer?.playbackState == Player.STATE_READY) {
+                    logContextPreview()
                     embedded.onIndexEvent()
                     if (!mirrorTransition) {
                         mirrorReady = true
@@ -852,10 +878,12 @@ internal class ElevateSubtitleController(
                 syncPlayerObservers()
             }
             bindPlayer()
+            logContextPreview()
         }
         currentModel.loadingLinks.observe(candidate.viewLifecycleOwner.isolatedElevateOwner(), observer)
         removeStateObserver = { currentModel.loadingLinks.removeObserver(observer) }
         inspectDialogs()
+        logContextPreview()
     }
 
     /**
@@ -1131,6 +1159,7 @@ internal class ElevateSubtitleController(
         SubtitleSwitchDiagnostics.log("TRANSLATE_START", SubtitleSwitchDiagnostics.sub(sub) + " automatic=$automatic instance=${vm.state.instance}")
         val instance = vm.state.instance
         val videoId = vm.state.generatorState?.id
+        val promptContext = translationContext(vm)
         val internalTrack = sub.origin == SubtitleOrigin.EMBEDDED_IN_VIDEO
         if (internalTrack) bindSource()
         val epoch = embedded.generation
@@ -1290,7 +1319,7 @@ internal class ElevateSubtitleController(
                 val result = ElevateSubtitleTranslation.translate(context, original, language,
                     protectedUrls = vm.state.subtitles.map { it.url }.toSet(), media = key,
                     sourceBytes = if (!internalTrack && !embeddedAlias) refreshedCues[original.url]?.sourceBytes else null,
-                    embeddedSource = internalTrack || embeddedAlias,
+                    embeddedSource = internalTrack || embeddedAlias, promptContext = promptContext,
                     preview = { text, source -> updates.trySend(text to source) })
                 renderer.cancel()
                 if (!current()) return@launch
@@ -1970,6 +1999,7 @@ internal class ElevateSubtitleController(
         fragment = null
         model = null
         lastInstance = -1
+        lastContextPreview = null
         sortedDialog = null
         pendingDialog = null
     }
@@ -1979,9 +2009,12 @@ internal class ElevateSubtitleController(
 internal class ElevateSubtitleRefreshHook(
     private val application: Application,
     pluginResources: Resources,
-    onManualSubtitle: (GeneratorPlayer, Int, SubtitleData?) -> Unit
+    onManualSubtitle: (GeneratorPlayer, Int, SubtitleData?) -> Unit,
+    presentation: (LoadResponse) -> ElevateMetadataSwap.PlayerPresentation?,
+    cast: (LoadResponse, Int?) -> List<String>?
 ) : Application.ActivityLifecycleCallbacks {
-    private val controller = ElevateSubtitleController(pluginResources, onManualSubtitle)
+    private val controller = ElevateSubtitleController(pluginResources, onManualSubtitle, presentation, cast)
+    fun logContextPreview() = controller.logContextPreview()
     private var activity: FragmentActivity? = null
     private val lifecycle = object : FragmentManager.FragmentLifecycleCallbacks() {
         override fun onFragmentViewCreated(
