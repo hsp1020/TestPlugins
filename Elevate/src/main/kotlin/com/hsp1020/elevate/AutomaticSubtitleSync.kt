@@ -234,7 +234,6 @@ internal object AutomaticSubtitleSync {
         val breaks = (1 until target.size).filter { target[it] - target[it - 1] >= 12_000 }
             .sortedByDescending { target[it] - target[it - 1] }.take(12)
         var winner: Fit? = null
-        var bestRejected = -1.0
         for (rate in rates) {
             context.ensureActive()
             for (i in target.indices) scaled[i] = (target[i] * rate).roundToLong()
@@ -327,19 +326,12 @@ internal object AutomaticSubtitleSync {
                 start = end
             }
             score /= minOf(reference.size, target.size)
-            if (score < .40) {
-                bestRejected = maxOf(bestRejected, score)
-                continue
-            }
             // Favor unit speed when tiny frame-rate differences are inconclusive.
-            if (score <= (winner?.score ?: 0.0) + .025) continue
+            if (winner != null && score <= winner.score + .025) continue
             winner = Fit(rate, score, shifts)
             if (rate == 1.0 && sections == 1 && score > .83) break
         }
-        val fit = winner ?: return reject(when {
-            bestRejected < 0 -> "no-anchor"
-            else -> "low-score score=$bestRejected"
-        })
+        val fit = winner ?: return reject("no-anchor")
         var k = 0
         val mapped = LongArray(raw.size) { i ->
             while (k < target.lastIndex && target[k + 1] <= raw[i]) k++
