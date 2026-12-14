@@ -180,37 +180,10 @@ internal object AutomaticSubtitleSync {
         if (minOf(target.size, reference.size) * 3 < maxOf(target.size, reference.size)) return reject("count-ratio")
         if (target.size !in 40..10000 || reference.size !in 40..10000 ||
             target.last() - target.first() < 90_000) return reject("onsets-or-duration")
-        val bins = IntArray(2 * RANGE / BIN + 3)
+        val bins = IntArray(2 * RANGE / BIN + 15)
         val residuals = LongArray(target.size)
         val scaled = LongArray(target.size)
         val context = currentCoroutineContext()
-
-        // Smooth adjacent bins so a peak on a bin boundary gets one vote per pair.
-        fun peak(from: Int, to: Int, center: Long, radius: Int, global: Boolean = false): Long? {
-            val count = 2 * radius / BIN + 3
-            bins.fill(0, 0, count)
-            var left = reference.binarySearch(scaled[from] + center - radius).let { if (it < 0) -it - 1 else it }
-            val stride = maxOf(1, (to - from) / 180)
-            for (i in from until to step stride) {
-                val low = scaled[i] + center - radius
-                while (left < reference.size && reference[left] < low) left++
-                var j = left
-                while (j < reference.size && reference[j] < low + 2 * radius) {
-                    bins[((reference[j++] - low) / BIN).toInt() + 1]++
-                }
-            }
-            fun votes(i: Int) = bins[i - 1] + bins[i] + bins[i + 1]
-            var best = 1
-            for (i in 2 until count - 1) if (votes(i) > votes(best)) best = i
-            var other = 0
-            for (i in 1 until count - 1) if (abs(best - i) > 8) other = maxOf(other, votes(i))
-            if (votes(best) < other * 1.12 + 1) {
-                if (!global) return null
-                // Two similarly long cuts can have equally strong, distinct peaks.
-                return peak(from, to / 2, center, radius) ?: peak(to / 2, to, center, radius)
-            }
-            return center - radius + best * BIN - BIN / 2
-        }
 
         // Never count one reference onset twice, even for stacked ASS lines.
         fun matches(from: Int, to: Int, shift: Long): Int {
@@ -229,6 +202,75 @@ internal object AutomaticSubtitleSync {
             residuals.sort(0, n)
             return residuals[n / 2]
         }
+        fun quality(n: Int): Double {
+            var error = 0L
+            for (i in 0 until n) error += abs(residuals[i])
+            return n - error / 750.0
+        }
+        data class Offset(val shift: Long, val score: Double, val hits: Int)
+
+        // Evaluate every supported histogram bin, not just a dominant peak.
+        // A candidate can move by at most 300ms during median refinement and
+        // then match within 300ms. Count ALL pairs in that +/-600ms envelope
+        // as a conservative upper bound; a real one-to-one score cannot exceed it.
+        fun bestOffset(from: Int, to: Int, center: Long, radius: Int, baseline: Double, existing: List<Long> = emptyList()): Offset? {
+            if (from >= to) return null
+            val length = to - from
+            val count = 2 * radius / BIN + 1
+            val padding = 7
+            val size = count + 2 * padding
+            val origin = center - radius - padding * BIN
+            bins.fill(0, 0, size)
+            var left = reference.binarySearch(scaled[from] + origin).let { if (it < 0) -it - 1 else it }
+            for (i in from until to) {
+                if (i % 32 == 0) context.ensureActive()
+                val low = scaled[i] + origin
+                while (left < reference.size && reference[left] < low) left++
+                var j = left
+                while (j < reference.size && reference[j] < low + size * BIN) {
+                    bins[((reference[j++] - low) / BIN).toInt()]++
+                }
+            }
+            // Bucket by the integer score bound, avoiding a sort of thousands of bins.
+            val heads = IntArray(length + 1) { -1 }
+            val links = IntArray(count)
+            var bound = 0
+            for (j in padding - 6..padding + 6) bound += bins[j]
+            for (i in 0 until count) {
+                val j = i + padding
+                val cap = minOf(length, bound)
+                if (cap > baseline && bins[j - 1] + bins[j] + bins[j + 1] > 0) {
+                    links[i] = heads[cap]
+                    heads[cap] = i
+                }
+                if (i + 1 < count) bound += bins[j + 7] - bins[j - 6]
+            }
+            var best: Offset? = null
+            var bestScore = baseline
+            for (cap in length downTo 1) {
+                if (cap <= bestScore) break
+                context.ensureActive()
+                var i = heads[cap]
+                while (i >= 0 && cap > bestScore) {
+                    val shift = center - radius + i * BIN + BIN / 2
+                    val n = matches(from, to, shift)
+                    if (n > 0) {
+                        val score = quality(n)
+                        val refined = shift + median(n)
+                        val refinedHits = matches(from, to, refined)
+                        val refinedScore = quality(refinedHits)
+                        val candidate = if (refinedScore >= score) Offset(refined, refinedScore, refinedHits)
+                            else Offset(shift, score, n)
+                        if (candidate.score > bestScore && existing.none { abs(it - candidate.shift) < 650 }) {
+                            best = candidate
+                            bestScore = candidate.score
+                        }
+                    }
+                    i = links[i]
+                }
+            }
+            return best
+        }
 
         // A short pre-title scene can be outvoted by the dialogue after a break.
         val breaks = (1 until target.size).filter { target[it] - target[it - 1] >= 12_000 }
@@ -237,30 +279,24 @@ internal object AutomaticSubtitleSync {
         for (rate in rates) {
             context.ensureActive()
             for (i in target.indices) scaled[i] = (target[i] * rate).roundToLong()
-            val delay = peak(0, target.size, 0, RANGE, global = true)
-            val hits = if (delay == null) 0 else matches(0, target.size, delay)
-            val anchored = delay != null && hits >= maxOf(16, minOf(reference.size, target.size) / 4)
+            val global = bestOffset(0, target.size, 0, RANGE, 0.0)
+            val anchored = global != null && global.hits >= maxOf(16, minOf(reference.size, target.size) / 4)
             val candidates = mutableListOf<Long>()
-            if (delay != null && anchored) candidates.add(delay + median(hits))
+            if (global != null && anchored) candidates.add(global.shift)
             if (!anchored && breaks.isEmpty()) continue
             val blocks = maxOf(1, target.size / BLOCK)
 
-            // Seek evidence on each side of long silences as well as in regular
-            // windows. A silence alone never causes a timing change.
+            // Keep one new winner per window, only if it improves actual matches.
+            // Existing candidates also compete, so a duplicate cannot fill a slot.
             fun consider(lo: Int, hi: Int, wide: Boolean = false) {
-                if (hi - lo < 16 || candidates.size >= 5) return
+                if (lo >= hi) return
                 val base = candidates.firstOrNull()
-                fun probe(center: Long, radius: Int): Boolean {
-                    val local = peak(lo, hi, center, radius) ?: return false
-                    if (candidates.any { abs(local - it) < 650 }) return true
-                    val n = matches(lo, hi, local)
-                    if (n < maxOf(10, (hi - lo) / 3)) return false
-                    val shift = local + median(n)
-                    if (base == null || n >= matches(lo, hi, base) + 5) candidates.add(shift)
-                    return true
-                }
-                if (base != null && probe(base, 120_000)) return
-                if (base == null || wide) probe(0, RANGE)
+                var baseline = 0.0
+                for (shift in candidates) baseline = maxOf(baseline, quality(matches(lo, hi, shift)))
+                if (baseline >= hi - lo) return
+                val local = if (base != null) bestOffset(lo, hi, base, 120_000, baseline, candidates) else null
+                val best = local ?: if (base == null || wide) bestOffset(lo, hi, 0, RANGE, baseline, candidates) else null
+                if (best != null) candidates.add(best.shift)
             }
             for (edge in breaks) {
                 context.ensureActive()
@@ -270,46 +306,54 @@ internal object AutomaticSubtitleSync {
                 consider(edge, minOf(target.size, edge + BLOCK), wide)
             }
             if (!anchored && candidates.size < 2) continue
-            val shifts = LongArray(target.size) { candidates.first() }
             for (b in 0 until blocks) {
                 context.ensureActive()
                 consider(maxOf(0, b * target.size / blocks - 24),
                     minOf(target.size, (b + 1) * target.size / blocks + 24))
             }
+            candidates.sort()
+            val shifts = LongArray(target.size) { candidates.first() }
             if (candidates.size > 1) {
-                // Best cumulative onset support for each possible offset. Penalize
-                // switching to keep isolated sound effects from creating cuts.
+                // The sorted offsets make every legal predecessor a prefix.
+                // Prefix maxima preserve the time-order constraint in O(candidates).
                 val count = candidates.size
-                val path = ByteArray(target.size * count)
+                val path = IntArray(target.size * count)
                 val scores = IntArray(count)
                 val next = IntArray(count)
+                val prefix = IntArray(count)
                 for (i in target.indices) {
                     if (i % 256 == 0) context.ensureActive()
                     val gap = if (i == 0) 0L else scaled[i] - scaled[i - 1]
-                    val cost = if (gap >= 12_000) 900 else 2100
+                    val cost = if (gap >= 12_000) 0 else 2100
+                    var top = 0
+                    for (k in candidates.indices) {
+                        if (scores[k] > scores[top]) top = k
+                        prefix[k] = top
+                    }
+                    var end = 0
                     for (k in candidates.indices) {
                         val t = scaled[i] + candidates[k]
                         var best = scores[k]
                         var prev = k
-                        for (p in candidates.indices) {
-                            if (scores[p] - cost > best && candidates[p] - candidates[k] <= gap) {
-                                best = scores[p] - cost
-                                prev = p
-                            }
+                        while (end + 1 < count && candidates[end + 1] - candidates[k] <= gap) end++
+                        val p = prefix[end]
+                        if (scores[p] - cost > best) {
+                            best = scores[p] - cost
+                            prev = p
                         }
                         val j = reference.binarySearch(t)
                         val pos = if (j >= 0) j else -j - 1
                         val distance = minOf(reference.getOrNull(pos)?.minus(t) ?: 300L,
                             t - (reference.getOrNull(pos - 1) ?: (t - 300)))
                         next[k] = best + (300 - distance).coerceAtLeast(0).toInt()
-                        path[i * count + k] = prev.toByte()
+                        path[i * count + k] = prev
                     }
                     next.copyInto(scores)
                 }
                 var k = scores.indices.maxBy { scores[it] }
                 for (i in target.indices.reversed()) {
                     shifts[i] = candidates[k]
-                    k = path[i * count + k].toInt()
+                    k = path[i * count + k]
                 }
             }
             if ((1 until target.size).any { scaled[it] + shifts[it] < scaled[it - 1] + shifts[it - 1] }) continue

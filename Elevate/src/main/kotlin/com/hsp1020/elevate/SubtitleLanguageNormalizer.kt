@@ -546,15 +546,24 @@ internal class SubtitleLanguageNormalizer(private val application: Application) 
             val ordered = rows.sortedWith(compareBy<Row> { it.priority }
                 .thenBy(String.CASE_INSENSITIVE_ORDER) { it.language }
                 .thenBy { it.rank }.thenBy { it.index })
-            // Insert extracted originals before the first subtitle of their language,
-            // not in a separate global priority group. Preserve all other rows' order.
-            fun languageKey(row: Row) = languageTag(subs[row.index])?.lowercase() ?: row.language.lowercase()
-            val embeddedByLanguage = ordered.filter { it.embedded }.groupBy(::languageKey).toMutableMap()
-            val downloadOrder = if (embeddedByLanguage.isEmpty()) ordered else buildList<Row> {
+            // Prefer an exact external language tag; otherwise use its base language.
+            // Keep the provider ordering and the original indices of all other rows.
+            val tags = ordered.associate { it.index to languageTag(subs[it.index])?.lowercase() }
+            fun languageKey(row: Row) = tags[row.index] ?: row.language.lowercase()
+            val external = ordered.filterNot { it.embedded }
+            val embeddedByAnchor = ordered.filter { it.embedded }.groupBy { row ->
+                val key = languageKey(row)
+                val tag = tags[row.index]
+                val anchor = external.firstOrNull { languageKey(it) == key }
+                    ?: tag?.let { t -> external.firstOrNull { other ->
+                        tags[other.index]?.let { baseLanguage(it) == baseLanguage(t) } == true
+                    } }
+                    ?: ordered.first { languageKey(it) == key }
+                anchor.index
+            }
+            val downloadOrder = if (embeddedByAnchor.isEmpty()) ordered else buildList<Row> {
                 for (row in ordered) {
-                    if (embeddedByLanguage.isNotEmpty()) {
-                        embeddedByLanguage.remove(languageKey(row))?.let { addAll(it) }
-                    }
+                    embeddedByAnchor[row.index]?.let { addAll(it) }
                     if (!row.embedded) add(row)
                 }
             }
