@@ -372,6 +372,85 @@ internal object GeminiSubtitles {
         return result
     }
 
+    private fun render(lines: List<String>, cues: List<Cue>, values: Array<String?>, separator: String): String = buildList<String> {
+        var start = 0
+        for (cue in cues) {
+            // Replace the entire cue body, not its old line slots. A missing
+            // visual newline must not leave an untranslated line behind.
+            val value = values[cue.id] ?: continue
+            addAll(lines.subList(start, cue.first))
+            val replacement = value.split('\n')
+            add(cue.prefix + replacement.first())
+            addAll(replacement.drop(1))
+            start = cue.last + 1
+        }
+        addAll(lines.subList(start, lines.size))
+    }.joinToString(separator)
+
+    // Non-streaming engines share parsing, protected-marker restoration and
+    // timeline rendering; failed cues retain their original dialogue.
+    suspend fun translateBatched(source: String, target: String, sourceLang: String,
+                                 engine: TranslationEngine, translator: ElevateTranslation,
+                                 previewEnabled: () -> Boolean, preview: (String) -> Unit): Result {
+        val lines = source.lines()
+        val separator = if ("\r\n" in source) "\r\n" else "\n"
+        val cues = parse(lines)
+        val values = arrayOfNulls<String>(cues.size)
+        val papago = engine == TranslationEngine.Papago
+        val maxChars = MAX_BATCH_CHARS
+        var offset = 0
+        var lastPreview = 0L
+        while (offset < cues.size) {
+            // Do not split a cue across requests. Oversized cues remain original.
+            if (cues[offset].text.length > maxChars) { offset++; continue }
+            var end = offset
+            var chars = 0
+            while (end < cues.size) {
+                val cost = cues[end].text.length + if (papago && end > offset) PAPAGO_BATCH_SEPARATOR.length else 0
+                if (chars + cost > maxChars) break
+                chars += cost
+                end++
+            }
+            val batch = cues.subList(offset, end)
+            suspend fun apply(pending: List<Cue>): Boolean {
+                val result = translator.translateSubtitleBatch(pending.map { it.text }, target, sourceLang)
+                if (result.none { !it.isNullOrBlank() }) return false
+                pending.forEachIndexed { i, cue ->
+                    values[cue.id] = result.getOrNull(i)?.let { cue.restore(it) }
+                }
+                val differentLanguage = sourceLang != "und" &&
+                    !sourceLang.substringBefore('-').equals(target.substringBefore('-'), true)
+                if (differentLanguage && result.size == pending.size &&
+                    result.indices.all { i -> result[i]?.trim() == pending[i].text.trim() } &&
+                    pending.sumOf { token.replace(it.text, "").count(Char::isLetter) } >= 24) {
+                    for (cue in pending) values[cue.id] = null
+                    return false
+                }
+                // Marker failures are local to this batch; later batches may still succeed.
+                return true
+            }
+            val received = apply(batch)
+            val pending = batch.filter { values[it.id] == null }
+            if (pending.isNotEmpty()) {
+                kotlinx.coroutines.delay(350L)
+                val recovered = apply(pending)
+                // Stop after two unusable responses for the same batch, rather than repeatedly
+                // calling a rejected endpoint or caching unvalidated dialogue.
+                if (!received && !recovered) break
+            }
+            offset = end
+            val now = System.nanoTime()
+            val interval = if (cues.size >= 1000 || source.length >= 200_000) 1_000_000_000L else 500_000_000L
+            if (previewEnabled() && now - lastPreview >= interval && values.any { it != null }) {
+                lastPreview = now
+                preview(render(lines, cues, values, separator))
+            }
+        }
+        val translated = values.count { it != null }
+        check(translated > 0) { "No validated subtitle cues" }
+        return Result(render(lines, cues, values, separator), translated, cues.size)
+    }
+
     suspend fun translate(source: String, target: String, diagnosticId: String,
                           promptContext: String, sourceLang: String, previewEnabled: () -> Boolean,
                           preview: (String) -> Unit,
@@ -381,20 +460,7 @@ internal object GeminiSubtitles {
         val cues = parse(lines)
         val values = arrayOfNulls<String>(cues.size)
         val failures = HashMap<Int, String>()
-        fun render(): String = buildList<String> {
-            var start = 0
-            for (cue in cues) {
-                // Replace the entire cue body, not its old line slots. A missing
-                // visual newline must not leave an untranslated line behind.
-                val value = values[cue.id] ?: continue
-                addAll(lines.subList(start, cue.first))
-                val replacement = value.split('\n')
-                add(cue.prefix + replacement.first())
-                addAll(replacement.drop(1))
-                start = cue.last + 1
-            }
-            addAll(lines.subList(start, lines.size))
-        }.joinToString(separator)
+        fun render(): String = render(lines, cues, values, separator)
         var lastPreview: Long? = null
         val language = sourceLang.substringBefore('-')
         val differentLanguage = language.isNotBlank() && language != "und" &&

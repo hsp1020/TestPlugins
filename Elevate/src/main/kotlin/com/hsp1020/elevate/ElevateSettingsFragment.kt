@@ -94,7 +94,7 @@ internal enum class ElevateFeature(
     COMPACT_PLAYER_CONTROLS("Playback & Subtitles", "Compact Player Controls",
         "Show compact icon-only player controls when player button names are hidden."),
     SUBTITLE_TRANSLATION("Playback & Subtitles", "Subtitle Translation",
-        "Translate external and embedded text subtitles into the app language using Gemini."),
+        "Translate external and embedded text subtitles into the app language."),
     AUTOMATIC_SUBTITLE_SYNC("Playback & Subtitles", "Automatic Subtitle Sync",
         "Align external subtitles across languages using indexed MKV subtitle tracks. Manual timing adjustments still apply."),
     EMBEDDED_SUBTITLES("Playback & Subtitles", "Embedded Subtitle Management",
@@ -136,10 +136,11 @@ internal object ElevateFeaturePrefs {
     const val GEMINI_API_KEY = "GEMINI_API_KEY"
     const val ACTOR_TRANSLATION_ENGINE = "ACTOR_TRANSLATION_ENGINE"
     const val ACTOR_GEMINI_API_KEY = "ACTOR_GEMINI_API_KEY"
+    const val SUBTITLE_TRANSLATION_ENGINE = "SUBTITLE_TRANSLATION_ENGINE"
     const val SUBTITLE_GEMINI_API_KEY = "SUBTITLE_GEMINI_API_KEY"
     const val METADATA_SWAP_ADDON_URL = "METADATA_SWAP_ADDON_URL"
     fun isSubtitleKey(key: String?) = key == ElevateFeature.SUBTITLE_TRANSLATION.name ||
-        key == SUBTITLE_GEMINI_API_KEY
+        key == SUBTITLE_GEMINI_API_KEY || key == SUBTITLE_TRANSLATION_ENGINE
 
     fun defaultEnabled(@Suppress("UNUSED_PARAMETER") feature: ElevateFeature): Boolean = false
     fun enabled(context: Context, feature: ElevateFeature): Boolean {
@@ -499,14 +500,6 @@ class ElevateSettingsFragment(private val host: FragmentActivity) {
                         }
                     }
                 } else null
-                val subtitleTranslationControls = if (feature == ElevateFeature.SUBTITLE_TRANSLATION) {
-                    LinearLayout(ctx).apply {
-                        orientation = LinearLayout.VERTICAL
-                        setPaddingRelative(dp(24), 0, 0, dp(ELEVATE_SETTINGS_GROUP_GAP_DP))
-                        addView(geminiField(ElevateFeaturePrefs.SUBTITLE_GEMINI_API_KEY, "Gemini API Key"),
-                            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(ELEVATE_SETTINGS_FIELD_HEIGHT_DP)))
-                    }
-                } else null
                 val progressControls = if (feature == ElevateFeature.WATCH_PROGRESS_SYNC) {
                     LinearLayout(ctx).apply {
                         orientation = LinearLayout.VERTICAL
@@ -545,18 +538,29 @@ class ElevateSettingsFragment(private val host: FragmentActivity) {
                     }
                 } else null
                 val translationControls = if (feature == ElevateFeature.PLOT_TRANSLATION ||
-                    feature == ElevateFeature.ACTOR_INFORMATION) {
+                    feature == ElevateFeature.ACTOR_INFORMATION || feature == ElevateFeature.SUBTITLE_TRANSLATION) {
                     LinearLayout(ctx).apply {
                         orientation = LinearLayout.VERTICAL
                         setPaddingRelative(dp(24), 0, 0, dp(ELEVATE_SETTINGS_GROUP_GAP_DP))
                         val actor = feature == ElevateFeature.ACTOR_INFORMATION
-                        val enginePreference = if (actor) ElevateFeaturePrefs.ACTOR_TRANSLATION_ENGINE
-                            else ElevateFeaturePrefs.PLOT_TRANSLATION_ENGINE
-                        val keyPreference = if (actor) ElevateFeaturePrefs.ACTOR_GEMINI_API_KEY
-                            else ElevateFeaturePrefs.GEMINI_API_KEY
-                        val engines = TranslationEngine.options(actor)
-                        val selected = TranslationEngine.fromPreference(
-                            preferences.getString(enginePreference, null), actor)
+                        val subtitle = feature == ElevateFeature.SUBTITLE_TRANSLATION
+                        val enginePreference = when {
+                            subtitle -> ElevateFeaturePrefs.SUBTITLE_TRANSLATION_ENGINE
+                            actor -> ElevateFeaturePrefs.ACTOR_TRANSLATION_ENGINE
+                            else -> ElevateFeaturePrefs.PLOT_TRANSLATION_ENGINE
+                        }
+                        val keyPreference = when {
+                            subtitle -> ElevateFeaturePrefs.SUBTITLE_GEMINI_API_KEY
+                            actor -> ElevateFeaturePrefs.ACTOR_GEMINI_API_KEY
+                            else -> ElevateFeaturePrefs.GEMINI_API_KEY
+                        }
+                        val engines = if (subtitle) ElevateSubtitleTranslation.engines else TranslationEngine.options(actor)
+                        fun selectedEngine(): TranslationEngine {
+                            val value = preferences.getString(enginePreference, null)
+                            return if (subtitle) ElevateSubtitleTranslation.engineFromPreference(value)
+                                else TranslationEngine.fromPreference(value, actor)
+                        }
+                        val selected = selectedEngine()
                         addView(TextView(ctx).apply {
                             text = "Translator"
                             applyElevateSettingsText(14f, 400, 18f)
@@ -574,8 +578,7 @@ class ElevateSettingsFragment(private val host: FragmentActivity) {
                                     position: Int, id: Long) {
                                     val engine = engines[position]
                                     keyField.visibility = if (engine == TranslationEngine.Gemini) View.VISIBLE else View.GONE
-                                    if (TranslationEngine.fromPreference(
-                                            preferences.getString(enginePreference, null), actor) != engine)
+                                    if (selectedEngine() != engine)
                                         preferences.edit().putString(enginePreference, engine.name).apply()
                                 }
                             }
@@ -678,7 +681,6 @@ class ElevateSettingsFragment(private val host: FragmentActivity) {
                     posterControls?.visibility = if (isChecked) android.view.View.VISIBLE else android.view.View.GONE
                     skipControls?.visibility = if (isChecked) android.view.View.VISIBLE else android.view.View.GONE
                     externalControls?.visibility = if (isChecked) android.view.View.VISIBLE else android.view.View.GONE
-                    subtitleTranslationControls?.visibility = if (isChecked) View.VISIBLE else View.GONE
                     progressControls?.visibility = if (isChecked) android.view.View.VISIBLE else android.view.View.GONE
 
                     metadataControls?.visibility = if (isChecked) View.VISIBLE else View.GONE
@@ -692,7 +694,6 @@ class ElevateSettingsFragment(private val host: FragmentActivity) {
                             if (checked) android.view.View.VISIBLE else android.view.View.GONE
                         externalControls?.visibility =
                             if (checked) android.view.View.VISIBLE else android.view.View.GONE
-                        subtitleTranslationControls?.visibility = if (checked) View.VISIBLE else View.GONE
                         progressControls?.visibility =
                             if (checked) android.view.View.VISIBLE else android.view.View.GONE
                         metadataControls?.visibility = if (checked) View.VISIBLE else View.GONE
@@ -701,7 +702,6 @@ class ElevateSettingsFragment(private val host: FragmentActivity) {
                 }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginStart = dp(12) })
                 content.addView(row)
-                subtitleTranslationControls?.let { content.addView(it) }
                 progressControls?.let { content.addView(it) }
                 metadataControls?.let { content.addView(it) }
                 translationControls?.let { content.addView(it) }

@@ -286,14 +286,14 @@ internal object ElevateSubtitleCacheHook {
 
     private fun registered(ctx: Context, key: Pair<String, Int>): List<SubtitleData> {
         val original = embeddedEnabled(ctx)
-        val config = if (ElevateSubtitleTranslation.translationEnabled(ctx)) GeminiSubtitles.VERSION else null
-        if (!original && config == null) return emptyList()
+        val translate = ElevateSubtitleTranslation.translationEnabled(ctx)
+        if (!original && !translate) return emptyList()
         return index(ctx).all.mapNotNull { (name, raw) ->
             val meta = runCatching { JSONObject(raw as String) }.getOrNull() ?: return@mapNotNull null
             if (!meta.optBoolean(key.toString())) return@mapNotNull null
             if (name.startsWith(EMBEDDED)) {
                 if (!original) return@mapNotNull null
-            } else if (config == null || meta.optString("config") != config) return@mapNotNull null
+            } else if (!translate || !ElevateSubtitleTranslation.validConfig(meta.optString("config"))) return@mapNotNull null
             val row = localTrack(ctx, LOCAL + name, meta)?.copy(url = LOCAL + name, origin = SubtitleOrigin.URL)
             if (name.startsWith(EMBEDDED)) SubtitleSwitchDiagnostics.log("DL_INDEX_READ",
                 "episode=$key alias=${SubtitleSwitchDiagnostics.key(LOCAL + name)} restored=${row != null} name=[${SubtitleSwitchDiagnostics.dlText(meta.optString("target"))}] suffix=[${SubtitleSwitchDiagnostics.dlText(meta.optString("suffix"))}] ${SubtitleSwitchDiagnostics.dlRow(row)}")
@@ -314,7 +314,7 @@ internal object ElevateSubtitleCacheHook {
         if (!ElevateSubtitleTranslation.translationEnabled(ctx)) return null
         if (!name.matches(Regex("[a-f0-9]{64}\\.srt"))) return null
         val meta = saved ?: index(ctx).getString(name, null)?.let { JSONObject(it) } ?: return null
-        if (meta.optString("config") != GeminiSubtitles.VERSION) return null
+        if (!ElevateSubtitleTranslation.validConfig(meta.optString("config"))) return null
         val file = File(ctx.cacheDir, "elevate-gemini-subtitles/$name")
         val local = Uri.fromFile(file).toString()
         val marker = File(file.path + ".complete")

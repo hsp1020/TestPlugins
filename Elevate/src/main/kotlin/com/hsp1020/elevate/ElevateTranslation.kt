@@ -96,7 +96,8 @@ internal data class TranslationContext(
     }
 }
 
-private const val MAX_BATCH_CHARS = 10_000
+internal const val MAX_BATCH_CHARS = 10_000
+internal const val PAPAGO_BATCH_SEPARATOR = "\n\n\n\n\n"
 
 /** Only active consumers share work; no background prefetch or separate persistent cache. */
 internal class ElevateTranslation(
@@ -215,7 +216,7 @@ internal class ElevateTranslation(
     }
 
     private data class Chunk(val source: TranslationInput, val text: String, val language: String?)
-    private val separator = "\n\n\n\n\n"
+    private val separator = PAPAGO_BATCH_SEPARATOR
 
     private fun translationKey(source: TranslationInput, target: String, papago: Boolean): String {
         val engine = if (gemini) "$GEMINI_MODEL:typed-v1:${source.type.tag}"
@@ -269,6 +270,21 @@ internal class ElevateTranslation(
         return end
     }
 
+    // Subtitle callers supply already masked, bounded cues. Bypass metadata HTML
+    // preparation, per-item language classification and the metadata disk cache.
+    suspend fun translateSubtitleBatch(texts: List<String>, target: String, sourceLang: String): List<String?> {
+        require(engine == TranslationEngine.Google || engine == TranslationEngine.Papago)
+        if (texts.isEmpty()) return emptyList()
+        val papago = engine == TranslationEngine.Papago
+        val language = if (papago) batchLanguage(sourceLang)
+            ?: batchLanguage(detectedLanguage(texts.joinToString(" ").take(2048))) else null
+        val targetLocale = Locale.forLanguageTag(target)
+        val normalizedTarget = if (targetLocale.language == "zh") chineseTarget(targetLocale) ?: target
+            else batchLanguage(target) ?: target
+        val chunks = texts.map { Chunk(TranslationInput(it, TranslationType.MAIN_PLOT), it, language) }
+        return if (papago) requestPapago(chunks, normalizedTarget, subtitle = true) else requestGoogle(chunks, normalizedTarget)
+    }
+
     private suspend fun requestGoogle(chunks: List<Chunk>, target: String): List<String?> = httpGate.withPermit {
         try {
             val texts = JSONArray(chunks.map { TextUtils.htmlEncode(it.text).replace("\n", "<br>") })
@@ -320,38 +336,38 @@ internal class ElevateTranslation(
               catch (_: Exception) { null }
         }
 
-    private suspend fun papagoSingles(chunks: List<Chunk>, target: String): List<String?> =
-        coroutineScope {
-            chunks.map { chunk ->
-                async {
-                    papagoRequest(chunk.text, target)?.let {
-                        if (sameLanguage(it.source, target)) chunk.text else it.text
-                    }
-                }
-            }.map { it.await() }
+    private suspend fun papagoSingle(chunk: Chunk, target: String): String? =
+        papagoRequest(chunk.text, target)?.let {
+            if (sameLanguage(it.source, target)) chunk.text else it.text
         }
 
-    private suspend fun requestPapago(chunks: List<Chunk>, target: String): List<String?> {
-        val language = chunks.firstOrNull()?.language
-        if (chunks.size < 2 || language == null || chunks.any { !batchSafe(it.text) })
-            return papagoSingles(chunks, target)
+    private suspend fun requestPapago(chunks: List<Chunk>, target: String,
+                                      subtitle: Boolean = false): List<String?> {
+        if (chunks.isEmpty()) return emptyList()
+        if (chunks.size == 1) return listOf(papagoSingle(chunks.first(), target))
+        val language = chunks.first().language
+        // Metadata with unknown/mixed language is not safe to batch in the first place.
+        // This initial routing is never a fallback from a failed batch.
+        if (!subtitle && (language == null || chunks.any { !batchSafe(it.text) })) {
+            return coroutineScope {
+                chunks.map { chunk -> async { papagoSingle(chunk, target) } }.map { it.await() }
+            }
+        }
+        if (chunks.any { !batchSafe(it.text) }) return emptyList()
         val reply = papagoRequest(chunks.joinToString(separator) { it.text }, target)
             ?: return emptyList()
-        // Papago AUTO detects one language for the whole request. Never trust a mismatched batch.
         val parts = reply.text.split(separator)
-        if (!sameLanguage(reply.source, language) ||
+        // Reject malformed batches; never fan out into individual HTTP requests.
+        if ((language != null && !sameLanguage(reply.source, language)) ||
             parts.size != chunks.size || parts.any { it.isBlank() } ||
-            Regex("\n{5,}").findAll(reply.text).any { it.value.length != separator.length })
-            return papagoSingles(chunks, target)
-        // An unchanged foreign-language item may have been skipped by the batch engine.
-        val unchanged = parts.indices.filter {
-            parts[it].trim() == chunks[it].text.trim() && !sameLanguage(language, target)
+            Regex("\\n{5,}").findAll(reply.text).any { it.value.length != separator.length })
+            return emptyList()
+        if (sameLanguage(reply.source, target)) return chunks.map { it.text }
+        // Short subtitle dialogue, names and interjections may legitimately stay unchanged.
+        // Metadata keeps the old unresolved-item check, but without per-item fallback.
+        return if (subtitle) parts else parts.mapIndexed { index, value ->
+            value.takeIf { it.trim() != chunks[index].text.trim() }
         }
-        if (unchanged.isEmpty()) return parts
-        val recovered = papagoSingles(unchanged.map { chunks[it] }, target)
-        val values = parts.map<String, String?> { it }.toMutableList()
-        unchanged.forEachIndexed { index, original -> values[original] = recovered[index] }
-        return values
     }
 
     private suspend fun requestGemini(chunks: List<Chunk>, target: String,

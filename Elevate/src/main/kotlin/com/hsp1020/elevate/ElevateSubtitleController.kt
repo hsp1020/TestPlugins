@@ -131,7 +131,8 @@ internal class ElevateSubtitleController(
     fun logContextPreview() {
         val vm = model ?: return
         val ctx = fragment?.context ?: return
-        if (!ElevateSubtitleTranslation.translationEnabled(ctx) || vm.state.generatorState == null) return
+        if (!ElevateSubtitleTranslation.translationEnabled(ctx) || vm.state.generatorState == null ||
+            ElevateSubtitleTranslation.engine(ctx) != TranslationEngine.Gemini) return
         val data = translationContext(vm)
         val identity = Triple(vm.state.instance, vm.state.generatorState?.id, data)
         if (identity == lastContextPreview) return
@@ -1433,13 +1434,14 @@ internal class ElevateSubtitleController(
             if (!retranslate) existing.job.cancel()
             return false
         }
-        val promptContext = translationContext(vm)
+        val engine = ElevateSubtitleTranslation.engine(context)
+        val promptContext = if (engine == TranslationEngine.Gemini) translationContext(vm) else ""
         val task = Translation(sub.url, retranslate, epoch, language)
         val job = refreshScope.launch(start = kotlinx.coroutines.CoroutineStart.LAZY) {
             fun current() = fragment === target && model === vm &&
                 vm.state.instance == instance && vm.state.generatorState?.id == videoId &&
                 task in translations &&
-                ElevateSubtitleTranslation.translationEnabled(context)
+                ElevateSubtitleTranslation.translationEnabled(context) && ElevateSubtitleTranslation.engine(context) == engine
             var applying = false
             var requestedTranslation: String? = null
             var displayed: Preview? = null
@@ -1512,7 +1514,7 @@ internal class ElevateSubtitleController(
                     protectedUrls = vm.state.subtitles.map { it.url }.toSet(), media = key,
                     sourceBytes = if (!internalTrack && !embeddedAlias) refreshedCues[original.url]?.sourceBytes else null,
                     embeddedSource = internalTrack || embeddedAlias, promptContext = promptContext,
-                    retranslate = retranslate,
+                    retranslate = retranslate, selectedEngine = engine,
                     previewEnabled = { foregroundTask === task },
                     preview = { text -> updates.trySend(text) })
                 renderer.cancel()
