@@ -85,9 +85,15 @@ internal object Mp4Text {
     // candidate onsets. TTML document timestamps do not represent cue onsets.
     fun starts(table: TrackSampleTable): LongArray? {
         val codec = table.track.format.sampleMimeType
-        if (codec != MimeTypes.APPLICATION_TX3G && codec != MimeTypes.APPLICATION_MP4VTT) return null
+        val minimum = when (codec) {
+            MimeTypes.APPLICATION_TX3G, MimeTypes.APPLICATION_MP4VTT -> minimumPayload(codec)
+            // An SPU header (4), control header (4), stop (1) and terminator (1)
+            // can form a ten-byte clear packet. Size alone cannot prove visibility.
+            // Keep VobSub support local to sync; snapshot() remains text-only.
+            MimeTypes.APPLICATION_VOBSUB -> 11
+            else -> return null
+        }
         if (!validTable(table)) return null
-        val minimum = minimumPayload(codec)
         val values = LongArray(table.sampleCount)
         var count = 0
         for (i in 0 until table.sampleCount) {
