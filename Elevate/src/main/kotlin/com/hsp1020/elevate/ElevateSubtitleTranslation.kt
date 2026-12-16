@@ -67,25 +67,20 @@ internal object ElevateSubtitleTranslation {
                 File(context.cacheDir, "elevate-gemini-subtitles").canonicalFile }.getOrDefault(false)
 
     fun canTranslate(context: Context, sub: SubtitleData, player: androidx.media3.common.Player?): Boolean {
-        fun decision(allowed: Boolean, reason: String): Boolean {
-            SubtitleSwitchDiagnostics.changed("ELIGIBILITY", SubtitleSwitchDiagnostics.key(sub.url),
-                SubtitleSwitchDiagnostics.sub(sub) + " allowed=$allowed reason=$reason")
-            return allowed
-        }
-        if (!translationEnabled(context)) return decision(false, "TRANSLATION_DISABLED")
+        if (!translationEnabled(context)) return false
         if (engine(context) == TranslationEngine.Gemini && apiKey(context).isEmpty())
-            return decision(false, "MISSING_GEMINI_KEY")
+            return false
         when (sub.mimeType.orEmpty().substringBefore(';').trim().lowercase()) {
             "application/pgs", "application/x-pgs", "application/vobsub", "application/x-vobsub",
-            "application/dvbsubs" -> return decision(false, "BITMAP_SUBTITLE")
+            "application/dvbsubs" -> return false
         }
         if (sub.origin == SubtitleOrigin.EMBEDDED_IN_VIDEO)
-            return decision(EmbeddedTextSession.supports(sub, player), "EMBEDDED_TRACK_ID_OR_CODEC")
+            return EmbeddedTextSession.supports(sub, player)
         if (ElevateSubtitleCacheHook.isEmbedded(sub.url))
-            return decision(ElevateSubtitleCacheHook.embeddedEnabled(context), "EMBEDDED_CACHE")
-        if (ElevateSubtitleCacheHook.isLocal(sub.url)) return decision(false, "LOCAL_ALIAS")
-        if (isLocalResult(context, sub)) return decision(false, "LOCAL_RESULT")
-        return decision(isSubtitleRequestUrl(sub.url), "URI_SCHEME")
+            return ElevateSubtitleCacheHook.embeddedEnabled(context)
+        if (ElevateSubtitleCacheHook.isLocal(sub.url)) return false
+        if (isLocalResult(context, sub)) return false
+        return isSubtitleRequestUrl(sub.url)
     }
 
     private fun digest(value: ByteArray) = MessageDigest.getInstance("SHA-256")
@@ -133,7 +128,6 @@ internal object ElevateSubtitleTranslation {
                     try {
                         response.use {
                             if (!it.isSuccessful) {
-                                SubtitleSwitchDiagnostics.log("GEMINI_HTTP_ERROR", "id=${stream.trace} code=${it.code}")
                                 throw IOException("http-${it.code}")
                             }
                             stream.headersReceived = true
@@ -234,7 +228,6 @@ internal object ElevateSubtitleTranslation {
                           previewEnabled: () -> Boolean = { false },
                           preview: (String) -> Unit = {}): SubtitleData = withContext(Dispatchers.IO) {
         val engine = selectedEngine
-        SubtitleSwitchDiagnostics.log("TRANSLATE_ENGINE", SubtitleSwitchDiagnostics.sub(sub) + " target=$lang engine=$engine")
         val geminiKey = if (engine == TranslationEngine.Gemini) apiKey(context) else ""
         check((engine != TranslationEngine.Gemini || geminiKey.isNotBlank()) && lang == targetLanguage(context))
         val config = version(engine)
@@ -242,7 +235,6 @@ internal object ElevateSubtitleTranslation {
         val bytes = sourceBytes?.takeIf { it.size <= MAX_BYTES }
             ?: ElevateSubtitleRefreshRegistry.readBytes(sub.getFixedUrl(), sub.headers, MAX_BYTES)
         val original = withContext(Dispatchers.Default) { readSourceText(context, bytes, embeddedSource) }
-        val sourceId = SubtitleSwitchDiagnostics.key(sub.url)
         val reference = when (engine) {
             TranslationEngine.Gemini -> promptContext
             TranslationEngine.Papago -> sourceLang
@@ -260,20 +252,16 @@ internal object ElevateSubtitleTranslation {
                 }
                 return track
             }
-            val localId = SubtitleSwitchDiagnostics.key(Uri.fromFile(path).toString())
-            val aliasId = SubtitleSwitchDiagnostics.key(ElevateSubtitleCacheHook.aliasForUrl(Uri.fromFile(path).toString()))
-            SubtitleSwitchDiagnostics.log("TR_LINK", "source=$sourceId local=$localId alias=$aliasId media=$media sourceLang=$sourceLang target=$lang")
             // Concurrent aliases share one fresh result, even for a forced request.
             val hasComplete = path.isFile && marker.isFile
             if (hasComplete && (!retranslate || gate.published) &&
                 System.currentTimeMillis() - marker.lastModified() < 7L * 86_400_000L) {
                 path.setLastModified(System.currentTimeMillis())
-                SubtitleSwitchDiagnostics.log("TRANSLATE_CACHE", "id=${SubtitleSwitchDiagnostics.key(sub.url)} complete=true")
                 return@withTranslationKey remember(fileTrack(path, lang, suffix))
             }
             // Keep the last complete file and marker readable until atomic replacement.
             val translated = if (engine == TranslationEngine.Gemini) {
-                GeminiSubtitles.translate(original, lang, sourceId, promptContext,
+                GeminiSubtitles.translate(original, lang, promptContext,
                     sourceLang, previewEnabled, preview) { payload, stream ->
                     geminiHttpGate.withPermit { request(geminiKey, payload, stream) }
                 }
@@ -281,14 +269,9 @@ internal object ElevateSubtitleTranslation {
                 val translator = ElevateTranslation(context, engine)
                 try {
                     GeminiSubtitles.translateBatched(original, lang, sourceLang, engine, translator,
-                        sourceId, previewEnabled, preview)
+                        previewEnabled, preview)
                 } finally { translator.stop() }
             }
-            SubtitleSwitchDiagnostics.log(
-                if (engine == TranslationEngine.Gemini) {
-                    if (translated.complete) "SSE_TRANSLATION_COMPLETE" else "SSE_TRANSLATION_PARTIAL"
-                } else if (translated.complete) "TRANSLATION_COMPLETE" else "TRANSLATION_PARTIAL",
-                "source=$sourceId engine=$engine translated=${translated.translated} total=${translated.total}")
             check(translated.complete || !retranslate || !hasComplete) { "Incomplete retranslation" }
             val output = translated.text.toByteArray(Charsets.UTF_8)
             // Partial output is playable in the current episode, but must never
