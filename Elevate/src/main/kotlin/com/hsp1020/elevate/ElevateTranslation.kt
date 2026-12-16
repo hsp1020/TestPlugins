@@ -327,6 +327,8 @@ internal class ElevateTranslation(
         val normalizedTarget = if (targetLocale.language == "zh") chineseTarget(targetLocale) ?: target
             else batchLanguage(target) ?: target
         val chunks = texts.map { Chunk(TranslationInput(it, TranslationType.MAIN_PLOT), it, language) }
+        if (engine == TranslationEngine.Auto)
+            android.util.Log.i("ElevateAutoTranslation", "feature=subtitle source=$sourceLang target=$normalizedTarget engine=$selected cues=${texts.size}")
         return if (papago) requestPapago(chunks, normalizedTarget, subtitle = true) else requestGoogle(chunks, normalizedTarget)
     }
 
