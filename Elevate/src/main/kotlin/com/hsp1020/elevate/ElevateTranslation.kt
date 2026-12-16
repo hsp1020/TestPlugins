@@ -323,10 +323,14 @@ internal class ElevateTranslation(
             }
             chunks.mapIndexed { index, chunk ->
                 val value = translations.opt(index) as? String
-                if (value.isNullOrBlank()) null
-                else if (detected?.optString(index)?.let { sameLanguage(it, target) } == true) chunk.text
-                else if ('<' in value || '&' in value) value.html().toString()
-                else value
+                val translated = if (value.isNullOrBlank()) null
+                    else if (detected?.optString(index)?.let { sameLanguage(it, target) } == true) chunk.text
+                    else if ('<' in value || '&' in value) value.html().toString()
+                    else value
+                if (trace != null) SubtitleSwitchDiagnostics.translationText(trace, index, "google-response",
+                    "sent" to texts.getString(index), "raw" to value,
+                    "detected" to detected?.optString(index), "decoded" to translated)
+                translated
             }
         } catch (cancelled: CancellationException) { throw cancelled }
           catch (e: Exception) {

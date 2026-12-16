@@ -35,6 +35,17 @@ internal object SubtitleSwitchDiagnostics {
     fun log(event: String, data: String) {
         Log.i(TAG, "t=" + SystemClock.elapsedRealtime() + " event=" + event + " " + data)
     }
+    // Temporary Google subtitle text trace. Split escaped fields to stay below Logcat's entry limit.
+    fun translationText(trace: String, index: Int, stage: String, vararg fields: Pair<String, String?>) {
+        val payload = fields.joinToString(" ") { (name, value) ->
+            name + "=" + (value?.let { org.json.JSONObject.quote(it) } ?: "null")
+        }
+        val parts = payload.chunked(700)
+        parts.forEachIndexed { part, data ->
+            log("BATCH_TRANSLATION_TEXT",
+                "id=$trace index=$index stage=$stage part=${part + 1}/${parts.size} $data")
+        }
+    }
     // Failure diagnostics must not expose exception messages containing URLs or credentials.
     fun failure(error: Throwable): String {
         val message = error.message

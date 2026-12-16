@@ -454,6 +454,11 @@ internal object GeminiSubtitles {
                 val failures = HashMap<Int, String>()
                 val result = translator.translateSubtitleBatch(pending.map { it.text }, target, sourceLang, requestId)
                 fun report() {
+                    if (engine == TranslationEngine.Google) pending.forEachIndexed { i, cue ->
+                        SubtitleSwitchDiagnostics.translationText(requestId, i, "cue-restore",
+                            "cue" to cue.id.toString(), "original" to lines.subList(cue.first, cue.last + 1).joinToString("\n"),
+                            "masked" to cue.text, "final" to values[cue.id], "rejected" to failures[cue.id])
+                    }
                     SubtitleSwitchDiagnostics.log("BATCH_TRANSLATION_RESULT",
                         "id=$requestId engine=$engine cues=${pending.size} accepted=${pending.size - failures.size} returned=${result.size} failed=${failures.size}")
                     for ((reason, entries) in failures.entries.groupBy { it.value }) {
