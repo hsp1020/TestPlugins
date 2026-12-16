@@ -3,6 +3,7 @@ package com.hsp1020.elevate
 import org.json.JSONArray
 import org.json.JSONObject
 import kotlinx.coroutines.CancellationException
+import java.util.Locale
 
 /** Only dialogue is editable. Indices, timing, style definitions and drawing data stay local. */
 internal object GeminiSubtitles {
@@ -422,46 +423,83 @@ internal object GeminiSubtitles {
         val separator = if ("\r\n" in source) "\r\n" else "\n"
         val cues = parse(lines)
         val values = arrayOfNulls<String>(cues.size)
-        val papago = engine == TranslationEngine.Papago
-        val maxChars = translationBatchChars(engine)
-        var offset = 0
-        var lastPreview = 0L
-        while (offset < cues.size) {
-            // Do not split a cue across requests. Oversized cues remain original.
-            if (cues[offset].text.length > maxChars) { offset++; continue }
-            var end = offset
+        val auto = engine == TranslationEngine.Auto
+        val base = Locale.forLanguageTag(sourceLang.replace('_', '-')).language
+        val language = if (auto && (base.isBlank() || base == "und")) {
+            // Detect once on bounded dialogue, not on timestamps, formatting or cue IDs.
+            val sample = buildString {
+                for (cue in cues) {
+                    if (length >= 2048) break
+                    append(token.replace(cue.text, "").take(2048 - length))
+                    if (length < 2048) append(' ')
+                }
+            }
+            translator.detectedLanguage(sample) ?: sourceLang
+        } else sourceLang
+        val primary = if (auto) autoTranslationEngine(language, target) else engine
+        val retry = if (!auto) primary else if (primary == TranslationEngine.Papago)
+            TranslationEngine.Google else TranslationEngine.Papago
+        val differentLanguage = differentTranslationLanguage(language, target)
+
+        fun batchEnd(items: List<Cue>, start: Int, selected: TranslationEngine): Int {
+            val limit = translationBatchChars(selected)
+            var end = start
             var chars = 0
-            while (end < cues.size) {
-                val cost = cues[end].text.length + if (papago && end > offset) PAPAGO_BATCH_SEPARATOR.length else 0
-                if (chars + cost > maxChars) break
+            while (end < items.size) {
+                val extra = if (selected == TranslationEngine.Papago && end > start)
+                    PAPAGO_BATCH_SEPARATOR.length else 0
+                val cost = items[end].text.length + extra
+                if (chars + cost > limit) break
                 chars += cost
                 end++
             }
-            val batch = cues.subList(offset, end)
-            suspend fun apply(pending: List<Cue>): Boolean {
-                val result = translator.translateSubtitleBatch(pending.map { it.text }, target, sourceLang)
-                if (result.none { !it.isNullOrBlank() }) return false
-                pending.forEachIndexed { i, cue ->
-                    values[cue.id] = result.getOrNull(i)?.let { cue.restore(it) }
-                }
-                val differentLanguage = sourceLang != "und" &&
-                    !sourceLang.substringBefore('-').equals(target.substringBefore('-'), true)
-                if (differentLanguage && result.size == pending.size &&
-                    result.indices.all { i -> result[i]?.trim() == pending[i].text.trim() } &&
-                    pending.sumOf { token.replace(it.text, "").count(Char::isLetter) } >= 24) {
-                    for (cue in pending) values[cue.id] = null
-                    return false
-                }
-                // Marker failures are local to this batch; later batches may still succeed.
-                return true
+            return end
+        }
+
+        suspend fun apply(pending: List<Cue>, selected: TranslationEngine): Boolean {
+            val result = translator.translateSubtitleBatch(pending.map { it.text }, target, language, selected)
+            if (result.none { !it.isNullOrBlank() }) return false
+            pending.forEachIndexed { i, cue ->
+                values[cue.id] = result.getOrNull(i)?.let { cue.restore(it) }
             }
-            val received = apply(batch)
+            if (differentLanguage && result.size == pending.size &&
+                result.indices.all { i -> result[i]?.trim() == pending[i].text.trim() } &&
+                pending.sumOf { token.replace(it.text, "").count(Char::isLetter) } >= 24) {
+                for (cue in pending) values[cue.id] = null
+                return false
+            }
+            return true
+        }
+
+        var offset = 0
+        var lastPreview = 0L
+        while (offset < cues.size) {
+            val end = batchEnd(cues, offset, primary)
+            if (end == offset) {
+                // Never split a cue. Auto may still fit it into the alternate engine.
+                if (auto && cues[offset].text.length <= translationBatchChars(retry))
+                    apply(listOf(cues[offset]), retry)
+                offset++
+                continue
+            }
+            val batch = cues.subList(offset, end)
+            val received = apply(batch, primary)
             val pending = batch.filter { values[it.id] == null }
             if (pending.isNotEmpty()) {
                 kotlinx.coroutines.delay(350L)
-                val recovered = apply(pending)
-                // Stop after two unusable responses for the same batch, rather than repeatedly
-                // calling a rejected endpoint or caching unvalidated dialogue.
+                var recovered = false
+                var repairOffset = 0
+                // Google batches may exceed Papago's limit, including separators.
+                // Only failed cues are eligible, at most once each in the retry engine.
+                while (repairOffset < pending.size) {
+                    val repairEnd = batchEnd(pending, repairOffset, retry)
+                    if (repairEnd == repairOffset) { repairOffset++; continue }
+                    val usable = apply(pending.subList(repairOffset, repairEnd), retry)
+                    recovered = recovered || usable
+                    repairOffset = repairEnd
+                    if (!received && !usable) break
+                }
+                // Stop after unusable primary and retry responses as before.
                 if (!received && !recovered) break
             }
             offset = end
@@ -488,9 +526,7 @@ internal object GeminiSubtitles {
         val failures = HashMap<Int, String>()
         fun render(): String = render(lines, cues, values, separator)
         var lastPreview: Long? = null
-        val language = sourceLang.substringBefore('-')
-        val differentLanguage = language.isNotBlank() && language != "und" &&
-            !language.equals(target.substringBefore('-'), ignoreCase = true)
+        val differentLanguage = differentTranslationLanguage(sourceLang, target)
         val previewInterval = if (cues.size >= 1000 || source.length >= 200_000) 1_000_000_000L else 500_000_000L
         suspend fun generate(batch: List<Cue>, repair: Boolean): Boolean {
             val expected = batch.associateBy { it.id }

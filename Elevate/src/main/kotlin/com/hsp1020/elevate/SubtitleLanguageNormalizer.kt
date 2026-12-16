@@ -265,20 +265,33 @@ internal class SubtitleLanguageNormalizer(private val application: Application) 
             return SubtitleHelper.fromCodeToLangTagIETF(code) ?: iso3[code.takeLast(3).lowercase()] ?: code
         }
 
+        private fun codeLanguageTag(value: String?): String? {
+            val code = value?.trim()?.lowercase()?.takeIf { it.isNotBlank() && it != "und" } ?: return null
+            return knownSubtitleTag(code) ?: if (Build.VERSION.SDK_INT >= 24 &&
+                code.length == 3 && code.all { it in 'a'..'z' }) {
+                SubtitleHelper.fromCodeToLangTagIETF(android.icu.util.ULocale.createCanonical(code).language)
+            } else null
+        }
+
         internal fun languageTag(sub: SubtitleData): String? {
             val code = codeOf(sub)
-            return knownSubtitleTag(code) ?: SubtitleHelper.fromLanguageToTagIETF(code)
+            return codeLanguageTag(code) ?: SubtitleHelper.fromLanguageToTagIETF(code)
                 ?: trackLanguageTag(sub.originalName) ?: sub.getIETF_tag()
         }
 
         private fun baseLanguage(value: String) = value.replace('_', '-').substringBefore('-')
         private fun appLanguage(context: Context) = baseLanguage(getCurrentLocale(context))
 
-        internal fun matchesPreference(sub: SubtitleData, preferred: String): Boolean {
+        internal fun matchesPreference(sub: SubtitleData, preferred: String,
+                                       downloadNameFallback: Boolean = false): Boolean {
             if (preferred.isBlank() || preferred.equals("und", true)) return false
-            val tag = languageTag(sub) ?: return false
-            return tag.equals(preferred, true) ||
+            val tag = languageTag(sub)?.takeUnless { it.isBlank() || it.equals("und", true) }
+            if (tag != null) return tag.equals(preferred, true) ||
                 ('-' !in preferred && baseLanguage(tag).equals(preferred, true))
+            // Retain the legacy download fallback only for unclassified labels.
+            // A known language must not be overridden by an incidental name substring.
+            return downloadNameFallback && sub.originalName.contains(
+                SubtitleHelper.fromTagToEnglishLanguageName(preferred) ?: preferred, true)
         }
 
         // A temporary Media3 default must not block a late preferred subtitle.
@@ -354,10 +367,7 @@ internal class SubtitleLanguageNormalizer(private val application: Application) 
         private fun resolveLabel(key: LabelKey, sub: SubtitleData): LanguageLabel {
             val raw = displayName(key.name)
             val code = key.code?.trim()?.lowercase()?.takeIf { it.isNotBlank() } ?: raw.trim().lowercase()
-            val base = knownSubtitleTag(code) ?: if (Build.VERSION.SDK_INT >= 24 &&
-                code.length == 3 && code.all { it in 'a'..'z' }) {
-                SubtitleHelper.fromCodeToLangTagIETF(android.icu.util.ULocale.createCanonical(code).language)
-            } else null
+            val base = codeLanguageTag(code)
             val hint = variant(raw) ?: key.suffix.takeIf { it.isNotBlank() }?.let(::variant)
             val tag = when {
                 base != null && '-' in base -> base
@@ -1009,7 +1019,7 @@ internal class SubtitleLanguageNormalizer(private val application: Application) 
                         val uri = file.uri() ?: return@mapNotNull null
                         SubtitleData(language, suffix,
                             uri.toString(), SubtitleOrigin.DOWNLOADED_FILE, name.toSubtitleMimeType(),
-                            emptyMap(), SubtitleHelper.fromLanguageToTagIETF(language))
+                            emptyMap(), trackLanguageTag(language))
                     }
             }
             if (found.isNotEmpty() && fragment === playerFragment && vm.state.instance == instance &&

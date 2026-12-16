@@ -29,7 +29,6 @@ import com.lagradost.cloudstream3.utils.Qualities
 import com.lagradost.cloudstream3.ui.player.SubtitleData
 import com.lagradost.cloudstream3.ui.result.ResultEpisode
 import com.lagradost.cloudstream3.ui.subtitles.SubtitlesFragment
-import com.lagradost.cloudstream3.utils.SubtitleHelper
 import com.lagradost.cloudstream3.utils.downloader.DownloadObjects
 import com.lagradost.cloudstream3.utils.downloader.DownloadFileManagement
 import com.lagradost.cloudstream3.utils.downloader.VideoDownloadManager
@@ -345,10 +344,7 @@ internal object ExternalDownloads {
         return SubtitleLanguageNormalizer.subtitleChoices(context, subs).asSequence().filter { choice ->
             val sub = choice.subtitle
             languages.any { language ->
-                sub.getIETF_tag()?.equals(language, true) == true ||
-                    sub.originalName.contains(
-                        SubtitleHelper.fromTagToEnglishLanguageName(language) ?: language, true
-                    )
+                SubtitleLanguageNormalizer.matchesPreference(sub, language, downloadNameFallback = true)
             }
         }.take(5).toList()
     }

@@ -6,7 +6,6 @@ import com.lagradost.cloudstream3.ui.player.SubtitleData
 import com.lagradost.cloudstream3.ui.player.SubtitleOrigin
 import com.lagradost.cloudstream3.utils.SubtitleHelper
 import kotlinx.coroutines.sync.withPermit
-import com.lagradost.cloudstream3.ui.settings.getCurrentLocale
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -24,7 +23,6 @@ import org.json.JSONObject
 import java.io.File
 import java.io.IOException
 import java.security.MessageDigest
-import java.util.Locale
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
@@ -51,7 +49,7 @@ internal object ElevateSubtitleTranslation {
     private fun prefs(context: Context) = context.getSharedPreferences(ElevateFeaturePrefs.FILE, Context.MODE_PRIVATE)
     fun translationEnabled(context: Context) =
         ElevateFeaturePrefs.enabled(context, ElevateFeature.SUBTITLE_TRANSLATION)
-    val engines = listOf(TranslationEngine.Google, TranslationEngine.Papago, TranslationEngine.Gemini)
+    val engines = TranslationEngine.options(actor = false)
     fun engineFromPreference(value: String?): TranslationEngine =
         engines.firstOrNull { it.name == value } ?: TranslationEngine.Gemini
     fun engine(context: Context) = engineFromPreference(
@@ -90,13 +88,8 @@ internal object ElevateSubtitleTranslation {
     private fun apiKey(context: Context) =
         prefs(context).getString(ElevateFeaturePrefs.SUBTITLE_GEMINI_API_KEY, null).orEmpty().trim()
 
-    fun targetLanguage(context: Context): String {
-        val appTag = getCurrentLocale(context)
-        val code = SubtitleHelper.fromCodeToLangTagIETF(appTag) ?: appTag.substringBefore('-')
-        val locale = Locale.Builder().setLanguageTag(code.trim().replace('_', '-')).build()
-        require(locale.language.isNotBlank() && locale.language != "und")
-        return locale.toLanguageTag()
-    }
+    fun targetLanguage(context: Context): String =
+        requireNotNull(translationTargetLanguage(context, subtitle = true))
 
     private val geminiClient by lazy {
         okhttp3.OkHttpClient.Builder().followRedirects(false).followSslRedirects(false)
@@ -231,13 +224,13 @@ internal object ElevateSubtitleTranslation {
         val geminiKey = if (engine == TranslationEngine.Gemini) apiKey(context) else ""
         check((engine != TranslationEngine.Gemini || geminiKey.isNotBlank()) && lang == targetLanguage(context))
         val config = version(engine)
-        val sourceLang = sub.getIETF_tag() ?: "und"
+        val sourceLang = SubtitleLanguageNormalizer.languageTag(sub) ?: "und"
         val bytes = sourceBytes?.takeIf { it.size <= MAX_BYTES }
             ?: ElevateSubtitleRefreshRegistry.readBytes(sub.getFixedUrl(), sub.headers, MAX_BYTES)
         val original = withContext(Dispatchers.Default) { readSourceText(context, bytes, embeddedSource) }
         val reference = when (engine) {
             TranslationEngine.Gemini -> promptContext
-            TranslationEngine.Papago -> sourceLang
+            TranslationEngine.Papago, TranslationEngine.Auto -> sourceLang
             else -> ""
         }
         val key = digest(config + "|" + digest(original) + "|" + lang + "|" + digest(reference))

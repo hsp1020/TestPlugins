@@ -14,6 +14,7 @@ import android.view.textclassifier.TextLanguage
 import com.lagradost.cloudstream3.app
 import com.lagradost.cloudstream3.ui.settings.getCurrentLocale
 import com.lagradost.cloudstream3.utils.AppContextUtils.html
+import com.lagradost.cloudstream3.utils.SubtitleHelper
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -48,11 +49,63 @@ internal enum class TranslationEngine {
 
     companion object {
         fun options(actor: Boolean): List<TranslationEngine> =
-            entries.filter { if (actor) it != Auto else it != None }
+            entries.filter { actor || it != None }
 
         fun fromPreference(value: String?, actor: Boolean = false): TranslationEngine =
             options(actor).firstOrNull { it.name == value } ?: if (actor) None else Auto
     }
+}
+
+private val eastAsian = setOf("ko", "ja", "zh")
+
+internal fun autoTranslationEngine(source: String?, target: String): TranslationEngine =
+    if (Locale.forLanguageTag(source.orEmpty().replace('_', '-')).language in eastAsian &&
+        Locale.forLanguageTag(target.replace('_', '-')).language in eastAsian) TranslationEngine.Papago
+    else TranslationEngine.Google
+
+private fun chineseTarget(locale: Locale): String? =
+    when (ULocale.addLikelySubtags(ULocale.forLocale(locale)).script) {
+        "Hant" -> "zh-TW"
+        "Hans" -> "zh-CN"
+        else -> null
+    }
+
+// The metadata path uses base languages. Keep existing subtitle regional targets,
+// while choosing the Chinese script from the original app locale in both paths.
+internal fun translationTargetLanguage(context: Context, subtitle: Boolean = false): String? {
+    val appTag = getCurrentLocale(context)
+    val appLocale = Locale.forLanguageTag(appTag.replace('_', '-'))
+    if (appLocale.language == "zh") return chineseTarget(appLocale)
+    val locale = if (subtitle) {
+        val code = SubtitleHelper.fromCodeToLangTagIETF(appTag) ?: appTag.substringBefore('-')
+        Locale.Builder().setLanguageTag(code.trim().replace('_', '-')).build()
+    } else Locale.forLanguageTag(tmdbAppLocale(context).replace('_', '-'))
+    val language = locale.language.takeIf { it.isNotBlank() && it != "und" } ?: return null
+    return if (subtitle) locale.toLanguageTag() else language
+}
+
+private fun batchLanguage(detected: String?): String? {
+    val locale = Locale.forLanguageTag(detected?.replace('_', '-') ?: return null)
+    return when (locale.language) {
+        "", "und" -> null
+        "zh" -> if (locale.script.isBlank() && locale.country.isBlank()) null else chineseTarget(locale)
+        else -> locale.language
+    }
+}
+
+private fun sameLanguage(source: String, target: String): Boolean {
+    val a = batchLanguage(source) ?: return false
+    return a == batchLanguage(target)
+}
+
+// Unknown source scripts are not evidence of an unchanged foreign translation.
+internal fun differentTranslationLanguage(source: String, target: String): Boolean {
+    val a = Locale.forLanguageTag(source.replace('_', '-')).language
+    val b = Locale.forLanguageTag(target.replace('_', '-')).language
+    if (a.isBlank() || a == "und" || b.isBlank() || b == "und") return false
+    if (a != b) return true
+    return a == "zh" && batchLanguage(source) != null && batchLanguage(target) != null &&
+        !sameLanguage(source, target)
 }
 
 internal enum class TranslationType(val tag: String, val instruction: String) {
@@ -120,7 +173,6 @@ internal class ElevateTranslation(
             .getString(geminiKeyPreference, "").orEmpty().trim()
         else ""
     @Volatile private var geminiBlockedUntil = 0L
-    private val eastAsian = setOf("ko", "ja", "zh")
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     // Both features share the existing HTTP concurrency budgets.
     private val httpGate = if (gemini) geminiHttpGate else normalHttpGate
@@ -129,34 +181,9 @@ internal class ElevateTranslation(
 
     fun stop() = scope.cancel()
 
-    fun targetLanguage(): String? {
-        val locale = Locale.forLanguageTag(tmdbAppLocale(context).replace('_', '-'))
-        val language = locale.language.takeIf { it.isNotBlank() && it != "und" } ?: return null
-        return if (language == "zh") {
-            // Keep the original app script before TMDB's language-region normalization.
-            val appLocale = Locale.forLanguageTag(getCurrentLocale(context).replace('_', '-'))
-            chineseTarget(appLocale)
-        } else language
-    }
+    fun targetLanguage(): String? = translationTargetLanguage(context)
 
-    private fun chineseTarget(locale: Locale): String? =
-        when (ULocale.addLikelySubtags(ULocale.forLocale(locale)).script) {
-            "Hant" -> "zh-TW"
-            "Hans" -> "zh-CN"
-            else -> null
-        }
-
-    private fun sameLanguage(source: String, target: String): Boolean {
-        val a = Locale.forLanguageTag(source.replace('_', '-'))
-        val b = Locale.forLanguageTag(target)
-        if (a.language.isBlank() || a.language != b.language) return false
-        if (a.language != "zh") return true
-        // Do not infer the script of text reported only as generic Chinese.
-        if (a.script.isBlank() && a.country.isBlank()) return false
-        return chineseTarget(a) == target
-    }
-
-    private fun detectedLanguage(text: String): String? {
+    internal fun detectedLanguage(text: String): String? {
         if (Build.VERSION.SDK_INT < 29) return null
         return try {
             val classifier = context.getSystemService(TextClassificationManager::class.java)
@@ -227,15 +254,6 @@ internal class ElevateTranslation(
         return "$engine\u0000$target\u0000${source.text}"
     }
 
-    private fun batchLanguage(detected: String?): String? {
-        val locale = Locale.forLanguageTag(detected ?: return null)
-        return when (locale.language) {
-            "", "und" -> null
-            "zh" -> if (locale.script.isBlank() && locale.country.isBlank()) null else chineseTarget(locale)
-            else -> locale.language
-        }
-    }
-
     private fun batchSafe(text: String): Boolean =
         '\r' !in text && separator !in text && !text.startsWith('\n') && !text.endsWith('\n')
 
@@ -280,10 +298,12 @@ internal class ElevateTranslation(
 
     // Subtitle callers supply already masked, bounded cues. Bypass metadata HTML
     // preparation, per-item language classification and the metadata disk cache.
-    suspend fun translateSubtitleBatch(texts: List<String>, target: String, sourceLang: String): List<String?> {
-        require(engine == TranslationEngine.Google || engine == TranslationEngine.Papago)
+    suspend fun translateSubtitleBatch(texts: List<String>, target: String, sourceLang: String,
+                                       selected: TranslationEngine = engine): List<String?> {
+        require(selected == TranslationEngine.Google || selected == TranslationEngine.Papago)
+        require(engine == TranslationEngine.Auto || engine == selected)
         if (texts.isEmpty()) return emptyList()
-        val papago = engine == TranslationEngine.Papago
+        val papago = selected == TranslationEngine.Papago
         val language = if (papago) batchLanguage(sourceLang)
             ?: batchLanguage(detectedLanguage(texts.joinToString(" ").take(2048))) else null
         val targetLocale = Locale.forLanguageTag(target)
@@ -530,7 +550,6 @@ internal class ElevateTranslation(
         val googleChunks = ArrayList<Chunk>()
         val papagoChunks = ArrayList<Chunk>()
         val auto = engine == TranslationEngine.Auto
-        val targetBase = Locale.forLanguageTag(target).language
         suspend fun publish(source: TranslationInput, plain: String, value: String, cached: Boolean,
             key: String, persist: Boolean = true) {
             if (value.isBlank() || !preservesDescriptionTokens(plain, value)) return
@@ -548,9 +567,8 @@ internal class ElevateTranslation(
             if (plain.isBlank()) continue
             // Auto selects the actual text language, not the work's original language.
             var detected = if (auto) detectedLanguage(plain) else null
-            val language = detected?.let { Locale.forLanguageTag(it).language }
             val papago = engine == TranslationEngine.Papago ||
-                (auto && language in eastAsian && targetBase in eastAsian)
+                (auto && autoTranslationEngine(detected, target) == TranslationEngine.Papago)
             val key = translationKey(source, target, papago)
             val cached = cachedTranslation(key, plain)
             if (cached != null) {
