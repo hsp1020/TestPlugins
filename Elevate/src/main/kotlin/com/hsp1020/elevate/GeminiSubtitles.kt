@@ -397,7 +397,7 @@ internal object GeminiSubtitles {
         val cues = parse(lines)
         val values = arrayOfNulls<String>(cues.size)
         val papago = engine == TranslationEngine.Papago
-        val maxChars = MAX_BATCH_CHARS
+        val maxChars = translationBatchChars(engine)
         var offset = 0
         var lastPreview = 0L
         while (offset < cues.size) {

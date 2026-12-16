@@ -96,7 +96,10 @@ internal data class TranslationContext(
     }
 }
 
-internal const val MAX_BATCH_CHARS = 10_000
+// Keep individual metadata chunks compatible with Auto's alternate-engine retry.
+private const val MAX_BATCH_CHARS = 10_000
+internal fun translationBatchChars(engine: TranslationEngine): Int =
+    if (engine == TranslationEngine.Google) 30_000 else MAX_BATCH_CHARS
 internal const val PAPAGO_BATCH_SEPARATOR = "\n\n\n\n\n"
 
 /** Only active consumers share work; no background prefetch or separate persistent cache. */
@@ -257,12 +260,17 @@ internal class ElevateTranslation(
     private fun batchEnd(chunks: List<Chunk>, offset: Int, papago: Boolean): Int {
         var end = offset
         var length = 0
+        val maxChars = translationBatchChars(when {
+            gemini -> TranslationEngine.Gemini
+            papago -> TranslationEngine.Papago
+            else -> TranslationEngine.Google
+        })
         val language = chunks[offset].language
         if (papago && language != null && !batchSafe(chunks[offset].text)) return offset + 1
         while (end < chunks.size && (!gemini || end - offset < GEMINI_MAX_ITEMS)) {
             val chunk = chunks[end]
             val extra = if (papago && end > offset) separator.length else 0
-            if (length + chunk.text.length + extra > MAX_BATCH_CHARS ||
+            if (length + chunk.text.length + extra > maxChars ||
                 (papago && language != null && !batchSafe(chunk.text))) break
             length += chunk.text.length + extra
             end++
