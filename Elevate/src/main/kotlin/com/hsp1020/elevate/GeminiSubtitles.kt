@@ -436,9 +436,7 @@ internal object GeminiSubtitles {
             }
             translator.detectedLanguage(sample) ?: sourceLang
         } else sourceLang
-        val primary = if (auto) autoTranslationEngine(language, target) else engine
-        val retry = if (!auto) primary else if (primary == TranslationEngine.Papago)
-            TranslationEngine.Google else TranslationEngine.Papago
+        val run = TranslationRun(if (auto) autoTranslationEngine(language, target) else engine, auto)
         val differentLanguage = differentTranslationLanguage(language, target)
 
         fun batchEnd(items: List<Cue>, start: Int, selected: TranslationEngine): Int {
@@ -472,34 +470,28 @@ internal object GeminiSubtitles {
         }
 
         var offset = 0
+        var switchedUntil = 0
         var lastPreview = 0L
         while (offset < cues.size) {
-            val end = batchEnd(cues, offset, primary)
-            if (end == offset) {
-                // Never split a cue. Auto may still fit it into the alternate engine.
-                if (auto && cues[offset].text.length <= translationBatchChars(retry))
-                    apply(listOf(cues[offset]), retry)
-                offset++
+            val selected = run.engine
+            val end = batchEnd(cues, offset, selected).let {
+                if (offset < switchedUntil) minOf(it, switchedUntil) else it
+            }
+            // Never switch for a single oversized cue; keep it original.
+            if (end == offset) { offset++; continue }
+            val batch = cues.subList(offset, end)
+            val received = apply(batch, selected)
+            if (run.switchAfterFirstBatch(batch.any { values[it.id] != null })) {
+                switchedUntil = end
+                kotlinx.coroutines.delay(350L)
                 continue
             }
-            val batch = cues.subList(offset, end)
-            val received = apply(batch, primary)
             val pending = batch.filter { values[it.id] == null }
-            if (pending.isNotEmpty()) {
+            if (offset >= switchedUntil && pending.isNotEmpty()) {
                 kotlinx.coroutines.delay(350L)
-                var recovered = false
-                var repairOffset = 0
-                // Google batches may exceed Papago's limit, including separators.
-                // Only failed cues are eligible, at most once each in the retry engine.
-                while (repairOffset < pending.size) {
-                    val repairEnd = batchEnd(pending, repairOffset, retry)
-                    if (repairEnd == repairOffset) { repairOffset++; continue }
-                    val usable = apply(pending.subList(repairOffset, repairEnd), retry)
-                    recovered = recovered || usable
-                    repairOffset = repairEnd
-                    if (!received && !usable) break
-                }
-                // Stop after unusable primary and retry responses as before.
+                val recovered = apply(pending, selected)
+                // Preserve the existing guard against repeatedly calling an
+                // unusable endpoint. Remaining dialogue stays original.
                 if (!received && !recovered) break
             }
             offset = end

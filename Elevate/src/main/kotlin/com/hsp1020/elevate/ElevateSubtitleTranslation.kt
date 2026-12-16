@@ -56,7 +56,12 @@ internal object ElevateSubtitleTranslation {
         prefs(context).getString(ElevateFeaturePrefs.SUBTITLE_TRANSLATION_ENGINE, null))
 
     private fun version(engine: TranslationEngine) =
-        if (engine == TranslationEngine.Gemini) GeminiSubtitles.VERSION else "subtitle-web-v1:${engine.name}"
+        when (engine) {
+            TranslationEngine.Gemini -> GeminiSubtitles.VERSION
+            // Old Auto files may contain mixed-engine cues. Keep manual caches.
+            TranslationEngine.Auto -> "subtitle-web-v2:Auto"
+            else -> "subtitle-web-v1:${engine.name}"
+        }
     fun validConfig(config: String) = engines.any { version(it) == config }
 
     private fun isLocalResult(context: Context, sub: SubtitleData): Boolean =

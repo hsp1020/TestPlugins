@@ -22,6 +22,7 @@ import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
@@ -62,6 +63,22 @@ internal fun autoTranslationEngine(source: String?, target: String): Translation
     if (Locale.forLanguageTag(source.orEmpty().replace('_', '-')).language in eastAsian &&
         Locale.forLanguageTag(target.replace('_', '-')).language in eastAsian) TranslationEngine.Papago
     else TranslationEngine.Google
+
+// A run may switch only on its first attempted batch, before accepting results.
+// Cached results lock the engine as well.
+internal class TranslationRun(initial: TranslationEngine, private var maySwitch: Boolean) {
+    var engine = initial
+        private set
+
+    fun switchAfterFirstBatch(hasAccepted: Boolean): Boolean {
+        if (!maySwitch) return false
+        maySwitch = false
+        if (hasAccepted) return false
+        engine = if (engine == TranslationEngine.Papago) TranslationEngine.Google
+            else TranslationEngine.Papago
+        return true
+    }
+}
 
 private fun chineseTarget(locale: Locale): String? =
     when (ULocale.addLikelySubtags(ULocale.forLocale(locale)).script) {
@@ -492,25 +509,36 @@ internal class ElevateTranslation(
             else -> requestGoogle(chunks, target)
         }
 
-    private suspend fun translateChunks(chunks: List<Chunk>, target: String, papago: Boolean,
-        retrySameEngine: Boolean, reference: TranslationContext?): Map<TranslationInput, String> {
+    private suspend fun translateChunks(chunks: List<Chunk>, target: String, run: TranslationRun,
+        reference: TranslationContext?): Map<TranslationInput, String> {
         if (chunks.isEmpty()) return emptyMap()
         val translated = mutableMapOf<TranslationInput, MutableList<String>>()
         val failed = mutableSetOf<TranslationInput>()
-        val groups = if (papago) chunks.groupBy { it.language }.values else listOf(chunks)
+        val groups = if (run.engine == TranslationEngine.Papago) chunks.groupBy { it.language }.values else listOf(chunks)
         for (group in groups) {
             var offset = 0
+            var switchedUntil = 0
             while (offset < group.size) {
-                val end = batchEnd(group, offset, papago)
+                val papago = run.engine == TranslationEngine.Papago
+                val end = batchEnd(group, offset, papago).let {
+                    if (offset < switchedUntil) minOf(it, switchedUntil) else it
+                }
+                check(end > offset)
                 val batch = group.subList(offset, end)
                 val first = request(batch, target, papago, reference)
                 val values = MutableList(batch.size) { index ->
                     first.getOrNull(index)?.takeIf { preservesDescriptionTokens(batch[index].text, it) }
                 }
+                if (run.switchAfterFirstBatch(values.any { !it.isNullOrBlank() })) {
+                    // Repartition the failed range for the alternate limit.
+                    // This consumes its one retry, not a third attempt.
+                    switchedUntil = end
+                    delay(350L)
+                    continue
+                }
                 val retry = values.indices.filter { values[it].isNullOrBlank() }
-                if (retrySameEngine && retry.isNotEmpty() &&
+                if (offset >= switchedUntil && retry.isNotEmpty() &&
                     (!gemini || android.os.SystemClock.elapsedRealtime() >= geminiBlockedUntil)) {
-                    // Retry only unresolved chunks once; keep successful chunks in source order.
                     delay(350L)
                     val recovered = request(retry.map { batch[it] }, target, papago, reference)
                     retry.forEachIndexed { index, original ->
@@ -529,100 +557,80 @@ internal class ElevateTranslation(
         return translated.filterKeys { it !in failed }.mapValues { it.value.joinToString(" ") }
     }
 
-    private suspend fun translateEngines(googleChunks: List<Chunk>, papagoChunks: List<Chunk>,
-        target: String, retrySameEngine: Boolean, reference: TranslationContext? = null): Map<TranslationInput, String> = when {
-        googleChunks.isEmpty() -> translateChunks(papagoChunks, target, true, retrySameEngine, reference)
-        papagoChunks.isEmpty() -> translateChunks(googleChunks, target, false, retrySameEngine, reference)
-        else -> coroutineScope {
-            val google = async { translateChunks(googleChunks, target, false, retrySameEngine, reference) }
-            val papago = async { translateChunks(papagoChunks, target, true, retrySameEngine, reference) }
-            google.await() + papago.await()
-        }
-    }
-
-    private data class Pending(val plain: String, val papago: Boolean)
+    private data class Pending(val source: TranslationInput, val plain: String, val detected: String?)
 
     private suspend fun resolve(sources: List<TranslationInput>, target: String,
         reference: TranslationContext?): Map<TranslationInput, String> {
         if (gemini && geminiKey.isBlank()) return emptyMap()
-        val results = mutableMapOf<TranslationInput, String>()
-        val pending = mutableMapOf<TranslationInput, Pending>()
-        val googleChunks = ArrayList<Chunk>()
-        val papagoChunks = ArrayList<Chunk>()
         val auto = engine == TranslationEngine.Auto
-        suspend fun publish(source: TranslationInput, plain: String, value: String, cached: Boolean,
-            key: String, persist: Boolean = true) {
-            if (value.isBlank() || !preservesDescriptionTokens(plain, value)) return
-            if (!cached && persist)
-                ElevateMetadataDiskCache.write("plot_translation", key, value, 30L * 24 * 60 * 60 * 1000)
-            if (value.trim() != plain.trim())
-                results[source] = TextUtils.htmlEncode(value).replace("\n", "<br>")
-        }
-        suspend fun cachedTranslation(key: String, plain: String) =
-            ElevateMetadataDiskCache.read("plot_translation", key)?.body
-                ?.takeIf { it.isNotBlank() && preservesDescriptionTokens(plain, it) }
-
-        for (source in sources) {
+        val items = sources.mapNotNull { source ->
             val plain = plainText(source.text)
-            if (plain.isBlank()) continue
-            // Auto selects the actual text language, not the work's original language.
-            var detected = if (auto) detectedLanguage(plain) else null
-            val papago = engine == TranslationEngine.Papago ||
-                (auto && autoTranslationEngine(detected, target) == TranslationEngine.Papago)
-            val key = translationKey(source, target, papago)
-            val cached = cachedTranslation(key, plain)
-            if (cached != null) {
-                publish(source, plain, cached, true, key)
-                continue
+            if (plain.isBlank()) null else Pending(source, plain, if (auto) detectedLanguage(plain) else null)
+        }
+        // Preserve per-text detection, but lock one engine per detected language
+        // in this flight. Unknown stays separate from a known language.
+        val groups = if (auto) items.groupBy {
+            batchLanguage(it.detected) ?: Locale.forLanguageTag(it.detected.orEmpty().replace('_', '-')).language
+        }.values else listOf(items)
+
+        suspend fun resolveGroup(group: List<Pending>): Map<TranslationInput, String> {
+            if (group.isEmpty()) return emptyMap()
+            val results = mutableMapOf<TranslationInput, String>()
+            val preferred = if (auto) autoTranslationEngine(group.first().detected, target) else engine
+            val alternate = if (preferred == TranslationEngine.Papago) TranslationEngine.Google else TranslationEngine.Papago
+            fun key(item: Pending, selected: TranslationEngine) =
+                translationKey(item.source, target, selected == TranslationEngine.Papago)
+            suspend fun cached(item: Pending, selected: TranslationEngine) =
+                ElevateMetadataDiskCache.read("plot_translation", key(item, selected))?.body
+                    ?.takeIf { it.isNotBlank() && preservesDescriptionTokens(item.plain, it) }
+            suspend fun publish(item: Pending, value: String, selected: TranslationEngine, persist: Boolean) {
+                if (value.isBlank() || !preservesDescriptionTokens(item.plain, value)) return
+                if (persist) ElevateMetadataDiskCache.write("plot_translation", key(item, selected),
+                    value, 30L * 24 * 60 * 60 * 1000)
+                if (value.trim() != item.plain.trim())
+                    results[item.source] = TextUtils.htmlEncode(value).replace("\n", "<br>")
             }
-            if (!auto) detected = detectedLanguage(plain)
-            if (detected?.let { sameLanguage(it, target) } == true) {
-                publish(source, plain, plain, false, key, persist = false)
-                continue
+
+            val preferredCache = mutableMapOf<TranslationInput, String>()
+            for (item in group) cached(item, preferred)?.let { preferredCache[item.source] = it }
+            val alternateCache = mutableMapOf<TranslationInput, String>()
+            if (auto && preferredCache.isEmpty()) {
+                for (item in group) {
+                    if (item.detected?.let { sameLanguage(it, target) } != true)
+                        cached(item, alternate)?.let { alternateCache[item.source] = it }
+                }
             }
-            // A previous successful Auto fallback is also a valid cached translation.
-            // Reuse it before attempting another network request from a different UI.
-            if (auto) {
-                val alternateKey = translationKey(source, target, !papago)
-                val alternate = cachedTranslation(alternateKey, plain)
-                if (alternate != null) {
-                    publish(source, plain, alternate, true, alternateKey)
+            // Reuse a prior alternate result only when no preferred cache exists.
+            // Never mix two engines' cached outputs in the same language group.
+            val selected = if (alternateCache.isNotEmpty()) alternate else preferred
+            val cache = if (alternateCache.isNotEmpty()) alternateCache else preferredCache
+            val run = TranslationRun(selected, auto && cache.isEmpty())
+            val chunks = ArrayList<Chunk>()
+            val pending = mutableMapOf<TranslationInput, Pending>()
+            for (item in group) {
+                val value = cache[item.source]
+                if (value != null) {
+                    publish(item, value, selected, false)
                     continue
                 }
+                val detected = if (auto) item.detected else detectedLanguage(item.plain)
+                if (detected?.let { sameLanguage(it, target) } == true) continue
+                pending[item.source] = item
+                val chunkLanguage = if (gemini) detected else if (selected == TranslationEngine.Papago || auto)
+                    batchLanguage(detected) else null
+                appendChunks(chunks, item.source, item.plain, chunkLanguage)
             }
-            pending[source] = Pending(plain, papago)
-            val chunkLanguage = if (gemini) detected else if (papago || auto) batchLanguage(detected) else null
-            appendChunks(if (papago) papagoChunks else googleChunks, source, plain, chunkLanguage)
-        }
-        val translated = translateEngines(googleChunks, papagoChunks, target, !auto, reference)
-        for ((source, value) in translated) {
-            val item = pending.remove(source) ?: continue
-            publish(source, item.plain, value, false, translationKey(source, target, item.papago))
-        }
-        if (auto && pending.isNotEmpty()) {
-            // Replace the same-engine retry with one alternate-engine attempt for failed sources.
-            // Use only the alternate engine's cache key; never overwrite the preferred engine's cache.
-            val iterator = pending.iterator()
-            while (iterator.hasNext()) {
-                val (source, item) = iterator.next()
-                val key = translationKey(source, target, !item.papago)
-                val cached = cachedTranslation(key, item.plain)
-                if (cached != null) {
-                    publish(source, item.plain, cached, true, key)
-                    iterator.remove()
-                }
+            for ((source, value) in translateChunks(chunks, target, run, reference)) {
+                publish(pending.getValue(source), value, run.engine, true)
             }
-            if (pending.isNotEmpty()) {
-                val recovered = translateEngines(
-                    papagoChunks.filter { it.source in pending },
-                    googleChunks.filter { it.source in pending }, target, false)
-                for ((source, value) in recovered) {
-                    val item = pending.getValue(source)
-                    publish(source, item.plain, value, false, translationKey(source, target, !item.papago))
-                }
-            }
+            return results
         }
-        return results
+
+        // Independent language groups still use the existing HTTP and work gates.
+        return if (groups.size == 1) resolveGroup(groups.first()) else coroutineScope {
+            val resolved = groups.map { group -> async { resolveGroup(group) } }.awaitAll()
+            buildMap { resolved.forEach { putAll(it) } }
+        }
     }
 }
 
