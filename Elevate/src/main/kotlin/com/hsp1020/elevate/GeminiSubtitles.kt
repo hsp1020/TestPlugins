@@ -454,18 +454,48 @@ internal object GeminiSubtitles {
             return end
         }
 
+        val trace = System.nanoTime().toString()
+        var requestNumber = 0
         suspend fun apply(pending: List<Cue>, selected: TranslationEngine): Boolean {
-            val result = translator.translateSubtitleBatch(pending.map { it.text }, target, language, selected)
-            if (result.none { !it.isNullOrBlank() }) return false
+            val requestId = "$trace:${++requestNumber}"
+            val failures = HashMap<Int, String>()
+            val result = translator.translateSubtitleBatch(pending.map { it.text }, target, language, selected, requestId)
+            fun report() {
+                if (selected == TranslationEngine.Google) pending.forEachIndexed { i, cue ->
+                    SubtitleSwitchDiagnostics.translationText(requestId, i, "cue-restore",
+                        "cue" to cue.id.toString(), "original" to lines.subList(cue.first, cue.last + 1).joinToString("\n"),
+                        "masked" to cue.text, "final" to values[cue.id], "rejected" to failures[cue.id])
+                }
+                SubtitleSwitchDiagnostics.log("BATCH_TRANSLATION_RESULT",
+                    "id=$requestId engine=$selected cues=${pending.size} accepted=${pending.size - failures.size} returned=${result.size} failed=${failures.size}")
+                for ((reason, entries) in failures.entries.groupBy { it.value }) {
+                    for (group in entries.chunked(50)) SubtitleSwitchDiagnostics.log("BATCH_CUE_REJECT",
+                        "id=$requestId engine=$selected reason=$reason cues=${group.joinToString(",") { it.key.toString() }}")
+                }
+            }
+            if (result.none { !it.isNullOrBlank() }) {
+                for (cue in pending) failures[cue.id] = "no-usable-response"
+                report()
+                return false
+            }
             pending.forEachIndexed { i, cue ->
-                values[cue.id] = result.getOrNull(i)?.let { cue.restore(it) }
+                val raw = result.getOrNull(i)
+                values[cue.id] = if (raw == null) {
+                    failures[cue.id] = if (i >= result.size) "missing-response" else "invalid-text"
+                    null
+                } else cue.restore(raw) { failures[cue.id] = it }
             }
             if (differentLanguage && result.size == pending.size &&
                 result.indices.all { i -> result[i]?.trim() == pending[i].text.trim() } &&
                 pending.sumOf { token.replace(it.text, "").count(Char::isLetter) } >= 24) {
-                for (cue in pending) values[cue.id] = null
+                for (cue in pending) {
+                    values[cue.id] = null
+                    failures[cue.id] = "unchanged"
+                }
+                report()
                 return false
             }
+            report()
             return true
         }
 
@@ -478,16 +508,25 @@ internal object GeminiSubtitles {
                 if (offset < switchedUntil) minOf(it, switchedUntil) else it
             }
             // Never switch for a single oversized cue; keep it original.
-            if (end == offset) { offset++; continue }
+            if (end == offset) {
+                SubtitleSwitchDiagnostics.log("BATCH_CUE_REJECT",
+                    "id=$trace engine=$selected cue=${cues[offset].id} reason=oversized")
+                offset++
+                continue
+            }
             val batch = cues.subList(offset, end)
             val received = apply(batch, selected)
             if (run.switchAfterFirstBatch(batch.any { values[it.id] != null })) {
+                SubtitleSwitchDiagnostics.log("BATCH_TRANSLATION_RETRY",
+                    "id=$trace from=$selected engine=${run.engine} reason=first-batch-failed cues=${batch.size}")
                 switchedUntil = end
                 kotlinx.coroutines.delay(350L)
                 continue
             }
             val pending = batch.filter { values[it.id] == null }
             if (offset >= switchedUntil && pending.isNotEmpty()) {
+                SubtitleSwitchDiagnostics.log("BATCH_TRANSLATION_RETRY",
+                    "id=$trace:${requestNumber + 1} engine=$selected cues=${pending.size}")
                 kotlinx.coroutines.delay(350L)
                 val recovered = apply(pending, selected)
                 // Preserve the existing guard against repeatedly calling an
@@ -504,6 +543,8 @@ internal object GeminiSubtitles {
         }
         val translated = values.count { it != null }
         check(translated > 0) { "No validated subtitle cues" }
+        SubtitleSwitchDiagnostics.log("BATCH_TRANSLATION_FINAL",
+            "id=$trace engine=${run.engine} translated=$translated total=${cues.size} failed=${cues.size - translated}")
         return Result(render(lines, cues, values, separator), translated, cues.size)
     }
 
