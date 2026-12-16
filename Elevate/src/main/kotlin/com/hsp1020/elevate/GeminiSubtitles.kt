@@ -54,9 +54,40 @@ internal object GeminiSubtitles {
             if ('\u0000' in restored) return reject("token-order-or-extra")
             while (next < tags.size && tags[next].optionalBreak) next++
             if (next != tags.size) return reject("missing-token")
-            if (restored.count { it == '\n' } > last - first) return reject("line-count")
-            if (restored.lines().any(String::isBlank)) return reject("blank-line")
-            return fixedHead + text.takeWhile { it.isWhitespace() } + restored +
+            // Only repair empty physical lines caused by validated optional breaks.
+            // Keep required speaker breaks and all other protected content intact.
+            val normalized = if (restored.lines().any(String::isBlank)) {
+                val optionalBreaks = HashSet<Int>()
+                var shift = 0
+                for (match in token.findAll(value)) {
+                    val tag = tags[match.groupValues[1].toInt() - tokenStart]
+                    if (tag.optionalBreak && tag.value == "\n") optionalBreaks.add(match.range.first + shift)
+                    shift += tag.value.length - match.value.length
+                }
+                val rows = restored.split('\n').toMutableList()
+                var position = 0
+                val breaks = MutableList(rows.size - 1) { i ->
+                    position += rows[i].length
+                    val optional = position in optionalBreaks
+                    position++
+                    optional
+                }
+                var i = 0
+                while (i < rows.size) {
+                    if (rows[i].isNotBlank()) { i++; continue }
+                    val boundary = when {
+                        i < breaks.size && breaks[i] -> i
+                        i > 0 && breaks[i - 1] -> i - 1
+                        else -> return reject("blank-line")
+                    }
+                    rows.removeAt(i)
+                    breaks.removeAt(boundary)
+                }
+                rows.joinToString("\n")
+            } else restored
+            if (normalized.count { it == '\n' } > last - first) return reject("line-count")
+            if (normalized.lines().any(String::isBlank)) return reject("blank-line")
+            return fixedHead + text.takeWhile { it.isWhitespace() } + normalized +
                 text.takeLastWhile { it.isWhitespace() } + fixedTail
         }
     }
