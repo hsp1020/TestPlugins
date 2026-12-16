@@ -281,7 +281,7 @@ internal object ElevateSubtitleTranslation {
                 val translator = ElevateTranslation(context, engine)
                 try {
                     GeminiSubtitles.translateBatched(original, lang, sourceLang, engine, translator,
-                        previewEnabled, preview)
+                        sourceId, previewEnabled, preview)
                 } finally { translator.stop() }
             }
             SubtitleSwitchDiagnostics.log(

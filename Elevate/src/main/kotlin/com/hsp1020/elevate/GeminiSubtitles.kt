@@ -391,18 +391,24 @@ internal object GeminiSubtitles {
     // timeline rendering; failed cues retain their original dialogue.
     suspend fun translateBatched(source: String, target: String, sourceLang: String,
                                  engine: TranslationEngine, translator: ElevateTranslation,
-                                 previewEnabled: () -> Boolean, preview: (String) -> Unit): Result {
+                                 diagnosticId: String, previewEnabled: () -> Boolean, preview: (String) -> Unit): Result {
         val lines = source.lines()
         val separator = if ("\r\n" in source) "\r\n" else "\n"
         val cues = parse(lines)
         val values = arrayOfNulls<String>(cues.size)
         val papago = engine == TranslationEngine.Papago
         val maxChars = translationBatchChars(engine)
+        val trace = "$diagnosticId:${System.nanoTime()}"
         var offset = 0
         var lastPreview = 0L
         while (offset < cues.size) {
             // Do not split a cue across requests. Oversized cues remain original.
-            if (cues[offset].text.length > maxChars) { offset++; continue }
+            if (cues[offset].text.length > maxChars) {
+                SubtitleSwitchDiagnostics.log("BATCH_CUE_REJECT",
+                    "id=$trace engine=$engine cue=${cues[offset].id} reason=oversized")
+                offset++
+                continue
+            }
             var end = offset
             var chars = 0
             while (end < cues.size) {
@@ -412,28 +418,53 @@ internal object GeminiSubtitles {
                 end++
             }
             val batch = cues.subList(offset, end)
-            suspend fun apply(pending: List<Cue>): Boolean {
-                val result = translator.translateSubtitleBatch(pending.map { it.text }, target, sourceLang)
-                if (result.none { !it.isNullOrBlank() }) return false
+            suspend fun apply(pending: List<Cue>, attempt: Int): Boolean {
+                val requestId = "$trace:$offset:$attempt"
+                val failures = HashMap<Int, String>()
+                val result = translator.translateSubtitleBatch(pending.map { it.text }, target, sourceLang, requestId)
+                fun report() {
+                    SubtitleSwitchDiagnostics.log("BATCH_TRANSLATION_RESULT",
+                        "id=$requestId engine=$engine cues=${pending.size} accepted=${pending.size - failures.size} returned=${result.size} failed=${failures.size}")
+                    for ((reason, entries) in failures.entries.groupBy { it.value }) {
+                        for (group in entries.chunked(50)) SubtitleSwitchDiagnostics.log("BATCH_CUE_REJECT",
+                            "id=$requestId engine=$engine reason=$reason cues=${group.joinToString(",") { it.key.toString() }}")
+                    }
+                }
+                if (result.none { !it.isNullOrBlank() }) {
+                    for (cue in pending) failures[cue.id] = "no-usable-response"
+                    report()
+                    return false
+                }
                 pending.forEachIndexed { i, cue ->
-                    values[cue.id] = result.getOrNull(i)?.let { cue.restore(it) }
+                    val raw = result.getOrNull(i)
+                    values[cue.id] = if (raw == null) {
+                        failures[cue.id] = if (i >= result.size) "missing-response" else "invalid-text"
+                        null
+                    } else cue.restore(raw) { failures[cue.id] = it }
                 }
                 val differentLanguage = sourceLang != "und" &&
                     !sourceLang.substringBefore('-').equals(target.substringBefore('-'), true)
                 if (differentLanguage && result.size == pending.size &&
                     result.indices.all { i -> result[i]?.trim() == pending[i].text.trim() } &&
                     pending.sumOf { token.replace(it.text, "").count(Char::isLetter) } >= 24) {
-                    for (cue in pending) values[cue.id] = null
+                    for (cue in pending) {
+                        values[cue.id] = null
+                        failures[cue.id] = "unchanged"
+                    }
+                    report()
                     return false
                 }
+                report()
                 // Marker failures are local to this batch; later batches may still succeed.
                 return true
             }
-            val received = apply(batch)
+            val received = apply(batch, 0)
             val pending = batch.filter { values[it.id] == null }
             if (pending.isNotEmpty()) {
+                SubtitleSwitchDiagnostics.log("BATCH_TRANSLATION_RETRY",
+                    "id=$trace:$offset:1 engine=$engine cues=${pending.size}")
                 kotlinx.coroutines.delay(350L)
-                val recovered = apply(pending)
+                val recovered = apply(pending, 1)
                 // Stop after two unusable responses for the same batch, rather than repeatedly
                 // calling a rejected endpoint or caching unvalidated dialogue.
                 if (!received && !recovered) break

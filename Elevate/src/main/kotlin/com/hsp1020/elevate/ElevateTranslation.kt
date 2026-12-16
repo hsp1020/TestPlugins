@@ -280,7 +280,8 @@ internal class ElevateTranslation(
 
     // Subtitle callers supply already masked, bounded cues. Bypass metadata HTML
     // preparation, per-item language classification and the metadata disk cache.
-    suspend fun translateSubtitleBatch(texts: List<String>, target: String, sourceLang: String): List<String?> {
+    suspend fun translateSubtitleBatch(texts: List<String>, target: String, sourceLang: String,
+                                       trace: String): List<String?> {
         require(engine == TranslationEngine.Google || engine == TranslationEngine.Papago)
         if (texts.isEmpty()) return emptyList()
         val papago = engine == TranslationEngine.Papago
@@ -290,10 +291,19 @@ internal class ElevateTranslation(
         val normalizedTarget = if (targetLocale.language == "zh") chineseTarget(targetLocale) ?: target
             else batchLanguage(target) ?: target
         val chunks = texts.map { Chunk(TranslationInput(it, TranslationType.MAIN_PLOT), it, language) }
-        return if (papago) requestPapago(chunks, normalizedTarget, subtitle = true) else requestGoogle(chunks, normalizedTarget)
+        return if (papago) requestPapago(chunks, normalizedTarget, subtitle = true, trace = trace)
+            else requestGoogle(chunks, normalizedTarget, trace)
     }
 
-    private suspend fun requestGoogle(chunks: List<Chunk>, target: String): List<String?> = httpGate.withPermit {
+    private fun logSubtitleHttp(trace: String?, chars: Int, started: Long, outcome: String) {
+        if (trace != null) SubtitleSwitchDiagnostics.log("BATCH_TRANSLATION_HTTP",
+            "id=$trace engine=$engine chars=$chars ms=${(System.nanoTime() - started) / 1_000_000L} $outcome")
+    }
+
+    private suspend fun requestGoogle(chunks: List<Chunk>, target: String,
+                                      trace: String? = null): List<String?> = httpGate.withPermit {
+        val started = if (trace != null) System.nanoTime() else 0L
+        val chars = if (trace != null) chunks.sumOf { it.text.length } else 0
         try {
             val texts = JSONArray(chunks.map { TextUtils.htmlEncode(it.text).replace("\n", "<br>") })
             val payload = JSONArray().put(JSONArray().put(texts).put("auto").put(target)).put("wt_lib")
@@ -301,11 +311,16 @@ internal class ElevateTranslation(
                 headers = mapOf("X-Goog-API-Key" to "AIzaSyATBXajvzQLTDHEQbcpq0Ihe0vWDHmO520"),
                 requestBody = payload.toString().toRequestBody("application/json+protobuf".toMediaType()),
                 timeout = 12L)
+            logSubtitleHttp(trace, chars, started, "http=${response.code}")
             if (response.code !in 200..299) return@withPermit emptyList()
             val json = JSONArray(response.text)
-            val translations = json.optJSONArray(0) ?: return@withPermit emptyList()
+            val translations = json.optJSONArray(0)
             val detected = json.optJSONArray(1)
-            if (translations.length() != chunks.size) return@withPermit emptyList()
+            if (translations == null || translations.length() != chunks.size) {
+                if (trace != null) SubtitleSwitchDiagnostics.log("BATCH_RESPONSE_REJECT",
+                    "id=$trace engine=$engine reason=response-count expected=${chunks.size} actual=${translations?.length() ?: -1}")
+                return@withPermit emptyList()
+            }
             chunks.mapIndexed { index, chunk ->
                 val value = translations.opt(index) as? String
                 if (value.isNullOrBlank()) null
@@ -314,13 +329,22 @@ internal class ElevateTranslation(
                 else value
             }
         } catch (cancelled: CancellationException) { throw cancelled }
-          catch (_: Exception) { emptyList() }
+          catch (e: Exception) {
+              if (trace != null) logSubtitleHttp(trace, chars, started, "error=${e.javaClass.simpleName}")
+              emptyList()
+          }
     }
 
     private data class PapagoReply(val text: String, val source: String)
 
-    private suspend fun papagoRequest(text: String, target: String): PapagoReply? =
+    private suspend fun papagoRequest(text: String, target: String, trace: String? = null): PapagoReply? =
         httpGate.withPermit {
+            val started = if (trace != null) System.nanoTime() else 0L
+            fun reject(reason: String): PapagoReply? {
+                if (trace != null) SubtitleSwitchDiagnostics.log("BATCH_RESPONSE_REJECT",
+                    "id=$trace engine=$engine reason=$reason")
+                return null
+            }
             try {
                 val body = FormBody.Builder()
                     .add("source", "auto").add("target", target).add("text", text)
@@ -332,27 +356,36 @@ internal class ElevateTranslation(
                         "Accept" to "application/json, text/plain, */*",
                         "User-Agent" to "Mozilla/5.0"),
                     requestBody = body, timeout = 12L)
+                logSubtitleHttp(trace, text.length, started, "http=${response.code}")
                 if (response.code !in 200..299) return@withPermit null
                 val json = JSONObject(response.text)
                 val value = (json.opt("translatedText") as? String)?.takeIf { it.isNotBlank() }
-                    ?: return@withPermit null
+                    ?: return@withPermit reject("empty-text")
                 val source = json.optString("srcLangType").takeIf { it.isNotBlank() }
-                    ?: return@withPermit null
-                if (!sameLanguage(json.optString("tarLangType"), target)) return@withPermit null
+                    ?: return@withPermit reject("missing-source-language")
+                if (!sameLanguage(json.optString("tarLangType"), target)) return@withPermit reject("target-language")
                 PapagoReply(value, source)
             } catch (cancelled: CancellationException) { throw cancelled }
-              catch (_: Exception) { null }
+              catch (e: Exception) {
+                  if (trace != null) logSubtitleHttp(trace, text.length, started, "error=${e.javaClass.simpleName}")
+                  null
+              }
         }
 
-    private suspend fun papagoSingle(chunk: Chunk, target: String): String? =
-        papagoRequest(chunk.text, target)?.let {
+    private suspend fun papagoSingle(chunk: Chunk, target: String, trace: String? = null): String? =
+        papagoRequest(chunk.text, target, trace)?.let {
             if (sameLanguage(it.source, target)) chunk.text else it.text
         }
 
     private suspend fun requestPapago(chunks: List<Chunk>, target: String,
-                                      subtitle: Boolean = false): List<String?> {
+                                      subtitle: Boolean = false, trace: String? = null): List<String?> {
         if (chunks.isEmpty()) return emptyList()
-        if (chunks.size == 1) return listOf(papagoSingle(chunks.first(), target))
+        if (chunks.size == 1) return listOf(papagoSingle(chunks.first(), target, trace))
+        fun reject(reason: String): List<String?> {
+            if (trace != null) SubtitleSwitchDiagnostics.log("BATCH_RESPONSE_REJECT",
+                "id=$trace engine=$engine reason=$reason")
+            return emptyList()
+        }
         val language = chunks.first().language
         // Metadata with unknown/mixed language is not safe to batch in the first place.
         // This initial routing is never a fallback from a failed batch.
@@ -361,15 +394,16 @@ internal class ElevateTranslation(
                 chunks.map { chunk -> async { papagoSingle(chunk, target) } }.map { it.await() }
             }
         }
-        if (chunks.any { !batchSafe(it.text) }) return emptyList()
-        val reply = papagoRequest(chunks.joinToString(separator) { it.text }, target)
+        if (chunks.any { !batchSafe(it.text) }) return reject("unsafe-separator")
+        val reply = papagoRequest(chunks.joinToString(separator) { it.text }, target, trace)
             ?: return emptyList()
         val parts = reply.text.split(separator)
         // Reject malformed batches; never fan out into individual HTTP requests.
-        if ((language != null && !sameLanguage(reply.source, language)) ||
-            parts.size != chunks.size || parts.any { it.isBlank() } ||
-            Regex("\\n{5,}").findAll(reply.text).any { it.value.length != separator.length })
-            return emptyList()
+        if (language != null && !sameLanguage(reply.source, language)) return reject("source-language")
+        if (parts.size != chunks.size) return reject("response-count expected=${chunks.size} actual=${parts.size}")
+        if (parts.any { it.isBlank() }) return reject("blank-part")
+        if (Regex("\\n{5,}").findAll(reply.text).any { it.value.length != separator.length })
+            return reject("separator-length")
         if (sameLanguage(reply.source, target)) return chunks.map { it.text }
         // Short subtitle dialogue, names and interjections may legitimately stay unchanged.
         // Metadata keeps the old unresolved-item check, but without per-item fallback.
