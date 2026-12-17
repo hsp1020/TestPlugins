@@ -85,15 +85,33 @@ internal object SyncCoordinator {
     }
 
     suspend fun synchronize(context: Context, activity: Activity? = null): String = lock.withLock {
+        val syncId = java.util.UUID.randomUUID().toString()
+        val started = android.os.SystemClock.elapsedRealtime()
+        fun report(result: String, reason: String, counts: String = ""): String {
+            val event = when {
+                result.startsWith("Synced:") -> "SYNC_SUCCESS"
+                result.startsWith("Sync incomplete:") -> "SYNC_INCOMPLETE"
+                else -> "SYNC_FAILED"
+            }
+            runCatching {
+                val line = "$event syncId=$syncId reason=$reason elapsedMs=" +
+                    (android.os.SystemClock.elapsedRealtime() - started) +
+                    counts + " message=" + result
+                if (event == "SYNC_SUCCESS") Log.i("SyncCS", line)
+                else Log.w("SyncCS", line)
+            }
+            return result
+        }
+        try {
         val lease = transactionLease(context) ?: run {
-            return@withLock "Sync deferred: another SyncCS instance is updating local data."
+            return@withLock report("Sync deferred: another SyncCS instance is updating local data.", "transaction-lease-busy")
         }
         try {
         val config = SyncConfiguration(context)
         val activityReady = activity != null && !activity.isFinishing && !activity.isDestroyed
         fun pause(reason: String, message: String): String {
             lastStatus = message
-            return message
+            return report(message, reason)
         }
 
         if (LocalSyncJournal.pending(context)) {
@@ -170,7 +188,7 @@ internal object SyncCoordinator {
                             else "Synced: verified current revision; no changes"
 
                             lastStatus = status
-                            return@withLock status
+                            return@withLock report(status, "verified-current-revision", " downloaded=0 uploaded=0")
                         }
                     }
                 }
@@ -178,7 +196,7 @@ internal object SyncCoordinator {
         }
         // The Git commit uses CAS. Re-read and re-merge any conflicting batch.
         for (attempt in 0 until 3) {
-            val result = synchronizePass(context, activity)
+            val result = synchronizePass(context, activity, syncId, attempt + 1)
             if (!result.startsWith("Sync conflict:")) {
 
                 if (result.startsWith("Synced:") ||
@@ -189,7 +207,9 @@ internal object SyncCoordinator {
                     // binary is waiting for a foreground Activity.
                     lastSuccessfulSyncAt = System.currentTimeMillis()
                 }
-                return@withLock result
+                return@withLock if (result.startsWith("Synced:") ||
+                    result.startsWith("Sync incomplete:")) report(result, "verified-sync-pass")
+                else result // The pass already logged this exact failure and its exception.
             }
             if (attempt < 2) {
                 val backoff = 250L * (attempt + 1)
@@ -198,9 +218,19 @@ internal object SyncCoordinator {
         }
 
         lastStatus = "Sync failed: repeated concurrent edits; changes retained for retry"
-        lastStatus
+        report(lastStatus, "conflict-retries-exhausted")
         } finally {
             lease.close()
+        }
+        } catch (cancel: CancellationException) {
+            throw cancel
+        } catch (error: Exception) {
+            // Failures outside synchronizePass still reach the settings dialog.
+            runCatching {
+                Log.e("SyncCS", "SYNC_FAILED syncId=$syncId reason=coordinator-exception message=Sync failed: " +
+                    (error.message ?: error.javaClass.simpleName).take(160), error)
+            }
+            throw error
         }
     }
 
@@ -391,7 +421,8 @@ internal object SyncCoordinator {
             next, versions, githubRevision, githubGeneration)
     }
 
-    private suspend fun synchronizePass(context: Context, activity: Activity?): String {
+    private suspend fun synchronizePass(context: Context, activity: Activity?,
+                                        syncId: String, attempt: Int): String {
         val config = SyncConfiguration(context)
         val backend: SyncStorage = GithubSyncAdapter(context)
         val dirtyBarrier = System.currentTimeMillis()
@@ -805,7 +836,7 @@ internal object SyncCoordinator {
             }
             if (nativeApply.isNotEmpty()) {
                 check(SyncApplyVerification.applied("local-apply-verified", nativeApply,
-                    SyncData.snapshotSelected(context, nativeApply.keys))) {
+                    SyncData.snapshotSelected(context, nativeApply.keys), syncId, attempt)) {
                     "Local preference apply mismatch; transaction rolled back."
                 }
 
@@ -890,7 +921,7 @@ internal object SyncCoordinator {
 
             val message = "Sync incompatible during " + stage + ": " +
                 error.javaClass.simpleName + (rollbackError?.let { "; " + it } ?: "")
-            Log.e("SyncCS", message, error)
+            Log.e("SyncCS", "SYNC_FAILED syncId=$syncId attempt=$attempt stage=$stage message=$message", error)
             lastStatus = message
             return message
         } catch (error: Exception) {
@@ -901,6 +932,9 @@ internal object SyncCoordinator {
                 lastStatus = SyncAuthGuard.MESSAGE +
                     (rollbackError?.let { "; $it" } ?: "")
 
+                runCatching {
+                    Log.e("SyncCS", "SYNC_FAILED syncId=$syncId attempt=$attempt stage=$stage reason=github-401 message=$lastStatus", error)
+                }
                 return lastStatus
             }
             val detail = (error.message ?: error.javaClass.simpleName).take(160)
@@ -908,7 +942,8 @@ internal object SyncCoordinator {
                 "Sync conflict: " + detail
             } else "Sync failed during " + stage + ": " + detail +
                 (rollbackError?.let { "; " + it } ?: "")
-            Log.e("SyncCS", message, error)
+            val event = if (message.startsWith("Sync conflict:")) "SYNC_CONFLICT" else "SYNC_FAILED"
+            Log.e("SyncCS", "$event syncId=$syncId attempt=$attempt stage=$stage message=$message", error)
             lastStatus = message
             return message
         }
