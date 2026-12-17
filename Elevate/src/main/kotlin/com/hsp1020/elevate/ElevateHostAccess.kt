@@ -47,7 +47,7 @@ internal object ElevateHostAccess {
                 if (!clearMp4Track(table)) return@readEmbeddedIndex indexReject(track, "stage=mp4 reason=encrypted-or-transformed-track")
                 Mp4Text.snapshot(table) { reason -> indexReject(track, "stage=mp4 reason=$reason") }
                     ?.also {
-                        SubtitleSwitchDiagnostics.log("MP4_INDEX", "track=$track mime=${it.codec} samples=${it.count}")
+                        SubtitleDiagnostics.log("MP4_INDEX", "track=$track mime=${it.codec} samples=${it.count}")
                     }
             } else snapshotMatroska(extractor, track)
         }
@@ -85,7 +85,7 @@ internal object ElevateHostAccess {
     // Timestamp-only automatic sync shares the reader but does not emit extraction diagnostics.
     private fun indexReject(track: Int?, reason: String): Nothing? {
         if (track != null) runCatching {
-            SubtitleSwitchDiagnostics.log("MKV_INDEX_REJECT", "track=$track $reason")
+            SubtitleDiagnostics.log("MKV_INDEX_REJECT", "track=$track $reason")
         }
         return null
     }
@@ -112,8 +112,8 @@ internal object ElevateHostAccess {
         return snapshot.getOrElse {
             if (it is IndexPending) throw it
             if (track != null) runCatching {
-                SubtitleSwitchDiagnostics.log("MKV_INDEX_REJECT",
-                    "track=$track stage=reader " + SubtitleSwitchDiagnostics.failure(it))
+                SubtitleDiagnostics.log("MKV_INDEX_REJECT",
+                    "track=$track stage=reader " + SubtitleDiagnostics.failure(it))
             }
             null
         }
@@ -139,7 +139,7 @@ internal object ElevateHostAccess {
     fun cachedMkvRanges(location: String, ranges: List<LongRange>): List<ByteArray?> {
         if (ranges.isEmpty()) return emptyList()
         fun miss(reason: String): List<ByteArray?> {
-            if (ranges.size > 1) SubtitleSwitchDiagnostics.log("MKV_CACHE", "reason=$reason ranges=${ranges.size}")
+            if (ranges.size > 1) SubtitleDiagnostics.log("MKV_CACHE", "reason=$reason ranges=${ranges.size}")
             return List(ranges.size) { null }
         }
         val cacheField = mkvCacheField ?: return miss("field")
@@ -181,7 +181,7 @@ internal object ElevateHostAccess {
                 bytes
             }.getOrNull()
         }.also { results ->
-            if (ranges.size > 1 && results.all { it == null }) SubtitleSwitchDiagnostics.log("MKV_CACHE", "reason=uncovered spans=${spans.size}")
+            if (ranges.size > 1 && results.all { it == null }) SubtitleDiagnostics.log("MKV_CACHE", "reason=uncovered spans=${spans.size}")
         }
     }
 
@@ -436,8 +436,8 @@ internal object ElevateHostAccess {
                     params.overrides[group.mediaTrackGroup]?.trackIndices == listOf(index)
             }.getOrDefault(false)
         val reload = if (skip) false else setSubtitles.invoke(player, sub, false) as? Boolean
-        SubtitleSwitchDiagnostics.log("HOST_SELECT", "reason=$reason player=${System.identityHashCode(media)} " +
-            "id=${SubtitleSwitchDiagnostics.key(sub?.url)} skipped=$skip reload=$reload")
+        SubtitleDiagnostics.log("HOST_SELECT", "reason=$reason player=${System.identityHashCode(media)} " +
+            "id=${SubtitleDiagnostics.key(sub?.url)} skipped=$skip reload=$reload")
         return reload
     }
 
@@ -460,7 +460,7 @@ internal object ElevateHostAccess {
         if (player === before.player || player.playWhenReady == before.playWhenReady) return
         runCatching {
             player.playWhenReady = before.playWhenReady
-            SubtitleSwitchDiagnostics.log("RELOAD_PLAYBACK_RESTORED", "playWhenReady=${before.playWhenReady} state=${player.playbackState}")
+            SubtitleDiagnostics.log("RELOAD_PLAYBACK_RESTORED", "playWhenReady=${before.playWhenReady} state=${player.playbackState}")
         }.onFailure {
             android.util.Log.w("ElevateSubtitleReload", "Playback intent restore failed", it)
         }

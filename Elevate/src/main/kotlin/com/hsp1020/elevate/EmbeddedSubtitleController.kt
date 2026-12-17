@@ -40,13 +40,13 @@ internal class EmbeddedSubtitleController(private val application: Application) 
         private var activeController: WeakReference<EmbeddedSubtitleController>? = null
 
         fun beforeSourceChange(candidate: GeneratorPlayer, nextLink: VideoLink) {
-            ElevateSubtitleRefreshHook.active()?.prepareMirrorChange(candidate)
+            ElevateSubtitleHook.active()?.prepareMirrorChange(candidate)
             activeController?.get()?.prepareSourceChange(candidate, nextLink)
         }
 
         fun afterSourceChange(candidate: GeneratorPlayer) {
             activeController?.get()?.takeIf { it.fragment === candidate }?.synchronizeSource()
-            ElevateSubtitleRefreshHook.active()?.finishMirrorChange(candidate)
+            ElevateSubtitleHook.active()?.finishMirrorChange(candidate)
         }
     }
 
@@ -247,7 +247,7 @@ internal class EmbeddedSubtitleController(private val application: Application) 
 
         instance = nextInstance
         if (nextUrl != null) linkUrl = nextUrl
-        if (changedSource || changedPlayer) ElevateSubtitleRefreshHook.active()?.bindSource()
+        if (changedSource || changedPlayer) ElevateSubtitleHook.active()?.bindSource()
         if (changedSource) {
             // A new episode has its own selection state; a mirror change does not.
             if (changedInstance) SubtitleLanguageNormalizer.restoreAutomatic(f, nextInstance)
@@ -296,7 +296,7 @@ internal class EmbeddedSubtitleController(private val application: Application) 
         if (current !== f.playerView?.player || instance != model?.state?.instance) return
         trackDialog(f)
         if (selectionDialog?.isShowing == true ||
-            ElevateSubtitleRefreshHook.active()?.isOverlaySelection(f) == true) return
+            ElevateSubtitleHook.active()?.isOverlaySelection(f) == true) return
         val choice = SubtitleLanguageNormalizer.manualChoice(f, instance)
         val available = SubtitleLanguageNormalizer.textTracks(tracks)
         if (available.isEmpty()) return

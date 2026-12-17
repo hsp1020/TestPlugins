@@ -6,7 +6,7 @@ import kotlinx.coroutines.CancellationException
 import java.util.Locale
 
 /** Only dialogue is editable. Indices, timing, style definitions and drawing data stay local. */
-internal object GeminiSubtitles {
+internal object SubtitleTranslation {
     const val VERSION = "subtitle-v5:$GEMINI_MODEL"
     // gemini-3.1-flash-lite. Keep the smaller plot/actor output budget independent.
     private const val OUTPUT_TOKENS = 65_536
@@ -23,10 +23,47 @@ internal object GeminiSubtitles {
     private val drawing = Regex("""\\p\s*(-?\d+)""", RegexOption.IGNORE_CASE)
     private val headTags = Regex("""^(?:\{[^{}\r\n]*\})+""")
     private val tailTags = Regex("""(?:\{[^{}\r\n]*\})+$""")
+    // Only visual wrappers are movable. Voice, language, ruby and timestamp
+    // tags stay in the existing position-sensitive token path.
+    private val styleOpen = Regex("""^<(b|i|u|s|strike|font|span|c|strong|em)(?:[.\t ][^<>\r\n]*)?>""", RegexOption.IGNORE_CASE)
+    private val styleClose = Regex("""</(b|i|u|s|strike|font|span|c|strong|em)>$""", RegexOption.IGNORE_CASE)
+    private val styleTag = Regex("""</?(b|i|u|s|strike|font|span|c|strong|em)(?=[.\s/>])""", RegexOption.IGNORE_CASE)
+    private data class FixedStyle(val head: String, val tail: String, val body: String, val perLine: Boolean = false)
+
+    private fun unwrapStyle(raw: String): FixedStyle? {
+        var body = raw
+        var head = ""
+        var tail = ""
+        while (true) {
+            val open = styleOpen.find(body) ?: break
+            val close = styleClose.find(body) ?: break
+            val name = open.groupValues[1]
+            if (!name.equals(close.groupValues[1], true) ||
+                open.value.dropLast(1).trimEnd().endsWith('/') || open.range.last >= close.range.first) break
+            val inner = body.substring(open.range.last + 1, close.range.first)
+            // A matching inner tag could close or reopen the outer style.
+            // Do not move it unless the wrapper really covers the whole body.
+            if (inner.isBlank() || styleTag.findAll(inner).any { it.groupValues[1].equals(name, true) }) break
+            head += open.value
+            tail = close.value + tail
+            body = inner
+        }
+        return if (head.isEmpty()) null else FixedStyle(head, tail, body)
+    }
+
+    private fun uniformStyle(raw: String): FixedStyle? {
+        unwrapStyle(raw)?.let { return it }
+        if ('\n' !in raw) return null
+        val rows = raw.split('\n').map { unwrapStyle(it) ?: return null }
+        val first = rows.first()
+        if (rows.any { it.head != first.head || it.tail != first.tail }) return null
+        return first.copy(body = rows.joinToString("\n") { it.body }, perLine = true)
+    }
+
     private data class Protected(val value: String, val optionalBreak: Boolean)
     private data class Cue(val id: Int, val first: Int, val last: Int, val prefix: String,
                            val text: String, val tokenStart: Int, val tags: List<Protected>,
-                           val fixedHead: String, val fixedTail: String) {
+                           val fixedHead: String, val fixedTail: String, val fixedPerLine: Boolean) {
         fun marker(index: Int) = "[T${tokenStart + index}]"
 
         fun restore(raw: String, onReject: ((String) -> Unit)? = null): String? {
@@ -88,8 +125,9 @@ internal object GeminiSubtitles {
             } else restored
             if (normalized.count { it == '\n' } > last - first) return reject("line-count")
             if (normalized.lines().any(String::isBlank)) return reject("blank-line")
-            return fixedHead + text.takeWhile { it.isWhitespace() } + normalized +
-                text.takeLastWhile { it.isWhitespace() } + fixedTail
+            val dialogue = text.takeWhile { it.isWhitespace() } + normalized + text.takeLastWhile { it.isWhitespace() }
+            return if (fixedPerLine) dialogue.split('\n').joinToString("\n") { fixedHead + it + fixedTail }
+                else fixedHead + dialogue + fixedTail
         }
     }
 
@@ -97,13 +135,14 @@ internal object GeminiSubtitles {
         val cues = ArrayList<Cue>()
         var nextToken = 0
         fun add(first: Int, last: Int, prefix: String, raw: String, ass: Boolean) {
-            // Only anchored override blocks can be restored without asking the model.
-            // Keep the entire existing drawing-aware masking path for mixed drawing cues.
+            // Keep the existing drawing-aware ASS path. SRT/VTT visual wrappers
+            // covering the whole dialogue can be restored locally as well.
             val fixed = ass && !drawing.containsMatchIn(raw)
-            val head = if (fixed) headTags.find(raw)?.value.orEmpty() else ""
+            val style = if (ass) null else uniformStyle(raw)
+            val head = style?.head ?: if (fixed) headTags.find(raw)?.value.orEmpty() else ""
             val rest = raw.removePrefix(head)
-            val tail = if (fixed) tailTags.find(rest)?.value.orEmpty() else ""
-            val body = rest.removeSuffix(tail)
+            val tail = style?.tail ?: if (fixed) tailTags.find(rest)?.value.orEmpty() else ""
+            val body = style?.body ?: rest.removeSuffix(tail)
             val tokenStart = nextToken
             val tags = mutableListOf<Protected>()
             val masked = buildString {
@@ -134,7 +173,7 @@ internal object GeminiSubtitles {
                 } else append(body.substring(start))
             }
             if (token.replace(masked, "").any { it.isLetterOrDigit() })
-                cues.add(Cue(cues.size, first, last, prefix, masked, tokenStart, tags, head, tail))
+                cues.add(Cue(cues.size, first, last, prefix, masked, tokenStart, tags, head, tail, style?.perLine == true))
         }
         if (lines.any { it.trim().equals("[Events]", true) } && lines.any { it.trimStart().startsWith("Dialogue:", true) }) {
             var events = false
@@ -462,14 +501,14 @@ internal object GeminiSubtitles {
             val result = translator.translateSubtitleBatch(pending.map { it.text }, target, language, selected, requestId)
             fun report() {
                 if (selected == TranslationEngine.Google) pending.forEachIndexed { i, cue ->
-                    SubtitleSwitchDiagnostics.translationText(requestId, i, "cue-restore",
+                    SubtitleDiagnostics.translationText(requestId, i, "cue-restore",
                         "cue" to cue.id.toString(), "original" to lines.subList(cue.first, cue.last + 1).joinToString("\n"),
                         "masked" to cue.text, "final" to values[cue.id], "rejected" to failures[cue.id])
                 }
-                SubtitleSwitchDiagnostics.log("BATCH_TRANSLATION_RESULT",
+                SubtitleDiagnostics.log("BATCH_TRANSLATION_RESULT",
                     "id=$requestId engine=$selected cues=${pending.size} accepted=${pending.size - failures.size} returned=${result.size} failed=${failures.size}")
                 for ((reason, entries) in failures.entries.groupBy { it.value }) {
-                    for (group in entries.chunked(50)) SubtitleSwitchDiagnostics.log("BATCH_CUE_REJECT",
+                    for (group in entries.chunked(50)) SubtitleDiagnostics.log("BATCH_CUE_REJECT",
                         "id=$requestId engine=$selected reason=$reason cues=${group.joinToString(",") { it.key.toString() }}")
                 }
             }
@@ -509,7 +548,7 @@ internal object GeminiSubtitles {
             }
             // Never switch for a single oversized cue; keep it original.
             if (end == offset) {
-                SubtitleSwitchDiagnostics.log("BATCH_CUE_REJECT",
+                SubtitleDiagnostics.log("BATCH_CUE_REJECT",
                     "id=$trace engine=$selected cue=${cues[offset].id} reason=oversized")
                 offset++
                 continue
@@ -517,7 +556,7 @@ internal object GeminiSubtitles {
             val batch = cues.subList(offset, end)
             val received = apply(batch, selected)
             if (run.switchAfterFirstBatch(batch.any { values[it.id] != null })) {
-                SubtitleSwitchDiagnostics.log("BATCH_TRANSLATION_RETRY",
+                SubtitleDiagnostics.log("BATCH_TRANSLATION_RETRY",
                     "id=$trace from=$selected engine=${run.engine} reason=first-batch-failed cues=${batch.size}")
                 switchedUntil = end
                 kotlinx.coroutines.delay(350L)
@@ -525,7 +564,7 @@ internal object GeminiSubtitles {
             }
             val pending = batch.filter { values[it.id] == null }
             if (offset >= switchedUntil && pending.isNotEmpty()) {
-                SubtitleSwitchDiagnostics.log("BATCH_TRANSLATION_RETRY",
+                SubtitleDiagnostics.log("BATCH_TRANSLATION_RETRY",
                     "id=$trace:${requestNumber + 1} engine=$selected cues=${pending.size}")
                 kotlinx.coroutines.delay(350L)
                 val recovered = apply(pending, selected)
@@ -543,7 +582,7 @@ internal object GeminiSubtitles {
         }
         val translated = values.count { it != null }
         check(translated > 0) { "No validated subtitle cues" }
-        SubtitleSwitchDiagnostics.log("BATCH_TRANSLATION_FINAL",
+        SubtitleDiagnostics.log("BATCH_TRANSLATION_FINAL",
             "id=$trace engine=${run.engine} translated=$translated total=${cues.size} failed=${cues.size - translated}")
         return Result(render(lines, cues, values, separator), translated, cues.size)
     }

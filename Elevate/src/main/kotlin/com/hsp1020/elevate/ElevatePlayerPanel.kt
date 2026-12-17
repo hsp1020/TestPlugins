@@ -252,7 +252,7 @@ internal class ElevatePlayerPanel(
             if (button.tag != url || button.visibility != View.VISIBLE) continue
             if (subtitleOptions.isAttachedToWindow && row.isAttachedToWindow &&
                 button.isAttachedToWindow && button.isShown) {
-                val hook = ElevateSubtitleRefreshHook.active()
+                val hook = ElevateSubtitleHook.active()
                 hook?.syncPanelRefreshButton(url, button)
                 val label = row.getChildAt(1) as? TextView
                 val original = label?.tag as? CharSequence
@@ -307,11 +307,11 @@ internal class ElevatePlayerPanel(
                         override fun onViewAttachedToWindow(view: View) {
                             (view.tag as? String)?.let { url ->
                                 if (view.isShown)
-                                    ElevateSubtitleRefreshHook.active()?.syncPanelRefreshButton(url, view as ImageButton)
+                                    ElevateSubtitleHook.active()?.syncPanelRefreshButton(url, view as ImageButton)
                             }
                         }
                         override fun onViewDetachedFromWindow(view: View) {
-                            ElevateSubtitleRefreshHook.active()?.releasePanelRefreshButton(view as ImageButton)
+                            ElevateSubtitleHook.active()?.releasePanelRefreshButton(view as ImageButton)
                         }
                     })
                 }, LinearLayout.LayoutParams(dp(48), dp(48)))
@@ -327,7 +327,7 @@ internal class ElevatePlayerPanel(
         }
         (row.getChildAt(1) as TextView).apply {
             tag = label
-            text = refreshUrl?.let { ElevateSubtitleRefreshHook.active()?.extractionLabel(it, label) } ?: label
+            text = refreshUrl?.let { ElevateSubtitleHook.active()?.extractionLabel(it, label) } ?: label
             styleRow(this, checked, highlighted = highlighted)
             maxLines = if (compact) 2 else Int.MAX_VALUE
             ellipsize = if (compact) TextUtils.TruncateAt.END else null
@@ -350,10 +350,10 @@ internal class ElevatePlayerPanel(
             isClickable = false
             isLongClickable = false
             if (refresh != null && refreshUrl != null) {
-                ElevateSubtitleRefreshHook.active()?.applyTranslationIcon(this)
-                ElevateSubtitleRefreshHook.active()?.syncPanelRefreshButton(refreshUrl, this)
+                ElevateSubtitleHook.active()?.applyTranslationIcon(this)
+                ElevateSubtitleHook.active()?.syncPanelRefreshButton(refreshUrl, this)
             } else {
-                ElevateSubtitleRefreshHook.active()?.releasePanelRefreshButton(this)
+                ElevateSubtitleHook.active()?.releasePanelRefreshButton(this)
             }
         }
         return row
@@ -431,8 +431,8 @@ internal class ElevatePlayerPanel(
                 }
                 isClickable = value.refresh != null
                 isLongClickable = value.retranslate != null
-                SubtitleSwitchDiagnostics.changed("PANEL_BUTTON_BIND", "${System.identityHashCode(fragment)}:${SubtitleSwitchDiagnostics.key(value.refreshUrl)}",
-                    "id=${SubtitleSwitchDiagnostics.key(value.refreshUrl)} position=$position selected=${value.selected} " +
+                SubtitleDiagnostics.changed("PANEL_BUTTON_BIND", "${System.identityHashCode(fragment)}:${SubtitleDiagnostics.key(value.refreshUrl)}",
+                    "id=${SubtitleDiagnostics.key(value.refreshUrl)} position=$position selected=${value.selected} " +
                         "visible=${visibility == View.VISIBLE} enabled=$isEnabled clickable=$isClickable longClickable=$isLongClickable")
             }
         }
@@ -446,7 +446,7 @@ internal class ElevatePlayerPanel(
         }
 
         override fun onViewRecycled(holder: SubtitleOptionHolder) {
-            ElevateSubtitleRefreshHook.active()?.releasePanelRefreshButton(
+            ElevateSubtitleHook.active()?.releasePanelRefreshButton(
                 holder.row.getChildAt(2) as ImageButton)
             super.onViewRecycled(holder)
         }
@@ -705,7 +705,7 @@ internal class ElevatePlayerPanel(
     private var syncActiveCue = -1
     private var displayedAuto = 0L
     private var writingSyncOffset = false
-    private fun autoOffset() = ElevateSubtitleRefreshHook.active()?.autoOffset(fragment) ?: 0L
+    private fun autoOffset() = ElevateSubtitleHook.active()?.autoOffset(fragment) ?: 0L
 
     private fun updateDisplayedOffset(force: Boolean = false) {
         val auto = autoOffset()
@@ -772,7 +772,7 @@ internal class ElevatePlayerPanel(
             val manual = amount - displayedAuto
             if (!writingSyncOffset && fragment.player.getSubtitleOffset() != manual) {
                 fragment.player.setSubtitleOffset(manual)
-                ElevateSubtitleRefreshHook.active()?.refreshAppearance()
+                ElevateSubtitleHook.active()?.refreshAppearance()
                 refreshNativeSubtitleOutput()
             }
             val time = (fragment.player.getPosition() ?: 0L) + fragment.player.getSubtitleOffset()
@@ -845,7 +845,7 @@ internal class ElevatePlayerPanel(
         nativeSync.findViewById<View>(R.id.cancel_btt)?.setOnClickListener {
             if (fragment.player.getSubtitleOffset() != offsetBeforeSync) {
                 fragment.player.setSubtitleOffset(offsetBeforeSync)
-                ElevateSubtitleRefreshHook.active()?.refreshAppearance()
+                ElevateSubtitleHook.active()?.refreshAppearance()
                 refreshNativeSubtitleOutput()
             }
             showTabContents()
@@ -1064,7 +1064,7 @@ internal class ElevatePlayerPanel(
     }
 
     private fun bindRefreshListener() {
-        ElevateSubtitleRefreshHook.active()?.setPanelListener { target, url ->
+        ElevateSubtitleHook.active()?.setPanelListener { target, url ->
             if (target === fragment && tab == Tab.SUBTITLES) {
                 if (inSync) updateSyncCues() else {
                     // Animate only the holder attached to the visible right column.
@@ -1102,7 +1102,7 @@ internal class ElevatePlayerPanel(
         subtitleDetails.clear()
         pendingRefreshRebindUrl = null
         refreshRebindPosted = false
-        ElevateSubtitleRefreshHook.active()?.setPanelListener(null)
+        ElevateSubtitleHook.active()?.setPanelListener(null)
         observeCuePlayer(false)
         touches.forEach { it.setOnTouchListener(null) }
         touches.clear()
@@ -1481,24 +1481,24 @@ internal class ElevatePlayerPanel(
         browsingSubtitleGroup = false
         beforeImport = null
         resumeAfterFileImport = null
-        if (ElevateSubtitleRefreshHook.active()?.isOverlaySelection(fragment) == true &&
+        if (ElevateSubtitleHook.active()?.isOverlaySelection(fragment) == true &&
             sub?.url == fragment.player.getCurrentPreferredSubtitle()?.url) {
             pendingSubtitleUrl = null
             if (tab == Tab.SUBTITLES && !inSync) renderSubtitles()
             return
         }
         val before = ElevateHostAccess.captureSubtitlePlayback(fragment)
-        SubtitleSwitchDiagnostics.log("PANEL_SELECT", "instance=${vm.state.instance} " + SubtitleSwitchDiagnostics.sub(sub) +
-            " previous=${SubtitleSwitchDiagnostics.key(fragment.player.getCurrentPreferredSubtitle()?.url)}")
+        SubtitleDiagnostics.log("PANEL_SELECT", "instance=${vm.state.instance} " + SubtitleDiagnostics.sub(sub) +
+            " previous=${SubtitleDiagnostics.key(fragment.player.getCurrentPreferredSubtitle()?.url)}")
         onManualSubtitle(vm.state.instance, sub)
         pendingSubtitleUrl = sub?.url
         pendingSubtitleInstance = vm.state.instance
         runCatching {
             val requiresReload = ElevateHostAccess.select(fragment, sub) == true
-            SubtitleSwitchDiagnostics.log("PANEL_SELECT_RESULT", "id=${SubtitleSwitchDiagnostics.key(sub?.url)} reload=$requiresReload " +
-                "preferred=${SubtitleSwitchDiagnostics.key(fragment.player.getCurrentPreferredSubtitle()?.url)}")
+            SubtitleDiagnostics.log("PANEL_SELECT_RESULT", "id=${SubtitleDiagnostics.key(sub?.url)} reload=$requiresReload " +
+                "preferred=${SubtitleDiagnostics.key(fragment.player.getCurrentPreferredSubtitle()?.url)}")
             if (requiresReload && !(sub != null &&
-                    ElevateSubtitleRefreshHook.active()?.selectLateExternal(fragment, sub) == true)) {
+                    ElevateSubtitleHook.active()?.selectLateExternal(fragment, sub) == true)) {
                 currentLink()?.let { link ->
                     ElevateHostAccess.loadLink.invoke(fragment, link, true)
                     ElevateHostAccess.restoreSubtitlePlayback(fragment, before)
@@ -1526,7 +1526,7 @@ internal class ElevatePlayerPanel(
         val tracks = SubtitleLanguageNormalizer.textTracks(fragment.playerView?.player?.currentTracks)
         subtitleGroups = SubtitleLanguageNormalizer.playerGroups(ctx, vm.state.subtitles, tracks, ranks)
         if (pendingSubtitleInstance != vm.state.instance || pendingSubtitleUrl == current?.url ||
-            ElevateSubtitleRefreshHook.active()?.isOverlaySelection(fragment) == true) pendingSubtitleUrl = null
+            ElevateSubtitleHook.active()?.isOverlaySelection(fragment) == true) pendingSubtitleUrl = null
         if (browsingSubtitleGroup) {
             // A late search result may insert a group before the one being browsed.
             // Preserve its identity, not the previous numeric index.
@@ -1576,26 +1576,26 @@ internal class ElevatePlayerPanel(
                 "$number" + (detail?.takeIf { it.isNotBlank() }?.let { "($it)" } ?: "")
             }
             val selected = sub.url == current
-            val refreshHook = ElevateSubtitleRefreshHook.active()
+            val refreshHook = ElevateSubtitleHook.active()
             val entry = if (refreshHook != null && ElevateSubtitleTranslation.canTranslate(ctx, sub, fragment.playerView?.player))
-                ElevateSubtitleRefreshRegistry.entryFor(sub) else null
+                ElevateSubtitleLoader.entryFor(sub) else null
             val refreshable = entry != null
-            SubtitleSwitchDiagnostics.changed("PANEL_OPTION", "${System.identityHashCode(fragment)}:${SubtitleSwitchDiagnostics.key(sub.url)}",
-                SubtitleSwitchDiagnostics.sub(sub) + " position=$number selected=$selected group=$selectedGroup " +
-                    "visibleSelection=${SubtitleSwitchDiagnostics.key(current)} preferred=${SubtitleSwitchDiagnostics.key(fragment.player.getCurrentPreferredSubtitle()?.url)} " +
-                    "pending=${SubtitleSwitchDiagnostics.key(pendingSubtitleUrl)} hook=${refreshHook != null} entry=${entry != null} refreshable=$refreshable")
+            SubtitleDiagnostics.changed("PANEL_OPTION", "${System.identityHashCode(fragment)}:${SubtitleDiagnostics.key(sub.url)}",
+                SubtitleDiagnostics.sub(sub) + " position=$number selected=$selected group=$selectedGroup " +
+                    "visibleSelection=${SubtitleDiagnostics.key(current)} preferred=${SubtitleDiagnostics.key(fragment.player.getCurrentPreferredSubtitle()?.url)} " +
+                    "pending=${SubtitleDiagnostics.key(pendingSubtitleUrl)} hook=${refreshHook != null} entry=${entry != null} refreshable=$refreshable")
             Row(label, { setSubtitle(sub) },
                 if (refreshable) ({ button: ImageButton ->
-                    val accepted = ElevateSubtitleRefreshHook.active()?.refreshSelected(retranslate = false, button = button, expectedUrl = sub.url)
+                    val accepted = ElevateSubtitleHook.active()?.refreshSelected(retranslate = false, button = button, expectedUrl = sub.url)
                     if (accepted != true) {
-                        ElevateSubtitleRefreshHook.active()?.syncPanelRefreshButton(sub.url, button)
+                        ElevateSubtitleHook.active()?.syncPanelRefreshButton(sub.url, button)
                     }
                     Unit
                 }) else null,
                 if (refreshable) ({ button: ImageButton ->
-                    val accepted = ElevateSubtitleRefreshHook.active()?.refreshSelected(retranslate = true, button = button, expectedUrl = sub.url)
+                    val accepted = ElevateSubtitleHook.active()?.refreshSelected(retranslate = true, button = button, expectedUrl = sub.url)
                     if (accepted != true) {
-                        ElevateSubtitleRefreshHook.active()?.syncPanelRefreshButton(sub.url, button)
+                        ElevateSubtitleHook.active()?.syncPanelRefreshButton(sub.url, button)
                     }
                     Unit
                 }) else null,
@@ -1607,7 +1607,7 @@ internal class ElevatePlayerPanel(
     private fun updateSyncCues() {
         if (!inSync) return
         updateDisplayedOffset()
-        val refreshed = ElevateSubtitleRefreshHook.active()?.refreshedCues(fragment)
+        val refreshed = ElevateSubtitleHook.active()?.refreshedCues(fragment)
         val selected = fragment.player.getCurrentPreferredSubtitle()
         val activePlayer = fragment.playerView?.player
         if (syncCueRetryUrl != selected?.url || syncCueRetryPlayer !== activePlayer) {
@@ -1627,7 +1627,7 @@ internal class ElevatePlayerPanel(
         syncList.visibility = if (cues.isEmpty()) View.GONE else View.VISIBLE
         noCues.visibility = if (cues.isEmpty()) View.VISIBLE else View.GONE
         if (cues.isEmpty()) {
-            val progress = selected?.url?.let { ElevateSubtitleRefreshHook.active()?.extractionLabel(it, "") }
+            val progress = selected?.url?.let { ElevateSubtitleHook.active()?.extractionLabel(it, "") }
             noCues.text = progress?.takeIf { it.isNotEmpty() } ?: noCuesLabel
         }
         val target = (fragment.player.getPosition() ?: 0L) + fragment.player.getSubtitleOffset()
@@ -1659,7 +1659,7 @@ internal class ElevatePlayerPanel(
         subtitleTools.visibility = View.GONE
         updateSyncHeader(true)
         offsetBeforeSync = fragment.player.getSubtitleOffset()
-        ElevateSubtitleRefreshHook.active()?.prepareSync()
+        ElevateSubtitleHook.active()?.prepareSync()
         panelContent(nativeSync)
         // The bottom_player_bar includes a large (invisible) preview area.
         // Anchor the buttons to the actual seek line instead of that container's top.

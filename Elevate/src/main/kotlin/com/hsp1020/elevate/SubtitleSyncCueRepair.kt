@@ -183,7 +183,7 @@ internal class SubtitleSyncCueRepair(private val application: Application) : App
         // Media3 CUES track. Replace that list only with the current track's extraction.
         val selectedTrack = f.player.getCurrentPreferredSubtitle()
         if (selectedTrack?.mimeType == MimeTypes.APPLICATION_MEDIA3_CUES) {
-            val refresh = ElevateSubtitleRefreshHook.active()
+            val refresh = ElevateSubtitleHook.active()
             val cues = refresh?.refreshedCues(f).orEmpty()
             repairedDialog = dialog
             adapter.submitList(cues)

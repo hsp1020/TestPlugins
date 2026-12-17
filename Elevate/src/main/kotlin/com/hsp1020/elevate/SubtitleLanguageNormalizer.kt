@@ -147,8 +147,8 @@ internal class SubtitleLanguageNormalizer(private val application: Application) 
             // CloudStream accepts ANY active track when this is null. Empty disables
             // language matching for this episode without writing the account preference.
             runCatching { field?.set(player, "") }
-            SubtitleSwitchDiagnostics.log("MANUAL_CHOICE", "instance=$instance hook=${ElevateSubtitleRefreshHook.active() != null} " + SubtitleSwitchDiagnostics.sub(subtitle))
-            ElevateSubtitleRefreshHook.active()?.onSelection(player, instance, subtitle)
+            SubtitleDiagnostics.log("MANUAL_CHOICE", "instance=$instance hook=${ElevateSubtitleHook.active() != null} " + SubtitleDiagnostics.sub(subtitle))
+            ElevateSubtitleHook.active()?.onSelection(player, instance, subtitle)
         }
 
         internal fun restoreAutomatic(player: GeneratorPlayer, instance: Int? = null) {
@@ -534,9 +534,9 @@ internal class SubtitleLanguageNormalizer(private val application: Application) 
                 if (!isSelectable(sub)) {
                     if (includeUnclassified) {
                         unclassified.add(SubtitleChoice(sub, displayName(sub.name), index))
-                        SubtitleSwitchDiagnostics.log("DL_SORT_UNCLASSIFIED", "index=$index ${SubtitleSwitchDiagnostics.dlRow(sub)}")
+                        SubtitleDiagnostics.log("DL_SORT_UNCLASSIFIED", "index=$index ${SubtitleDiagnostics.dlRow(sub)}")
                     } else {
-                        SubtitleSwitchDiagnostics.log("DL_SORT_SKIP", "index=$index reason=NOT_SELECTABLE ${SubtitleSwitchDiagnostics.dlRow(sub)}")
+                        SubtitleDiagnostics.log("DL_SORT_SKIP", "index=$index reason=NOT_SELECTABLE ${SubtitleDiagnostics.dlRow(sub)}")
                     }
                     return@mapIndexedNotNull null
                 }
@@ -547,7 +547,7 @@ internal class SubtitleLanguageNormalizer(private val application: Application) 
                     // Use the provider's complete ordering without interpreting its rank ranges.
                     else -> rank
                 }
-                SubtitleSwitchDiagnostics.log("DL_SORT_INPUT", "index=$index priority=$priority rank=$rank localized=$localize label=[${SubtitleSwitchDiagnostics.dlText(label.originalName)}] ${SubtitleSwitchDiagnostics.dlRow(sub)}")
+                SubtitleDiagnostics.log("DL_SORT_INPUT", "index=$index priority=$priority rank=$rank localized=$localize label=[${SubtitleDiagnostics.dlText(label.originalName)}] ${SubtitleDiagnostics.dlRow(sub)}")
                 Row(index, displayName(label.originalName), label.nameSuffix, priority, rank,
                     ElevateSubtitleCacheHook.isEmbedded(sub.url))
             }

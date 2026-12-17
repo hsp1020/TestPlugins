@@ -57,7 +57,7 @@ internal object ElevateSubtitleTranslation {
 
     private fun version(engine: TranslationEngine) =
         when (engine) {
-            TranslationEngine.Gemini -> GeminiSubtitles.VERSION
+            TranslationEngine.Gemini -> SubtitleTranslation.VERSION
             // Old Auto files may contain mixed-engine cues. Keep manual caches.
             TranslationEngine.Auto -> "subtitle-web-v2:Auto"
             else -> "subtitle-web-v1:${engine.name}"
@@ -109,7 +109,7 @@ internal object ElevateSubtitleTranslation {
     private fun targetName(code: String): String =
         targetTag(code)?.let(::name) ?: code
 
-    private suspend fun request(apiKey: String, body: JSONObject, stream: GeminiSubtitles.Stream) {
+    private suspend fun request(apiKey: String, body: JSONObject, stream: SubtitleTranslation.Stream) {
         val builder = Request.Builder().url(
             GEMINI_ENDPOINT.removeSuffix(":generateContent") + ":streamGenerateContent?alt=sse")
             .header("x-goog-api-key", apiKey)
@@ -231,7 +231,7 @@ internal object ElevateSubtitleTranslation {
         val config = version(engine)
         val sourceLang = SubtitleLanguageNormalizer.languageTag(sub) ?: "und"
         val bytes = sourceBytes?.takeIf { it.size <= MAX_BYTES }
-            ?: ElevateSubtitleRefreshRegistry.readBytes(sub.getFixedUrl(), sub.headers, MAX_BYTES)
+            ?: ElevateSubtitleLoader.readBytes(sub.getFixedUrl(), sub.headers, MAX_BYTES)
         val original = withContext(Dispatchers.Default) { readSourceText(context, bytes, embeddedSource) }
         val reference = when (engine) {
             TranslationEngine.Gemini -> promptContext
@@ -259,14 +259,14 @@ internal object ElevateSubtitleTranslation {
             }
             // Keep the last complete file and marker readable until atomic replacement.
             val translated = if (engine == TranslationEngine.Gemini) {
-                GeminiSubtitles.translate(original, lang, promptContext,
+                SubtitleTranslation.translate(original, lang, promptContext,
                     sourceLang, previewEnabled, preview) { payload, stream ->
                     geminiHttpGate.withPermit { request(geminiKey, payload, stream) }
                 }
             } else {
                 val translator = ElevateTranslation(context, engine)
                 try {
-                    GeminiSubtitles.translateBatched(original, lang, sourceLang, engine, translator,
+                    SubtitleTranslation.translateBatched(original, lang, sourceLang, engine, translator,
                         previewEnabled, preview)
                 } finally { translator.stop() }
             }

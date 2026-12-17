@@ -202,7 +202,7 @@ internal object Mp4Text {
         }.toByteArray(Charsets.UTF_8)
         require(out.size in 1..MAX)
         progress(100)
-        SubtitleSwitchDiagnostics.log("MP4_TEXT", "codec=${index.codec} cues=${lines.size} samples=${samples.size} bytes=${out.size}")
+        SubtitleDiagnostics.log("MP4_TEXT", "codec=${index.codec} cues=${lines.size} samples=${samples.size} bytes=${out.size}")
         return out
     }
 }

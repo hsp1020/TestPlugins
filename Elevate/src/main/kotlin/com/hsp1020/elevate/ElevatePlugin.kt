@@ -109,7 +109,7 @@ class ElevatePlugin : Plugin() {
     private var nativeEpisodeOverlay: NativeEpisodeOverlayHook? = null
     private var compactPlayerControls: CompactPlayerControls? = null
     private var nativePanelEnabled = false
-    private var subtitleRefresh: ElevateSubtitleRefreshHook? = null
+    private var subtitleHook: ElevateSubtitleHook? = null
     private var downloadedPlayerStability: DownloadedPlayerStabilityHook? = null
     private var activeSettingsDialog: ElevateSettingsFragment? = null
     private var featurePrefs: SharedPreferences? = null
@@ -173,8 +173,8 @@ class ElevatePlugin : Plugin() {
                                     } else {
                                         if (key == ElevateFeature.EMBEDDED_SUBTITLES.name ||
                                             ElevateFeaturePrefs.isSubtitleKey(key)) {
-                                            subtitleRefresh?.stop()
-                                            subtitleRefresh = null
+                                            subtitleHook?.stop()
+                                            subtitleHook = null
                                         }
                                         syncFeatures()
                                         if (key == ElevateFeature.ARTWORK_TRAILERS.name) metadataSwap?.refreshTrailerPresentation()
@@ -366,7 +366,7 @@ class ElevatePlugin : Plugin() {
             assDrawingFix?.stop()
             assDrawingFix = null
         }
-        if (drawingWasEnabled != AssDrawingFix.enabled) subtitleRefresh?.drawingFixChanged()
+        if (drawingWasEnabled != AssDrawingFix.enabled) subtitleHook?.drawingFixChanged()
         if (enabled(ElevateFeature.SUBTITLE_SYNC_REPAIR)) {
             if (subtitleSyncRepair == null) {
                 subtitleSyncRepair = SubtitleSyncCueRepair(application).also { it.start() }
@@ -507,19 +507,19 @@ class ElevatePlugin : Plugin() {
             nativeEpisodeOverlay = null
         }
         val manageEmbedded = enabled(ElevateFeature.EMBEDDED_SUBTITLES)
-        if (!manageEmbedded && subtitleRefresh != null) ElevateSubtitleCacheHook.pruneEmbedded(application, include = false)
+        if (!manageEmbedded && subtitleHook != null) ElevateSubtitleCacheHook.pruneEmbedded(application, include = false)
         if (manageEmbedded || enabled(ElevateFeature.AUTOMATIC_SUBTITLE_SYNC) ||
             ElevateSubtitleTranslation.translationEnabled(application)) {
-            if (!ElevateSubtitleTranslation.translationEnabled(application)) subtitleRefresh?.releaseTranslationOverlay()
-            if (subtitleRefresh == null) {
-                subtitleRefresh = ElevateSubtitleRefreshHook(application,
+            if (!ElevateSubtitleTranslation.translationEnabled(application)) subtitleHook?.releaseTranslationOverlay()
+            if (subtitleHook == null) {
+                subtitleHook = ElevateSubtitleHook(application,
                     resources ?: application.resources, ::manualSubtitle, ::playerPresentation,
                     { response, season -> actorHook?.playerCharacters(response, season) }).also { it.start() }
             }
-            subtitleRefresh?.enableAlignment(enabled(ElevateFeature.AUTOMATIC_SUBTITLE_SYNC))
+            subtitleHook?.enableAlignment(enabled(ElevateFeature.AUTOMATIC_SUBTITLE_SYNC))
         } else {
-            subtitleRefresh?.stop()
-            subtitleRefresh = null
+            subtitleHook?.stop()
+            subtitleHook = null
         }
         if (enabled(ElevateFeature.AUDIO_TRACKS)) {
             if (audioSelector == null) {
@@ -646,8 +646,8 @@ class ElevatePlugin : Plugin() {
         nativeEpisodeOverlay = null
         compactPlayerControls?.stop()
         compactPlayerControls = null
-        subtitleRefresh?.stop()
-        subtitleRefresh = null
+        subtitleHook?.stop()
+        subtitleHook = null
         nativePanelEnabled = false
         ElevateJavaAllocationProfile.shutdown()
         app = null

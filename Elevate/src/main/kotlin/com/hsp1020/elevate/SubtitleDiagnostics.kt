@@ -15,7 +15,7 @@ import com.lagradost.cloudstream3.ui.player.SubtitleData
 
 /** Temporary diagnostics only. No subtitle requests, selection or output mutations. */
 @OptIn(UnstableApi::class)
-internal object SubtitleSwitchDiagnostics {
+internal object SubtitleDiagnostics {
     private const val TAG = "ElevateSubDiag"
     private val last = LruCache<String, String>(256)
     fun key(url: String?): String = url?.let { Integer.toHexString(it.hashCode()) } ?: "-"

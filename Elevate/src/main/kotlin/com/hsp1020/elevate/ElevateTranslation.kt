@@ -334,7 +334,7 @@ internal class ElevateTranslation(
     }
 
     private fun logSubtitleHttp(trace: String?, actual: TranslationEngine, chars: Int, started: Long, outcome: String) {
-        if (trace != null) SubtitleSwitchDiagnostics.log("BATCH_TRANSLATION_HTTP",
+        if (trace != null) SubtitleDiagnostics.log("BATCH_TRANSLATION_HTTP",
             "id=$trace engine=$actual chars=$chars ms=${(System.nanoTime() - started) / 1_000_000L} $outcome")
     }
 
@@ -355,7 +355,7 @@ internal class ElevateTranslation(
             val translations = json.optJSONArray(0)
             val detected = json.optJSONArray(1)
             if (translations == null || translations.length() != chunks.size) {
-                if (trace != null) SubtitleSwitchDiagnostics.log("BATCH_RESPONSE_REJECT",
+                if (trace != null) SubtitleDiagnostics.log("BATCH_RESPONSE_REJECT",
                     "id=$trace engine=Google reason=response-count expected=${chunks.size} actual=${translations?.length() ?: -1}")
                 return@withPermit emptyList()
             }
@@ -365,7 +365,7 @@ internal class ElevateTranslation(
                     else if (detected?.optString(index)?.let { sameLanguage(it, target) } == true) chunk.text
                     else if ('<' in value || '&' in value) value.html().toString()
                     else value
-                if (trace != null) SubtitleSwitchDiagnostics.translationText(trace, index, "google-response",
+                if (trace != null) SubtitleDiagnostics.translationText(trace, index, "google-response",
                     "sent" to texts.getString(index), "raw" to value,
                     "detected" to detected?.optString(index), "decoded" to translated)
                 translated
@@ -383,7 +383,7 @@ internal class ElevateTranslation(
         httpGate.withPermit {
             val started = if (trace != null) System.nanoTime() else 0L
             fun reject(reason: String): PapagoReply? {
-                if (trace != null) SubtitleSwitchDiagnostics.log("BATCH_RESPONSE_REJECT",
+                if (trace != null) SubtitleDiagnostics.log("BATCH_RESPONSE_REJECT",
                     "id=$trace engine=Papago reason=$reason")
                 return null
             }
@@ -424,7 +424,7 @@ internal class ElevateTranslation(
         if (chunks.isEmpty()) return emptyList()
         if (chunks.size == 1) return listOf(papagoSingle(chunks.first(), target, trace))
         fun reject(reason: String): List<String?> {
-            if (trace != null) SubtitleSwitchDiagnostics.log("BATCH_RESPONSE_REJECT",
+            if (trace != null) SubtitleDiagnostics.log("BATCH_RESPONSE_REJECT",
                 "id=$trace engine=Papago reason=$reason")
             return emptyList()
         }

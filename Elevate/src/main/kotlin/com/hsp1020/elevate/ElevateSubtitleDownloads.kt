@@ -28,10 +28,10 @@ internal object ElevateSubtitleDownloads {
         check(context != null && handles(url)) { "Subtitle download unavailable" }
         if (ElevateSubtitleCacheHook.isEmbedded(url)) return withContext(Dispatchers.IO) {
             val track = ElevateSubtitleCacheHook.localTrack(ctx, url)
-            SubtitleSwitchDiagnostics.log("DL_BYTES", "alias=${SubtitleSwitchDiagnostics.key(url)} resolved=${track != null} ${SubtitleSwitchDiagnostics.dlRow(track)}")
+            SubtitleDiagnostics.log("DL_BYTES", "alias=${SubtitleDiagnostics.key(url)} resolved=${track != null} ${SubtitleDiagnostics.dlRow(track)}")
             if (track == null) throw IOException("Embedded subtitle expired")
             java.io.File(java.net.URI(track.url)).readBytes().also {
-                SubtitleSwitchDiagnostics.log("DL_BYTES_READY", "alias=${SubtitleSwitchDiagnostics.key(url)} bytes=${it.size}")
+                SubtitleDiagnostics.log("DL_BYTES_READY", "alias=${SubtitleDiagnostics.key(url)} bytes=${it.size}")
             }
         }
         check(ElevateSubtitleTranslation.translationEnabled(ctx))

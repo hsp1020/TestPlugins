@@ -66,7 +66,7 @@ internal fun isSubtitleRequestUrl(raw: String): Boolean {
 }
 
 @OptIn(UnstableApi::class)
-internal object ElevateSubtitleRefreshRegistry {
+internal object ElevateSubtitleLoader {
     data class TimedCues(val startTimeMs: Long, val endTimeMs: Long, val cues: List<Cue>)
     data class Prepared(
         val cues: List<TimedCues>, val timeline: SubtitleTimeline,
@@ -267,7 +267,7 @@ internal object ElevateSubtitleRefreshRegistry {
 
 /** Only active for the selected subtitle after an explicit successful refresh. */
 @OptIn(UnstableApi::class)
-internal class ElevateRefreshedSubtitleOverlay {
+internal class ElevateSubtitleOverlay {
     private val main = Handler(Looper.getMainLooper())
     private var fragment: GeneratorPlayer? = null
     private var mediaPlayer: Player? = null
@@ -280,7 +280,7 @@ internal class ElevateRefreshedSubtitleOverlay {
     private var previewAllowed: (() -> Boolean)? = null
     private fun outputAllowed(candidate: GeneratorPlayer, url: String?) =
         previewAllowed?.invoke() ?: (candidate.player.getCurrentPreferredSubtitle()?.url == url)
-    private var cues: List<ElevateSubtitleRefreshRegistry.TimedCues> = emptyList()
+    private var cues: List<ElevateSubtitleLoader.TimedCues> = emptyList()
     private var timeline: SubtitleTimeline? = null
     private var preserveAssLayout = false
     private var rendered: List<Int>? = null
@@ -340,7 +340,7 @@ internal class ElevateRefreshedSubtitleOverlay {
     }
 
     fun attach(candidate: GeneratorPlayer, subtitleUrl: String,
-               prepared: ElevateSubtitleRefreshRegistry.Prepared,
+               prepared: ElevateSubtitleLoader.Prepared,
                allowed: (() -> Boolean)? = null) {
         val parsed = prepared.cues
         val player = candidate.playerView?.player
@@ -383,7 +383,7 @@ internal class ElevateRefreshedSubtitleOverlay {
         native.addView(view, FrameLayout.LayoutParams(-1, -1))
         overlay = view
         nativeOutput.alpha = 0f
-        SubtitleSwitchDiagnostics.log("OVERLAY_ATTACH", "id=${SubtitleSwitchDiagnostics.key(subtitleUrl)} nativeAlpha=${nativeOutput.alpha}")
+        SubtitleDiagnostics.log("OVERLAY_ATTACH", "id=${SubtitleDiagnostics.key(subtitleUrl)} nativeAlpha=${nativeOutput.alpha}")
         host = candidate.activity as? FragmentActivity
         host?.addOnPictureInPictureModeChangedListener(pipListener)
         SubtitlesFragment.applyStyleEvent += styleListener
@@ -462,8 +462,8 @@ internal class ElevateRefreshedSubtitleOverlay {
         host?.removeOnPictureInPictureModeChangedListener(pipListener)
         if (overlay != null) SubtitlesFragment.applyStyleEvent -= styleListener
         val view = overlay
-        if (view != null) SubtitleSwitchDiagnostics.log("OVERLAY_DETACH", "id=${SubtitleSwitchDiagnostics.key(targetUrl)} " +
-            "overlayCues=${SubtitleSwitchDiagnostics.viewCues(view)} nativeCues=${SubtitleSwitchDiagnostics.viewCues(original)} restoreAlpha=$originalOutputAlpha")
+        if (view != null) SubtitleDiagnostics.log("OVERLAY_DETACH", "id=${SubtitleDiagnostics.key(targetUrl)} " +
+            "overlayCues=${SubtitleDiagnostics.viewCues(view)} nativeCues=${SubtitleDiagnostics.viewCues(original)} restoreAlpha=$originalOutputAlpha")
         // Clear native cues before restoring alpha only while the previous track is still
         // selected. Same-track refresh/style/sync and already-switched tracks
         // must keep their current native cues.

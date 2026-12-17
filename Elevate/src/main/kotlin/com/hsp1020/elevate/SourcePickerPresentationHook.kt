@@ -147,7 +147,7 @@ internal class SourcePickerPresentationHook(private val app: Application) :
                 val episode = capturedEpisode(popup.callback)
                     ?: (model.movie.value as? Resource.Success)?.value?.second
                     ?: (model.episodes.value as? Resource.Success)?.value?.singleOrNull()
-                val diag = SubtitleSwitchDiagnostics
+                val diag = SubtitleDiagnostics
                 val popupId = System.identityHashCode(popup)
                 diag.log("DL_POPUP_INPUT", "popup=$popupId episode=${episode?.let { it.apiName to it.id }} external=$external localize=$localize options=${popup.options.size} captured=${captured?.size} callback=${popup.callback.javaClass.name}")
                 popup.options.forEachIndexed { i, option ->
@@ -266,11 +266,11 @@ internal class SourcePickerPresentationHook(private val app: Application) :
             val ctx = fragment.context
             val subtitle = ctx != null && popup.getTitle(ctx) == ctx.getString(R.string.episode_action_download_subtitle)
             val revised = runCatching { updatedPopup(fragment, model, popup) }
-                .onFailure { if (subtitle) SubtitleSwitchDiagnostics.log("DL_POPUP_ERROR",
+                .onFailure { if (subtitle) SubtitleDiagnostics.log("DL_POPUP_ERROR",
                     "popup=${System.identityHashCode(popup)} type=${it.javaClass.simpleName}") }.getOrNull()
             val mutable = model.selectPopup as? MutableLiveData<SelectPopup?>
             if (subtitle && ctx != null) {
-                val diag = SubtitleSwitchDiagnostics
+                val diag = SubtitleDiagnostics
                 val popupId = System.identityHashCode(popup)
                 val array = revised as? SelectPopup.SelectArray
                 val applied = array != null && mutable != null
