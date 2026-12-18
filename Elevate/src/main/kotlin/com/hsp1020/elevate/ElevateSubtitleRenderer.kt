@@ -230,7 +230,30 @@ internal object ElevateSubtitleLoader {
         decode(text.toByteArray(Charsets.UTF_8))
     }
 
-    private suspend fun decode(bytes: ByteArray): Prepared {
+    // CloudStream added an optional libass argument without retaining the old JVM
+    // constructor. Resolve the installed host ABI once, independent of the build stubs.
+    private val decoderConstructor by lazy {
+        val decoderClass = CustomDecoder::class.java
+        try {
+            decoderClass.getConstructor(Format::class.java)
+        } catch (_: NoSuchMethodException) {
+            val assSupportClass = Class.forName(
+                "com.lagradost.cloudstream3.ui.player.LibassSubtitleSupport",
+                false,
+                decoderClass.classLoader
+            )
+            decoderClass.getConstructor(Format::class.java, assSupportClass)
+        }
+    }
+
+    private fun createDecoder(format: Format): CustomDecoder {
+        val constructor = decoderConstructor
+        // The Elevate overlay needs cue callbacks, not native libass rendering.
+        return if (constructor.parameterTypes.size == 1) constructor.newInstance(format)
+        else constructor.newInstance(format, null)
+    }
+
+    private suspend fun decode(bytes: ByteArray): Prepared = try {
         val preview = bytes.copyOfRange(0, minOf(bytes.size, 256)).toString(Charsets.UTF_8)
         check(!preview.contains("<html", true)) { "Unexpected HTML" }
         val type = ElevateSubtitleTranslation.subtitleMime(bytes)
@@ -239,7 +262,7 @@ internal object ElevateSubtitleLoader {
         do {
             prepared = withContext(Dispatchers.Default) {
                 val fix = AssDrawingFix.enabled
-                val decoder = CustomDecoder(Format.Builder().setSampleMimeType(type).build())
+                val decoder = createDecoder(Format.Builder().setSampleMimeType(type).build())
                 val parsed = ArrayList<TimedCues>()
                 val displayBytes = if (isAss && fix)
                     AssDrawingFilter.filter(bytes, 0, bytes.size) ?: bytes else bytes
@@ -261,7 +284,10 @@ internal object ElevateSubtitleLoader {
             }
         } while (!prepared.matchesDrawingPolicy())
         check(prepared.cues.isNotEmpty()) { "No valid subtitle cues" }
-        return prepared
+        prepared
+    } catch (e: LinkageError) {
+        // Existing caller fallbacks handle ordinary decode failures, not JVM linkage errors.
+        throw IllegalStateException("Incompatible CloudStream subtitle decoder", e)
     }
 }
 
