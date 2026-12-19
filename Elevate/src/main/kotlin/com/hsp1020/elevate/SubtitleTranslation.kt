@@ -371,7 +371,7 @@ internal object SubtitleTranslation {
                 SubtitleDiagnostics.translationText(performanceId ?: "-", 0, "$diagnosticEngine-api-raw",
                     "text" to text.toString(), "finishReason" to finishReason)
                 if (ignoredTailOffset >= 0) SubtitleDiagnostics.translationText(
-                    performanceId ?: "-", 0, "gpt-trailing-ignored",
+                    performanceId ?: "-", 0, "$diagnosticEngine-trailing-ignored",
                     "text" to text.substring(ignoredTailOffset), "finishReason" to finishReason)
                 // Preserve all complete parser rows even if the stream failed
                 // before finish() could validate the terminal JSON object.
@@ -482,10 +482,9 @@ internal object SubtitleTranslation {
                 val c = text[i]
                 if (closed) {
                     if (!c.isWhitespace()) {
-                        // GPT can emit stray text after a complete items object.
-                        // Ignore only this suffix, never data inside the object.
-                        // Keep reading SSE; gptFinish and decode still validate the result.
-                        check(shape == ResponseShape.ITEMS) { "Trailing JSON output" }
+                        // All subtitle engines may emit stray text after a complete JSON root.
+                        // Ignore only this suffix, never data inside the root.
+                        // Continue reading SSE and retain terminal/row validation.
                         if (rawResponse != null && ignoredTailOffset < 0)
                             ignoredTailOffset = rawStart + i
                     }
