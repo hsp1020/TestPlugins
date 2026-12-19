@@ -135,11 +135,12 @@ internal class SourcePickerPresentationHook(private val app: Application) :
     ): SelectPopup? {
         val ctx = fragment.context ?: return null
         val title = popup.getTitle(ctx)
-        val external = ElevateFeaturePrefs.enabled(ctx, ElevateFeature.EXTERNAL_DOWNLOADS)
         val panel = ElevateFeaturePrefs.enabled(ctx, ElevateFeature.PLAYER_PANEL)
         val localize = ElevateFeaturePrefs.enabled(ctx, ElevateFeature.SUBTITLE_LANGUAGE_NAMES)
         return when (title) {
             ctx.getString(R.string.episode_action_download_subtitle) -> {
+                val external = ElevateFeaturePrefs.enabled(ctx, ElevateFeature.EXTERNAL_DOWNLOADS) &&
+                    ExternalDownloads.selected(ctx) != null
                 if (!external && !panel && !localize) return null
                 val captured = capturedResult(popup.callback)?.subs
                 val subs = captured?.takeIf { rows -> rows.size == popup.options.size &&
@@ -196,13 +197,15 @@ internal class SourcePickerPresentationHook(private val app: Application) :
                         } else {
                             val subtitle = subs.getOrNull(originalIndex)
                             val label = fileChoices.firstOrNull { it.originalIndex == originalIndex }?.title
-                            if (subtitle == null || label == null) {
+                            val target = if (ElevateFeaturePrefs.enabled(ctx, ElevateFeature.EXTERNAL_DOWNLOADS))
+                                ExternalDownloads.selected(ctx) else null
+                            if (subtitle == null || label == null || target == null) {
                                 popup.callback(originalIndex)
                             } else {
                                 val title = (model.page.value as? Resource.Success)?.value?.title
                                     ?: episode.headerName
                                 if (!ExternalDownloads.handoffManualSubtitle(
-                                        ctx, episode, title, subtitle, label
+                                        ctx, target, episode, title, subtitle, label
                                     )) ExternalDownloads.toast(ctx, "Cannot open external downloader")
                                 popup.callback(null)
                             }

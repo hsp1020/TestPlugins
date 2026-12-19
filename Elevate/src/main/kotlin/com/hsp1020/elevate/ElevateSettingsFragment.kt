@@ -805,14 +805,10 @@ class ElevateSettingsFragment(private val host: FragmentActivity,
                             Triple("1DM Lite", "idm.internet.download.manager.adm.lite", "idm.internet.download.manager.Downloader"),
                             Triple("ADM", "com.dv.adm", "com.dv.adm.AEditor")
                         )
-                        val selected = ExternalDownloads.selected(ctx)
-                        val saved = ComponentName.unflattenFromString(
-                            selected?.component.orEmpty()
-                        )?.packageName?.takeIf { pkg ->
-                            runCatching { ctx.packageManager.getPackageInfo(pkg, 0) }.isSuccess
-                        }
-                        if (selected != null && saved == null) ExternalDownloads.clearSelection(ctx)
-                        var unselected = saved == null || apps.none { it.second == saved }
+                        val activePackage = ComponentName.unflattenFromString(
+                            ExternalDownloads.selected(ctx)?.component.orEmpty()
+                        )?.packageName
+                        var unselected = apps.none { it.second == activePackage }
                         val selectorRow = LinearLayout(ctx).apply {
                             orientation = LinearLayout.HORIZONTAL
                             gravity = Gravity.CENTER_VERTICAL
@@ -831,11 +827,14 @@ class ElevateSettingsFragment(private val host: FragmentActivity,
                                 }
                                 val (label, pkg, component) = apps[position]
                                 openedByUser = false
-                                if (runCatching { ctx.packageManager.getPackageInfo(pkg, 0) }.isFailure) {
+                                if (!ExternalDownloads.isInstalled(ctx, pkg)) {
                                     val previous = ComponentName.unflattenFromString(
                                         ExternalDownloads.selected(ctx)?.component.orEmpty()
                                     )?.packageName
-                                    super.setSelection(apps.indexOfFirst { it.second == previous }.coerceAtLeast(0))
+                                    val previousIndex = apps.indexOfFirst { it.second == previous }
+                                    unselected = previousIndex < 0
+                                    super.setSelection(previousIndex.coerceAtLeast(0))
+                                    (adapter as? android.widget.BaseAdapter)?.notifyDataSetChanged()
                                     com.lagradost.cloudstream3.CommonActivity.showToast("Please install $label.", Toast.LENGTH_LONG)
                                     return
                                 }
@@ -852,7 +851,7 @@ class ElevateSettingsFragment(private val host: FragmentActivity,
                             useElevateSettingsDropdown(ctx, apps.map { it.first }, settingsStyle = true) {
                                 if (unselected) "Select app" else null
                             }
-                            setSelection(apps.indexOfFirst { it.second == saved }.coerceAtLeast(0))
+                            setSelection(apps.indexOfFirst { it.second == activePackage }.coerceAtLeast(0))
                         }, LinearLayout.LayoutParams(
                             0, dp(ELEVATE_SETTINGS_FIELD_HEIGHT_DP), 1f
                         ))

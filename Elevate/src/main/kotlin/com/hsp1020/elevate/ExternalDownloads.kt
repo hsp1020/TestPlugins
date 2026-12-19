@@ -74,20 +74,22 @@ internal object ExternalDownloads {
         }
     }
 
+    fun isInstalled(c: Context, pkg: String): Boolean =
+        runCatching { c.packageManager.getPackageInfo(pkg, 0) }.isSuccess
+
+    // Return the usable target without changing the synchronized preference.
     fun selected(c: Context): App? = runCatching {
         c.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .getString(TARGET, null)?.let { App.parse(JSONObject(it)) }
-            ?.takeIf { ComponentName.unflattenFromString(it.component)?.packageName in supported }
+            ?.takeIf { app ->
+                val pkg = ComponentName.unflattenFromString(app.component)?.packageName
+                pkg != null && pkg in supported && isInstalled(c, pkg)
+            }
     }.getOrNull()
 
     fun select(c: Context, app: App) {
         c.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
             .putString(TARGET, app.json().toString()).apply()
-    }
-
-    fun clearSelection(c: Context) {
-        c.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
-            .remove(TARGET).apply()
     }
 
     data class Pending(
@@ -351,10 +353,9 @@ internal object ExternalDownloads {
 
     /** Manual subtitle downloads use the same external app as video downloads. */
     fun handoffManualSubtitle(
-        context: Context, episode: ResultEpisode, title: String,
+        context: Context, app: App, episode: ResultEpisode, title: String,
         subtitle: SubtitleData, shownTitle: String
     ): Boolean {
-        val app = selected(context) ?: return false
         // Reuse the downloaded video's actual title prefix, not its source filename.
         val existing = pending(context).firstOrNull { it.id == episode.id }?.expectedFile
             ?: context.getKey<DownloadObjects.DownloadedFileInfo>(
@@ -497,7 +498,7 @@ internal object ExternalDownloads {
         requests: List<Pair<DownloadObjects.DownloadQueueWrapper, ExtractorLink>>,
         subtitles: Map<Int, List<SubtitleData>> = emptyMap()
     ) {
-        val app = selected(context) ?: return
+        val app = selected(context) ?: return toast(context, "No external download app available")
         val transfers = requests.flatMap { (queued, link) ->
             if (Uri.parse(link.url).scheme !in listOf("http", "https")) {
                 toast(context, "External download requires an HTTP(S) link")
