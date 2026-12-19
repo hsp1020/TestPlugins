@@ -19,7 +19,7 @@ import android.view.View
 import android.view.ViewGroup
 import android.widget.LinearLayout
 import android.widget.EditText
-import android.widget.Button
+import com.google.android.material.button.MaterialButton
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -415,7 +415,17 @@ class ElevateSettingsFragment(private val host: FragmentActivity,
             return elevateApiKeyField(keyInput)
         }
 
-        val accountRows = mutableListOf<Pair<TextView, Button>>()
+        fun settingsActionButton() = MaterialButton(
+            android.view.ContextThemeWrapper(ctx, R.style.Theme_AlertDialog),
+            null, androidx.appcompat.R.attr.buttonBarPositiveButtonStyle
+        ).apply {
+            isAllCaps = false
+            applyElevateSettingsText(15f, 700)
+            minHeight = dp(48)
+            gravity = Gravity.CENTER
+        }
+
+        val accountRows = mutableListOf<Pair<TextView, MaterialButton>>()
         var accountLabel = ElevateGptAuth.accountLabel(host)
         var authBusy = false
         fun refreshAccountRows() {
@@ -454,7 +464,7 @@ class ElevateSettingsFragment(private val host: FragmentActivity,
         fun accountControls(): View = LinearLayout(ctx).apply {
             orientation = LinearLayout.VERTICAL
             val status = TextView(ctx).apply { applyElevateSettingsText(14f, 400, 18f) }
-            val button = Button(ctx).apply {
+            val button = settingsActionButton().apply {
                 setOnClickListener {
                     if (accountLabel != null) authenticate(true)
                     else {
@@ -469,7 +479,9 @@ class ElevateSettingsFragment(private val host: FragmentActivity,
             }
             accountRows.add(status to button)
             addView(status)
-            addView(button, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(48)))
+            addView(button, LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(6) })
             refreshAccountRows()
         }
         ElevateFeature.entries.groupBy { it.section }.forEach { (section, features) ->
@@ -741,15 +753,8 @@ class ElevateSettingsFragment(private val host: FragmentActivity,
                         }, LinearLayout.LayoutParams(
                             0, dp(ELEVATE_SETTINGS_FIELD_HEIGHT_DP), 1f
                         ))
-                        selectorRow.addView(com.google.android.material.button.MaterialButton(
-                            android.view.ContextThemeWrapper(ctx, R.style.Theme_AlertDialog),
-                            null, androidx.appcompat.R.attr.buttonBarPositiveButtonStyle
-                        ).apply {
+                        selectorRow.addView(settingsActionButton().apply {
                             text = "Sync Download Files"
-                            isAllCaps = false
-                            applyElevateSettingsText(15f, 700)
-                            minHeight = dp(48)
-                            gravity = Gravity.CENTER
                             setOnClickListener { ExternalDownloads.syncNow(ctx.applicationContext) }
                         }, LinearLayout.LayoutParams(
                             ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
@@ -852,15 +857,8 @@ class ElevateSettingsFragment(private val host: FragmentActivity,
         })
         allocationControls.addView(allocationStatus)
         fun allocationButton(title: String, action: () -> Unit) {
-            allocationControls.addView(com.google.android.material.button.MaterialButton(
-                android.view.ContextThemeWrapper(ctx, R.style.Theme_AlertDialog),
-                null, androidx.appcompat.R.attr.buttonBarPositiveButtonStyle
-            ).apply {
+            allocationControls.addView(settingsActionButton().apply {
                 text = title
-                isAllCaps = false
-                applyElevateSettingsText(15f, 700)
-                minHeight = dp(48)
-                gravity = Gravity.CENTER
                 setOnClickListener { action() }
             }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                 topMargin = dp(6)
