@@ -126,12 +126,15 @@ class ElevatePlugin : Plugin() {
             main.post {
                 if (generation.get() != token || host == null || host.isFinishing || host.isDestroyed) return@post
                 if (activeSettingsDialog != null) return@post
-                val settings = ElevateSettingsFragment(host) {
+                fun accountChanged(accountEngine: TranslationEngine) {
                     if (generation.get() == token && app === application) {
-                        try { refreshTranslationCredentials(application, TranslationEngine.GptAccount) }
+                        try { refreshTranslationCredentials(application, accountEngine) }
                         catch (failure: Exception) { Log.e("Elevate", "Translation authentication update failed", failure) }
                     }
                 }
+                val settings = ElevateSettingsFragment(host,
+                    onGptAccountChanged = { accountChanged(TranslationEngine.GptAccount) },
+                    onAntigravityAccountChanged = { accountChanged(TranslationEngine.GeminiAccount) })
                 activeSettingsDialog = settings
                 try {
                     settings.show { if (activeSettingsDialog === settings) activeSettingsDialog = null }

@@ -3,15 +3,10 @@ package com.hsp1020.elevate
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
-import android.os.Build
-import android.security.keystore.KeyGenParameterSpec
-import android.security.keystore.KeyProperties
-import android.util.AtomicFile
 import android.util.Base64
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -23,29 +18,21 @@ import java.io.File
 import java.io.IOException
 import java.net.InetAddress
 import java.net.ServerSocket
-import java.net.SocketTimeoutException
 import java.math.BigInteger
 import java.security.KeyFactory
-import java.security.KeyStore
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.security.Signature
 import java.security.spec.RSAPublicKeySpec
 import java.util.UUID
 import java.util.concurrent.TimeUnit
-import javax.crypto.Cipher
-import javax.crypto.KeyGenerator
-import javax.crypto.SecretKey
-import javax.crypto.spec.GCMParameterSpec
-import kotlin.coroutines.resume
-import kotlin.coroutines.resumeWithException
 
 /** Device-local credentials. Never store bearer/refresh tokens in SyncCS preferences. */
 internal object ElevateGptAuth {
     private const val ISSUER = "https://auth.openai.com"
     private const val RESOURCE = "https://api.openai.com/v1"
     private const val SHARE_SCOPE = "chatgpt.tokens.use.direct"
-    private const val KEY_ALIAS = "elevate.gpt.credentials.v1"
+    private val storage = ElevateOAuthStorage("elevate-gpt", "elevate.gpt.credentials.v1")
     private val mutex = Mutex()
     private val random = SecureRandom()
     private val http by lazy {
@@ -53,57 +40,15 @@ internal object ElevateGptAuth {
             .retryOnConnectionFailure(false).callTimeout(30, TimeUnit.SECONDS).build()
     }
 
-    val supported get() = Build.VERSION.SDK_INT >= 23
-    private fun directory(ctx: Context) = File(ctx.noBackupFilesDir, "elevate-gpt")
-    private fun file(ctx: Context, name: String) = AtomicFile(File(directory(ctx), name))
+    val supported get() = storage.supported
+    private fun directory(ctx: Context) = storage.directory(ctx)
+    private fun file(ctx: Context, name: String) = storage.file(ctx, name)
     private fun encode(bytes: ByteArray) = Base64.encodeToString(bytes, Base64.URL_SAFE or Base64.NO_PADDING or Base64.NO_WRAP)
     private fun decode(text: String) = Base64.decode(text, Base64.URL_SAFE or Base64.NO_PADDING or Base64.NO_WRAP)
     private fun randomValue() = encode(ByteArray(32).also(random::nextBytes))
 
-    @Synchronized private fun key(): SecretKey {
-        check(supported) { "GPT credentials require Android 6 or later" }
-        val store = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
-        (store.getKey(KEY_ALIAS, null) as? SecretKey)?.let { return it }
-        return KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore").run {
-            init(KeyGenParameterSpec.Builder(KEY_ALIAS,
-                KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
-                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
-                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE).build())
-            generateKey()
-        }
-    }
-
-    @Synchronized private fun read(ctx: Context, name: String): String? {
-        if (!supported) return null
-        val stored = file(ctx, name)
-        if (!stored.baseFile.isFile && !File(stored.baseFile.path + ".bak").isFile) return null
-        val bytes = stored.readFully()
-        check(bytes.size in 29..262144) { "Invalid saved GPT credentials" }
-        val iv = bytes.copyOfRange(0, 12)
-        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-        cipher.init(Cipher.DECRYPT_MODE, key(), GCMParameterSpec(128, iv))
-        cipher.updateAAD(name.toByteArray())
-        return cipher.doFinal(bytes, 12, bytes.size - 12).toString(Charsets.UTF_8)
-    }
-
-    @Synchronized private fun write(ctx: Context, name: String, value: String) {
-        check(supported)
-        directory(ctx).mkdirs()
-        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-        cipher.init(Cipher.ENCRYPT_MODE, key())
-        cipher.updateAAD(name.toByteArray())
-        check(cipher.iv.size == 12)
-        val bytes = cipher.iv + cipher.doFinal(value.toByteArray())
-        val atomic = file(ctx, name)
-        val output = atomic.startWrite()
-        try {
-            output.write(bytes)
-            atomic.finishWrite(output)
-        } catch (e: Exception) {
-            atomic.failWrite(output)
-            throw e
-        }
-    }
+    private fun read(ctx: Context, name: String) = storage.read(ctx, name)
+    private fun write(ctx: Context, name: String, value: String) = storage.write(ctx, name, value)
 
     // A key is edited only on explicit Save. No empty or stale UI field may overwrite it.
     fun apiKey(ctx: Context): String = ctx.getSharedPreferences(ElevateFeaturePrefs.FILE, Context.MODE_PRIVATE)
@@ -253,52 +198,6 @@ internal object ElevateGptAuth {
         }
     }
 
-    private suspend fun callback(server: ServerSocket, state: String): Uri = suspendCancellableCoroutine { continuation ->
-        continuation.invokeOnCancellation { runCatching { server.close() } }
-        Thread({
-            try {
-                val deadline = System.nanoTime() + TimeUnit.MINUTES.toNanos(10)
-                while (continuation.isActive) {
-                    val remaining = TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime())
-                    check(remaining > 0) { "ChatGPT login timed out" }
-                    server.soTimeout = remaining.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
-                    val socket = server.accept()
-                    socket.use {
-                        it.soTimeout = 5000
-                        val input = it.getInputStream().buffered()
-                        val header = StringBuilder()
-                        try {
-                            while (header.length < 16384) {
-                                val b = input.read()
-                                if (b < 0) break
-                                header.append(b.toChar())
-                                if (header.endsWith("\r\n\r\n")) break
-                            }
-                        } catch (_: SocketTimeoutException) { }
-                        val line = header.lineSequence().firstOrNull().orEmpty().split(' ')
-                        val path = line.getOrNull(1).orEmpty()
-                        val returned = if (line.firstOrNull() == "GET" && path.startsWith("/auth/callback?"))
-                            Uri.parse("http://127.0.0.1:${server.localPort}$path") else null
-                        val valid = returned?.getQueryParameter("state") == state
-                        val body = if (valid) "Authorization received. Return to CloudStream." else "Invalid callback."
-                        val status = if (valid) "200 OK" else "400 Bad Request"
-                        runCatching {
-                            it.getOutputStream().write(("HTTP/1.1 $status\r\nContent-Type: text/plain\r\n" +
-                                "Cache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\n" +
-                                "Content-Length: ${body.length}\r\n\r\n$body").toByteArray())
-                        }
-                        if (valid && continuation.isActive) {
-                            continuation.resume(returned)
-                            return@Thread
-                        }
-                    }
-                }
-            } catch (e: Exception) {
-                if (continuation.isActive) continuation.resumeWithException(e)
-            } finally { runCatching { server.close() } }
-        }, "Elevate-GptOAuth").start()
-    }
-
     suspend fun signIn(ctx: Context, registration: Registration? = null) = withContext(Dispatchers.IO) {
         check(supported) { "ChatGPT login requires Android 6 or later" }
         mutex.withLock {
@@ -318,7 +217,7 @@ internal object ElevateGptAuth {
                 else if (registration.email.isNotBlank()) parameters["login_hint"] = registration.email
                 parameters.forEach { (k, v) -> query.appendQueryParameter(k, v) }
                 withContext(Dispatchers.Main) { ctx.startActivity(Intent(Intent.ACTION_VIEW, query.build())) }
-                val returned = callback(server, state)
+                val returned = awaitOAuthCallback(server, state, "/auth/callback")
                 check(returned.getQueryParameter("error") == null) { "ChatGPT authorization declined" }
                 val issued = returned.getQueryParameter("client_id")
                 val client = if (registration != null) {

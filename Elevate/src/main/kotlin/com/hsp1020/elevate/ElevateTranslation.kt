@@ -111,11 +111,12 @@ internal fun geminiTextSchema() = JSONObject().put("type", "ARRAY").put("items",
         .put("required", JSONArray(listOf("id", "text"))))
 
 internal enum class TranslationEngine {
-    None, Auto, Google, Papago, Gemini, GptApi, GptAccount;
+    None, Auto, Google, Papago, Gemini, GptApi, GptAccount, GeminiAccount;
 
     val isGpt get() = this == GptApi || this == GptAccount
-    val isLlm get() = this == Gemini || isGpt
+    val isLlm get() = this == Gemini || this == GeminiAccount || isGpt
     val label get() = when (this) {
+        GeminiAccount -> "Gemini (Antigravity Account)"
         GptApi -> "GPT (API Key)"
         GptAccount -> "GPT (ChatGPT Account)"
         else -> name
@@ -256,6 +257,7 @@ internal class ElevateTranslation(
     }
 
     private val gemini = engine == TranslationEngine.Gemini
+    private val antigravity = engine == TranslationEngine.GeminiAccount
     private val llm = engine.isLlm
     val usesContext: Boolean get() = llm
     private val geminiKey = if (gemini)
@@ -266,7 +268,7 @@ internal class ElevateTranslation(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     // Both features share the existing HTTP concurrency budgets.
     private val httpGate = when {
-        gemini -> geminiHttpGate
+        gemini || antigravity -> geminiHttpGate
         engine.isGpt -> gptHttpGate
         else -> normalHttpGate
     }
@@ -343,7 +345,7 @@ internal class ElevateTranslation(
     private val separator = PAPAGO_BATCH_SEPARATOR
 
     private fun translationKey(source: TranslationInput, target: String, papago: Boolean): String {
-        val engine = if (llm) "${if (gemini) GEMINI_MODEL else GPT_MODEL}:typed-v1:${source.type.tag}"
+        val engine = if (llm) "${when { gemini -> GEMINI_MODEL; antigravity -> ANTIGRAVITY_MODEL; else -> GPT_MODEL }}:typed-v1:${source.type.tag}"
             else if (papago) "papago" else "translateHtml"
         return "$engine\u0000$target\u0000${source.text}"
     }
@@ -533,7 +535,9 @@ internal class ElevateTranslation(
 
     private suspend fun requestLlm(chunks: List<Chunk>, target: String,
         reference: TranslationContext?): List<String?> = httpGate.withPermit {
-        if ((gemini && geminiKey.isBlank()) || android.os.SystemClock.elapsedRealtime() < llmBlockedUntil)
+        if ((gemini && geminiKey.isBlank()) ||
+            (antigravity && !ElevateAntigravityAuth.configured(context)) ||
+            android.os.SystemClock.elapsedRealtime() < llmBlockedUntil)
             return@withPermit emptyList()
         try {
             val items = JSONArray()
@@ -580,21 +584,24 @@ internal class ElevateTranslation(
                     chunks.map { it.source.type.tag }.distinct().joinToString(","), false, encoded.length)
                 var outcome = "failed"
                 try {
-                    val response = app.post(
-                        GEMINI_ENDPOINT,
-                        headers = mapOf("x-goog-api-key" to geminiKey),
-                        requestBody = encoded.toRequestBody("application/json".toMediaType()),
-                        cacheTime = 0, timeout = 30L)
-                    if (response.code !in 200..299) {
-                        outcome = "http-${response.code}"
-                        // Avoid a retry storm on invalid credentials or exhausted quota.
-                        if (response.code == 400 || response.code == 401 || response.code == 403 || response.code == 429)
-                            llmBlockedUntil = android.os.SystemClock.elapsedRealtime() + 60_000L
-                        return@withPermit emptyList()
+                    val message = if (antigravity) ElevateAntigravityAuth.metadata(context, payload, timing)
+                    else {
+                        val response = app.post(
+                            GEMINI_ENDPOINT,
+                            headers = mapOf("x-goog-api-key" to geminiKey),
+                            requestBody = encoded.toRequestBody("application/json".toMediaType()),
+                            cacheTime = 0, timeout = 30L)
+                        if (response.code !in 200..299) {
+                            outcome = "http-${response.code}"
+                            // Avoid a retry storm on invalid credentials or exhausted quota.
+                            if (response.code == 400 || response.code == 401 || response.code == 403 || response.code == 429)
+                                llmBlockedUntil = android.os.SystemClock.elapsedRealtime() + 60_000L
+                            return@withPermit emptyList()
+                        }
+                        val responseText = response.text
+                        timing.eof()
+                        JSONObject(responseText)
                     }
-                    val responseText = response.text
-                    timing.eof()
-                    val message = JSONObject(responseText)
                     timing.geminiUsage(message.optJSONObject("usageMetadata"))
                     val candidate = message.optJSONArray("candidates")?.optJSONObject(0)
                         ?: return@withPermit emptyList()
@@ -611,6 +618,11 @@ internal class ElevateTranslation(
                     val result = JSONArray(raw)
                     outcome = "complete"
                     result
+                } catch (e: AccountHttpFailure) {
+                    outcome = "http-${e.status}"
+                    if (e.status in setOf(400, 401, 403, 429))
+                        llmBlockedUntil = android.os.SystemClock.elapsedRealtime() + 60_000L
+                    return@withPermit emptyList()
                 } catch (e: CancellationException) {
                     outcome = "cancelled"
                     throw e
@@ -707,7 +719,8 @@ internal class ElevateTranslation(
 
     private suspend fun resolve(sources: List<TranslationInput>, target: String,
         reference: TranslationContext?): Map<TranslationInput, String> {
-        if (gemini && geminiKey.isBlank()) return emptyMap()
+        if (gemini && geminiKey.isBlank() ||
+            antigravity && !ElevateAntigravityAuth.configured(context)) return emptyMap()
         if (engine.isGpt && !ElevateGptAuth.configured(context, engine)) {
             android.util.Log.w("ElevateGPT", "GPT_SKIP engine=$engine purpose=${sources.map { it.type.tag }.distinct().joinToString(",")} reason=not-configured")
             return emptyMap()

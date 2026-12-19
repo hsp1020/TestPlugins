@@ -238,7 +238,8 @@ internal fun Spinner.useElevateSettingsDropdown(
 
 // Plugin dialogs must not be restored by the host FragmentManager.
 class ElevateSettingsFragment(private val host: FragmentActivity,
-                              private val onGptAccountChanged: () -> Unit = {}) {
+                              private val onGptAccountChanged: () -> Unit = {},
+                              private val onAntigravityAccountChanged: () -> Unit = {}) {
     private val authScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var dialog: AlertDialog? = null
     private val childDialogs = mutableSetOf<AlertDialog>()
@@ -425,64 +426,147 @@ class ElevateSettingsFragment(private val host: FragmentActivity,
             gravity = Gravity.CENTER
         }
 
-        val accountRows = mutableListOf<Pair<TextView, MaterialButton>>()
-        var accountLabel = ElevateGptAuth.accountLabel(host)
-        var authBusy = false
-        fun refreshAccountRows() {
-            accountRows.forEach { (status, button) ->
-                status.text = if (!ElevateGptAuth.supported) "Requires Android 6 or later"
-                    else accountLabel?.let { "Connected · $it" } ?: "Not connected on this device"
-                button.text = if (authBusy) "Please wait…" else if (accountLabel != null) "Sign out"
-                    else "Continue with ChatGPT"
-                button.isEnabled = ElevateGptAuth.supported && !authBusy
+        data class AccountState(
+            var label: String?,
+            val rows: MutableList<Pair<TextView, MaterialButton>> = mutableListOf(),
+            var busy: Boolean = false,
+            var quota: String? = null,
+            var quotaRequested: Boolean = false,
+            var quotaJob: kotlinx.coroutines.Job? = null
+        )
+        val accountStates = mapOf(
+            TranslationEngine.GptAccount to AccountState(ElevateGptAuth.accountLabel(host)),
+            TranslationEngine.GeminiAccount to AccountState(ElevateAntigravityAuth.accountLabel(host))
+        )
+        fun accountSupported(engine: TranslationEngine) =
+            if (engine == TranslationEngine.GptAccount) ElevateGptAuth.supported else ElevateAntigravityAuth.supported
+        fun refreshAccountRows(engine: TranslationEngine) {
+            val state = accountStates.getValue(engine)
+            state.rows.forEach { (status, button) ->
+                status.text = if (!accountSupported(engine)) "Requires Android 6 or later"
+                    else state.label?.let { email ->
+                        "Connected · $email" + (state.quota?.let { " ($it)" } ?: "")
+                    } ?: if (engine == TranslationEngine.GeminiAccount && ElevateAntigravityAuth.configured(host))
+                        "Connection unavailable; sign out to reconnect" else "Not connected on this device"
+                button.text = if (state.busy) "Please wait…" else if (state.label != null ||
+                    (engine == TranslationEngine.GeminiAccount && ElevateAntigravityAuth.configured(host))) "Sign out"
+                    else if (engine == TranslationEngine.GptAccount) "Continue with ChatGPT" else "Continue with Google"
+                button.isEnabled = accountSupported(engine) && !state.busy
             }
         }
-        fun authenticate(signOut: Boolean, registration: ElevateGptAuth.Registration? = null) {
-            if (authBusy) return
-            authBusy = true
-            refreshAccountRows()
+        // Once per opened settings dialog, or after account change. No background polling.
+        fun loadQuota(engine: TranslationEngine) {
+            val state = accountStates[engine] ?: return
+            if (state.label == null || state.busy || state.quotaRequested) return
+            state.quotaRequested = true
+            state.quota = "Checking limits…"
+            refreshAccountRows(engine)
+            state.quotaJob = authScope.launch {
+                state.quota = ElevateAccountQuota.status(host, engine)
+                refreshAccountRows(engine)
+            }
+        }
+        fun authenticate(engine: TranslationEngine, signOut: Boolean,
+                         registration: ElevateGptAuth.Registration? = null,
+                         googleClient: ElevateAntigravityAuth.Client? = null) {
+            val state = accountStates.getValue(engine)
+            if (state.busy) return
+            state.busy = true
+            state.quotaJob?.cancel()
+            state.quotaJob = null
+            state.quota = null
+            state.quotaRequested = false
+            refreshAccountRows(engine)
             authScope.launch {
-                val previouslyConnected = accountLabel != null
+                val previouslyConnected = state.label != null
                 var succeeded = false
                 try {
-                    if (signOut) {
-                        if (!ElevateGptAuth.signOut(host))
-                            Toast.makeText(ctx, "Signed out locally; remote revocation not confirmed", Toast.LENGTH_LONG).show()
-                    } else ElevateGptAuth.signIn(host, registration)
+                    if (engine == TranslationEngine.GptAccount) {
+                        if (signOut) {
+                            if (!ElevateGptAuth.signOut(host))
+                                Toast.makeText(ctx, "Signed out locally; remote revocation not confirmed", Toast.LENGTH_LONG).show()
+                        } else ElevateGptAuth.signIn(host, registration)
+                    } else {
+                        if (signOut) {
+                            if (!ElevateAntigravityAuth.signOut(host))
+                                Toast.makeText(ctx, "Signed out locally; remote revocation not confirmed", Toast.LENGTH_LONG).show()
+                        } else ElevateAntigravityAuth.signIn(host, requireNotNull(googleClient))
+                    }
                     succeeded = true
                 } catch (cancelled: CancellationException) { throw cancelled }
-                  catch (_: Exception) {
-                      Toast.makeText(ctx, "ChatGPT authorization failed. Check account access and try again.", Toast.LENGTH_LONG).show()
+                  catch (failure: Exception) {
+                      val message = if (failure is AccountHttpFailure) "Authorization failed (HTTP ${failure.status})"
+                          else if (engine == TranslationEngine.GptAccount) "ChatGPT authorization failed. Check account access and try again."
+                          else "Google authorization failed. Check the registered OAuth client, callback and AICode access."
+                      Toast.makeText(ctx, message, Toast.LENGTH_LONG).show()
                   } finally {
-                      authBusy = false
-                      accountLabel = ElevateGptAuth.accountLabel(host)
-                      refreshAccountRows()
-                      if (succeeded || previouslyConnected != (accountLabel != null)) onGptAccountChanged()
+                      state.busy = false
+                      state.label = if (engine == TranslationEngine.GptAccount) ElevateGptAuth.accountLabel(host)
+                          else ElevateAntigravityAuth.accountLabel(host)
+                      refreshAccountRows(engine)
+                      if (succeeded || previouslyConnected != (state.label != null)) {
+                          if (engine == TranslationEngine.GptAccount) onGptAccountChanged()
+                          else onAntigravityAccountChanged()
+                      }
+                      loadQuota(engine)
                   }
             }
         }
-        fun accountControls(): View = LinearLayout(ctx).apply {
+        fun googleLogin() {
+            val fields = LinearLayout(ctx).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(24), 0, dp(24), dp(8))
+            }
+            fun field(label: String, password: Boolean = false) = EditText(ctx).apply {
+                hint = label
+                isSingleLine = true
+                inputType = android.text.InputType.TYPE_CLASS_TEXT or
+                    (if (password) android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD else android.text.InputType.TYPE_TEXT_VARIATION_URI)
+                applyElevateSettingsField()
+                // OAuth inputs never go through the synced preference editor.
+                isSaveEnabled = false
+                if (Build.VERSION.SDK_INT >= 26) importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
+                fields.addView(this)
+            }
+            val id = field("Your registered OAuth Client ID")
+            val secret = field("Client Secret (if required)", true)
+            val redirect = field("Registered loopback redirect URI")
+            showChild(AlertDialog.Builder(host).setTitle("Google OAuth client")
+                .setMessage("Use an OAuth client registered for your application and authorized for AICode.")
+                .setView(fields)
+                .setNegativeButton(android.R.string.cancel, null)
+                .setPositiveButton("Continue") { _, _ ->
+                    val configuration = ElevateAntigravityAuth.Client(id.text.toString().trim(),
+                        secret.text.toString(), redirect.text.toString().trim())
+                    secret.text.clear()
+                    authenticate(TranslationEngine.GeminiAccount, false, googleClient = configuration)
+                }.create())
+        }
+        fun accountControls(engine: TranslationEngine): View = LinearLayout(ctx).apply {
             orientation = LinearLayout.VERTICAL
+            val state = accountStates.getValue(engine)
             val status = TextView(ctx).apply { applyElevateSettingsText(14f, 400, 18f) }
             val button = settingsActionButton().apply {
                 setOnClickListener {
-                    if (accountLabel != null) authenticate(true)
+                    if (state.label != null || (engine == TranslationEngine.GeminiAccount &&
+                        ElevateAntigravityAuth.configured(host))) authenticate(engine, true)
+                    else if (engine == TranslationEngine.GeminiAccount) googleLogin()
                     else {
                         val registrations = ElevateGptAuth.registrations(host)
-                        if (registrations.isEmpty()) authenticate(false)
+                        if (registrations.isEmpty()) authenticate(engine, false)
                         else showChild(AlertDialog.Builder(host).setTitle("Choose ChatGPT account")
                             .setItems((registrations.map { it.label } + "Use another account").toTypedArray()) { _, index ->
-                                authenticate(false, registrations.getOrNull(index))
+                                authenticate(engine, false, registrations.getOrNull(index))
                             }.setNegativeButton(android.R.string.cancel, null).create())
                     }
                 }
             }
-            accountRows.add(status to button)
+            state.rows.add(status to button)
             addView(status)
             addView(button, LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply { topMargin = dp(6) })
-            refreshAccountRows()
+            refreshAccountRows(engine)
         }
         ElevateFeature.entries.groupBy { it.section }.forEach { (section, features) ->
             content.addView(TextView(ctx).apply {
@@ -655,11 +739,14 @@ class ElevateSettingsFragment(private val host: FragmentActivity,
                         })
                         val geminiField = apiKeyField(ElevateFeaturePrefs.GEMINI_API_KEY, "Gemini API Key")
                         val gptField = apiKeyField(ElevateFeaturePrefs.GPT_API_KEY, "OpenAI API Key")
-                        val account = accountControls()
+                        val account = accountControls(TranslationEngine.GptAccount)
+                        val googleAccount = accountControls(TranslationEngine.GeminiAccount)
                         fun updateAuthFields(engine: TranslationEngine) {
                             geminiField.visibility = if (engine == TranslationEngine.Gemini) View.VISIBLE else View.GONE
                             gptField.visibility = if (engine == TranslationEngine.GptApi) View.VISIBLE else View.GONE
                             account.visibility = if (engine == TranslationEngine.GptAccount) View.VISIBLE else View.GONE
+                            googleAccount.visibility = if (engine == TranslationEngine.GeminiAccount) View.VISIBLE else View.GONE
+                            loadQuota(engine)
                         }
                         updateAuthFields(selected)
                         addView(Spinner(ctx).apply {
@@ -682,9 +769,11 @@ class ElevateSettingsFragment(private val host: FragmentActivity,
                                 ViewGroup.LayoutParams.MATCH_PARENT, dp(ELEVATE_SETTINGS_FIELD_HEIGHT_DP)
                             ).apply { topMargin = dp(ELEVATE_SETTINGS_GROUP_GAP_DP) })
                         }
-                        addView(account, LinearLayout.LayoutParams(
-                            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
-                        ).apply { topMargin = dp(ELEVATE_SETTINGS_GROUP_GAP_DP) })
+                        listOf(account, googleAccount).forEach { controls ->
+                            addView(controls, LinearLayout.LayoutParams(
+                                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+                            ).apply { topMargin = dp(ELEVATE_SETTINGS_GROUP_GAP_DP) })
+                        }
                     }
                 } else null
                 val externalControls = if (feature == ElevateFeature.EXTERNAL_DOWNLOADS) {

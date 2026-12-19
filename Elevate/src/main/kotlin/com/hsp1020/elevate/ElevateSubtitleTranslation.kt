@@ -58,6 +58,7 @@ internal object ElevateSubtitleTranslation {
     private fun version(engine: TranslationEngine) =
         when (engine) {
             TranslationEngine.Gemini -> SubtitleTranslation.VERSION
+            TranslationEngine.GeminiAccount -> "subtitle-v5:$ANTIGRAVITY_MODEL"
             TranslationEngine.GptApi, TranslationEngine.GptAccount -> "subtitle-v5:$GPT_MODEL"
             // Old Auto files may contain mixed-engine cues. Keep manual caches.
             TranslationEngine.Auto -> "subtitle-web-v2:Auto"
@@ -74,6 +75,7 @@ internal object ElevateSubtitleTranslation {
         if (!translationEnabled(context)) return false
         val selected = engine(context)
         if (selected == TranslationEngine.Gemini && apiKey(context).isEmpty() ||
+            selected == TranslationEngine.GeminiAccount && !ElevateAntigravityAuth.configured(context) ||
             selected.isGpt && !ElevateGptAuth.configured(context, selected)) return false
         when (sub.mimeType.orEmpty().substringBefore(';').trim().lowercase()) {
             "application/pgs", "application/x-pgs", "application/vobsub", "application/x-vobsub",
@@ -111,16 +113,19 @@ internal object ElevateSubtitleTranslation {
     private fun targetName(code: String): String =
         targetTag(code)?.let(::name) ?: code
 
-    private suspend fun request(apiKey: String, body: JSONObject, stream: SubtitleTranslation.Stream) {
+    private suspend fun request(context: Context, engine: TranslationEngine, apiKey: String,
+                                body: JSONObject, stream: SubtitleTranslation.Stream) {
         val encoded = body.toString()
-        val builder = Request.Builder().url(
+        val request = if (engine == TranslationEngine.GeminiAccount)
+            ElevateAntigravityAuth.generationRequest(context, body, true)
+        else Request.Builder().url(
             GEMINI_ENDPOINT.removeSuffix(":generateContent") + ":streamGenerateContent?alt=sse")
             .header("x-goog-api-key", apiKey)
             .cacheControl(CacheControl.Builder().noCache().noStore().build())
-            .post(encoded.toRequestBody("application/json".toMediaType()))
+            .post(encoded.toRequestBody("application/json".toMediaType())).build()
         return suspendCancellableCoroutine { continuation ->
-            val timing = TranslationPerformance(TranslationEngine.Gemini, "subtitle", true, encoded.length)
-            val call = geminiClient.newCall(builder.build())
+            val timing = TranslationPerformance(engine, "subtitle", true, encoded.length)
+            val call = geminiClient.newCall(request)
             continuation.invokeOnCancellation { call.cancel() }
             call.enqueue(object : Callback {
                 override fun onFailure(call: Call, e: IOException) {
@@ -242,6 +247,7 @@ internal object ElevateSubtitleTranslation {
         val engine = selectedEngine
         val geminiKey = if (engine == TranslationEngine.Gemini) apiKey(context) else ""
         check((engine != TranslationEngine.Gemini || geminiKey.isNotBlank()) &&
+            (engine != TranslationEngine.GeminiAccount || ElevateAntigravityAuth.configured(context)) &&
             (!engine.isGpt || ElevateGptAuth.configured(context, engine)) && lang == targetLanguage(context))
         val config = version(engine)
         val sourceLang = SubtitleLanguageNormalizer.languageTag(sub) ?: "und"
@@ -249,7 +255,7 @@ internal object ElevateSubtitleTranslation {
             ?: ElevateSubtitleLoader.readBytes(sub.getFixedUrl(), sub.headers, MAX_BYTES)
         val original = withContext(Dispatchers.Default) { readSourceText(context, bytes, embeddedSource) }
         val reference = when (engine) {
-            TranslationEngine.Gemini, TranslationEngine.GptApi, TranslationEngine.GptAccount -> promptContext
+            TranslationEngine.Gemini, TranslationEngine.GeminiAccount, TranslationEngine.GptApi, TranslationEngine.GptAccount -> promptContext
             TranslationEngine.Papago, TranslationEngine.Auto -> sourceLang
             else -> ""
         }
@@ -258,7 +264,7 @@ internal object ElevateSubtitleTranslation {
             val dir = File(context.cacheDir, "elevate-gemini-subtitles").apply { mkdirs() }
             val path = File(dir, key + ".srt")
             val marker = File(dir, path.name + ".complete")
-            val suffix = (if (engine.isGpt) "GPT" else engine.name) + " · " + name(sourceLang)
+            val suffix = (if (engine.isGpt) "GPT" else if (engine == TranslationEngine.GeminiAccount) "Gemini" else engine.name) + " · " + name(sourceLang)
             fun remember(track: SubtitleData): SubtitleData {
                 if (media != null) runCatching {
                     ElevateSubtitleCacheHook.bindTranslation(context, media, track, config)
@@ -278,7 +284,7 @@ internal object ElevateSubtitleTranslation {
                     sourceLang, previewEnabled, preview) { payload, stream ->
                     if (engine.isGpt) gptHttpGate.withPermit {
                         ElevateGptTranslation.subtitle(context, engine, payload, stream)
-                    } else geminiHttpGate.withPermit { request(geminiKey, payload, stream) }
+                    } else geminiHttpGate.withPermit { request(context, engine, geminiKey, payload, stream) }
                 }
             } else {
                 val translator = ElevateTranslation(context, engine)
