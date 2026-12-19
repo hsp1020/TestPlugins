@@ -5,6 +5,7 @@ import android.net.Uri
 import com.lagradost.cloudstream3.ui.player.SubtitleData
 import com.lagradost.cloudstream3.ui.player.SubtitleOrigin
 import com.lagradost.cloudstream3.utils.SubtitleHelper
+import com.lagradost.cloudstream3.ui.settings.getCurrentLocale
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
@@ -124,7 +125,7 @@ internal object ElevateSubtitleTranslation {
             .cacheControl(CacheControl.Builder().noCache().noStore().build())
             .post(encoded.toRequestBody("application/json".toMediaType())).build()
         return suspendCancellableCoroutine { continuation ->
-            val timing = TranslationPerformance(engine, "subtitle", true, encoded.length)
+            val timing = TranslationPerformance(engine, "subtitle", true, encoded.length).also { it.performanceId = stream.performanceId }
             val call = geminiClient.newCall(request)
             continuation.invokeOnCancellation { call.cancel() }
             call.enqueue(object : Callback {
@@ -268,7 +269,8 @@ internal object ElevateSubtitleTranslation {
             val dir = File(context.cacheDir, "elevate-gemini-subtitles").apply { mkdirs() }
             val path = File(dir, key + ".srt")
             val marker = File(dir, path.name + ".complete")
-            val suffix = (if (engine.isGpt) "GPT" else if (engine == TranslationEngine.GeminiAccount) "Gemini" else engine.name) + " · " + name(sourceLang)
+            val engineLabel = if (engine.isGpt) "GPT" else if (engine == TranslationEngine.GeminiAccount) "Gemini" else engine.name
+            val legacySuffix = "$engineLabel · ${name(sourceLang)}"
             fun remember(track: SubtitleData): SubtitleData {
                 if (media != null) runCatching {
                     ElevateSubtitleCacheHook.bindTranslation(context, media, track, config)
@@ -277,6 +279,13 @@ internal object ElevateSubtitleTranslation {
             }
             // Concurrent aliases share one fresh result, even for a forced request.
             val hasComplete = path.isFile && marker.isFile
+            // Never relabel an existing translation on cache hits or retranslation.
+            val suffix = if (hasComplete) ElevateSubtitleCacheHook.translationSuffix(context, path.name)
+                ?: runCatching { marker.takeIf { it.length() in 1L..1024L }?.readText()
+                    ?.takeIf { it.startsWith("$engineLabel · ") } }.getOrNull() ?: legacySuffix
+                else if (ElevateFeaturePrefs.enabled(context, ElevateFeature.SUBTITLE_LANGUAGE_NAMES))
+                    "$engineLabel · ${SubtitleHelper.fromTagToLanguageName(sourceLang, getCurrentLocale(context).replace('_', '-')) ?: name(sourceLang)}"
+                else legacySuffix
             if (hasComplete && (!retranslate || gate.published) &&
                 System.currentTimeMillis() - marker.lastModified() < 7L * 86_400_000L) {
                 path.setLastModified(System.currentTimeMillis())
@@ -284,11 +293,18 @@ internal object ElevateSubtitleTranslation {
             }
             // Keep the last complete file and marker readable until atomic replacement.
             val translated = if (engine.isLlm) {
+                val parallelism = if (engine.isGpt) GPT_HTTP_PARALLELISM else 1
                 SubtitleTranslation.translate(original, lang, promptContext,
                     sourceLang, previewEnabled, preview,
-                    gptParallelism = if (engine.isGpt) GPT_HTTP_PARALLELISM else 1) { payload, stream ->
-                    if (engine.isGpt) gptHttpGate.withPermit {
-                        ElevateGptTranslation.subtitle(context, engine, payload, stream)
+                    gptParallelism = parallelism, antigravity = engine == TranslationEngine.GeminiAccount) { payload, stream ->
+                    if (engine.isGpt) {
+                        val queued = System.nanoTime()
+                        gptHttpGate.withPermit {
+                            android.util.Log.i("ElevateTransPerf", "event=GPT_SUB_HTTP id=${stream.performanceId} " +
+                                "parallelism=$parallelism inFlight=${GPT_HTTP_PARALLELISM - gptHttpGate.availablePermits} " +
+                                "waitMs=${(System.nanoTime() - queued) / 1_000_000L}")
+                            ElevateGptTranslation.subtitle(context, engine, payload, stream)
+                        }
                     } else geminiHttpGate.withPermit { request(context, engine, geminiKey, payload, stream) }
                 }
             } else {
@@ -316,7 +332,7 @@ internal object ElevateSubtitleTranslation {
             }
             val track = fileTrack(file, lang, if (translated.complete) suffix else "$suffix · Partial")
             if (translated.complete) {
-                marker.writeText("1")
+                marker.writeText(suffix)
                 gate.published = true
             }
             synchronized(translationGates) {

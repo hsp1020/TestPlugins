@@ -218,6 +218,11 @@ internal object ElevateSubtitleCacheHook {
 
     fun forgetTranslation(ctx: Context, name: String) = index(ctx).edit().remove(name).apply()
 
+    fun translationSuffix(ctx: Context, name: String): String? = runCatching {
+        index(ctx).getString(name, null)?.let { JSONObject(it).optString("suffix") }
+            ?.takeIf { it.isNotBlank() }
+    }.getOrNull()
+
     private fun bindCached(ctx: Context, key: Pair<String, Int>, name: String,
                            track: SubtitleData, meta: JSONObject) {
         meta.put("target", track.originalName).put("suffix", track.nameSuffix)

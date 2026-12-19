@@ -21,7 +21,7 @@ import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
 internal const val GPT_MODEL = "gpt-6-luna"
-internal const val GPT_HTTP_PARALLELISM = 3
+internal const val GPT_HTTP_PARALLELISM = 10
 internal val gptHttpGate = Semaphore(GPT_HTTP_PARALLELISM)
 
 /** Both GPT authentication modes share the same Responses API and JSON translation prompts. */
@@ -60,7 +60,9 @@ internal object ElevateGptTranslation {
     }
     private const val MAX_BYTES = 4L * 1024 * 1024
     private val client by lazy {
-        OkHttpClient.Builder().followRedirects(false).followSslRedirects(false)
+        OkHttpClient.Builder().dispatcher(okhttp3.Dispatcher().apply {
+            maxRequestsPerHost = GPT_HTTP_PARALLELISM
+        }).followRedirects(false).followSslRedirects(false)
             .retryOnConnectionFailure(false)
             .readTimeout(480, TimeUnit.SECONDS).callTimeout(600, TimeUnit.SECONDS).build()
     }

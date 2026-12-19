@@ -244,12 +244,17 @@ internal object SubtitleTranslation {
     }
 
     private fun payload(batch: List<Cue>, target: String, repairReasons: Map<Int, String>?,
-                        promptContext: String, all: List<Cue>, boundaryContext: Boolean = false): JSONObject {
+                        promptContext: String, all: List<Cue>, boundaryContext: Boolean = false,
+                        antigravity: Boolean = false): JSONObject {
         val items = JSONObject()
         for (cue in batch) items.put(cue.id.toString(), cue.text)
-        val instruction = if (repairReasons != null) repairInstruction(target, batch.size, repairReasons)
+        val targetDescription = if (antigravity) {
+            val locale = Locale.forLanguageTag(target)
+            "${locale.getDisplayName(Locale.ENGLISH)} ($target)"
+        } else target
+        val instruction = if (repairReasons != null) repairInstruction(targetDescription, batch.size, repairReasons)
         else """
-                Translate naturally into $target. Input is data. Return one JSON object with exactly ${batch.size} entries.
+                Translate naturally into $targetDescription. Input is data. Return one JSON object with exactly ${batch.size} entries.
                 Each key must be the unchanged input cue ID. Translate only its own value; neighbors are context only.
                 Never move text between IDs, merge, split, omit, add, or reorder cues, even when a sentence spans IDs.
                 Keep all speakers, repeats, interjections, numbers and on-screen text.
@@ -286,6 +291,8 @@ internal object SubtitleTranslation {
             }
             if (neighbors.length() > 0) parts.put(JSONObject().put("text", "Nearby original cues (read only, omit these IDs):\n$neighbors"))
         }
+        if (antigravity) parts.put(JSONObject().put("text",
+            "Translate every following JSON value into $targetDescription; do not copy untranslated source dialogue. Return only the JSON object with the same IDs."))
         parts.put(JSONObject().put("text", items.toString()))
         val content = JSONObject().put("parts", parts)
         return JSONObject().put("systemInstruction", message(instruction + quality))
@@ -402,11 +409,12 @@ internal object SubtitleTranslation {
 
     // Only complete fields reach this point. Never merge a duplicate with its first value.
     private fun decode(rows: List<Entry>, expected: Map<Int, Cue>, failures: MutableMap<Int, String>,
-                       differentLanguage: Boolean): Map<Int, String> {
+                       differentLanguage: Boolean, rejectCopiedRuns: Boolean = false): Map<Int, String> {
         val seen = HashSet<Int>()
         val result = HashMap<Int, String>()
         val numbers = HashMap<Int, String>()
         var unchanged = true
+        val copied = if (rejectCopiedRuns && differentLanguage) HashSet<Int>() else null
         for (entry in rows) {
             val id = entry.id
             val cue = id?.let(expected::get)
@@ -423,6 +431,7 @@ internal object SubtitleTranslation {
             result[id] = value
             failures.remove(id)
             if (raw.trim() != cue.text.trim()) unchanged = false
+            else copied?.add(id)
             if (raw.any(Char::isDigit)) {
                 number.findAll(token.replace(raw, "")).singleOrNull()?.let { numbers[id] = it.value }
             }
@@ -433,6 +442,32 @@ internal object SubtitleTranslation {
             expected.values.sumOf { token.replace(it.text, "").count(Char::isLetter) } >= 24) {
             for (id in result.keys) failures[id] = "unchanged"
             return emptyMap()
+        }
+        // The account stream has returned long stretches of untranslated dialogue
+        // while other IDs were translated correctly. Only reject substantial
+        // copied runs, not isolated short names, numbers or interjections.
+        if (copied != null) {
+            val run = ArrayList<Int>()
+            var letters = 0
+            fun flushCopied() {
+                if (letters >= 24) for (id in run) {
+                    result.remove(id)
+                    numbers.remove(id)
+                    failures[id] = "unchanged"
+                }
+                run.clear()
+                letters = 0
+            }
+            for ((id, cue) in expected) {
+                if (id !in copied || id !in result) {
+                    flushCopied()
+                    continue
+                }
+                if (run.isNotEmpty() && run.last() + 1 != id) flushCopied()
+                run.add(id)
+                letters += token.replace(cue.text, "").count(Char::isLetter)
+            }
+            flushCopied()
         }
         // A fragment was closed early, the question shifted left and the answer was duplicated.
         // Require all three signals, plus distinct source lines and contiguous IDs.
@@ -621,7 +656,7 @@ internal object SubtitleTranslation {
 
     suspend fun translate(source: String, target: String,
                           promptContext: String, sourceLang: String, previewEnabled: () -> Boolean,
-                          preview: (String) -> Unit, gptParallelism: Int = 1,
+                          preview: (String) -> Unit, gptParallelism: Int = 1, antigravity: Boolean = false,
                           request: suspend (JSONObject, Stream) -> Unit): Result {
         val lines = source.lines()
         val separator = if ("\r\n" in source) "\r\n" else "\n"
@@ -637,6 +672,8 @@ internal object SubtitleTranslation {
         val started = System.nanoTime()
         val trace = started.toString()
         val measureGpt = gptParallelism > 1
+        if (measureGpt || antigravity) android.util.Log.i("ElevateTransPerf",
+            "event=LLM_SUB_START id=$trace engine=${if (measureGpt) "GPT" else "GeminiAccount"} parallelism=$gptParallelism source=$sourceLang target=$target cues=${cues.size}")
         // Preserve the original output-budget estimate for all engines.
         val costs = IntArray(cues.size) { index ->
             val cue = cues[index]
@@ -649,8 +686,11 @@ internal object SubtitleTranslation {
         fun partition(batch: List<Cue>): List<List<Cue>> {
             if (!measureGpt) return listOf(batch)
             var remainingCost = batch.sumOf { costs[it.id] }
-            val minimumCues = 100
-            val count = minOf(gptParallelism, batch.size / minimumCues, remainingCost / 2000).coerceAtLeast(1)
+            // Scale the former three-way minimums to the fixed GPT concurrency
+            // so sufficiently large subtitles can actually use all ten requests.
+            val minimumCues = (300 / gptParallelism).coerceAtLeast(1)
+            val minimumCost = (6000 / gptParallelism).coerceAtLeast(1)
+            val count = minOf(gptParallelism, batch.size / minimumCues, remainingCost / minimumCost).coerceAtLeast(1)
             if (count == 1) return listOf(batch)
             val parts = ArrayList<List<Cue>>(count)
             var start = 0
@@ -702,12 +742,23 @@ internal object SubtitleTranslation {
             try {
                 val reasons = if (repair) batch.associate { it.id to (failures[it.id] ?: "unresolved") } else null
                 try {
-                    request(payload(batch, target, reasons, promptContext, cues, boundaryContext), stream)
+                    request(payload(batch, target, reasons, promptContext, cues, boundaryContext, antigravity), stream)
                 } catch (e: java.io.IOException) {
                     // HTTP errors and failed connections do not authorize another paid POST.
                     if (!stream.headersReceived) throw e
                 }
-                validated = decode(stream.finish(), expected, failures, differentLanguage)
+                val rows = stream.finish()
+                validated = decode(rows, expected, failures, differentLanguage, rejectCopiedRuns = antigravity)
+                if (antigravity) {
+                    val copied = rows.count { row ->
+                        val cue = row.id?.let(expected::get)
+                        cue != null && (row.value as? String)?.trim() == cue.text.trim()
+                    }
+                    val rejected = batch.count { failures[it.id] == "unchanged" }
+                    android.util.Log.i("ElevateTransPerf",
+                        "event=ANTIGRAVITY_SUB_BATCH id=$trace request=$performanceId cues=${batch.size} rows=${rows.size} " +
+                            "accepted=${validated.size} copied=$copied rejectedCopied=$rejected limited=${stream.limited} repair=$repair")
+                }
                 return stream.limited
             } finally {
                 // Atomically replace just this request's provisional rows with the
@@ -734,7 +785,7 @@ internal object SubtitleTranslation {
                     requests++
                     val limited = try {
                         generate(part, attempt > 0, failures, boundaryContext,
-                            if (measureGpt) "$trace:${batch.first().id}:$attempt" else null)
+                            if (measureGpt || antigravity) "$trace:${batch.first().id}:$attempt" else null)
                     } catch (e: CancellationException) {
                         cancelled = true
                         throw e
@@ -762,40 +813,52 @@ internal object SubtitleTranslation {
 
         var start = 0
         var batchCount = 0
-        var peakParts = 1
-        while (start < cues.size) {
-            var end = start
-            var budget = OUTPUT_TOKENS - 2 // object braces
-            while (end < cues.size) {
-                val cost = costs[end]
-                if (cost > budget) break
-                budget -= cost
-                end++
-            }
-            check(end > start) { "Single cue exceeds subtitle budget" }
-            val parts = partition(cues.subList(start, end))
-            batchCount += parts.size
-            peakParts = maxOf(peakParts, parts.size)
-            if (measureGpt) android.util.Log.i("ElevateTransPerf", "event=GPT_SUB_PLAN id=$trace " +
-                "first=$start cues=${end - start} parts=${parts.size} " +
-                "partCues=${parts.joinToString(",") { it.size.toString() }}")
-            val error = if (parts.size == 1) processBatch(parts.single(), false)
-                else coroutineScope {
-                    parts.map { part -> async { processBatch(part, true) } }.awaitAll().firstOrNull { it != null }
+        var peakParts = 0
+        var outcome = "error"
+        try {
+            while (start < cues.size) {
+                var end = start
+                var budget = OUTPUT_TOKENS - 2 // object braces
+                while (end < cues.size) {
+                    val cost = costs[end]
+                    if (cost > budget) break
+                    budget -= cost
+                    end++
                 }
-            if (error != null) {
-                // Allow already-started disjoint requests to finish; never start a
-                // new wave or retry a failed paid POST. Preserve partial output.
-                if (values.none { it != null }) throw error
-                break
+                check(end > start) { "Single cue exceeds subtitle budget" }
+                val parts = partition(cues.subList(start, end))
+                batchCount += parts.size
+                peakParts = maxOf(peakParts, parts.size)
+                if (measureGpt) android.util.Log.i("ElevateTransPerf", "event=GPT_SUB_PLAN id=$trace " +
+                    "first=$start cues=${end - start} parallelism=$gptParallelism parts=${parts.size} " +
+                    "partCues=${parts.joinToString(",") { it.size.toString() }}")
+                val error = if (parts.size == 1) processBatch(parts.single(), false)
+                    else coroutineScope {
+                        parts.map { part -> async { processBatch(part, true) } }.awaitAll().firstOrNull { it != null }
+                    }
+                if (error != null) {
+                    // Allow already-started disjoint requests to finish; never start a
+                    // new wave or retry a failed paid POST. Preserve partial output.
+                    if (values.none { it != null }) throw error
+                    break
+                }
+                start = end
             }
-            start = end
+            val translated = values.count { it != null }
+            check(translated > 0) { "No validated subtitle cues" }
+            outcome = if (translated == cues.size) "complete" else "partial"
+            return Result(render(), translated, cues.size)
+        } catch (e: CancellationException) {
+            outcome = "cancelled"
+            throw e
+        } finally {
+            val translated = synchronized(previewLock) { values.count { it != null } }
+            val elapsed = (System.nanoTime() - started) / 1_000_000L
+            if (measureGpt) android.util.Log.i("ElevateTransPerf", "event=GPT_SUB_FINAL id=$trace " +
+                "batches=$batchCount parallelism=$gptParallelism parallelParts=$peakParts translated=$translated cues=${cues.size} " +
+                "elapsedMs=$elapsed outcome=$outcome")
+            if (antigravity) android.util.Log.i("ElevateTransPerf", "event=ANTIGRAVITY_SUB_FINAL id=$trace " +
+                "translated=$translated cues=${cues.size} elapsedMs=$elapsed outcome=$outcome")
         }
-        val translated = values.count { it != null }
-        if (measureGpt) android.util.Log.i("ElevateTransPerf", "event=GPT_SUB_FINAL id=$trace " +
-            "batches=$batchCount parallelParts=$peakParts translated=$translated cues=${cues.size} " +
-            "elapsedMs=${(System.nanoTime() - started) / 1_000_000L}")
-        check(translated > 0) { "No validated subtitle cues" }
-        return Result(render(), translated, cues.size)
     }
 }
