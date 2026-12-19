@@ -126,7 +126,12 @@ class ElevatePlugin : Plugin() {
             main.post {
                 if (generation.get() != token || host == null || host.isFinishing || host.isDestroyed) return@post
                 if (activeSettingsDialog != null) return@post
-                val settings = ElevateSettingsFragment(host)
+                val settings = ElevateSettingsFragment(host) {
+                    if (generation.get() == token && app === application) {
+                        try { refreshTranslationCredentials(application, TranslationEngine.GptAccount) }
+                        catch (failure: Exception) { Log.e("Elevate", "Translation authentication update failed", failure) }
+                    }
+                }
                 activeSettingsDialog = settings
                 try {
                     settings.show { if (activeSettingsDialog === settings) activeSettingsDialog = null }
@@ -145,30 +150,30 @@ class ElevatePlugin : Plugin() {
                 val preferences = application.getSharedPreferences(ElevateFeaturePrefs.FILE, Context.MODE_PRIVATE)
                 featurePrefs = preferences
                 featureListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+                    val credentialEngine = when (key) {
+                        ElevateFeaturePrefs.GEMINI_API_KEY -> TranslationEngine.Gemini
+                        ElevateFeaturePrefs.GPT_API_KEY -> TranslationEngine.GptApi
+                        else -> null
+                    }
                     if (ElevateFeature.entries.any { it.name == key } ||
                         ElevateFeaturePrefs.isSubtitleKey(key) ||
                         key == ElevateFeaturePrefs.METADATA_SWAP_PROVIDER ||
                         key == ElevateFeaturePrefs.METADATA_SWAP_ADDON_URL ||
                         key == ElevateFeaturePrefs.PLOT_TRANSLATION_ENGINE ||
                         key == ElevateFeaturePrefs.ACTOR_TRANSLATION_ENGINE ||
-                        (key == ElevateFeaturePrefs.GEMINI_API_KEY &&
-                            TranslationEngine.fromPreference(preferences.getString(
-                                ElevateFeaturePrefs.PLOT_TRANSLATION_ENGINE, null)) == TranslationEngine.Gemini) ||
-                        (key == ElevateFeaturePrefs.ACTOR_GEMINI_API_KEY &&
-                            TranslationEngine.fromPreference(preferences.getString(
-                                ElevateFeaturePrefs.ACTOR_TRANSLATION_ENGINE, null), actor = true) == TranslationEngine.Gemini)) {
+                        credentialEngine != null) {
                         main.post {
                             if (generation.get() == token) {
                                 try {
                                     val actorChanged = key == ElevateFeature.ACTOR_INFORMATION.name
                                     if (actorChanged) metadataSwap?.refresh()
-                                    if (key == ElevateFeaturePrefs.PLOT_TRANSLATION_ENGINE ||
-                                        key == ElevateFeaturePrefs.GEMINI_API_KEY) {
+                                    if (credentialEngine != null) {
+                                        refreshTranslationCredentials(application, credentialEngine)
+                                    } else if (key == ElevateFeaturePrefs.PLOT_TRANSLATION_ENGINE) {
                                         plotTranslation?.stop()
                                         plotTranslation = null
                                         app?.let(::syncPlotTranslation)
-                                    } else if (key == ElevateFeaturePrefs.ACTOR_TRANSLATION_ENGINE ||
-                                        key == ElevateFeaturePrefs.ACTOR_GEMINI_API_KEY) {
+                                    } else if (key == ElevateFeaturePrefs.ACTOR_TRANSLATION_ENGINE) {
                                         app?.let { syncActorTranslation(it, restart = true) }
                                     } else {
                                         if (key == ElevateFeature.EMBEDDED_SUBTITLES.name ||
@@ -206,6 +211,24 @@ class ElevatePlugin : Plugin() {
 
     private fun playerPresentation(response: LoadResponse) = metadataSwap?.playerPresentation(response)
 
+    private fun refreshTranslationCredentials(application: Application, engine: TranslationEngine) {
+        if (enabled(ElevateFeature.PLOT_TRANSLATION) && TranslationEngine.fromPreference(
+                featurePrefs?.getString(ElevateFeaturePrefs.PLOT_TRANSLATION_ENGINE, null)) == engine) {
+            plotTranslation?.stop()
+            plotTranslation = null
+            syncPlotTranslation(application)
+        }
+        if (enabled(ElevateFeature.ACTOR_INFORMATION) && TranslationEngine.fromPreference(
+                featurePrefs?.getString(ElevateFeaturePrefs.ACTOR_TRANSLATION_ENGINE, null), actor = true) == engine)
+            syncActorTranslation(application, restart = true)
+        if (ElevateSubtitleTranslation.translationEnabled(application) &&
+            ElevateSubtitleTranslation.engine(application) == engine) {
+            subtitleHook?.stop()
+            subtitleHook = null
+            syncSubtitleHook(application)
+        }
+    }
+
     private fun syncPlotTranslation(application: Application) {
         val translate = enabled(ElevateFeature.PLOT_TRANSLATION)
         val engine = if (translate) TranslationEngine.fromPreference(
@@ -231,7 +254,7 @@ class ElevatePlugin : Plugin() {
         val active = enabled(ElevateFeature.ACTOR_INFORMATION) && engine != TranslationEngine.None
         if (active && (actorTranslation == null || restart)) {
             val previous = actorTranslation
-            actorTranslation = ElevateTranslation(application, engine, ElevateFeaturePrefs.ACTOR_GEMINI_API_KEY)
+            actorTranslation = ElevateTranslation(application, engine)
             ElevateActorInformation.setDescriptionTranslator(actorTranslation)
             previous?.stop()
         } else if (!active) stopActorTranslation()
@@ -246,6 +269,24 @@ class ElevatePlugin : Plugin() {
     private fun manualSubtitle(player: GeneratorPlayer, instance: Int, subtitle: SubtitleData?) {
         SubtitleLanguageNormalizer.markManualSubtitle(player, instance, subtitle)
         embeddedSubtitles?.onPanelSubtitleSelected(player)
+    }
+
+    private fun syncSubtitleHook(application: Application) {
+        val manageEmbedded = enabled(ElevateFeature.EMBEDDED_SUBTITLES)
+        if (!manageEmbedded && subtitleHook != null) ElevateSubtitleCacheHook.pruneEmbedded(application, include = false)
+        if (manageEmbedded || enabled(ElevateFeature.AUTOMATIC_SUBTITLE_SYNC) ||
+            ElevateSubtitleTranslation.translationEnabled(application)) {
+            if (!ElevateSubtitleTranslation.translationEnabled(application)) subtitleHook?.releaseTranslationOverlay()
+            if (subtitleHook == null) {
+                subtitleHook = ElevateSubtitleHook(application,
+                    resources ?: application.resources, ::manualSubtitle, ::playerPresentation,
+                    { response, season -> actorHook?.playerCharacters(response, season) }).also { it.start() }
+            }
+            subtitleHook?.enableAlignment(enabled(ElevateFeature.AUTOMATIC_SUBTITLE_SYNC))
+        } else {
+            subtitleHook?.stop()
+            subtitleHook = null
+        }
     }
 
     private fun syncFeatures() {
@@ -506,21 +547,7 @@ class ElevatePlugin : Plugin() {
             nativeEpisodeOverlay?.stop()
             nativeEpisodeOverlay = null
         }
-        val manageEmbedded = enabled(ElevateFeature.EMBEDDED_SUBTITLES)
-        if (!manageEmbedded && subtitleHook != null) ElevateSubtitleCacheHook.pruneEmbedded(application, include = false)
-        if (manageEmbedded || enabled(ElevateFeature.AUTOMATIC_SUBTITLE_SYNC) ||
-            ElevateSubtitleTranslation.translationEnabled(application)) {
-            if (!ElevateSubtitleTranslation.translationEnabled(application)) subtitleHook?.releaseTranslationOverlay()
-            if (subtitleHook == null) {
-                subtitleHook = ElevateSubtitleHook(application,
-                    resources ?: application.resources, ::manualSubtitle, ::playerPresentation,
-                    { response, season -> actorHook?.playerCharacters(response, season) }).also { it.start() }
-            }
-            subtitleHook?.enableAlignment(enabled(ElevateFeature.AUTOMATIC_SUBTITLE_SYNC))
-        } else {
-            subtitleHook?.stop()
-            subtitleHook = null
-        }
+        syncSubtitleHook(application)
         if (enabled(ElevateFeature.AUDIO_TRACKS)) {
             if (audioSelector == null) {
                 audioSelector = ElevateAudioTrackSelector(application, ::playerPresentation).also { it.start() }

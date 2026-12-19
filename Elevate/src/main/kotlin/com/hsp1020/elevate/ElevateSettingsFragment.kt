@@ -19,6 +19,13 @@ import android.view.View
 import android.view.ViewGroup
 import android.widget.LinearLayout
 import android.widget.EditText
+import android.widget.Button
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
 import android.text.TextWatcher
 import android.text.Editable
 import android.widget.ScrollView
@@ -135,12 +142,11 @@ internal object ElevateFeaturePrefs {
     const val PLOT_TRANSLATION_ENGINE = "PLOT_TRANSLATION_ENGINE"
     const val GEMINI_API_KEY = "GEMINI_API_KEY"
     const val ACTOR_TRANSLATION_ENGINE = "ACTOR_TRANSLATION_ENGINE"
-    const val ACTOR_GEMINI_API_KEY = "ACTOR_GEMINI_API_KEY"
     const val SUBTITLE_TRANSLATION_ENGINE = "SUBTITLE_TRANSLATION_ENGINE"
-    const val SUBTITLE_GEMINI_API_KEY = "SUBTITLE_GEMINI_API_KEY"
+    const val GPT_API_KEY = "GPT_API_KEY"
     const val METADATA_SWAP_ADDON_URL = "METADATA_SWAP_ADDON_URL"
     fun isSubtitleKey(key: String?) = key == ElevateFeature.SUBTITLE_TRANSLATION.name ||
-        key == SUBTITLE_GEMINI_API_KEY || key == SUBTITLE_TRANSLATION_ENGINE
+        key == SUBTITLE_TRANSLATION_ENGINE
 
     fun defaultEnabled(@Suppress("UNUSED_PARAMETER") feature: ElevateFeature): Boolean = false
     fun enabled(context: Context, feature: ElevateFeature): Boolean {
@@ -231,7 +237,9 @@ internal fun Spinner.useElevateSettingsDropdown(
 }
 
 // Plugin dialogs must not be restored by the host FragmentManager.
-class ElevateSettingsFragment(private val host: FragmentActivity) {
+class ElevateSettingsFragment(private val host: FragmentActivity,
+                              private val onGptAccountChanged: () -> Unit = {}) {
+    private val authScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var dialog: AlertDialog? = null
     private val childDialogs = mutableSetOf<AlertDialog>()
     private var onClosed: (() -> Unit)? = null
@@ -316,6 +324,7 @@ class ElevateSettingsFragment(private val host: FragmentActivity) {
     private fun finish() {
         if (dialog == null) return
         dialog = null
+        authScope.cancel()
         childDialogs.toList().forEach { it.dismiss() }
         childDialogs.clear()
         exportAllocation?.unregister()
@@ -375,8 +384,10 @@ class ElevateSettingsFragment(private val host: FragmentActivity) {
             phoneHeroLabels?.alpha = if (available) 1f else 0.65f
         }
         var savePosterSettings: (() -> Unit)? = null
-        val saveGeminiKeys = mutableListOf<() -> Unit>()
-        fun geminiField(keyPreference: String, label: String): View {
+        val keyInputs = mutableMapOf<String, MutableList<EditText>>()
+        val pendingKeys = mutableMapOf<String, String>()
+        var updatingKeys = false
+        fun apiKeyField(keyPreference: String, label: String): View {
             val keyInput = EditText(ctx).apply {
                 hint = label
                 inputType = android.text.InputType.TYPE_CLASS_TEXT or
@@ -385,12 +396,81 @@ class ElevateSettingsFragment(private val host: FragmentActivity) {
                 applyElevateSettingsField()
                 setText(preferences.getString(keyPreference, "").orEmpty())
             }
-            saveGeminiKeys.add {
-                val key = keyInput.text.toString().trim()
-                if (preferences.getString(keyPreference, "").orEmpty() != key)
-                    preferences.edit().putString(keyPreference, key).apply()
-            }
+            keyInputs.getOrPut(keyPreference) { mutableListOf() }.add(keyInput)
+            keyInput.addTextChangedListener(object : TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
+                    if (updatingKeys) return
+                    val value = s?.toString().orEmpty()
+                    pendingKeys[keyPreference] = value.trim()
+                    updatingKeys = true
+                    try {
+                        keyInputs[keyPreference].orEmpty().filter { it !== keyInput }.forEach { input ->
+                            if (input.text.toString() != value) input.setText(value)
+                        }
+                    } finally { updatingKeys = false }
+                }
+                override fun afterTextChanged(s: Editable?) = Unit
+            })
             return elevateApiKeyField(keyInput)
+        }
+
+        val accountRows = mutableListOf<Pair<TextView, Button>>()
+        var accountLabel = ElevateGptAuth.accountLabel(host)
+        var authBusy = false
+        fun refreshAccountRows() {
+            accountRows.forEach { (status, button) ->
+                status.text = if (!ElevateGptAuth.supported) "Requires Android 6 or later"
+                    else accountLabel?.let { "Connected · $it" } ?: "Not connected on this device"
+                button.text = if (authBusy) "Please wait…" else if (accountLabel != null) "Sign out"
+                    else "Continue with ChatGPT"
+                button.isEnabled = ElevateGptAuth.supported && !authBusy
+            }
+        }
+        fun authenticate(signOut: Boolean, registration: ElevateGptAuth.Registration? = null) {
+            if (authBusy) return
+            authBusy = true
+            refreshAccountRows()
+            authScope.launch {
+                val previouslyConnected = accountLabel != null
+                var succeeded = false
+                try {
+                    if (signOut) {
+                        if (!ElevateGptAuth.signOut(host))
+                            Toast.makeText(ctx, "Signed out locally; remote revocation not confirmed", Toast.LENGTH_LONG).show()
+                    } else ElevateGptAuth.signIn(host, registration)
+                    succeeded = true
+                } catch (cancelled: CancellationException) { throw cancelled }
+                  catch (_: Exception) {
+                      Toast.makeText(ctx, "ChatGPT authorization failed. Check account access and try again.", Toast.LENGTH_LONG).show()
+                  } finally {
+                      authBusy = false
+                      accountLabel = ElevateGptAuth.accountLabel(host)
+                      refreshAccountRows()
+                      if (succeeded || previouslyConnected != (accountLabel != null)) onGptAccountChanged()
+                  }
+            }
+        }
+        fun accountControls(): View = LinearLayout(ctx).apply {
+            orientation = LinearLayout.VERTICAL
+            val status = TextView(ctx).apply { applyElevateSettingsText(14f, 400, 18f) }
+            val button = Button(ctx).apply {
+                setOnClickListener {
+                    if (accountLabel != null) authenticate(true)
+                    else {
+                        val registrations = ElevateGptAuth.registrations(host)
+                        if (registrations.isEmpty()) authenticate(false)
+                        else showChild(AlertDialog.Builder(host).setTitle("Choose ChatGPT account")
+                            .setItems((registrations.map { it.label } + "Use another account").toTypedArray()) { _, index ->
+                                authenticate(false, registrations.getOrNull(index))
+                            }.setNegativeButton(android.R.string.cancel, null).create())
+                    }
+                }
+            }
+            accountRows.add(status to button)
+            addView(status)
+            addView(button, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(48)))
+            refreshAccountRows()
         }
         ElevateFeature.entries.groupBy { it.section }.forEach { (section, features) ->
             content.addView(TextView(ctx).apply {
@@ -549,11 +629,6 @@ class ElevateSettingsFragment(private val host: FragmentActivity) {
                             actor -> ElevateFeaturePrefs.ACTOR_TRANSLATION_ENGINE
                             else -> ElevateFeaturePrefs.PLOT_TRANSLATION_ENGINE
                         }
-                        val keyPreference = when {
-                            subtitle -> ElevateFeaturePrefs.SUBTITLE_GEMINI_API_KEY
-                            actor -> ElevateFeaturePrefs.ACTOR_GEMINI_API_KEY
-                            else -> ElevateFeaturePrefs.GEMINI_API_KEY
-                        }
                         val engines = if (subtitle) ElevateSubtitleTranslation.engines else TranslationEngine.options(actor)
                         fun selectedEngine(): TranslationEngine {
                             val value = preferences.getString(enginePreference, null)
@@ -566,26 +641,37 @@ class ElevateSettingsFragment(private val host: FragmentActivity) {
                             applyElevateSettingsText(14f, 400, 18f)
                             setPadding(0, dp(ELEVATE_SETTINGS_GROUP_GAP_DP), 0, dp(ELEVATE_SETTINGS_LABEL_GAP_DP))
                         })
-                        val keyField = geminiField(keyPreference, "Gemini API Key").apply {
-                            visibility = if (selected == TranslationEngine.Gemini) View.VISIBLE else View.GONE
+                        val geminiField = apiKeyField(ElevateFeaturePrefs.GEMINI_API_KEY, "Gemini API Key")
+                        val gptField = apiKeyField(ElevateFeaturePrefs.GPT_API_KEY, "OpenAI API Key")
+                        val account = accountControls()
+                        fun updateAuthFields(engine: TranslationEngine) {
+                            geminiField.visibility = if (engine == TranslationEngine.Gemini) View.VISIBLE else View.GONE
+                            gptField.visibility = if (engine == TranslationEngine.GptApi) View.VISIBLE else View.GONE
+                            account.visibility = if (engine == TranslationEngine.GptAccount) View.VISIBLE else View.GONE
                         }
+                        updateAuthFields(selected)
                         addView(Spinner(ctx).apply {
-                            useElevateSettingsDropdown(ctx, engines.map { it.name }, settingsStyle = true)
+                            useElevateSettingsDropdown(ctx, engines.map { it.label }, settingsStyle = true)
                             setSelection(engines.indexOf(selected))
                             onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
                                 override fun onNothingSelected(parent: AdapterView<*>?) = Unit
                                 override fun onItemSelected(parent: AdapterView<*>?, view: View?,
                                     position: Int, id: Long) {
                                     val engine = engines[position]
-                                    keyField.visibility = if (engine == TranslationEngine.Gemini) View.VISIBLE else View.GONE
+                                    updateAuthFields(engine)
                                     if (selectedEngine() != engine)
                                         preferences.edit().putString(enginePreference, engine.name).apply()
                                 }
                             }
                         }, LinearLayout.LayoutParams(
                             ViewGroup.LayoutParams.MATCH_PARENT, dp(ELEVATE_SETTINGS_FIELD_HEIGHT_DP)))
-                        addView(keyField, LinearLayout.LayoutParams(
-                            ViewGroup.LayoutParams.MATCH_PARENT, dp(ELEVATE_SETTINGS_FIELD_HEIGHT_DP)
+                        listOf(geminiField, gptField).forEach { field ->
+                            addView(field, LinearLayout.LayoutParams(
+                                ViewGroup.LayoutParams.MATCH_PARENT, dp(ELEVATE_SETTINGS_FIELD_HEIGHT_DP)
+                            ).apply { topMargin = dp(ELEVATE_SETTINGS_GROUP_GAP_DP) })
+                        }
+                        addView(account, LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
                         ).apply { topMargin = dp(ELEVATE_SETTINGS_GROUP_GAP_DP) })
                     }
                 } else null
@@ -828,7 +914,9 @@ class ElevateSettingsFragment(private val host: FragmentActivity) {
             .setView(scroll)
             .setPositiveButton("Save") { _, _ ->
                 savePosterSettings?.invoke()
-                saveGeminiKeys.forEach { it() }
+                if (pendingKeys.isNotEmpty()) preferences.edit().apply {
+                    pendingKeys.forEach { (key, value) -> putString(key, value) }
+                }.apply()
             }
             .create()
     }

@@ -324,39 +324,57 @@ internal object SubtitleTranslation {
             val before = entries.size
             for (i in 0 until parts.length()) {
                 val part = parts.getJSONObject(i)
-                if (part.optBoolean("thought")) continue
-                for (c in part.optString("text", "")) {
-                    if (closed) {
-                        check(c.isWhitespace()) { "Trailing Gemini output" }
-                        continue
-                    }
-                    if (!opened) {
-                        if (c.isWhitespace()) continue
-                        check(c == '{') { "Expected Gemini JSON object" }
-                        opened = true
-                        depth = 1
-                        continue
-                    }
-                    // Only a delimiter outside quotes and nested values ends a field.
-                    if (!quoted && depth == 1 && (c == ',' || c == '}')) {
-                        if (c == ',' || field.isNotBlank()) completeField()
-                        else check(entries.isEmpty()) { "Trailing Gemini comma" }
-                        if (c == '}') { closed = true; depth = 0 }
-                        continue
-                    }
-                    field.append(c)
-                    when {
-                        escaped -> escaped = false
-                        quoted && c == '\\' -> escaped = true
-                        c == '"' -> quoted = !quoted
-                        quoted -> Unit
-                        c == '{' || c == '[' -> depth++
-                        c == '}' || c == ']' -> depth--
-                    }
-                    check(depth >= 1) { "Invalid Gemini map nesting" }
-                }
+                if (!part.optBoolean("thought")) appendText(part.optString("text", ""))
             }
+            publish(before)
+        }
+
+        private fun publish(before: Int) {
             if (entries.size > before && reason.isEmpty()) onRows(entries.subList(before, entries.size))
+        }
+
+        fun textDelta(text: String) {
+            val before = entries.size
+            appendText(text)
+            publish(before)
+        }
+
+        fun gptFinish(limited: Boolean) {
+            reason = if (limited) "MAX_TOKENS" else "STOP"
+            check(limited || closed && !quoted && depth == 0) { "Incomplete GPT JSON object" }
+        }
+
+        private fun appendText(text: String) {
+            for (c in text) {
+                if (closed) {
+                    check(c.isWhitespace()) { "Trailing Gemini output" }
+                    continue
+                }
+                if (!opened) {
+                    if (c.isWhitespace()) continue
+                    check(c == '{') { "Expected Gemini JSON object" }
+                    opened = true
+                    depth = 1
+                    continue
+                }
+                // Only a delimiter outside quotes and nested values ends a field.
+                if (!quoted && depth == 1 && (c == ',' || c == '}')) {
+                    if (c == ',' || field.isNotBlank()) completeField()
+                    else check(entries.isEmpty()) { "Trailing Gemini comma" }
+                    if (c == '}') { closed = true; depth = 0 }
+                    continue
+                }
+                field.append(c)
+                when {
+                    escaped -> escaped = false
+                    quoted && c == '\\' -> escaped = true
+                    c == '"' -> quoted = !quoted
+                    quoted -> Unit
+                    c == '{' || c == '[' -> depth++
+                    c == '}' || c == ']' -> depth--
+                }
+                check(depth >= 1) { "Invalid Gemini map nesting" }
+            }
         }
 
         val limited get() = reason == "MAX_TOKENS"

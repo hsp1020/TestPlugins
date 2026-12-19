@@ -58,6 +58,7 @@ internal object ElevateSubtitleTranslation {
     private fun version(engine: TranslationEngine) =
         when (engine) {
             TranslationEngine.Gemini -> SubtitleTranslation.VERSION
+            TranslationEngine.GptApi, TranslationEngine.GptAccount -> "subtitle-v5:$GPT_MODEL"
             // Old Auto files may contain mixed-engine cues. Keep manual caches.
             TranslationEngine.Auto -> "subtitle-web-v2:Auto"
             else -> "subtitle-web-v1:${engine.name}"
@@ -71,8 +72,9 @@ internal object ElevateSubtitleTranslation {
 
     fun canTranslate(context: Context, sub: SubtitleData, player: androidx.media3.common.Player?): Boolean {
         if (!translationEnabled(context)) return false
-        if (engine(context) == TranslationEngine.Gemini && apiKey(context).isEmpty())
-            return false
+        val selected = engine(context)
+        if (selected == TranslationEngine.Gemini && apiKey(context).isEmpty() ||
+            selected.isGpt && !ElevateGptAuth.configured(context, selected)) return false
         when (sub.mimeType.orEmpty().substringBefore(';').trim().lowercase()) {
             "application/pgs", "application/x-pgs", "application/vobsub", "application/x-vobsub",
             "application/dvbsubs" -> return false
@@ -91,7 +93,7 @@ internal object ElevateSubtitleTranslation {
     private fun digest(value: String) = digest(value.toByteArray(Charsets.UTF_8))
 
     private fun apiKey(context: Context) =
-        prefs(context).getString(ElevateFeaturePrefs.SUBTITLE_GEMINI_API_KEY, null).orEmpty().trim()
+        prefs(context).getString(ElevateFeaturePrefs.GEMINI_API_KEY, null).orEmpty().trim()
 
     fun targetLanguage(context: Context): String =
         requireNotNull(translationTargetLanguage(context, subtitle = true))
@@ -227,14 +229,15 @@ internal object ElevateSubtitleTranslation {
                           preview: (String) -> Unit = {}): SubtitleData = withContext(Dispatchers.IO) {
         val engine = selectedEngine
         val geminiKey = if (engine == TranslationEngine.Gemini) apiKey(context) else ""
-        check((engine != TranslationEngine.Gemini || geminiKey.isNotBlank()) && lang == targetLanguage(context))
+        check((engine != TranslationEngine.Gemini || geminiKey.isNotBlank()) &&
+            (!engine.isGpt || ElevateGptAuth.configured(context, engine)) && lang == targetLanguage(context))
         val config = version(engine)
         val sourceLang = SubtitleLanguageNormalizer.languageTag(sub) ?: "und"
         val bytes = sourceBytes?.takeIf { it.size <= MAX_BYTES }
             ?: ElevateSubtitleLoader.readBytes(sub.getFixedUrl(), sub.headers, MAX_BYTES)
         val original = withContext(Dispatchers.Default) { readSourceText(context, bytes, embeddedSource) }
         val reference = when (engine) {
-            TranslationEngine.Gemini -> promptContext
+            TranslationEngine.Gemini, TranslationEngine.GptApi, TranslationEngine.GptAccount -> promptContext
             TranslationEngine.Papago, TranslationEngine.Auto -> sourceLang
             else -> ""
         }
@@ -243,7 +246,7 @@ internal object ElevateSubtitleTranslation {
             val dir = File(context.cacheDir, "elevate-gemini-subtitles").apply { mkdirs() }
             val path = File(dir, key + ".srt")
             val marker = File(dir, path.name + ".complete")
-            val suffix = engine.name + " · " + name(sourceLang)
+            val suffix = (if (engine.isGpt) "GPT" else engine.name) + " · " + name(sourceLang)
             fun remember(track: SubtitleData): SubtitleData {
                 if (media != null) runCatching {
                     ElevateSubtitleCacheHook.bindTranslation(context, media, track, config)
@@ -258,10 +261,12 @@ internal object ElevateSubtitleTranslation {
                 return@withTranslationKey remember(fileTrack(path, lang, suffix))
             }
             // Keep the last complete file and marker readable until atomic replacement.
-            val translated = if (engine == TranslationEngine.Gemini) {
+            val translated = if (engine.isLlm) {
                 SubtitleTranslation.translate(original, lang, promptContext,
                     sourceLang, previewEnabled, preview) { payload, stream ->
-                    geminiHttpGate.withPermit { request(geminiKey, payload, stream) }
+                    if (engine.isGpt) gptHttpGate.withPermit {
+                        ElevateGptTranslation.subtitle(context, engine, payload, stream)
+                    } else geminiHttpGate.withPermit { request(geminiKey, payload, stream) }
                 }
             } else {
                 val translator = ElevateTranslation(context, engine)

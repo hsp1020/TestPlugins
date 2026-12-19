@@ -1394,7 +1394,7 @@ internal class ElevateSubtitleController(
             return false
         }
         val engine = ElevateSubtitleTranslation.engine(context)
-        val promptContext = if (engine == TranslationEngine.Gemini) translationContext(vm) else ""
+        val promptContext = if (engine.isLlm) translationContext(vm) else ""
         val task = Translation(sub.url, retranslate, epoch, language)
         val job = refreshScope.launch(start = kotlinx.coroutines.CoroutineStart.LAZY) {
             fun current() = fragment === target && model === vm &&

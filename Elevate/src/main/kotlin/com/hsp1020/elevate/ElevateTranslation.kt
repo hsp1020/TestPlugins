@@ -46,7 +46,15 @@ internal fun geminiTextSchema() = JSONObject().put("type", "ARRAY").put("items",
         .put("required", JSONArray(listOf("id", "text"))))
 
 internal enum class TranslationEngine {
-    None, Auto, Google, Papago, Gemini;
+    None, Auto, Google, Papago, Gemini, GptApi, GptAccount;
+
+    val isGpt get() = this == GptApi || this == GptAccount
+    val isLlm get() = this == Gemini || isGpt
+    val label get() = when (this) {
+        GptApi -> "GPT (API Key)"
+        GptAccount -> "GPT (ChatGPT Account)"
+        else -> name
+    }
 
     companion object {
         fun options(actor: Boolean): List<TranslationEngine> =
@@ -174,25 +182,29 @@ internal const val PAPAGO_BATCH_SEPARATOR = "\n\n\n\n\n"
 
 /** Only active consumers share work; no background prefetch or separate persistent cache. */
 internal class ElevateTranslation(
-    private val context: Context, private val engine: TranslationEngine,
-    geminiKeyPreference: String = ElevateFeaturePrefs.GEMINI_API_KEY
+    private val context: Context, private val engine: TranslationEngine
 ) {
     private companion object {
-        const val GEMINI_MAX_ITEMS = 200
+        const val LLM_MAX_ITEMS = 200
         val workGate = Semaphore(6)
         val normalHttpGate = Semaphore(6)
     }
 
     private val gemini = engine == TranslationEngine.Gemini
-    val usesContext: Boolean get() = gemini
+    private val llm = engine.isLlm
+    val usesContext: Boolean get() = llm
     private val geminiKey = if (gemini)
         context.getSharedPreferences(ElevateFeaturePrefs.FILE, Context.MODE_PRIVATE)
-            .getString(geminiKeyPreference, "").orEmpty().trim()
+            .getString(ElevateFeaturePrefs.GEMINI_API_KEY, "").orEmpty().trim()
         else ""
-    @Volatile private var geminiBlockedUntil = 0L
+    @Volatile private var llmBlockedUntil = 0L
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     // Both features share the existing HTTP concurrency budgets.
-    private val httpGate = if (gemini) geminiHttpGate else normalHttpGate
+    private val httpGate = when {
+        gemini -> geminiHttpGate
+        engine.isGpt -> gptHttpGate
+        else -> normalHttpGate
+    }
     private val flights = mutableMapOf<Triple<TranslationInput, String, TranslationContext?>, Flight>()
     private class Flight(val task: Deferred<Map<TranslationInput, String>>, var consumers: Int = 0)
 
@@ -221,11 +233,11 @@ internal class ElevateTranslation(
     suspend fun translateTyped(sources: Collection<TranslationInput>, target: String,
         reference: TranslationContext? = null): Map<TranslationInput, String> {
         if (engine == TranslationEngine.None) return emptyMap()
-        // Only Gemini distinguishes translation roles; retain Google/Papago deduplication.
+        // LLMs distinguish translation roles; retain Google/Papago deduplication.
         val inputs = sources.filter { it.text.isNotBlank() }.distinct().associateWith {
-            if (gemini) it else it.copy(type = TranslationType.MAIN_PLOT)
+            if (llm) it else it.copy(type = TranslationType.MAIN_PLOT)
         }
-        val context = reference?.takeIf { gemini && (it.workTitles.isNotEmpty() || it.personNames.isNotEmpty()) }
+        val context = reference?.takeIf { llm && (it.workTitles.isNotEmpty() || it.personNames.isNotEmpty()) }
         val keys = inputs.values.distinct().map { Triple(it, target, context) }
         if (keys.isEmpty()) return emptyMap()
         val acquired = synchronized(flights) {
@@ -266,7 +278,7 @@ internal class ElevateTranslation(
     private val separator = PAPAGO_BATCH_SEPARATOR
 
     private fun translationKey(source: TranslationInput, target: String, papago: Boolean): String {
-        val engine = if (gemini) "$GEMINI_MODEL:typed-v1:${source.type.tag}"
+        val engine = if (llm) "${if (gemini) GEMINI_MODEL else GPT_MODEL}:typed-v1:${source.type.tag}"
             else if (papago) "papago" else "translateHtml"
         return "$engine\u0000$target\u0000${source.text}"
     }
@@ -296,13 +308,13 @@ internal class ElevateTranslation(
         var end = offset
         var length = 0
         val maxChars = translationBatchChars(when {
-            gemini -> TranslationEngine.Gemini
+            llm -> engine
             papago -> TranslationEngine.Papago
             else -> TranslationEngine.Google
         })
         val language = chunks[offset].language
         if (papago && language != null && !batchSafe(chunks[offset].text)) return offset + 1
-        while (end < chunks.size && (!gemini || end - offset < GEMINI_MAX_ITEMS)) {
+        while (end < chunks.size && (!llm || end - offset < LLM_MAX_ITEMS)) {
             val chunk = chunks[end]
             val extra = if (papago && end > offset) separator.length else 0
             if (length + chunk.text.length + extra > maxChars ||
@@ -454,9 +466,9 @@ internal class ElevateTranslation(
         }
     }
 
-    private suspend fun requestGemini(chunks: List<Chunk>, target: String,
+    private suspend fun requestLlm(chunks: List<Chunk>, target: String,
         reference: TranslationContext?): List<String?> = httpGate.withPermit {
-        if (geminiKey.isBlank() || android.os.SystemClock.elapsedRealtime() < geminiBlockedUntil)
+        if ((gemini && geminiKey.isBlank()) || android.os.SystemClock.elapsedRealtime() < llmBlockedUntil)
             return@withPermit emptyList()
         try {
             val items = JSONArray()
@@ -494,29 +506,33 @@ internal class ElevateTranslation(
                     .put("responseMimeType", "application/json")
                     .put("responseSchema", geminiTextSchema())
                     .put("maxOutputTokens", 16384))
-            val response = app.post(
-                GEMINI_ENDPOINT,
-                headers = mapOf("x-goog-api-key" to geminiKey),
-                requestBody = payload.toString().toRequestBody("application/json".toMediaType()),
-                cacheTime = 0, timeout = 30L)
-            if (response.code !in 200..299) {
-                // Avoid a retry storm on invalid credentials or exhausted quota.
-                if (response.code == 400 || response.code == 401 || response.code == 403 || response.code == 429)
-                    geminiBlockedUntil = android.os.SystemClock.elapsedRealtime() + 60_000L
-                return@withPermit emptyList()
-            }
-            val candidate = JSONObject(response.text).optJSONArray("candidates")?.optJSONObject(0)
-                ?: return@withPermit emptyList()
-            if (candidate.optString("finishReason") != "STOP") return@withPermit emptyList()
-            val parts = candidate.optJSONObject("content")?.optJSONArray("parts")
-                ?: return@withPermit emptyList()
-            val raw = buildString {
-                for (i in 0 until parts.length()) {
-                    val part = parts.optJSONObject(i) ?: continue
-                    if (!part.optBoolean("thought")) append(part.optString("text"))
+            val output = if (engine.isGpt) {
+                ElevateGptTranslation.metadata(context, engine, payload)
+            } else {
+                val response = app.post(
+                    GEMINI_ENDPOINT,
+                    headers = mapOf("x-goog-api-key" to geminiKey),
+                    requestBody = payload.toString().toRequestBody("application/json".toMediaType()),
+                    cacheTime = 0, timeout = 30L)
+                if (response.code !in 200..299) {
+                    // Avoid a retry storm on invalid credentials or exhausted quota.
+                    if (response.code == 400 || response.code == 401 || response.code == 403 || response.code == 429)
+                        llmBlockedUntil = android.os.SystemClock.elapsedRealtime() + 60_000L
+                    return@withPermit emptyList()
                 }
+                val candidate = JSONObject(response.text).optJSONArray("candidates")?.optJSONObject(0)
+                    ?: return@withPermit emptyList()
+                if (candidate.optString("finishReason") != "STOP") return@withPermit emptyList()
+                val parts = candidate.optJSONObject("content")?.optJSONArray("parts")
+                    ?: return@withPermit emptyList()
+                val raw = buildString {
+                    for (i in 0 until parts.length()) {
+                        val part = parts.optJSONObject(i) ?: continue
+                        if (!part.optBoolean("thought")) append(part.optString("text"))
+                    }
+                }
+                JSONArray(raw)
             }
-            val output = JSONArray(raw)
             val values = MutableList<String?>(chunks.size) { null }
             val seen = BooleanArray(chunks.size)
             for (i in 0 until output.length()) {
@@ -537,13 +553,17 @@ internal class ElevateTranslation(
             }
             values
         } catch (cancelled: CancellationException) { throw cancelled }
-          catch (_: Exception) { emptyList() }
+          catch (failure: ElevateGptTranslation.HttpFailure) {
+              if (failure.status in setOf(400, 401, 403, 429))
+                  llmBlockedUntil = android.os.SystemClock.elapsedRealtime() + 60_000L
+              emptyList()
+          } catch (_: Exception) { emptyList() }
     }
 
     private suspend fun request(chunks: List<Chunk>, target: String, papago: Boolean,
         reference: TranslationContext?): List<String?> =
         when {
-            gemini -> requestGemini(chunks, target, reference)
+            llm -> requestLlm(chunks, target, reference)
             papago -> requestPapago(chunks, target)
             else -> requestGoogle(chunks, target)
         }
@@ -577,7 +597,7 @@ internal class ElevateTranslation(
                 }
                 val retry = values.indices.filter { values[it].isNullOrBlank() }
                 if (offset >= switchedUntil && retry.isNotEmpty() &&
-                    (!gemini || android.os.SystemClock.elapsedRealtime() >= geminiBlockedUntil)) {
+                    (!llm || android.os.SystemClock.elapsedRealtime() >= llmBlockedUntil)) {
                     delay(350L)
                     val recovered = request(retry.map { batch[it] }, target, papago, reference)
                     retry.forEachIndexed { index, original ->
@@ -600,7 +620,7 @@ internal class ElevateTranslation(
 
     private suspend fun resolve(sources: List<TranslationInput>, target: String,
         reference: TranslationContext?): Map<TranslationInput, String> {
-        if (gemini && geminiKey.isBlank()) return emptyMap()
+        if (gemini && geminiKey.isBlank() || engine.isGpt && !ElevateGptAuth.configured(context, engine)) return emptyMap()
         val auto = engine == TranslationEngine.Auto
         val items = sources.mapNotNull { source ->
             val plain = plainText(source.text)
@@ -655,7 +675,7 @@ internal class ElevateTranslation(
                 val detected = if (auto) item.detected else detectedLanguage(item.plain)
                 if (detected?.let { sameLanguage(it, target) } == true) continue
                 pending[item.source] = item
-                val chunkLanguage = if (gemini) detected else if (selected == TranslationEngine.Papago || auto)
+                val chunkLanguage = if (llm) detected else if (selected == TranslationEngine.Papago || auto)
                     batchLanguage(detected) else null
                 appendChunks(chunks, item.source, item.plain, chunkLanguage)
             }
