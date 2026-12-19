@@ -308,8 +308,34 @@ internal object SubtitleTranslation {
         val id: Int? get() = key.toIntOrNull()?.takeIf { it >= 0 && it.toString() == key }
     }
 
-    internal class Stream(private val onRows: (List<Entry>) -> Unit) {
+    internal class Stream(private val diagnosticSource: ((Int) -> String?)? = null,
+                          private val onRows: (List<Entry>) -> Unit) {
         var performanceId: String? = null
+        // Temporary account-only trace: exact generated text before JSON cue parsing.
+        private val rawResponse = diagnosticSource?.let { StringBuilder() }
+
+        fun logRawResponse() {
+            val text = rawResponse ?: return
+            runCatching {
+                SubtitleDiagnostics.translationText(performanceId ?: "-", 0, "antigravity-api-raw",
+                    "text" to text.toString(), "finishReason" to reason)
+                // Preserve all complete parser rows even if the stream failed
+                // before finish() could validate the terminal JSON object.
+                entries.forEachIndexed { index, row ->
+                    SubtitleDiagnostics.translationText(performanceId ?: "-", index, "antigravity-parsed",
+                        "key" to row.key, "source" to row.id?.let { diagnosticSource?.invoke(it) },
+                        "response" to (row.value as? String ?: row.value?.toString()))
+                }
+            }
+        }
+
+        fun logInvalidEvent(data: String) {
+            if (rawResponse == null) return
+            runCatching {
+                SubtitleDiagnostics.translationText(performanceId ?: "-", 0, "antigravity-sse-error",
+                    "data" to data)
+            }
+        }
         var headersReceived = false
         private val entries = mutableListOf<Entry>()
         private val field = StringBuilder()
@@ -344,6 +370,7 @@ internal object SubtitleTranslation {
                 if (!part.optBoolean("thought")) {
                     val text = part.optString("text", "")
                     timing?.text(text.length)
+                    rawResponse?.append(text)
                     appendText(text)
                 }
             }
@@ -718,7 +745,8 @@ internal object SubtitleTranslation {
             val expected = batch.associateBy { it.id }
             val seen = HashSet<Int>()
             var acceptingPreview = true
-            val stream = Stream { rows ->
+            val sourceForLog: ((Int) -> String?)? = if (antigravity) { id -> expected[id]?.text } else null
+            val stream = Stream(sourceForLog) { rows ->
                 synchronized(previewLock) {
                     if (!acceptingPreview || !previewEnabled()) return@Stream
                     var changed = false
@@ -750,6 +778,12 @@ internal object SubtitleTranslation {
                 val rows = stream.finish()
                 validated = decode(rows, expected, failures, differentLanguage, rejectCopiedRuns = antigravity)
                 if (antigravity) {
+                    runCatching {
+                        for (cue in batch) SubtitleDiagnostics.translationText(
+                            performanceId ?: trace, cue.id, "antigravity-validated",
+                            "source" to cue.text, "accepted" to validated[cue.id],
+                            "rejection" to failures[cue.id])
+                    }
                     val copied = rows.count { row ->
                         val cue = row.id?.let(expected::get)
                         cue != null && (row.value as? String)?.trim() == cue.text.trim()
@@ -847,6 +881,17 @@ internal object SubtitleTranslation {
             val translated = values.count { it != null }
             check(translated > 0) { "No validated subtitle cues" }
             outcome = if (translated == cues.size) "complete" else "partial"
+            if (antigravity) runCatching {
+                // Match the render path exactly, including unchanged original fallback.
+                for (cue in cues) {
+                    val original = lines.subList(cue.first, cue.last + 1).joinToString(separator)
+                    val value = values[cue.id]
+                    val output = value?.let { cue.prefix + it.replace("\n", separator) } ?: original
+                    SubtitleDiagnostics.translationText(trace, cue.id, "antigravity-final",
+                        "original" to original, "output" to output,
+                        "fallback" to (value == null).toString())
+                }
+            }
             return Result(render(), translated, cues.size)
         } catch (e: CancellationException) {
             outcome = "cancelled"

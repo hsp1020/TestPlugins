@@ -147,7 +147,15 @@ internal object ElevateSubtitleTranslation {
                             var remaining = MAX_BYTES.toLong()
                             val event = StringBuilder()
                             fun flush() {
-                                if (event.isNotEmpty()) timing.sseEvent { stream.event(event.toString(), timing) }
+                                if (event.isNotEmpty()) {
+                                    val data = event.toString()
+                                    try {
+                                        timing.sseEvent { stream.event(data, timing) }
+                                    } catch (e: Exception) {
+                                        stream.logInvalidEvent(data)
+                                        throw e
+                                    }
+                                }
                                 event.setLength(0)
                             }
                             while (true) {
@@ -169,8 +177,10 @@ internal object ElevateSubtitleTranslation {
                             timing.eof()
                         }
                         outcome = if (!continuation.isActive) "cancelled" else if (stream.limited) "limited" else "received"
+                        stream.logRawResponse()
                         if (continuation.isActive) continuation.resume(Unit)
                     } catch (e: Exception) {
+                        stream.logRawResponse()
                         if (!continuation.isActive) outcome = "cancelled"
                         else if (outcome == "failed") outcome = "stream-failure"
                         if (continuation.isActive) continuation.resumeWithException(e)

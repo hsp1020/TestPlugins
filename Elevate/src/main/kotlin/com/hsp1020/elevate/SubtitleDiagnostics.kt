@@ -40,7 +40,16 @@ internal object SubtitleDiagnostics {
         val payload = fields.joinToString(" ") { (name, value) ->
             name + "=" + (value?.let { org.json.JSONObject.quote(it) } ?: "null")
         }
-        val parts = payload.chunked(700)
+        // Preserve supplementary characters at chunk boundaries.
+        val parts = ArrayList<String>()
+        var start = 0
+        while (start < payload.length) {
+            var end = minOf(start + 700, payload.length)
+            if (end < payload.length && Character.isHighSurrogate(payload[end - 1]) &&
+                Character.isLowSurrogate(payload[end])) end--
+            parts.add(payload.substring(start, end))
+            start = end
+        }
         parts.forEachIndexed { part, data ->
             log("BATCH_TRANSLATION_TEXT",
                 "id=$trace index=$index stage=$stage part=${part + 1}/${parts.size} $data")
