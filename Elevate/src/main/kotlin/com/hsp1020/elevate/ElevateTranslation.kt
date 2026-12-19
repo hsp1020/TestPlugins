@@ -55,6 +55,21 @@ internal class TranslationPerformance(
     private var inputTokens = -1L
     private var outputTokens = -1L
     private var reasoningTokens = -1L
+    var performanceId: String? = null
+    private var sseReadNanos = 0L
+    private var sseEventNanos = 0L
+
+    // The read phase includes blocking for SSE bytes and UTF-8 line decoding;
+    // event processing includes JSON parsing, cue validation and preview callbacks.
+    fun <T> sseRead(block: () -> T): T {
+        val start = clock()
+        return try { block() } finally { sseReadNanos += clock() - start }
+    }
+
+    fun <T> sseEvent(block: () -> T): T {
+        val start = clock()
+        return try { block() } finally { sseEventNanos += clock() - start }
+    }
 
     fun headers() { headerMs = elapsed() }
     fun text(chars: Int) {
@@ -98,7 +113,10 @@ internal class TranslationPerformance(
         return "engine=$engine purpose=$purpose mode=${if (streaming) "sse" else "buffered"} outcome=$outcome " +
             "requestChars=$requestChars headerMs=$headerMs ttftMs=$firstMs lastTextMs=$lastMs textWindowMs=$textWindowMs " +
             "terminalMs=$terminalMs eofMs=$eofMs postTerminalMs=$postTerminalMs unfinishedTailMs=$unfinishedTailMs totalMs=$totalMs " +
-            "inputTokens=$inputTokens outputTokens=$outputTokens reasoningTokens=$reasoningTokens chars=$outputChars tpsApprox=$tps charsPerSec=$cps"
+            "inputTokens=$inputTokens outputTokens=$outputTokens reasoningTokens=$reasoningTokens chars=$outputChars tpsApprox=$tps charsPerSec=$cps " +
+            "sseReadMs=${if (streaming) sseReadNanos / 1_000_000L else -1L} " +
+            "sseEventMs=${if (streaming) sseEventNanos / 1_000_000L else -1L}" +
+            (performanceId?.let { " batchId=$it" } ?: "")
     }
 
     fun log(outcome: String) { android.util.Log.i("ElevateTransPerf", summary(outcome)) }

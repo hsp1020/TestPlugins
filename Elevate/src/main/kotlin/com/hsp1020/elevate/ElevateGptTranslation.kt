@@ -21,7 +21,8 @@ import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
 internal const val GPT_MODEL = "gpt-6-luna"
-internal val gptHttpGate = Semaphore(3)
+internal const val GPT_HTTP_PARALLELISM = 3
+internal val gptHttpGate = Semaphore(GPT_HTTP_PARALLELISM)
 
 /** Both GPT authentication modes share the same Responses API and JSON translation prompts. */
 internal object ElevateGptTranslation {
@@ -142,7 +143,8 @@ internal object ElevateGptTranslation {
     }
 
     private suspend fun request(context: Context, engine: TranslationEngine, prompt: JSONObject,
-                                metadata: Boolean, purpose: String, delta: (String) -> Unit): Boolean {
+                                metadata: Boolean, purpose: String, performanceId: String? = null,
+                                delta: (String) -> Unit): Boolean {
         Log.i(TAG, "GPT_START engine=$engine purpose=$purpose model=$GPT_MODEL")
         val bearer = try {
             ElevateGptAuth.bearer(context, engine)
@@ -158,7 +160,7 @@ internal object ElevateGptTranslation {
             .cacheControl(CacheControl.Builder().noCache().noStore().build())
             .post(body.toRequestBody("application/json".toMediaType())).build()
         return suspendCancellableCoroutine { continuation ->
-            val timing = TranslationPerformance(engine, purpose, true, body.length)
+            val timing = TranslationPerformance(engine, purpose, true, body.length).also { it.performanceId = performanceId }
             val call = (if (metadata) metadataClient else client).newCall(request)
             continuation.invokeOnCancellation { call.cancel() }
             call.enqueue(object : Callback {
@@ -181,12 +183,16 @@ internal object ElevateGptTranslation {
                             var remaining = MAX_BYTES
                             val event = StringBuilder()
                             fun flush() {
-                                if (event.isNotEmpty()) events.accept(event.toString(), timing)
+                                if (event.isNotEmpty()) timing.sseEvent { events.accept(event.toString(), timing) }
                                 event.setLength(0)
                             }
-                            while (!source.exhausted()) {
-                                check(continuation.isActive)
-                                val line = source.readUtf8LineStrict(remaining)
+                            while (true) {
+                                val line = timing.sseRead {
+                                    if (source.exhausted()) null else {
+                                        check(continuation.isActive)
+                                        source.readUtf8LineStrict(remaining)
+                                    }
+                                } ?: break
                                 remaining -= line.toByteArray().size + 1L
                                 check(remaining >= 0) { "GPT response exceeds limit" }
                                 if (line.isEmpty()) flush()
@@ -232,7 +238,7 @@ internal object ElevateGptTranslation {
     suspend fun subtitle(context: Context, engine: TranslationEngine, prompt: JSONObject, stream: SubtitleTranslation.Stream) {
         // Do not mark headersReceived on a failed/aborted GPT response. Only a
         // validated terminal event may authorize reuse/repair of complete rows.
-        val limited = request(context, engine, prompt, false, "subtitle", stream::textDelta)
+        val limited = request(context, engine, prompt, false, "subtitle", stream.performanceId, stream::textDelta)
         try { stream.gptFinish(limited) }
         catch (e: Exception) {
             reportFailure(engine, "subtitle", "cue-json", e)

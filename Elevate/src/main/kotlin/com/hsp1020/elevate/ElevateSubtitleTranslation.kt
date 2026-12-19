@@ -146,12 +146,16 @@ internal object ElevateSubtitleTranslation {
                             var remaining = MAX_BYTES.toLong()
                             val event = StringBuilder()
                             fun flush() {
-                                if (event.isNotEmpty()) stream.event(event.toString(), timing)
+                                if (event.isNotEmpty()) timing.sseEvent { stream.event(event.toString(), timing) }
                                 event.setLength(0)
                             }
-                            while (!source.exhausted()) {
-                                if (!continuation.isActive) throw IOException("Cancelled")
-                                val line = source.readUtf8LineStrict(remaining)
+                            while (true) {
+                                val line = timing.sseRead {
+                                    if (source.exhausted()) null else {
+                                        if (!continuation.isActive) throw IOException("Cancelled")
+                                        source.readUtf8LineStrict(remaining)
+                                    }
+                                } ?: break
                                 remaining -= line.toByteArray().size + 1L
                                 check(remaining >= 0) { "Subtitle response exceeds limit" }
                                 if (line.isEmpty()) flush()
@@ -281,7 +285,8 @@ internal object ElevateSubtitleTranslation {
             // Keep the last complete file and marker readable until atomic replacement.
             val translated = if (engine.isLlm) {
                 SubtitleTranslation.translate(original, lang, promptContext,
-                    sourceLang, previewEnabled, preview) { payload, stream ->
+                    sourceLang, previewEnabled, preview,
+                    gptParallelism = if (engine.isGpt) GPT_HTTP_PARALLELISM else 1) { payload, stream ->
                     if (engine.isGpt) gptHttpGate.withPermit {
                         ElevateGptTranslation.subtitle(context, engine, payload, stream)
                     } else geminiHttpGate.withPermit { request(context, engine, geminiKey, payload, stream) }
