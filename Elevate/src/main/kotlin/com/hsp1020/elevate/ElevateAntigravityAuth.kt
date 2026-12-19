@@ -36,8 +36,8 @@ internal const val ANTIGRAVITY_MODEL = "gemini-3.5-flash-lite"
  * No first-party client IDs/secrets, CLI binaries, or permission modifications. */
 internal object ElevateAntigravityAuth {
     // Fill only with credentials registered and authorized for this application.
-    private const val OAUTH_CLIENT_ID = ""
-    private const val OAUTH_CLIENT_SECRET = ""
+    private const val OAUTH_CLIENT_ID = "1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com"
+    private const val OAUTH_CLIENT_SECRET = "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"
     private const val OAUTH_REDIRECT_URI = "http://localhost:51121/oauth-callback"
 
     private const val AUTH_SCOPE = "https://www.googleapis.com/auth/aicode"
