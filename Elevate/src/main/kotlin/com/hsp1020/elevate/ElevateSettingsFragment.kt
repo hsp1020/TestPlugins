@@ -25,6 +25,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import android.text.TextWatcher
 import android.text.Editable
@@ -426,7 +427,7 @@ class ElevateSettingsFragment(private val host: FragmentActivity,
             gravity = Gravity.CENTER
         }
 
-        data class AccountRow(val status: TextView, val auth: MaterialButton, val limit: MaterialButton)
+        data class AccountRow(val status: TextView, val auth: MaterialButton, val limit: MaterialButton?)
         data class AccountState(
             var label: String?,
             val rows: MutableList<AccountRow> = mutableListOf(),
@@ -447,32 +448,39 @@ class ElevateSettingsFragment(private val host: FragmentActivity,
             state.rows.forEach { (status, button, limit) ->
                 status.text = if (!accountSupported(engine)) "Requires Android 6 or later"
                     else state.label?.let { email ->
-                        "Connected · $email" + (state.quota?.let { " ($it)" } ?: "")
+                        val quota = state.quota ?: if (state.quotaLoading) "Checking limit…" else null
+                        "Connected · $email" + (quota?.let { " ($it)" } ?: "")
                     } ?: if (engine == TranslationEngine.GeminiAccount && ElevateAntigravityAuth.configured(host))
                         "Connection unavailable; sign out to reconnect" else "Not connected on this device"
                 button.text = if (state.busy) "Please wait…" else if (state.label != null ||
                     (engine == TranslationEngine.GeminiAccount && ElevateAntigravityAuth.configured(host))) "Sign out"
                     else if (engine == TranslationEngine.GptAccount) "Continue with ChatGPT" else "Continue with Google"
                 button.isEnabled = accountSupported(engine) && !state.busy
-                limit.visibility = if (state.label != null) View.VISIBLE else View.GONE
-                limit.isEnabled = accountSupported(engine) && !state.busy && !state.quotaLoading
-                limit.text = if (state.quotaLoading) "Checking…" else "Check limit"
+                limit?.apply {
+                    visibility = if (state.label != null) View.VISIBLE else View.GONE
+                    isEnabled = accountSupported(engine) && !state.busy
+                    text = "Check limit"
+                }
             }
         }
-        // Only a user click checks usage; never issue an automatic quota request.
-        fun checkLimit(engine: TranslationEngine) {
-            val state = accountStates.getValue(engine)
-            if (state.label == null || state.busy || state.quotaLoading) return
-            if (engine == TranslationEngine.GptAccount) {
-                // SIWC exposes no numeric quota endpoint. Follow its official usage link.
-                try {
-                    host.startActivity(android.content.Intent(android.content.Intent.ACTION_VIEW,
-                        android.net.Uri.parse("https://chatgpt.com/settings/usage")))
-                } catch (_: Exception) {
-                    Toast.makeText(ctx, "Could not open ChatGPT usage", Toast.LENGTH_LONG).show()
-                }
-                return
+        fun openGptUsage() {
+            val state = accountStates.getValue(TranslationEngine.GptAccount)
+            if (state.label == null || state.busy) return
+            // SIWC exposes no numeric quota endpoint. Follow its official usage link.
+            try {
+                host.startActivity(android.content.Intent(android.content.Intent.ACTION_VIEW,
+                    android.net.Uri.parse("https://chatgpt.com/settings/usage")))
+            } catch (_: Exception) {
+                Toast.makeText(ctx, "Could not open ChatGPT usage", Toast.LENGTH_LONG).show()
             }
+        }
+
+        // One shared read per dialog/account session; no periodic refresh.
+        fun refreshAntigravityQuota() {
+            val engine = TranslationEngine.GeminiAccount
+            val state = accountStates.getValue(engine)
+            if (!authScope.isActive || !accountSupported(engine) || state.label == null ||
+                state.busy || state.quotaLoading || state.quota != null) return
             val generation = ++state.quotaGeneration
             state.quotaLoading = true
             refreshAccountRows(engine)
@@ -526,6 +534,7 @@ class ElevateSettingsFragment(private val host: FragmentActivity,
                       state.label = if (engine == TranslationEngine.GptAccount) ElevateGptAuth.accountLabel(host)
                           else ElevateAntigravityAuth.accountLabel(host)
                       refreshAccountRows(engine)
+                      if (engine == TranslationEngine.GeminiAccount) refreshAntigravityQuota()
                       if (succeeded || previouslyConnected != (state.label != null)) {
                           if (engine == TranslationEngine.GptAccount) onGptAccountChanged()
                           else onAntigravityAccountChanged()
@@ -554,18 +563,20 @@ class ElevateSettingsFragment(private val host: FragmentActivity,
                     }
                 }
             }
-            val limit = settingsActionButton().apply {
+            val limit = if (engine == TranslationEngine.GptAccount) settingsActionButton().apply {
                 minWidth = 0
                 minimumWidth = 0
-                setOnClickListener { checkLimit(engine) }
-            }
+                setOnClickListener { openGptUsage() }
+            } else null
             state.rows.add(AccountRow(status, button, limit))
             addView(LinearLayout(ctx).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
                 addView(status, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-                addView(limit, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginStart = dp(6) })
+                limit?.let {
+                    addView(it, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginStart = dp(6) })
+                }
             })
             addView(button, LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
@@ -1008,7 +1019,9 @@ class ElevateSettingsFragment(private val host: FragmentActivity,
                     pendingKeys.forEach { (key, value) -> putString(key, value) }
                 }.apply()
             }
-            .create()
+            .create().also { alert ->
+                alert.setOnShowListener { refreshAntigravityQuota() }
+            }
     }
 }
 
