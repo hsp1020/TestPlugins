@@ -399,7 +399,8 @@ internal object SubtitleTranslation {
         private var depth = 0
         private var opened = false
         private var closed = false
-        // Offset into the existing raw-response buffer; no second tail buffer.
+        // Nonnegative once a complete root is followed by non-whitespace text.
+        // When diagnostics are enabled this is also the offset in the raw buffer.
         private var ignoredTailOffset = -1
         private val opener = when (shape) {
             ResponseShape.MAP -> "{"
@@ -475,6 +476,16 @@ internal object SubtitleTranslation {
             check(limited || closed && !quoted && depth == 0) { "Incomplete GPT JSON response" }
         }
 
+        // A closed root is sufficient for local cue validation/repair. Do not
+        // label the transport as completed: the reader records the early stop
+        // separately. Never override a finish reason already sent by the server.
+        fun finishUnexpectedTail(): Boolean {
+            if (ignoredTailOffset < 0 || reason.isNotEmpty()) return false
+            check(closed && !quoted && depth == 0)
+            reason = "STOP"
+            return true
+        }
+
         private fun appendText(text: String) {
             val rawStart = rawResponse?.length ?: 0
             rawResponse?.append(text)
@@ -484,8 +495,8 @@ internal object SubtitleTranslation {
                     if (!c.isWhitespace()) {
                         // All subtitle engines may emit stray text after a complete JSON root.
                         // Ignore only this suffix, never data inside the root.
-                        // Continue reading SSE and retain terminal/row validation.
-                        if (rawResponse != null && ignoredTailOffset < 0)
+                        // Signal the reader even when raw diagnostics are disabled.
+                        if (ignoredTailOffset < 0)
                             ignoredTailOffset = rawStart + i
                     }
                     continue

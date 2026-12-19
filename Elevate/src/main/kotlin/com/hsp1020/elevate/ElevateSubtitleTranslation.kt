@@ -135,6 +135,7 @@ internal object ElevateSubtitleTranslation {
                 }
                 override fun onResponse(call: Call, response: Response) {
                     var outcome = "failed"
+                    var stoppedAfterTail = false
                     try {
                         response.use {
                             timing.headers()
@@ -151,6 +152,7 @@ internal object ElevateSubtitleTranslation {
                                     val data = event.toString()
                                     try {
                                         timing.sseEvent { stream.event(data, timing) }
+                                        if (continuation.isActive) stoppedAfterTail = stream.finishUnexpectedTail()
                                     } catch (e: Exception) {
                                         stream.logInvalidEvent(data)
                                         throw e
@@ -167,17 +169,26 @@ internal object ElevateSubtitleTranslation {
                                 } ?: break
                                 remaining -= line.toByteArray().size + 1L
                                 check(remaining >= 0) { "Subtitle response exceeds limit" }
-                                if (line.isEmpty()) flush()
-                                else if (line.startsWith("data:")) {
+                                if (line.isEmpty()) {
+                                    flush()
+                                    if (stoppedAfterTail) {
+                                        call.cancel()
+                                        break
+                                    }
+                                } else if (line.startsWith("data:")) {
                                     if (event.isNotEmpty()) event.append('\n')
                                     event.append(line.substring(5).removePrefix(" "))
                                 }
                             }
-                            flush()
-                            timing.eof()
+                            if (!stoppedAfterTail) {
+                                flush()
+                                timing.eof()
+                            }
                         }
-                        outcome = if (!continuation.isActive) "cancelled" else if (stream.limited) "limited" else "received"
-                        stream.logRawResponse()
+                        outcome = if (!continuation.isActive) "cancelled"
+                            else if (stoppedAfterTail) "trailing-output-stopped"
+                            else if (stream.limited) "limited" else "received"
+                        if (stoppedAfterTail) stream.logRawResponse(outcome) else stream.logRawResponse()
                         if (continuation.isActive) continuation.resume(Unit)
                     } catch (e: Exception) {
                         stream.logRawResponse()

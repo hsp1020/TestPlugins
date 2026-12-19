@@ -147,7 +147,7 @@ internal object ElevateGptTranslation {
 
     private suspend fun request(context: Context, engine: TranslationEngine, prompt: JSONObject,
                                 metadata: Boolean, purpose: String, performanceId: String? = null,
-                                responseTrace: ((String) -> Unit)? = null,
+                                subtitleStream: SubtitleTranslation.Stream? = null,
                                 delta: (String) -> Unit): Boolean {
         Log.i(TAG, "GPT_START engine=$engine purpose=$purpose model=$GPT_MODEL")
         val bearer = try {
@@ -177,6 +177,7 @@ internal object ElevateGptTranslation {
                 }
                 override fun onResponse(call: Call, response: Response) {
                     var outcome = "failed"
+                    var stoppedAfterTail = false
                     try {
                         val events = Events(delta)
                         response.use {
@@ -187,7 +188,12 @@ internal object ElevateGptTranslation {
                             var remaining = MAX_BYTES
                             val event = StringBuilder()
                             fun flush() {
-                                if (event.isNotEmpty()) timing.sseEvent { events.accept(event.toString(), timing) }
+                                if (event.isNotEmpty()) {
+                                    timing.sseEvent { events.accept(event.toString(), timing) }
+                                    if (continuation.isActive && !events.completed && !events.limited) {
+                                        stoppedAfterTail = subtitleStream?.finishUnexpectedTail() == true
+                                    }
+                                }
                                 event.setLength(0)
                             }
                             while (true) {
@@ -199,19 +205,28 @@ internal object ElevateGptTranslation {
                                 } ?: break
                                 remaining -= line.toByteArray().size + 1L
                                 check(remaining >= 0) { "GPT response exceeds limit" }
-                                if (line.isEmpty()) flush()
-                                else if (line.startsWith("data:")) {
+                                if (line.isEmpty()) {
+                                    flush()
+                                    if (stoppedAfterTail) {
+                                        call.cancel()
+                                        break
+                                    }
+                                } else if (line.startsWith("data:")) {
                                     if (event.isNotEmpty()) event.append('\n')
                                     event.append(line.substring(5).removePrefix(" "))
                                 }
                             }
-                            flush()
-                            timing.eof()
-                            events.verify()
+                            if (!stoppedAfterTail) {
+                                flush()
+                                timing.eof()
+                            }
+                            if (!stoppedAfterTail) events.verify()
                         }
-                        outcome = if (!continuation.isActive) "cancelled" else if (events.limited) "limited" else "complete"
+                        outcome = if (!continuation.isActive) "cancelled"
+                            else if (stoppedAfterTail) "trailing-output-stopped"
+                            else if (events.limited) "limited" else "complete"
                         if (continuation.isActive) {
-                            Log.i(TAG, "GPT_STREAM_END engine=$engine purpose=$purpose limited=${events.limited}")
+                            Log.i(TAG, "GPT_STREAM_END engine=$engine purpose=$purpose limited=${events.limited} outcome=$outcome")
                             continuation.resume(events.limited)
                         }
                     } catch (e: Exception) {
@@ -224,7 +239,7 @@ internal object ElevateGptTranslation {
                         timing.log(outcome)
                         // Run on the response reader thread after the final delta, even on failure.
                         // Metadata never supplies a subtitle trace.
-                        responseTrace?.invoke(outcome)
+                        subtitleStream?.logRawResponse(outcome)
                     }
                 }
             })
@@ -243,10 +258,11 @@ internal object ElevateGptTranslation {
     }
 
     suspend fun subtitle(context: Context, engine: TranslationEngine, prompt: JSONObject, stream: SubtitleTranslation.Stream) {
-        // Do not mark headersReceived on a failed/aborted GPT response. Only a
-        // validated terminal event may authorize reuse/repair of complete rows.
+        // Do not mark headersReceived on a failed/aborted GPT response.
+        // A validated terminal event or intentional stop after a closed root
+        // with unexpected trailing output authorizes local cue validation.
         val limited = request(context, engine, prompt, false, "subtitle", stream.performanceId,
-            responseTrace = stream::logRawResponse, delta = stream::textDelta)
+            subtitleStream = stream, delta = stream::textDelta)
         try { stream.gptFinish(limited) }
         catch (e: Exception) {
             reportFailure(engine, "subtitle", "cue-json", e)
