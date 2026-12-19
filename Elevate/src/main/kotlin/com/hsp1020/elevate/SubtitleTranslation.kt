@@ -370,6 +370,9 @@ internal object SubtitleTranslation {
             runCatching {
                 SubtitleDiagnostics.translationText(performanceId ?: "-", 0, "$diagnosticEngine-api-raw",
                     "text" to text.toString(), "finishReason" to finishReason)
+                if (ignoredTailOffset >= 0) SubtitleDiagnostics.translationText(
+                    performanceId ?: "-", 0, "gpt-trailing-ignored",
+                    "text" to text.substring(ignoredTailOffset), "finishReason" to finishReason)
                 // Preserve all complete parser rows even if the stream failed
                 // before finish() could validate the terminal JSON object.
                 entries.forEachIndexed { index, row ->
@@ -396,6 +399,8 @@ internal object SubtitleTranslation {
         private var depth = 0
         private var opened = false
         private var closed = false
+        // Offset into the existing raw-response buffer; no second tail buffer.
+        private var ignoredTailOffset = -1
         private val opener = when (shape) {
             ResponseShape.MAP -> "{"
             ResponseShape.ARRAY -> "["
@@ -471,10 +476,19 @@ internal object SubtitleTranslation {
         }
 
         private fun appendText(text: String) {
+            val rawStart = rawResponse?.length ?: 0
             rawResponse?.append(text)
-            for (c in text) {
+            for (i in text.indices) {
+                val c = text[i]
                 if (closed) {
-                    check(c.isWhitespace()) { "Trailing JSON output" }
+                    if (!c.isWhitespace()) {
+                        // GPT can emit stray text after a complete items object.
+                        // Ignore only this suffix, never data inside the object.
+                        // Keep reading SSE; gptFinish and decode still validate the result.
+                        check(shape == ResponseShape.ITEMS) { "Trailing JSON output" }
+                        if (rawResponse != null && ignoredTailOffset < 0)
+                            ignoredTailOffset = rawStart + i
+                    }
                     continue
                 }
                 if (awaitingWrapperEnd) {
