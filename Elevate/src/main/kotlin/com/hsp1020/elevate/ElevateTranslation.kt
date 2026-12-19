@@ -116,6 +116,7 @@ internal enum class TranslationEngine {
     val isGpt get() = this == GptApi || this == GptAccount
     val isLlm get() = this == Gemini || this == GeminiAccount || isGpt
     val label get() = when (this) {
+        Gemini -> "Gemini (API Key)"
         GeminiAccount -> "Gemini (Antigravity Account)"
         GptApi -> "GPT (API Key)"
         GptAccount -> "GPT (ChatGPT Account)"
@@ -124,7 +125,8 @@ internal enum class TranslationEngine {
 
     companion object {
         fun options(actor: Boolean): List<TranslationEngine> =
-            entries.filter { actor || it != None }
+            listOf(None, Auto, Google, Papago, Gemini, GeminiAccount, GptApi, GptAccount)
+                .filter { actor || it != None }
 
         fun fromPreference(value: String?, actor: Boolean = false): TranslationEngine =
             options(actor).firstOrNull { it.name == value } ?: if (actor) None else Auto
@@ -959,3 +961,4 @@ internal suspend fun translateProfileDescription(
         null
     }
 }
+

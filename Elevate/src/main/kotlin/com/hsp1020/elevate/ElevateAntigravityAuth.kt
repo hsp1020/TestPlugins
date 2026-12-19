@@ -35,6 +35,11 @@ internal const val ANTIGRAVITY_MODEL = "gemini-3.5-flash-lite"
 /** Uses only an application OAuth client supplied and authorized by its owner.
  * No first-party client IDs/secrets, CLI binaries, or permission modifications. */
 internal object ElevateAntigravityAuth {
+    // Fill only with credentials registered and authorized for this application.
+    private const val OAUTH_CLIENT_ID = ""
+    private const val OAUTH_CLIENT_SECRET = ""
+    private const val OAUTH_REDIRECT_URI = "http://localhost:51121/oauth-callback"
+
     private const val AUTH_SCOPE = "https://www.googleapis.com/auth/aicode"
     private const val BASE = "https://aicode.googleapis.com/v1alpha:"
     private const val TOKEN_URL = "https://oauth2.googleapis.com/token"
@@ -47,6 +52,7 @@ internal object ElevateAntigravityAuth {
             .retryOnConnectionFailure(false).callTimeout(30, TimeUnit.SECONDS).build()
     }
     val supported get() = storage.supported
+    fun clientConfigured() = OAUTH_CLIENT_ID.isNotBlank()
     fun configured(ctx: Context) = storage.exists(ctx, RECORD)
     private fun account(ctx: Context) = storage.read(ctx, RECORD)?.let(::JSONObject)
     fun accountLabel(ctx: Context): String? = runCatching {
@@ -57,7 +63,7 @@ internal object ElevateAntigravityAuth {
     private fun randomValue() = encode(ByteArray(32).also(random::nextBytes))
 
     /** App registration must permit this loopback callback and requested scope. */
-    internal class Client(val id: String, val secret: String, val redirect: String)
+    private class Client(val id: String, val secret: String, val redirect: String)
     private fun form(url: String, values: Map<String, String>): Request {
         val body = FormBody.Builder().apply { values.forEach { (k, v) -> add(k, v) } }.build()
         return Request.Builder().url(url).post(body).build()
@@ -87,8 +93,10 @@ internal object ElevateAntigravityAuth {
     private fun client(record: JSONObject) =
         Client(record.getString("client"), record.optString("secret"), record.getString("redirect"))
 
-    suspend fun signIn(ctx: Context, client: Client) = withContext(Dispatchers.IO) {
+    suspend fun signIn(ctx: Context) = withContext(Dispatchers.IO) {
         check(supported)
+        check(clientConfigured()) { "Google OAuth client is not configured" }
+        val client = Client(OAUTH_CLIENT_ID, OAUTH_CLIENT_SECRET, OAUTH_REDIRECT_URI)
         check(client.id.matches(Regex("[A-Za-z0-9_-]+\\.apps\\.googleusercontent\\.com"))) {
             "A Google OAuth client ID is required"
         }
@@ -224,3 +232,4 @@ internal object ElevateAntigravityAuth {
         }
     }
 }
+

@@ -489,8 +489,7 @@ class ElevateSettingsFragment(private val host: FragmentActivity,
             }
         }
         fun authenticate(engine: TranslationEngine, signOut: Boolean,
-                         registration: ElevateGptAuth.Registration? = null,
-                         googleClient: ElevateAntigravityAuth.Client? = null) {
+                         registration: ElevateGptAuth.Registration? = null) {
             val state = accountStates.getValue(engine)
             if (state.busy) return
             state.busy = true
@@ -513,7 +512,7 @@ class ElevateSettingsFragment(private val host: FragmentActivity,
                         if (signOut) {
                             if (!ElevateAntigravityAuth.signOut(host))
                                 Toast.makeText(ctx, "Signed out locally; remote revocation not confirmed", Toast.LENGTH_LONG).show()
-                        } else ElevateAntigravityAuth.signIn(host, requireNotNull(googleClient))
+                        } else ElevateAntigravityAuth.signIn(host)
                     }
                     succeeded = true
                 } catch (cancelled: CancellationException) { throw cancelled }
@@ -534,36 +533,6 @@ class ElevateSettingsFragment(private val host: FragmentActivity,
                   }
             }
         }
-        fun googleLogin() {
-            val fields = LinearLayout(ctx).apply {
-                orientation = LinearLayout.VERTICAL
-                setPadding(dp(24), 0, dp(24), dp(8))
-            }
-            fun field(label: String, password: Boolean = false) = EditText(ctx).apply {
-                hint = label
-                isSingleLine = true
-                inputType = android.text.InputType.TYPE_CLASS_TEXT or
-                    (if (password) android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD else android.text.InputType.TYPE_TEXT_VARIATION_URI)
-                applyElevateSettingsField()
-                // OAuth inputs never go through the synced preference editor.
-                isSaveEnabled = false
-                if (Build.VERSION.SDK_INT >= 26) importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
-                fields.addView(this)
-            }
-            val id = field("Your registered OAuth Client ID")
-            val secret = field("Client Secret (if required)", true)
-            val redirect = field("Registered loopback redirect URI")
-            showChild(AlertDialog.Builder(host).setTitle("Google OAuth client")
-                .setMessage("Use an OAuth client registered for your application and authorized for AICode.")
-                .setView(fields)
-                .setNegativeButton(android.R.string.cancel, null)
-                .setPositiveButton("Continue") { _, _ ->
-                    val configuration = ElevateAntigravityAuth.Client(id.text.toString().trim(),
-                        secret.text.toString(), redirect.text.toString().trim())
-                    secret.text.clear()
-                    authenticate(TranslationEngine.GeminiAccount, false, googleClient = configuration)
-                }.create())
-        }
         fun accountControls(engine: TranslationEngine): View = LinearLayout(ctx).apply {
             orientation = LinearLayout.VERTICAL
             val state = accountStates.getValue(engine)
@@ -572,8 +541,10 @@ class ElevateSettingsFragment(private val host: FragmentActivity,
                 setOnClickListener {
                     if (state.label != null || (engine == TranslationEngine.GeminiAccount &&
                         ElevateAntigravityAuth.configured(host))) authenticate(engine, true)
-                    else if (engine == TranslationEngine.GeminiAccount) googleLogin()
-                    else {
+                    else if (engine == TranslationEngine.GeminiAccount) {
+                        if (ElevateAntigravityAuth.clientConfigured()) authenticate(engine, false)
+                        else Toast.makeText(ctx, "Google OAuth client is not configured", Toast.LENGTH_LONG).show()
+                    } else {
                         val registrations = ElevateGptAuth.registrations(host)
                         if (registrations.isEmpty()) authenticate(engine, false)
                         else showChild(AlertDialog.Builder(host).setTitle("Choose ChatGPT account")
@@ -1040,3 +1011,4 @@ class ElevateSettingsFragment(private val host: FragmentActivity,
             .create()
     }
 }
+
