@@ -149,7 +149,7 @@ internal object ElevateGptAuth {
         return ("urn:uuid:" + UUID.randomUUID()).also { path.writeText(it) }
     }
 
-    private class AuthFailure(val status: Int, val code: String) : IOException("GPT authentication failed (HTTP $status)")
+    internal class AuthFailure(val status: Int, val code: String) : IOException("GPT authentication failed (HTTP $status)")
     private fun json(request: Request, maxBytes: Long = 262144): JSONObject {
         http.newCall(request).execute().use {
             val source = it.body?.source() ?: throw IOException("Empty authentication response")

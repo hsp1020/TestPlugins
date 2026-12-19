@@ -507,7 +507,8 @@ internal class ElevateTranslation(
                     .put("responseSchema", geminiTextSchema())
                     .put("maxOutputTokens", 16384))
             val output = if (engine.isGpt) {
-                ElevateGptTranslation.metadata(context, engine, payload)
+                ElevateGptTranslation.metadata(context, engine, payload,
+                    chunks.map { it.source.type.tag }.distinct().joinToString(","))
             } else {
                 val response = app.post(
                     GEMINI_ENDPOINT,
@@ -551,6 +552,8 @@ internal class ElevateTranslation(
                     detectedLanguage(chunks[id].text)?.let { !sameLanguage(it, target) } == true) continue
                 values[id] = value
             }
+            if (engine.isGpt) android.util.Log.i("ElevateGPT",
+                "GPT_METADATA_VALIDATED engine=$engine returned=${output.length()} valid=${values.count { it != null }} expected=${chunks.size}")
             values
         } catch (cancelled: CancellationException) { throw cancelled }
           catch (failure: ElevateGptTranslation.HttpFailure) {
@@ -620,7 +623,11 @@ internal class ElevateTranslation(
 
     private suspend fun resolve(sources: List<TranslationInput>, target: String,
         reference: TranslationContext?): Map<TranslationInput, String> {
-        if (gemini && geminiKey.isBlank() || engine.isGpt && !ElevateGptAuth.configured(context, engine)) return emptyMap()
+        if (gemini && geminiKey.isBlank()) return emptyMap()
+        if (engine.isGpt && !ElevateGptAuth.configured(context, engine)) {
+            android.util.Log.w("ElevateGPT", "GPT_SKIP engine=$engine purpose=${sources.map { it.type.tag }.distinct().joinToString(",")} reason=not-configured")
+            return emptyMap()
+        }
         val auto = engine == TranslationEngine.Auto
         val items = sources.mapNotNull { source ->
             val plain = plainText(source.text)

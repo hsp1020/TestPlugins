@@ -1,6 +1,8 @@
 package com.hsp1020.elevate
 
 import android.content.Context
+import android.util.Log
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Semaphore
 import okhttp3.CacheControl
@@ -23,7 +25,38 @@ internal val gptHttpGate = Semaphore(3)
 
 /** Both GPT authentication modes share the same Responses API and JSON translation prompts. */
 internal object ElevateGptTranslation {
-    internal class HttpFailure(val status: Int) : IOException("GPT HTTP $status")
+    internal class HttpFailure(val status: Int, val code: String = "-", val param: String = "-",
+                               val requestId: String = "-", val shape: String = "-") : IOException("GPT HTTP $status")
+    private class StreamFailure(val event: String, val code: String, val param: String) :
+        IOException("GPT response failed")
+    private const val TAG = "ElevateGPT"
+    // Never log response messages, source text, account data, prompts or credentials.
+    private fun safeField(value: String?) = value?.takeIf {
+        it.matches(Regex("[A-Za-z0-9_.:/-]{1,128}"))
+    } ?: "-"
+    private fun httpFailure(response: Response): HttpFailure {
+        val body = runCatching { JSONObject(response.peekBody(8192L).string()) }.getOrNull()
+        val error = body?.optJSONObject("error")
+        val shape = when {
+            error != null -> "error-object"
+            body?.has("detail") == true -> "detail"
+            body?.has("error") == true -> "error-other"
+            body != null -> "json-other"
+            else -> "non-json-or-empty"
+        }
+        return HttpFailure(response.code, safeField(error?.optString("code")), safeField(error?.optString("param")),
+            safeField(response.header("x-request-id")), shape)
+    }
+
+    private fun reportFailure(engine: TranslationEngine, purpose: String, stage: String, failure: Exception) {
+        val details = when (failure) {
+            is HttpFailure -> " http=${failure.status} code=${failure.code} param=${failure.param} requestId=${failure.requestId} shape=${failure.shape}"
+            is ElevateGptAuth.AuthFailure -> " http=${failure.status} code=${safeField(failure.code)}"
+            is StreamFailure -> " event=${failure.event} code=${failure.code} param=${failure.param}"
+            else -> ""
+        }
+        Log.w(TAG, "GPT_FAILURE engine=$engine purpose=$purpose stage=$stage error=${failure.javaClass.simpleName}$details")
+    }
     private const val MAX_BYTES = 4L * 1024 * 1024
     private val client by lazy {
         OkHttpClient.Builder().followRedirects(false).followSslRedirects(false)
@@ -88,8 +121,12 @@ internal object ElevateGptTranslation {
                         ?.optString("reason") == "max_output_tokens") { "GPT response incomplete" }
                     limited = true
                 }
-                "response.failed", "response.output_text.refusal", "response.refusal.delta", "error" ->
-                    error("GPT response failed")
+                "response.failed", "response.output_text.refusal", "response.refusal.delta", "error" -> {
+                    val error = event.optJSONObject("response")?.optJSONObject("error")
+                        ?: event.optJSONObject("error") ?: event
+                    throw StreamFailure(event.getString("type"),
+                        safeField(error.optString("code")), safeField(error.optString("param")))
+                }
             }
         }
 
@@ -97,8 +134,16 @@ internal object ElevateGptTranslation {
     }
 
     private suspend fun request(context: Context, engine: TranslationEngine, prompt: JSONObject,
-                                metadata: Boolean, delta: (String) -> Unit): Boolean {
-        val bearer = ElevateGptAuth.bearer(context, engine)
+                                metadata: Boolean, purpose: String, delta: (String) -> Unit): Boolean {
+        Log.i(TAG, "GPT_START engine=$engine purpose=$purpose model=$GPT_MODEL")
+        val bearer = try {
+            ElevateGptAuth.bearer(context, engine)
+        } catch (e: CancellationException) { throw e }
+          catch (e: Exception) {
+              reportFailure(engine, purpose, "auth", e)
+              throw e
+          }
+        Log.i(TAG, "GPT_AUTH_READY engine=$engine purpose=$purpose")
         val body = payload(prompt, engine, metadata)
         val request = Request.Builder().url("https://api.openai.com/v1/responses")
             .header("Authorization", "Bearer $bearer")
@@ -109,13 +154,17 @@ internal object ElevateGptTranslation {
             continuation.invokeOnCancellation { call.cancel() }
             call.enqueue(object : Callback {
                 override fun onFailure(call: Call, e: IOException) {
-                    if (continuation.isActive) continuation.resumeWithException(e)
+                    if (continuation.isActive) {
+                        reportFailure(engine, purpose, "network", e)
+                        continuation.resumeWithException(e)
+                    }
                 }
                 override fun onResponse(call: Call, response: Response) {
                     try {
                         val events = Events(delta)
                         response.use {
-                            if (!it.isSuccessful) throw HttpFailure(it.code)
+                            if (!it.isSuccessful) throw httpFailure(it)
+                            Log.i(TAG, "GPT_HTTP engine=$engine purpose=$purpose http=${it.code} requestId=${safeField(it.header("x-request-id"))}")
                             val source = it.body?.source() ?: error("Empty GPT response")
                             var remaining = MAX_BYTES
                             val event = StringBuilder()
@@ -137,25 +186,40 @@ internal object ElevateGptTranslation {
                             flush()
                             events.verify()
                         }
-                        if (continuation.isActive) continuation.resume(events.limited)
+                        if (continuation.isActive) {
+                            Log.i(TAG, "GPT_STREAM_END engine=$engine purpose=$purpose limited=${events.limited}")
+                            continuation.resume(events.limited)
+                        }
                     } catch (e: Exception) {
-                        if (continuation.isActive) continuation.resumeWithException(e)
+                        if (continuation.isActive) {
+                            reportFailure(engine, purpose, if (e is HttpFailure) "http" else "stream", e)
+                            continuation.resumeWithException(e)
+                        }
                     }
                 }
             })
         }
     }
 
-    suspend fun metadata(context: Context, engine: TranslationEngine, prompt: JSONObject): JSONArray {
+    suspend fun metadata(context: Context, engine: TranslationEngine, prompt: JSONObject, purpose: String): JSONArray {
         val raw = StringBuilder()
-        check(!request(context, engine, prompt, true) { raw.append(it) }) { "Incomplete GPT metadata" }
-        return JSONObject(raw.toString()).getJSONArray("items")
+        check(!request(context, engine, prompt, true, purpose) { raw.append(it) }) { "Incomplete GPT metadata" }
+        return try {
+            JSONObject(raw.toString()).getJSONArray("items")
+        } catch (e: Exception) {
+            reportFailure(engine, purpose, "metadata-json", e)
+            throw e
+        }
     }
 
     suspend fun subtitle(context: Context, engine: TranslationEngine, prompt: JSONObject, stream: SubtitleTranslation.Stream) {
         // Do not mark headersReceived on a failed/aborted GPT response. Only a
         // validated terminal event may authorize reuse/repair of complete rows.
-        val limited = request(context, engine, prompt, false, stream::textDelta)
-        stream.gptFinish(limited)
+        val limited = request(context, engine, prompt, false, "subtitle", stream::textDelta)
+        try { stream.gptFinish(limited) }
+        catch (e: Exception) {
+            reportFailure(engine, "subtitle", "cue-json", e)
+            throw e
+        }
     }
 }

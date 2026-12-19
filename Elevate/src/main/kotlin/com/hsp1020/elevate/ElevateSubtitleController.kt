@@ -1394,6 +1394,7 @@ internal class ElevateSubtitleController(
             return false
         }
         val engine = ElevateSubtitleTranslation.engine(context)
+        SubtitleDiagnostics.log("TRANSLATION_START", "engine=$engine retranslate=$retranslate embedded=$internalTrack")
         val promptContext = if (engine.isLlm) translationContext(vm) else ""
         val task = Translation(sub.url, retranslate, epoch, language)
         val job = refreshScope.launch(start = kotlinx.coroutines.CoroutineStart.LAZY) {
@@ -1507,6 +1508,7 @@ internal class ElevateSubtitleController(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
+                SubtitleDiagnostics.log("TRANSLATION_FAILED", "engine=$engine error=${e.javaClass.simpleName}")
                 if (current() || (applying && fragment === target &&
                         vm.state.instance == instance && selected(target) == requestedTranslation))
                     CommonActivity.showToast(target.activity, "Subtitle translation failed", android.widget.Toast.LENGTH_SHORT)
