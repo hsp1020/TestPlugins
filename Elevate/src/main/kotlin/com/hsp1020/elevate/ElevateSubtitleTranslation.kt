@@ -112,22 +112,28 @@ internal object ElevateSubtitleTranslation {
         targetTag(code)?.let(::name) ?: code
 
     private suspend fun request(apiKey: String, body: JSONObject, stream: SubtitleTranslation.Stream) {
+        val encoded = body.toString()
         val builder = Request.Builder().url(
             GEMINI_ENDPOINT.removeSuffix(":generateContent") + ":streamGenerateContent?alt=sse")
             .header("x-goog-api-key", apiKey)
             .cacheControl(CacheControl.Builder().noCache().noStore().build())
-            .post(body.toString().toRequestBody("application/json".toMediaType()))
+            .post(encoded.toRequestBody("application/json".toMediaType()))
         return suspendCancellableCoroutine { continuation ->
+            val timing = TranslationPerformance(TranslationEngine.Gemini, "subtitle", true, encoded.length)
             val call = geminiClient.newCall(builder.build())
             continuation.invokeOnCancellation { call.cancel() }
             call.enqueue(object : Callback {
                 override fun onFailure(call: Call, e: IOException) {
+                    timing.log(if (continuation.isActive) "network-failure" else "cancelled")
                     if (continuation.isActive) continuation.resumeWithException(e)
                 }
                 override fun onResponse(call: Call, response: Response) {
+                    var outcome = "failed"
                     try {
                         response.use {
+                            timing.headers()
                             if (!it.isSuccessful) {
+                                outcome = "http-${it.code}"
                                 throw IOException("http-${it.code}")
                             }
                             stream.headersReceived = true
@@ -135,7 +141,7 @@ internal object ElevateSubtitleTranslation {
                             var remaining = MAX_BYTES.toLong()
                             val event = StringBuilder()
                             fun flush() {
-                                if (event.isNotEmpty()) stream.event(event.toString())
+                                if (event.isNotEmpty()) stream.event(event.toString(), timing)
                                 event.setLength(0)
                             }
                             while (!source.exhausted()) {
@@ -150,10 +156,16 @@ internal object ElevateSubtitleTranslation {
                                 }
                             }
                             flush()
+                            timing.eof()
                         }
+                        outcome = if (!continuation.isActive) "cancelled" else if (stream.limited) "limited" else "received"
                         if (continuation.isActive) continuation.resume(Unit)
                     } catch (e: Exception) {
+                        if (!continuation.isActive) outcome = "cancelled"
+                        else if (outcome == "failed") outcome = "stream-failure"
                         if (continuation.isActive) continuation.resumeWithException(e)
+                    } finally {
+                        timing.log(outcome)
                     }
                 }
             })

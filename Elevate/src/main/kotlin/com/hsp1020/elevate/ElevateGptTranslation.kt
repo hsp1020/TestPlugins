@@ -99,7 +99,7 @@ internal object ElevateGptTranslation {
             private set
         private var channel: Pair<Int, Int>? = null
 
-        fun accept(data: String) {
+        fun accept(data: String, timing: TranslationPerformance? = null) {
             if (data == "[DONE]") return
             val event = JSONObject(data)
             when (event.optString("type")) {
@@ -108,20 +108,28 @@ internal object ElevateGptTranslation {
                     val key = event.optInt("output_index") to event.optInt("content_index")
                     check(channel == null || channel == key) { "Unexpected GPT output channel" }
                     channel = key
-                    delta(event.getString("delta"))
+                    val text = event.getString("delta")
+                    timing?.text(text.length)
+                    delta(text)
                 }
                 "response.completed" -> {
                     check(!completed && !limited)
                     check(event.optJSONObject("response")?.optString("status") == "completed")
+                    timing?.terminal()
+                    timing?.gptUsage(event.optJSONObject("response")?.optJSONObject("usage"))
                     completed = true
                 }
                 "response.incomplete" -> {
                     check(!completed && !limited)
                     check(event.optJSONObject("response")?.optJSONObject("incomplete_details")
                         ?.optString("reason") == "max_output_tokens") { "GPT response incomplete" }
+                    timing?.terminal()
+                    timing?.gptUsage(event.optJSONObject("response")?.optJSONObject("usage"))
                     limited = true
                 }
                 "response.failed", "response.output_text.refusal", "response.refusal.delta", "error" -> {
+                    timing?.terminal()
+                    timing?.gptUsage(event.optJSONObject("response")?.optJSONObject("usage"))
                     val error = event.optJSONObject("response")?.optJSONObject("error")
                         ?: event.optJSONObject("error") ?: event
                     throw StreamFailure(event.getString("type"),
@@ -144,32 +152,36 @@ internal object ElevateGptTranslation {
               throw e
           }
         Log.i(TAG, "GPT_AUTH_READY engine=$engine purpose=$purpose")
-        val body = payload(prompt, engine, metadata)
+        val body = payload(prompt, engine, metadata).toString()
         val request = Request.Builder().url("https://api.openai.com/v1/responses")
             .header("Authorization", "Bearer $bearer")
             .cacheControl(CacheControl.Builder().noCache().noStore().build())
-            .post(body.toString().toRequestBody("application/json".toMediaType())).build()
+            .post(body.toRequestBody("application/json".toMediaType())).build()
         return suspendCancellableCoroutine { continuation ->
+            val timing = TranslationPerformance(engine, purpose, true, body.length)
             val call = (if (metadata) metadataClient else client).newCall(request)
             continuation.invokeOnCancellation { call.cancel() }
             call.enqueue(object : Callback {
                 override fun onFailure(call: Call, e: IOException) {
+                    timing.log(if (continuation.isActive) "network-failure" else "cancelled")
                     if (continuation.isActive) {
                         reportFailure(engine, purpose, "network", e)
                         continuation.resumeWithException(e)
                     }
                 }
                 override fun onResponse(call: Call, response: Response) {
+                    var outcome = "failed"
                     try {
                         val events = Events(delta)
                         response.use {
+                            timing.headers()
                             if (!it.isSuccessful) throw httpFailure(it)
                             Log.i(TAG, "GPT_HTTP engine=$engine purpose=$purpose http=${it.code} requestId=${safeField(it.header("x-request-id"))}")
                             val source = it.body?.source() ?: error("Empty GPT response")
                             var remaining = MAX_BYTES
                             val event = StringBuilder()
                             fun flush() {
-                                if (event.isNotEmpty()) events.accept(event.toString())
+                                if (event.isNotEmpty()) events.accept(event.toString(), timing)
                                 event.setLength(0)
                             }
                             while (!source.exhausted()) {
@@ -184,17 +196,22 @@ internal object ElevateGptTranslation {
                                 }
                             }
                             flush()
+                            timing.eof()
                             events.verify()
                         }
+                        outcome = if (!continuation.isActive) "cancelled" else if (events.limited) "limited" else "complete"
                         if (continuation.isActive) {
                             Log.i(TAG, "GPT_STREAM_END engine=$engine purpose=$purpose limited=${events.limited}")
                             continuation.resume(events.limited)
                         }
                     } catch (e: Exception) {
+                        outcome = if (!continuation.isActive) "cancelled" else if (e is HttpFailure) "http-${e.status}" else "stream-failure"
                         if (continuation.isActive) {
                             reportFailure(engine, purpose, if (e is HttpFailure) "http" else "stream", e)
                             continuation.resumeWithException(e)
                         }
+                    } finally {
+                        timing.log(outcome)
                     }
                 }
             })

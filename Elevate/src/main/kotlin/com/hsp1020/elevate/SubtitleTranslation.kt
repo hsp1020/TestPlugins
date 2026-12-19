@@ -313,18 +313,24 @@ internal object SubtitleTranslation {
             field.setLength(0)
         }
 
-        fun event(data: String) {
+        fun event(data: String, timing: TranslationPerformance? = null) {
             val message = JSONObject(data)
+            timing?.geminiUsage(message.optJSONObject("usageMetadata"))
             check(!message.has("error") && message.optJSONObject("promptFeedback")?.has("blockReason") != true) {
                 "Gemini response blocked or failed"
             }
             val candidate = message.optJSONArray("candidates")?.optJSONObject(0) ?: return
             if (candidate.has("finishReason")) reason = candidate.getString("finishReason")
+            if (reason.isNotEmpty()) timing?.terminal()
             val parts = candidate.optJSONObject("content")?.optJSONArray("parts") ?: return
             val before = entries.size
             for (i in 0 until parts.length()) {
                 val part = parts.getJSONObject(i)
-                if (!part.optBoolean("thought")) appendText(part.optString("text", ""))
+                if (!part.optBoolean("thought")) {
+                    val text = part.optString("text", "")
+                    timing?.text(text.length)
+                    appendText(text)
+                }
             }
             publish(before)
         }

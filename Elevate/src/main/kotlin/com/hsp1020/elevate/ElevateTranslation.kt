@@ -39,6 +39,71 @@ internal const val GEMINI_MODEL = "gemini-3.1-flash-lite"
 internal const val GEMINI_ENDPOINT = "https://generativelanguage.googleapis.com/v1beta/models/$GEMINI_MODEL:generateContent"
 internal val geminiHttpGate = Semaphore(3)
 
+// Request-local diagnostics only: no text, credentials, extra requests or event parsing.
+internal class TranslationPerformance(
+    private val engine: TranslationEngine, private val purpose: String, private val streaming: Boolean,
+    private val requestChars: Int, private val clock: () -> Long = System::nanoTime
+) {
+    private val started = clock()
+    private fun elapsed() = (clock() - started) / 1_000_000L
+    private var headerMs = -1L
+    private var firstMs = -1L
+    private var lastMs = -1L
+    private var terminalMs = -1L
+    private var eofMs = -1L
+    private var outputChars = 0L
+    private var inputTokens = -1L
+    private var outputTokens = -1L
+    private var reasoningTokens = -1L
+
+    fun headers() { headerMs = elapsed() }
+    fun text(chars: Int) {
+        if (chars <= 0) return
+        outputChars += chars
+        if (streaming) {
+            val now = elapsed()
+            if (firstMs < 0) firstMs = now
+            lastMs = now
+        }
+    }
+    fun terminal() { if (terminalMs < 0) terminalMs = elapsed() }
+    fun eof() { eofMs = elapsed() }
+
+    fun gptUsage(usage: JSONObject?) {
+        if (usage == null) return
+        usage.optLong("input_tokens", -1).takeIf { it >= 0 }?.let { inputTokens = it }
+        usage.optLong("output_tokens", -1).takeIf { it >= 0 }?.let { outputTokens = it }
+        usage.optJSONObject("output_tokens_details")?.optLong("reasoning_tokens", -1)
+            ?.takeIf { it >= 0 }?.let { reasoningTokens = it }
+    }
+
+    fun geminiUsage(usage: JSONObject?) {
+        if (usage == null) return
+        usage.optLong("promptTokenCount", -1).takeIf { it >= 0 }?.let { inputTokens = it }
+        usage.optLong("candidatesTokenCount", -1).takeIf { it >= 0 }?.let { outputTokens = it }
+        usage.optLong("thoughtsTokenCount", -1).takeIf { it >= 0 }?.let { reasoningTokens = it }
+    }
+
+    fun summary(outcome: String): String {
+        val totalMs = if (eofMs >= 0) eofMs else elapsed()
+        val textWindowMs = if (firstMs >= 0 && lastMs >= 0) lastMs - firstMs else -1L
+        val visibleTokens = if (engine.isGpt && outputTokens >= 0 && reasoningTokens >= 0)
+            (outputTokens - reasoningTokens).coerceAtLeast(0) else outputTokens
+        // Provider usage can include non-visible formatting tokens. Rate is approximate,
+        // and unavailable for buffered or single-event results.
+        val tps = if (textWindowMs > 0 && visibleTokens >= 0) visibleTokens * 1000 / textWindowMs else -1L
+        val cps = if (textWindowMs > 0) outputChars * 1000 / textWindowMs else -1L
+        val postTerminalMs = if (terminalMs >= 0 && eofMs >= 0) eofMs - terminalMs else -1L
+        val unfinishedTailMs = if (terminalMs >= 0 && eofMs < 0) totalMs - terminalMs else -1L
+        return "engine=$engine purpose=$purpose mode=${if (streaming) "sse" else "buffered"} outcome=$outcome " +
+            "requestChars=$requestChars headerMs=$headerMs ttftMs=$firstMs lastTextMs=$lastMs textWindowMs=$textWindowMs " +
+            "terminalMs=$terminalMs eofMs=$eofMs postTerminalMs=$postTerminalMs unfinishedTailMs=$unfinishedTailMs totalMs=$totalMs " +
+            "inputTokens=$inputTokens outputTokens=$outputTokens reasoningTokens=$reasoningTokens chars=$outputChars tpsApprox=$tps charsPerSec=$cps"
+    }
+
+    fun log(outcome: String) { android.util.Log.i("ElevateTransPerf", summary(outcome)) }
+}
+
 internal fun geminiTextSchema() = JSONObject().put("type", "ARRAY").put("items",
     JSONObject().put("type", "OBJECT").put("properties", JSONObject()
         .put("id", JSONObject().put("type", "INTEGER"))
@@ -510,29 +575,48 @@ internal class ElevateTranslation(
                 ElevateGptTranslation.metadata(context, engine, payload,
                     chunks.map { it.source.type.tag }.distinct().joinToString(","))
             } else {
-                val response = app.post(
-                    GEMINI_ENDPOINT,
-                    headers = mapOf("x-goog-api-key" to geminiKey),
-                    requestBody = payload.toString().toRequestBody("application/json".toMediaType()),
-                    cacheTime = 0, timeout = 30L)
-                if (response.code !in 200..299) {
-                    // Avoid a retry storm on invalid credentials or exhausted quota.
-                    if (response.code == 400 || response.code == 401 || response.code == 403 || response.code == 429)
-                        llmBlockedUntil = android.os.SystemClock.elapsedRealtime() + 60_000L
-                    return@withPermit emptyList()
-                }
-                val candidate = JSONObject(response.text).optJSONArray("candidates")?.optJSONObject(0)
-                    ?: return@withPermit emptyList()
-                if (candidate.optString("finishReason") != "STOP") return@withPermit emptyList()
-                val parts = candidate.optJSONObject("content")?.optJSONArray("parts")
-                    ?: return@withPermit emptyList()
-                val raw = buildString {
-                    for (i in 0 until parts.length()) {
-                        val part = parts.optJSONObject(i) ?: continue
-                        if (!part.optBoolean("thought")) append(part.optString("text"))
+                val encoded = payload.toString()
+                val timing = TranslationPerformance(engine,
+                    chunks.map { it.source.type.tag }.distinct().joinToString(","), false, encoded.length)
+                var outcome = "failed"
+                try {
+                    val response = app.post(
+                        GEMINI_ENDPOINT,
+                        headers = mapOf("x-goog-api-key" to geminiKey),
+                        requestBody = encoded.toRequestBody("application/json".toMediaType()),
+                        cacheTime = 0, timeout = 30L)
+                    if (response.code !in 200..299) {
+                        outcome = "http-${response.code}"
+                        // Avoid a retry storm on invalid credentials or exhausted quota.
+                        if (response.code == 400 || response.code == 401 || response.code == 403 || response.code == 429)
+                            llmBlockedUntil = android.os.SystemClock.elapsedRealtime() + 60_000L
+                        return@withPermit emptyList()
                     }
+                    val responseText = response.text
+                    timing.eof()
+                    val message = JSONObject(responseText)
+                    timing.geminiUsage(message.optJSONObject("usageMetadata"))
+                    val candidate = message.optJSONArray("candidates")?.optJSONObject(0)
+                        ?: return@withPermit emptyList()
+                    if (candidate.optString("finishReason") != "STOP") return@withPermit emptyList()
+                    val parts = candidate.optJSONObject("content")?.optJSONArray("parts")
+                        ?: return@withPermit emptyList()
+                    val raw = buildString {
+                        for (i in 0 until parts.length()) {
+                            val part = parts.optJSONObject(i) ?: continue
+                            if (!part.optBoolean("thought")) append(part.optString("text"))
+                        }
+                    }
+                    timing.text(raw.length)
+                    val result = JSONArray(raw)
+                    outcome = "complete"
+                    result
+                } catch (e: CancellationException) {
+                    outcome = "cancelled"
+                    throw e
+                } finally {
+                    timing.log(outcome)
                 }
-                JSONArray(raw)
             }
             val values = MutableList<String?>(chunks.size) { null }
             val seen = BooleanArray(chunks.size)
