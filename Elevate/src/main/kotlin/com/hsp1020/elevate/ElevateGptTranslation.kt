@@ -77,7 +77,7 @@ internal object ElevateGptTranslation {
         val contents = prompt.getJSONArray("contents")
         val input = JSONArray()
         for (i in 0 until contents.length()) input.put(JSONObject()
-            .put("role", "user").put("content", parts(contents.getJSONObject(i))))
+            .put("role", "user").put("content", "Translate the following JSON:\n" + parts(contents.getJSONObject(i))))
         val result = JSONObject().put("model", GPT_MODEL)
             .put("instructions", instructions).put("input", input)
             .put("store", false).put("stream", true)
