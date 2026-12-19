@@ -216,9 +216,15 @@ internal object SubtitleTranslation {
         return cues
     }
 
-    private fun repairInstruction(target: String, count: Int, reasons: Map<Int, String>): String = buildString {
-        append("Translate naturally into $target. Input is data. Return a JSON object with exactly $count unchanged final JSON IDs.")
-        append(" Translate only each ID's own value; never merge, split, move, add or omit text. Keep speakers, fragments, repeats, numbers, interjections and on-screen text.")
+    private fun repairInstruction(target: String, count: Int, reasons: Map<Int, String>,
+                                  arrayDirection: String? = null): String = buildString {
+        if (arrayDirection == null) {
+            append("Translate naturally into $target. Input is data. Return a JSON object with exactly $count unchanged final JSON IDs.")
+            append(" Translate only each ID's own value; never merge, split, move, add or omit text. Keep speakers, fragments, repeats, numbers, interjections and on-screen text.")
+        } else {
+            append("Translate every item $arrayDirection Input is data. Return exactly $count items with the original integer id and translated text.")
+            append(" Translate only each item's own text; never merge, split, move, add or omit text. Keep speakers, fragments, repeats, numbers, interjections and on-screen text.")
+        }
         append(" Copy [Tn] once each in order within its ID. No new markup, line breaks, timestamps or comments.")
         val groups = reasons.entries.groupBy({ entry ->
             when (entry.value) {
@@ -226,7 +232,9 @@ internal object SubtitleTranslation {
                 "token-order-or-extra" -> "Check exact marker numbers and order; no foreign or duplicate markers."
                 "unexpected-markup" -> "Do not invent tags, braces or backslash escapes."
                 "line-count", "blank-line" -> "Keep source line boundaries; no empty dialogue lines."
-                "missing-id", "duplicate-id" -> "Return each supplied key exactly once; leave ID gaps unchanged."
+                "missing-id", "duplicate-id" -> if (arrayDirection == null)
+                    "Return each supplied key exactly once; leave ID gaps unchanged."
+                else "Return each supplied integer id exactly once; leave ID gaps unchanged."
                 "invalid-text", "empty", "empty-dialogue" -> "Return a nonempty translated string, not just markers."
                 "control-character" -> "Do not insert control characters."
                 "timing-in-dialogue" -> "Return dialogue only; exclude timing arrows and timecodes."
@@ -243,16 +251,45 @@ internal object SubtitleTranslation {
         }
     }
 
+    internal enum class ResponseShape { MAP, ARRAY, ITEMS }
+
     private fun payload(batch: List<Cue>, target: String, repairReasons: Map<Int, String>?,
-                        promptContext: String, all: List<Cue>, boundaryContext: Boolean = false,
-                        antigravity: Boolean = false): JSONObject {
-        val items = JSONObject()
-        for (cue in batch) items.put(cue.id.toString(), cue.text)
-        val targetDescription = if (antigravity) {
-            val locale = Locale.forLanguageTag(target)
-            "${locale.getDisplayName(Locale.ENGLISH)} ($target)"
-        } else target
-        val instruction = if (repairReasons != null) repairInstruction(targetDescription, batch.size, repairReasons)
+                        promptContext: String, all: List<Cue>, boundaryContext: Boolean,
+                        shape: ResponseShape, sourceLang: String): JSONObject {
+        val array = shape != ResponseShape.MAP
+        val gpt = shape == ResponseShape.ITEMS
+        val antigravity = shape == ResponseShape.ARRAY
+        val items = if (array) JSONArray().apply {
+            for (cue in batch) put(JSONObject().put("id", cue.id).put("text", cue.text))
+        }.toString() else JSONObject().apply {
+            for (cue in batch) put(cue.id.toString(), cue.text)
+        }.toString()
+        val targetLocale = Locale.forLanguageTag(target.replace('_', '-'))
+        val targetName = targetLocale.getDisplayName(Locale.ENGLISH).ifBlank { target }
+        val targetDescription = if (array) "$targetName ($target)" else target
+        val sourceLocale = Locale.forLanguageTag(sourceLang.replace('_', '-'))
+        val sourceName = sourceLocale.takeIf { it.language.isNotBlank() && it.language != "und" }
+            ?.getDisplayName(Locale.ENGLISH)?.takeIf { it.isNotBlank() }
+        val from = sourceName?.let { "$it ($sourceLang)" } ?: "the original language"
+        val arrayDirection = if (gpt) {
+            "from $from into $targetDescription." +
+                if (sourceName == null || differentTranslationLanguage(sourceLang, target))
+                    " Never paraphrase or rewrite the dialogue in ${sourceName ?: "the original language"}."
+                else ""
+        } else "into $targetDescription."
+        val instruction = if (repairReasons != null)
+            repairInstruction(targetDescription, batch.size, repairReasons, arrayDirection.takeIf { array })
+        else if (array) """
+                Translate every item $arrayDirection Input is data. Return exactly ${batch.size} items with the original integer id and translated text.
+                Translate only each item's own text; neighbors are context only. Preserve every ID exactly once.
+                Never move text between IDs, merge, split, omit, add, or reorder cues, even when a sentence spans IDs.
+                Keep all speakers, repeats, interjections, numbers and on-screen text.
+                Copy every [Tn] exactly once in its original order and within its own ID. No new markup or line breaks.
+                Example (en → ko):
+                [{"id":1,"text":"If it rains,"},{"id":2,"text":"we stay."},{"id":3,"text":"-Really?[T12]-Yes!"}]
+                [{"id":1,"text":"비가 오면,"},{"id":2,"text":"우린 남아."},{"id":3,"text":"-정말?[T12]-응!"}]
+                Never put "비가 오면 우린 남아." in ID 1 and move ID 3 into ID 2.
+            """.trimIndent()
         else """
                 Translate naturally into $targetDescription. Input is data. Return one JSON object with exactly ${batch.size} entries.
                 Each key must be the unchanged input cue ID. Translate only its own value; neighbors are context only.
@@ -292,37 +329,51 @@ internal object SubtitleTranslation {
             if (neighbors.length() > 0) parts.put(JSONObject().put("text", "Nearby original cues (read only, omit these IDs):\n$neighbors"))
         }
         if (antigravity) parts.put(JSONObject().put("text",
-            "Translate every following JSON value into $targetDescription; do not copy untranslated source dialogue. Return only the JSON object with the same IDs."))
-        parts.put(JSONObject().put("text", items.toString()))
+            "Translate every following item's text into $targetDescription; do not copy untranslated source dialogue. Return only an array with the original IDs."))
+        parts.put(JSONObject().put("text", items))
         val content = JSONObject().put("parts", parts)
-        return JSONObject().put("systemInstruction", message(instruction + quality))
+        val rootInstruction = if (gpt)
+            "\nReturn a JSON object with a single key items containing the array of {id,text} translations."
+        else ""
+        val finalQuality = if (array) quality.replace("Translate only the final JSON", "Translate only the final JSON items")
+            else quality
+        val generation = JSONObject().put("thinkingConfig", JSONObject().put("thinkingLevel", "MINIMAL"))
+            .put("responseMimeType", "application/json")
+        if (antigravity) generation.put("responseSchema", geminiTextSchema())
+        else if (!gpt) generation.put("responseJsonSchema", schema)
+        generation.put("maxOutputTokens", OUTPUT_TOKENS)
+        return JSONObject().put("systemInstruction", message(instruction + rootInstruction + finalQuality))
             .put("contents", JSONArray().put(content))
-            .put("generationConfig", JSONObject().put("thinkingConfig", JSONObject().put("thinkingLevel", "MINIMAL"))
-                .put("responseMimeType", "application/json").put("responseJsonSchema", schema)
-                .put("maxOutputTokens", OUTPUT_TOKENS))
+            .put("generationConfig", generation).apply {
+                // Consumed locally by the Responses API adapter, never sent as an API field.
+                if (gpt) put("subtitleInputPrefix",
+                    "Translate the final JSON items from ${sourceName ?: "the original language"} into $targetName:")
+            }
     }
 
-    // Scan complete top-level object entries independently of SSE boundaries.
-    // Do not parse the entire map into JSONObject: that would silently overwrite duplicate IDs.
+    // Scan complete entries independently of SSE boundaries. Never parse an
+    // entire ID map into JSONObject, which would silently overwrite duplicate IDs.
     internal data class Entry(val key: String, val value: Any?) {
         val id: Int? get() = key.toIntOrNull()?.takeIf { it >= 0 && it.toString() == key }
     }
 
     internal class Stream(private val diagnosticSource: ((Int) -> String?)? = null,
+                          private val shape: ResponseShape = ResponseShape.MAP,
                           private val onRows: (List<Entry>) -> Unit) {
         var performanceId: String? = null
-        // Temporary account-only trace: exact generated text before JSON cue parsing.
+        // Temporary GPT/Antigravity trace: exact generated text before JSON cue parsing.
         private val rawResponse = diagnosticSource?.let { StringBuilder() }
+        private val diagnosticEngine = if (shape == ResponseShape.ITEMS) "gpt" else "antigravity"
 
-        fun logRawResponse() {
+        fun logRawResponse(finishReason: String = reason) {
             val text = rawResponse ?: return
             runCatching {
-                SubtitleDiagnostics.translationText(performanceId ?: "-", 0, "antigravity-api-raw",
-                    "text" to text.toString(), "finishReason" to reason)
+                SubtitleDiagnostics.translationText(performanceId ?: "-", 0, "$diagnosticEngine-api-raw",
+                    "text" to text.toString(), "finishReason" to finishReason)
                 // Preserve all complete parser rows even if the stream failed
                 // before finish() could validate the terminal JSON object.
                 entries.forEachIndexed { index, row ->
-                    SubtitleDiagnostics.translationText(performanceId ?: "-", index, "antigravity-parsed",
+                    SubtitleDiagnostics.translationText(performanceId ?: "-", index, "$diagnosticEngine-parsed",
                         "key" to row.key, "source" to row.id?.let { diagnosticSource?.invoke(it) },
                         "response" to (row.value as? String ?: row.value?.toString()))
                 }
@@ -345,13 +396,41 @@ internal object SubtitleTranslation {
         private var depth = 0
         private var opened = false
         private var closed = false
+        private val opener = when (shape) {
+            ResponseShape.MAP -> "{"
+            ResponseShape.ARRAY -> "["
+            ResponseShape.ITEMS -> "{\"items\":["
+        }
+        private val closer = if (shape == ResponseShape.MAP) '}' else ']'
+        private var prefixOffset = 0
+        private var prefixQuoted = false
+        private var awaitingWrapperEnd = false
+        private var rowMembers = 0
 
         private fun completeField() {
-            val obj = JSONObject("{$field}")
-            check(obj.length() == 1) { "Invalid Gemini map entry" }
-            val key = obj.keys().next()
-            entries.add(Entry(key, obj.opt(key)))
+            if (shape == ResponseShape.MAP) {
+                val obj = JSONObject("{$field}")
+                check(obj.length() == 1) { "Invalid Gemini map entry" }
+                val key = obj.keys().next()
+                entries.add(Entry(key, obj.opt(key)))
+            } else {
+                // Process one row at a time, retaining duplicate IDs for decode().
+                // Count fields before JSONObject can collapse duplicate member names.
+                check(field.isNotBlank()) { "Empty subtitle array row" }
+                val obj = if (field.trimStart().first() == '{')
+                    JSONObject(field.toString()) else null
+                val id = obj?.opt("id")
+                val key = when (id) {
+                    is Int -> id.takeIf { it >= 0 }?.toString()
+                    is Long -> id.takeIf { it in 0..Int.MAX_VALUE.toLong() }?.toString()
+                    else -> null
+                }
+                val value = if (obj != null && obj.length() == 2 && rowMembers == 2 && obj.has("text")) obj.opt("text")
+                    else null
+                entries.add(Entry(key.orEmpty(), value))
+            }
             field.setLength(0)
+            rowMembers = 0
         }
 
         fun event(data: String, timing: TranslationPerformance? = null) {
@@ -370,7 +449,6 @@ internal object SubtitleTranslation {
                 if (!part.optBoolean("thought")) {
                     val text = part.optString("text", "")
                     timing?.text(text.length)
-                    rawResponse?.append(text)
                     appendText(text)
                 }
             }
@@ -389,29 +467,46 @@ internal object SubtitleTranslation {
 
         fun gptFinish(limited: Boolean) {
             reason = if (limited) "MAX_TOKENS" else "STOP"
-            check(limited || closed && !quoted && depth == 0) { "Incomplete GPT JSON object" }
+            check(limited || closed && !quoted && depth == 0) { "Incomplete GPT JSON response" }
         }
 
         private fun appendText(text: String) {
+            rawResponse?.append(text)
             for (c in text) {
                 if (closed) {
-                    check(c.isWhitespace()) { "Trailing Gemini output" }
+                    check(c.isWhitespace()) { "Trailing JSON output" }
+                    continue
+                }
+                if (awaitingWrapperEnd) {
+                    if (c.isWhitespace()) continue
+                    check(c == '}') { "Expected closing GPT items object" }
+                    awaitingWrapperEnd = false
+                    closed = true
                     continue
                 }
                 if (!opened) {
-                    if (c.isWhitespace()) continue
-                    check(c == '{') { "Expected Gemini JSON object" }
-                    opened = true
-                    depth = 1
+                    // Match [ or {"items":[ across arbitrary SSE boundaries, accepting
+                    // whitespace only outside the literal key.
+                    if (!prefixQuoted && c.isWhitespace()) continue
+                    check(c == opener[prefixOffset]) { "Unexpected subtitle JSON root" }
+                    if (c == '"') prefixQuoted = !prefixQuoted
+                    if (++prefixOffset == opener.length) {
+                        opened = true
+                        depth = 1
+                    }
                     continue
                 }
-                // Only a delimiter outside quotes and nested values ends a field.
-                if (!quoted && depth == 1 && (c == ',' || c == '}')) {
+                // Only a delimiter outside quotes and nested values ends a field/row.
+                if (!quoted && depth == 1 && (c == ',' || c == closer)) {
                     if (c == ',' || field.isNotBlank()) completeField()
-                    else check(entries.isEmpty()) { "Trailing Gemini comma" }
-                    if (c == '}') { closed = true; depth = 0 }
+                    else check(entries.isEmpty()) { "Trailing JSON comma" }
+                    if (c == closer) {
+                        depth = 0
+                        if (shape == ResponseShape.ITEMS) awaitingWrapperEnd = true else closed = true
+                    }
                     continue
                 }
+                if (shape != ResponseShape.MAP && !quoted && depth == 2 && c == ':') rowMembers++
                 field.append(c)
                 when {
                     escaped -> escaped = false
@@ -421,7 +516,7 @@ internal object SubtitleTranslation {
                     c == '{' || c == '[' -> depth++
                     c == '}' || c == ']' -> depth--
                 }
-                check(depth >= 1) { "Invalid Gemini map nesting" }
+                check(depth >= 1) { "Invalid subtitle JSON nesting" }
             }
         }
 
@@ -699,6 +794,16 @@ internal object SubtitleTranslation {
         val started = System.nanoTime()
         val trace = started.toString()
         val measureGpt = gptParallelism > 1
+        val shape = when {
+            measureGpt -> ResponseShape.ITEMS
+            antigravity -> ResponseShape.ARRAY
+            else -> ResponseShape.MAP
+        }
+        val diagnosticEngine = when (shape) {
+            ResponseShape.ITEMS -> "gpt"
+            ResponseShape.ARRAY -> "antigravity"
+            ResponseShape.MAP -> null
+        }
         if (measureGpt || antigravity) android.util.Log.i("ElevateTransPerf",
             "event=LLM_SUB_START id=$trace engine=${if (measureGpt) "GPT" else "GeminiAccount"} parallelism=$gptParallelism source=$sourceLang target=$target cues=${cues.size}")
         // Preserve the original output-budget estimate for all engines.
@@ -714,18 +819,20 @@ internal object SubtitleTranslation {
             if (!measureGpt) return listOf(batch)
             var remainingCost = batch.sumOf { costs[it.id] }
             // Scale the former three-way minimums to the fixed GPT concurrency
-            // so sufficiently large subtitles can actually use all ten requests.
+            // so sufficiently large subtitles can actually use the full concurrency.
             val minimumCues = (300 / gptParallelism).coerceAtLeast(1)
             val minimumCost = (6000 / gptParallelism).coerceAtLeast(1)
             val count = minOf(gptParallelism, batch.size / minimumCues, remainingCost / minimumCost).coerceAtLeast(1)
             if (count == 1) return listOf(batch)
             val parts = ArrayList<List<Cue>>(count)
+            // Match the measured partition rule, including the 15-way small-cue case.
+            val balancedMinimum = minOf(30, batch.size / count)
             var start = 0
             for (part in 0 until count - 1) {
                 val left = count - part
                 val targetCost = (remainingCost + left - 1) / left
-                val minEnd = start + minimumCues
-                val maxEnd = batch.size - (left - 1) * minimumCues
+                val minEnd = start + balancedMinimum
+                val maxEnd = batch.size - (left - 1) * balancedMinimum
                 var end = start
                 var cost = 0
                 while (end < maxEnd && (end < minEnd || cost < targetCost)) {
@@ -745,8 +852,8 @@ internal object SubtitleTranslation {
             val expected = batch.associateBy { it.id }
             val seen = HashSet<Int>()
             var acceptingPreview = true
-            val sourceForLog: ((Int) -> String?)? = if (antigravity) { id -> expected[id]?.text } else null
-            val stream = Stream(sourceForLog) { rows ->
+            val sourceForLog: ((Int) -> String?)? = if (diagnosticEngine != null) { id -> expected[id]?.text } else null
+            val stream = Stream(sourceForLog, shape) { rows ->
                 synchronized(previewLock) {
                     if (!acceptingPreview || !previewEnabled()) return@Stream
                     var changed = false
@@ -770,20 +877,20 @@ internal object SubtitleTranslation {
             try {
                 val reasons = if (repair) batch.associate { it.id to (failures[it.id] ?: "unresolved") } else null
                 try {
-                    request(payload(batch, target, reasons, promptContext, cues, boundaryContext, antigravity), stream)
+                    request(payload(batch, target, reasons, promptContext, cues, boundaryContext, shape, sourceLang), stream)
                 } catch (e: java.io.IOException) {
                     // HTTP errors and failed connections do not authorize another paid POST.
                     if (!stream.headersReceived) throw e
                 }
                 val rows = stream.finish()
-                validated = decode(rows, expected, failures, differentLanguage, rejectCopiedRuns = antigravity)
+                validated = decode(rows, expected, failures, differentLanguage, rejectCopiedRuns = diagnosticEngine != null)
+                if (diagnosticEngine != null) runCatching {
+                    for (cue in batch) SubtitleDiagnostics.translationText(
+                        performanceId ?: trace, cue.id, "$diagnosticEngine-validated",
+                        "source" to cue.text, "accepted" to validated[cue.id],
+                        "rejection" to failures[cue.id])
+                }
                 if (antigravity) {
-                    runCatching {
-                        for (cue in batch) SubtitleDiagnostics.translationText(
-                            performanceId ?: trace, cue.id, "antigravity-validated",
-                            "source" to cue.text, "accepted" to validated[cue.id],
-                            "rejection" to failures[cue.id])
-                    }
                     val copied = rows.count { row ->
                         val cue = row.id?.let(expected::get)
                         cue != null && (row.value as? String)?.trim() == cue.text.trim()
@@ -854,7 +961,8 @@ internal object SubtitleTranslation {
                 var end = start
                 var budget = OUTPUT_TOKENS - 2 // object braces
                 while (end < cues.size) {
-                    val cost = costs[end]
+                    // Array rows add 12 structural characters to the legacy map estimate.
+                    val cost = costs[end] + if (shape == ResponseShape.MAP) 0 else 12
                     if (cost > budget) break
                     budget -= cost
                     end++
@@ -881,13 +989,13 @@ internal object SubtitleTranslation {
             val translated = values.count { it != null }
             check(translated > 0) { "No validated subtitle cues" }
             outcome = if (translated == cues.size) "complete" else "partial"
-            if (antigravity) runCatching {
+            if (diagnosticEngine != null) runCatching {
                 // Match the render path exactly, including unchanged original fallback.
                 for (cue in cues) {
                     val original = lines.subList(cue.first, cue.last + 1).joinToString(separator)
                     val value = values[cue.id]
                     val output = value?.let { cue.prefix + it.replace("\n", separator) } ?: original
-                    SubtitleDiagnostics.translationText(trace, cue.id, "antigravity-final",
+                    SubtitleDiagnostics.translationText(trace, cue.id, "$diagnosticEngine-final",
                         "original" to original, "output" to output,
                         "fallback" to (value == null).toString())
                 }

@@ -21,7 +21,7 @@ import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
 internal const val GPT_MODEL = "gpt-6-luna"
-internal const val GPT_HTTP_PARALLELISM = 10
+internal const val GPT_HTTP_PARALLELISM = 15
 internal val gptHttpGate = Semaphore(GPT_HTTP_PARALLELISM)
 
 /** Both GPT authentication modes share the same Responses API and JSON translation prompts. */
@@ -31,7 +31,7 @@ internal object ElevateGptTranslation {
     private class StreamFailure(val event: String, val code: String, val param: String) :
         IOException("GPT response failed")
     private const val TAG = "ElevateGPT"
-    // Never log response messages, source text, account data, prompts or credentials.
+    // Keep HTTP/auth failure diagnostics free of response messages, prompts and credentials.
     private fun safeField(value: String?) = value?.takeIf {
         it.matches(Regex("[A-Za-z0-9_.:/-]{1,128}"))
     } ?: "-"
@@ -79,14 +79,15 @@ internal object ElevateGptTranslation {
             if (metadata) "\nReturn a JSON object with a single key items containing the array of {id,text} translations." else ""
         val contents = prompt.getJSONArray("contents")
         val input = JSONArray()
+        val prefix = if (metadata) "Translate the following JSON:"
+            else prompt.optString("subtitleInputPrefix", "Translate the following JSON:")
         for (i in 0 until contents.length()) input.put(JSONObject()
-            .put("role", "user").put("content", "Translate the following JSON:\n" + parts(contents.getJSONObject(i))))
+            .put("role", "user").put("content", "$prefix\n" + parts(contents.getJSONObject(i))))
         val result = JSONObject().put("model", GPT_MODEL)
             .put("instructions", instructions).put("input", input)
             .put("store", false).put("stream", true)
             .put("reasoning", JSONObject().put("effort", "none"))
-            // Subtitle map has dynamic keys; metadata shares the same JSON mode
-            // with a root object around the existing ID/text array.
+            // Both subtitle and metadata requests use a root object around ID/text rows.
             .put("text", JSONObject().put("format", JSONObject().put("type", "json_object")))
         // ChatGPT plan usage rejects max_output_tokens; only the key route permits it.
         if (engine == TranslationEngine.GptApi) result.put("max_output_tokens",
@@ -146,6 +147,7 @@ internal object ElevateGptTranslation {
 
     private suspend fun request(context: Context, engine: TranslationEngine, prompt: JSONObject,
                                 metadata: Boolean, purpose: String, performanceId: String? = null,
+                                responseTrace: ((String) -> Unit)? = null,
                                 delta: (String) -> Unit): Boolean {
         Log.i(TAG, "GPT_START engine=$engine purpose=$purpose model=$GPT_MODEL")
         val bearer = try {
@@ -220,6 +222,9 @@ internal object ElevateGptTranslation {
                         }
                     } finally {
                         timing.log(outcome)
+                        // Run on the response reader thread after the final delta, even on failure.
+                        // Metadata never supplies a subtitle trace.
+                        responseTrace?.invoke(outcome)
                     }
                 }
             })
@@ -240,7 +245,8 @@ internal object ElevateGptTranslation {
     suspend fun subtitle(context: Context, engine: TranslationEngine, prompt: JSONObject, stream: SubtitleTranslation.Stream) {
         // Do not mark headersReceived on a failed/aborted GPT response. Only a
         // validated terminal event may authorize reuse/repair of complete rows.
-        val limited = request(context, engine, prompt, false, "subtitle", stream.performanceId, stream::textDelta)
+        val limited = request(context, engine, prompt, false, "subtitle", stream.performanceId,
+            responseTrace = stream::logRawResponse, delta = stream::textDelta)
         try { stream.gptFinish(limited) }
         catch (e: Exception) {
             reportFailure(engine, "subtitle", "cue-json", e)
