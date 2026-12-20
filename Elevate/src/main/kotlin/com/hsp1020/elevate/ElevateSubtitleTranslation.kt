@@ -60,7 +60,7 @@ internal object ElevateSubtitleTranslation {
         when (engine) {
             TranslationEngine.Gemini -> SubtitleTranslation.VERSION
             TranslationEngine.GeminiAccount -> "subtitle-v5:$ANTIGRAVITY_MODEL"
-            TranslationEngine.GptApi, TranslationEngine.GptAccount -> "subtitle-v5:$GPT_MODEL"
+            TranslationEngine.GptApi, TranslationEngine.GptAccount -> "subtitle-v5:$GPT_SUBTITLE_MODEL"
             // Old Auto files may contain mixed-engine cues. Keep manual caches.
             TranslationEngine.Auto -> "subtitle-web-v2:Auto"
             else -> "subtitle-web-v1:${engine.name}"
