@@ -649,6 +649,10 @@ internal class ElevateTranslation(
                 } catch (e: CancellationException) {
                     outcome = "cancelled"
                     throw e
+                } catch (e: Exception) {
+                    // Record only the exception class, never response bodies or credentials.
+                    outcome = "failed-${e.javaClass.simpleName}"
+                    throw e
                 } finally {
                     timing.log(outcome)
                 }

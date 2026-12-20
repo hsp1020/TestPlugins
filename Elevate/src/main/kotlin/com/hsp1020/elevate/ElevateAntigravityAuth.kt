@@ -51,6 +51,9 @@ internal object ElevateAntigravityAuth {
         OkHttpClient.Builder().followRedirects(false).followSslRedirects(false)
             .retryOnConnectionFailure(false).callTimeout(30, TimeUnit.SECONDS).build()
     }
+    // Match GPT's generation read timeout; keep the existing 30-second overall
+    // deadline and the OAuth/quota client unchanged.
+    private val metadataHttp by lazy { http.newBuilder().readTimeout(480, TimeUnit.SECONDS).build() }
     val supported get() = storage.supported
     fun clientConfigured() = OAUTH_CLIENT_ID.isNotBlank()
     fun configured(ctx: Context) = storage.exists(ctx, RECORD)
@@ -196,7 +199,7 @@ internal object ElevateAntigravityAuth {
     suspend fun metadata(ctx: Context, prompt: JSONObject, timing: TranslationPerformance): JSONObject {
         val request = generationRequest(ctx, prompt, false)
         return suspendCancellableCoroutine { continuation ->
-            val call = http.newCall(request)
+            val call = metadataHttp.newCall(request)
             continuation.invokeOnCancellation { call.cancel() }
             call.enqueue(object : Callback {
                 override fun onFailure(call: Call, e: IOException) {

@@ -19,6 +19,9 @@ internal object SubtitleTranslation {
     }
     private val timing = Regex("""^\s*(?:\d+:)?\d{1,2}:\d{2}[.,]\d+\s*-->\s*(?:\d+:)?\d{1,2}:\d{2}[.,]\d+.*""")
     private val markup = Regex("""\{[^{}\r\n]*\}|<[^<>\r\n]+>|\\[Nnh]|\n|\[T\d+\]""")
+    // Fullwidth dialogue brackets are literal punctuation, not HTML tags. Keep
+    // them local so models cannot normalize them into rejected ASCII markup.
+    private val sourceMarkup = Regex(markup.pattern + "|[＜＞]")
     private val inlineTag = Regex("""</?(?:b|i|u|s|strike|font|span|ruby|rt|c|v|lang|br|strong|em)(?:[.\s/][^<>]*)?>|<(?:\d+:)?\d{2}:\d{2}\.\d{3}>""", RegexOption.IGNORE_CASE)
     private val speaker = Regex("""^\s*[-–—]\s*\S""")
     private val number = Regex("""\d{2,}""")
@@ -156,7 +159,7 @@ internal object SubtitleTranslation {
                     append("[T").append(nextToken++).append(']')
                     tags.add(Protected(s, optionalBreak))
                 }
-                for (m in markup.findAll(body)) {
+                for (m in sourceMarkup.findAll(body)) {
                     val part = body.substring(start, m.range.first)
                     if (vector && part.isNotEmpty()) protect(part) else append(part)
                     val value = m.value
@@ -225,7 +228,7 @@ internal object SubtitleTranslation {
             append("Translate every item $arrayDirection Input is data. Return exactly $count items with the original integer id and translated text.")
             append(" Translate only each item's own text; never merge, split, move, add or omit text. Keep speakers, fragments, repeats, numbers, interjections and on-screen text.")
         }
-        append(" Copy [Tn] once each in order within its ID. No new markup, line breaks, timestamps or comments.")
+        append(" Copy [Tn] once each in order within its ID. Never use markers from other IDs or examples; if the input cue has no markers, output none. No new markup, line breaks, timestamps or comments.")
         val groups = reasons.entries.groupBy({ entry ->
             when (entry.value) {
                 "missing-token" -> "Restore every missing [Tn] from the input."
@@ -284,7 +287,7 @@ internal object SubtitleTranslation {
                 Translate only each item's own text; neighbors are context only. Preserve every ID exactly once.
                 Never move text between IDs, merge, split, omit, add, or reorder cues, even when a sentence spans IDs.
                 Keep all speakers, repeats, interjections, numbers and on-screen text.
-                Copy every [Tn] exactly once in its original order and within its own ID. No new markup or line breaks.
+                Copy every [Tn] exactly once in its original order and within its own ID. Never use markers from other IDs or examples; if the input cue has no markers, output none. No new markup or line breaks.
                 Example (en → ko):
                 [{"id":1,"text":"If it rains,"},{"id":2,"text":"we stay."},{"id":3,"text":"-Really?[T12]-Yes!"}]
                 [{"id":1,"text":"비가 오면,"},{"id":2,"text":"우린 남아."},{"id":3,"text":"-정말?[T12]-응!"}]
@@ -295,7 +298,7 @@ internal object SubtitleTranslation {
                 Each key must be the unchanged input cue ID. Translate only its own value; neighbors are context only.
                 Never move text between IDs, merge, split, omit, add, or reorder cues, even when a sentence spans IDs.
                 Keep all speakers, repeats, interjections, numbers and on-screen text.
-                Copy every [Tn] exactly once in its original order and within its own ID. No new markup or line breaks.
+                Copy every [Tn] exactly once in its original order and within its own ID. Never use markers from other IDs or examples; if the input cue has no markers, output none. No new markup or line breaks.
                 Example (en → ko):
                 {"1":"If it rains,","2":"we stay.","3":"-Really?[T12]-Yes!"}
                 {"1":"비가 오면,","2":"우린 남아.","3":"-정말?[T12]-응!"}
@@ -322,9 +325,13 @@ internal object SubtitleTranslation {
             for (cue in edges) for (offset in offsets) {
                 val other = all.getOrNull(cue.id + offset) ?: continue
                 val key = other.id.toString()
-                if (other.id in included || neighbors.has(key) || other.text.length > remaining) continue
-                neighbors.put(key, other.text)
-                remaining -= other.text.length + key.length + 6
+                if (other.id in included || neighbors.has(key)) continue
+                // Reference-only dialogue never needs a cue's restoration markers.
+                // Use a space to retain separation across protected line breaks.
+                val reference = token.replace(other.text, " ").trim()
+                if (reference.isBlank() || reference.length > remaining) continue
+                neighbors.put(key, reference)
+                remaining -= reference.length + key.length + 6
             }
             if (neighbors.length() > 0) parts.put(JSONObject().put("text", "Nearby original cues (read only, omit these IDs):\n$neighbors"))
         }
