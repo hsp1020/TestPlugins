@@ -830,6 +830,18 @@ internal object SubtitleTranslation {
         }
         if (measureGpt || antigravity) android.util.Log.i("ElevateTransPerf",
             "event=LLM_SUB_START id=$trace engine=${if (measureGpt) "GPT" else "GeminiAccount"} parallelism=$gptParallelism source=$sourceLang target=$target cues=${cues.size}")
+        // The exact same context is included in each payload when nonblank.
+        // Log once per uncached translation, not once per parallel request/repair.
+        runCatching {
+            SubtitleDiagnostics.translationText(trace, 0, "llm-subtitle-context",
+                "engine" to when (shape) {
+                    ResponseShape.ITEMS -> "GPT"
+                    ResponseShape.ARRAY -> "GeminiAccount"
+                    ResponseShape.MAP -> "Gemini"
+                },
+                "source" to sourceLang, "target" to target,
+                "metadata" to promptContext.takeIf { it.isNotBlank() })
+        }
         // Preserve the original output-budget estimate for all engines.
         val costs = IntArray(cues.size) { index ->
             val cue = cues[index]

@@ -163,6 +163,7 @@ internal fun autoTranslationEngine(source: String?, target: String): Translation
 internal class TranslationRun(initial: TranslationEngine, private var maySwitch: Boolean) {
     var engine = initial
         private set
+    val needsProbe: Boolean get() = maySwitch
 
     fun switchAfterFirstBatch(hasAccepted: Boolean): Boolean {
         if (!maySwitch) return false
@@ -693,44 +694,88 @@ internal class ElevateTranslation(
         val translated = mutableMapOf<TranslationInput, MutableList<String>>()
         val failed = mutableSetOf<TranslationInput>()
         val groups = if (run.engine == TranslationEngine.Papago) chunks.groupBy { it.language }.values else listOf(chunks)
+
+        suspend fun requestValues(batch: List<Chunk>, papago: Boolean): MutableList<String?> {
+            val first = request(batch, target, papago, reference)
+            return MutableList(batch.size) { index ->
+                first.getOrNull(index)?.takeIf { preservesDescriptionTokens(batch[index].text, it) }
+            }
+        }
+
+        suspend fun repair(batch: List<Chunk>, papago: Boolean, values: MutableList<String?>,
+                           allowRetry: Boolean) {
+            val retry = values.indices.filter { values[it].isNullOrBlank() }
+            if (allowRetry && retry.isNotEmpty() &&
+                (!llm || android.os.SystemClock.elapsedRealtime() >= llmBlockedUntil)) {
+                delay(350L)
+                val recovered = request(retry.map { batch[it] }, target, papago, reference)
+                retry.forEachIndexed { index, original ->
+                    values[original] = recovered.getOrNull(index)
+                        ?.takeIf { preservesDescriptionTokens(batch[original].text, it) }
+                }
+            }
+        }
+
+        fun collect(batch: List<Chunk>, values: List<String?>) {
+            batch.forEachIndexed { index, chunk ->
+                val value = values.getOrNull(index)
+                if (value.isNullOrBlank()) failed.add(chunk.source)
+                else translated.getOrPut(chunk.source) { ArrayList() }.add(value)
+            }
+        }
+
+        // Only an unlocked Auto run must probe its first batch sequentially.
+        // Afterwards the engine is fixed for every still-pending batch.
+        data class Batch(val chunks: List<Chunk>, val allowRetry: Boolean)
+        val batches = ArrayList<Batch>()
         for (group in groups) {
             var offset = 0
             var switchedUntil = 0
-            while (offset < group.size) {
+            if (run.needsProbe) {
                 val papago = run.engine == TranslationEngine.Papago
+                val end = batchEnd(group, 0, papago)
+                check(end > 0)
+                val first = group.subList(0, end)
+                val values = requestValues(first, papago)
+                if (run.switchAfterFirstBatch(values.any { !it.isNullOrBlank() })) {
+                    // Repartition only the failed range for the alternate limit.
+                    // Its alternate request consumes the existing retry budget.
+                    switchedUntil = end
+                    delay(350L)
+                } else {
+                    repair(first, papago, values, true)
+                    collect(first, values)
+                    offset = end
+                }
+            }
+            val papago = run.engine == TranslationEngine.Papago
+            while (offset < group.size) {
                 val end = batchEnd(group, offset, papago).let {
                     if (offset < switchedUntil) minOf(it, switchedUntil) else it
                 }
                 check(end > offset)
-                val batch = group.subList(offset, end)
-                val first = request(batch, target, papago, reference)
-                val values = MutableList(batch.size) { index ->
-                    first.getOrNull(index)?.takeIf { preservesDescriptionTokens(batch[index].text, it) }
-                }
-                if (run.switchAfterFirstBatch(values.any { !it.isNullOrBlank() })) {
-                    // Repartition the failed range for the alternate limit.
-                    // This consumes its one retry, not a third attempt.
-                    switchedUntil = end
-                    delay(350L)
-                    continue
-                }
-                val retry = values.indices.filter { values[it].isNullOrBlank() }
-                if (offset >= switchedUntil && retry.isNotEmpty() &&
-                    (!llm || android.os.SystemClock.elapsedRealtime() >= llmBlockedUntil)) {
-                    delay(350L)
-                    val recovered = request(retry.map { batch[it] }, target, papago, reference)
-                    retry.forEachIndexed { index, original ->
-                        values[original] = recovered.getOrNull(index)
-                            ?.takeIf { preservesDescriptionTokens(batch[original].text, it) }
-                    }
-                }
-                batch.forEachIndexed { index, chunk ->
-                    val value = values.getOrNull(index)
-                    if (value.isNullOrBlank()) failed.add(chunk.source)
-                    else translated.getOrPut(chunk.source) { ArrayList() }.add(value)
-                }
+                batches.add(Batch(group.subList(offset, end), offset >= switchedUntil))
                 offset = end
             }
+        }
+
+        val papago = run.engine == TranslationEngine.Papago
+        suspend fun process(batch: Batch): List<String?> {
+            val values = requestValues(batch.chunks, papago)
+            repair(batch.chunks, papago, values, batch.allowRetry)
+            return values
+        }
+        // Each HTTP request still acquires the shared engine gate, including
+        // retries and Papago's existing initial individual-request routing.
+        // Only merge after awaitAll, in original batch order, so split texts
+        // remain ordered and shared result maps are never written concurrently.
+        if (batches.size > 1) {
+            android.util.Log.i("ElevateTransPerf",
+                "event=METADATA_BATCH_PLAN engine=${run.engine} batches=${batches.size} items=${chunks.size}")
+            val results = coroutineScope { batches.map { batch -> async { process(batch) } }.awaitAll() }
+            batches.forEachIndexed { index, batch -> collect(batch.chunks, results[index]) }
+        } else if (batches.isNotEmpty()) {
+            collect(batches.single().chunks, process(batches.single()))
         }
         return translated.filterKeys { it !in failed }.mapValues { it.value.joinToString(" ") }
     }

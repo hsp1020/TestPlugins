@@ -65,7 +65,9 @@ internal object ElevateSubtitleTranslation {
             TranslationEngine.Auto -> "subtitle-web-v2:Auto"
             else -> "subtitle-web-v1:${engine.name}"
         }
-    fun validConfig(config: String) = engines.any { version(it) == config }
+    // Keep previously registered Luna subtitles readable until normal expiry.
+    // New translation/cache lookups use only the current model; do not migrate old files.
+    fun validConfig(config: String) = config == "subtitle-v5:gpt-6-luna" || engines.any { version(it) == config }
 
     private fun isLocalResult(context: Context, sub: SubtitleData): Boolean =
         sub.origin == SubtitleOrigin.DOWNLOADED_FILE &&
