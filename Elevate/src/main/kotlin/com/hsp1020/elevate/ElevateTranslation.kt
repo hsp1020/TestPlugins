@@ -49,7 +49,7 @@ import kotlin.coroutines.resumeWithException
 
 internal const val GEMINI_MODEL = "gemini-3.1-flash-lite"
 internal const val GEMINI_ENDPOINT = "https://generativelanguage.googleapis.com/v1beta/models/$GEMINI_MODEL:generateContent"
-internal const val GEMINI_HTTP_PARALLELISM = 15
+internal const val GEMINI_HTTP_PARALLELISM = 20
 private const val NORMAL_HTTP_PARALLELISM = 6
 internal val geminiHttpGate = Semaphore(GEMINI_HTTP_PARALLELISM)
 

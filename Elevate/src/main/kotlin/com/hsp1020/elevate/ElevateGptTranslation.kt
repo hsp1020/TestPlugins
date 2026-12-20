@@ -22,7 +22,7 @@ import kotlin.coroutines.resumeWithException
 
 internal const val GPT_METADATA_MODEL = "gpt-6-luna"
 internal const val GPT_SUBTITLE_MODEL = "gpt-6.2-sol"
-internal const val GPT_HTTP_PARALLELISM = 15
+internal const val GPT_HTTP_PARALLELISM = 20
 internal val gptHttpGate = Semaphore(GPT_HTTP_PARALLELISM)
 
 /** Both GPT authentication modes share the same Responses API and JSON translation prompts. */
