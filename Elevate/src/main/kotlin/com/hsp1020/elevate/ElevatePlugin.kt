@@ -278,7 +278,7 @@ class ElevatePlugin : Plugin() {
         val manageEmbedded = enabled(ElevateFeature.EMBEDDED_SUBTITLES)
         if (!manageEmbedded && subtitleHook != null) ElevateSubtitleCacheHook.pruneEmbedded(application, include = false)
         if (manageEmbedded || enabled(ElevateFeature.AUTOMATIC_SUBTITLE_SYNC) ||
-            ElevateSubtitleTranslation.translationEnabled(application)) {
+            enabled(ElevateFeature.SUBTITLE_RETRY) || ElevateSubtitleTranslation.translationEnabled(application)) {
             if (!ElevateSubtitleTranslation.translationEnabled(application)) subtitleHook?.releaseTranslationOverlay()
             if (subtitleHook == null) {
                 subtitleHook = ElevateSubtitleHook(application,
@@ -286,6 +286,7 @@ class ElevatePlugin : Plugin() {
                     { response, season -> actorHook?.playerCharacters(response, season) }).also { it.start() }
             }
             subtitleHook?.enableAlignment(enabled(ElevateFeature.AUTOMATIC_SUBTITLE_SYNC))
+            subtitleHook?.enableRefererRetry(enabled(ElevateFeature.SUBTITLE_RETRY))
         } else {
             subtitleHook?.stop()
             subtitleHook = null

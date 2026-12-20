@@ -63,6 +63,12 @@ import androidx.core.content.res.ResourcesCompat
 import android.widget.FrameLayout
 import android.widget.Checkable
 import androidx.media3.common.Player
+import androidx.media3.datasource.HttpDataSource
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.analytics.AnalyticsListener
+import androidx.media3.exoplayer.source.LoadEventInfo
+import androidx.media3.exoplayer.source.MediaLoadData
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import com.google.android.material.chip.ChipGroup
 import androidx.core.content.ContextCompat
 import androidx.appcompat.widget.AppCompatSpinner
@@ -107,6 +113,7 @@ import com.lagradost.cloudstream3.ui.player.SubtitleOrigin
 private const val SUBTITLE_SPIN_MS = 1_200L
 private const val SUBTITLE_CYCLE_MS = SUBTITLE_SPIN_MS + 300L
 
+@androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 internal class ElevateSubtitleController(
     private val pluginResources: Resources,
     private val onManualSubtitle: (GeneratorPlayer, Int, SubtitleData?) -> Unit,
@@ -307,6 +314,8 @@ internal class ElevateSubtitleController(
     private var syncJob: Job? = null
     private var syncUrl: String? = null
     private var observedPlayer: Player? = null
+    private var nativeRetryPlayer: ExoPlayer? = null
+    private var nativeRetryAttempt: String? = null
     private var verifySelection: (() -> Unit)? = null
     private var verificationTimeout: Job? = null
     private var observedRoot: View? = null
@@ -620,6 +629,108 @@ internal class ElevateSubtitleController(
         }
     } as Player.Listener
 
+    // Only the current HTTP subtitle owns a native error subscription.
+    // No polling, map of other subtitles or global HTTP interceptor.
+    private val subtitleErrorListener = object : AnalyticsListener {
+        override fun onLoadError(eventTime: AnalyticsListener.EventTime, loadEventInfo: LoadEventInfo,
+                                 mediaLoadData: MediaLoadData, error: java.io.IOException, wasCanceled: Boolean) {
+            val cause = generateSequence<Throwable>(error) { it.cause }
+                .filterIsInstance<HttpDataSource.InvalidResponseCodeException>().firstOrNull()
+            if (cause?.responseCode != 403) return
+            val target = fragment ?: return
+            val media = nativeRetryPlayer ?: return
+            if (observedPlayer !== media || target.playerView?.player !== media || mirrorTransition) return
+            val sub = target.player.getCurrentPreferredSubtitle() ?: return
+            if (selected(target) != sub.url || !canRetryNative(target, sub)) return
+            val requestUrl = subtitleRequestUrl(sub.url).toHttpUrlOrNull() ?: return
+            if (requestUrl != loadEventInfo.dataSpec.uri.toString().toHttpUrlOrNull() &&
+                requestUrl != loadEventInfo.uri.toString().toHttpUrlOrNull()) return
+            if (nativeRetryAttempt == sub.url || lateSelectionJob?.isActive == true) return
+            val vm = model ?: return
+            val entry = ElevateSubtitleLoader.entryFor(sub) ?: return
+            val instance = vm.state.instance
+            val epoch = embedded.generation
+            val source = ElevateHostAccess.currentLink(target)
+            val page = sourcePageReferer(target)
+            nativeRetryAttempt = sub.url
+            resetAlignment()
+            fun current() = fragment === target && model === vm &&
+                vm.state.instance == instance && embedded.generation == epoch &&
+                target.playerView?.player === media && ElevateHostAccess.currentLink(target) == source &&
+                !mirrorTransition && selected(target) == sub.url &&
+                target.player.getCurrentPreferredSubtitle()?.url == sub.url && canRetryNative(target, sub)
+            val job = refreshScope.launch(start = kotlinx.coroutines.CoroutineStart.LAZY) {
+                var recovered = false
+                try {
+                    val prepared = cachedCues(sub.url, analysis = true)?.copy(analysisOnly = false)
+                        ?: ElevateSubtitleLoader.refresh(entry, page, afterForbidden = true)
+                    if (!current()) return@launch
+                    showResult(target, sub.url, prepared)
+                    recovered = true
+                    SubtitleDiagnostics.log("REFERER_NATIVE_RESTORED",
+                        "id=${SubtitleDiagnostics.key(sub.url)} cues=${prepared.cues.size}")
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    if (current()) SubtitleDiagnostics.log("REFERER_NATIVE_FAILED",
+                        "id=${SubtitleDiagnostics.key(sub.url)} " + SubtitleDiagnostics.failure(e))
+                } catch (e: LinkageError) {
+                    if (current()) SubtitleDiagnostics.log("REFERER_NATIVE_FAILED",
+                        "id=${SubtitleDiagnostics.key(sub.url)} " + SubtitleDiagnostics.failure(e))
+                } finally {
+                    if (lateSelectionJob === coroutineContext[Job]) {
+                        lateSelectionJob = null
+                        if (current()) {
+                            if (recovered && autoEnabled) alignSelected(target)
+                            else if (!recovered && autoEnabled) attemptedUrl = sub.url
+                            panelListener?.invoke(target, sub.url)
+                            runAppliedRefresh()
+                        }
+                    }
+                }
+            }
+            lateSelectionJob = job
+            job.start()
+        }
+    }
+
+    private fun watchSubtitleErrors(player: ExoPlayer?) {
+        if (nativeRetryPlayer === player) return
+        nativeRetryPlayer?.removeAnalyticsListener(subtitleErrorListener)
+        nativeRetryPlayer = player
+        player?.addAnalyticsListener(subtitleErrorListener)
+    }
+
+    private fun retryEnabled(target: GeneratorPlayer) = target.context?.let {
+        ElevateFeaturePrefs.enabled(it, ElevateFeature.SUBTITLE_RETRY)
+    } == true
+
+    private fun canRetryNative(target: GeneratorPlayer, sub: SubtitleData) =
+        retryEnabled(target) && externalText(sub) &&
+            subtitleRequestUrl(sub.url).toHttpUrlOrNull() != null
+
+    private fun updateSubtitleErrorWatch() {
+        val target = fragment
+        val url = selectedUrl ?: target?.let { selected(it) }
+        watchSubtitleErrors((observedPlayer as? ExoPlayer)?.takeIf {
+            target != null && retryEnabled(target) &&
+                url?.let(::subtitleRequestUrl)?.toHttpUrlOrNull() != null
+        })
+    }
+
+    fun enableRefererRetry(enabled: Boolean) {
+        if (!enabled && nativeRetryAttempt != null) cancelLateSelection()
+        updateSubtitleErrorWatch()
+    }
+
+    private fun sourcePageReferer(target: GeneratorPlayer): String? {
+        if (!retryEnabled(target)) return null
+        val link = ElevateHostAccess.currentLink(target)?.first ?: return null
+        return link.headers.entries.firstOrNull {
+            it.key.equals("Referer", ignoreCase = true) && it.value.isNotBlank()
+        }?.value ?: link.referer.takeIf { it.isNotBlank() }
+    }
+
     private fun selected(
         target: GeneratorPlayer, actual: String? = target.player.getCurrentPreferredSubtitle()?.url
     ): String? {
@@ -655,10 +766,13 @@ internal class ElevateSubtitleController(
     fun isOverlaySelection(target: GeneratorPlayer): Boolean =
         fragment === target && overlaySelection?.let { it.matches(target) && it.requested(target) } == true
 
+    private fun externalText(sub: SubtitleData): Boolean =
+        sub.origin != SubtitleOrigin.EMBEDDED_IN_VIDEO && isSubtitleRequestUrl(sub.url) &&
+            sub.mimeType in setOf("application/x-subrip", "text/vtt", "text/x-ssa", "application/x-ssa")
+
     private fun externalEnabled(target: GeneratorPlayer, sub: SubtitleData): Boolean {
         val ctx = target.context ?: return false
-        if (sub.origin == SubtitleOrigin.EMBEDDED_IN_VIDEO || !isSubtitleRequestUrl(sub.url)) return false
-        if (sub.mimeType !in setOf("application/x-subrip", "text/vtt", "text/x-ssa", "application/x-ssa")) return false
+        if (!externalText(sub)) return false
         if (ElevateSubtitleCacheHook.isEmbedded(sub.url)) return ElevateSubtitleCacheHook.embeddedEnabled(ctx)
         return autoEnabled || ElevateSubtitleTranslation.translationEnabled(ctx)
     }
@@ -670,6 +784,7 @@ internal class ElevateSubtitleController(
     private fun cancelLateSelection() {
         val job = lateSelectionJob
         lateSelectionJob = null
+        nativeRetryAttempt = null
         job?.cancel()
     }
 
@@ -801,6 +916,7 @@ internal class ElevateSubtitleController(
         releaseOverlaySelection(url, clearNative = true)
         refreshedOverlay.detach(clearPreviousCues = true)
         selectedUrl = url
+        updateSubtitleErrorWatch()
         switchProbe.sample("AFTER_DETACH")
     }
 
@@ -818,6 +934,7 @@ internal class ElevateSubtitleController(
         cancelTranslations()
         embedded.reset(model)
         selectedUrl = null
+        watchSubtitleErrors(null)
         preview = null
         drawingReparseJob?.cancel()
         drawingReparseJob = null
@@ -887,12 +1004,15 @@ internal class ElevateSubtitleController(
         if (current === observedPlayer) return
         bindSource()
         observedPlayer?.removeListener(playerListener)
+        watchSubtitleErrors(null)
+        nativeRetryAttempt = null
         resetPlayerOutput()
         SubtitleDiagnostics.log("PLAYER_BIND", "fragment=${System.identityHashCode(fragment)} " +
             "instance=$lastInstance old=${System.identityHashCode(observedPlayer)} new=${System.identityHashCode(current)} " +
             "lifecycle=${fragment?.lifecycle?.currentState} source=${embedded.generation} autoSync=$autoEnabled")
         observedPlayer = current
         current?.addListener(playerListener)
+        updateSubtitleErrorWatch()
         if (!mirrorTransition && current != null && current !== mirrorPreviousPlayer &&
             current.playbackState == Player.STATE_READY) {
             mirrorReady = true
@@ -1214,7 +1334,7 @@ internal class ElevateSubtitleController(
             }
             sub.origin == SubtitleOrigin.DOWNLOADED_FILE ->
                 ElevateSubtitleLoader.fromTranslation(sub.url)
-            else -> ElevateSubtitleLoader.refresh(entry)
+            else -> ElevateSubtitleLoader.refresh(entry, sourcePageReferer(target))
         }
     }
 
@@ -1456,6 +1576,7 @@ internal class ElevateSubtitleController(
                     sourceBytes = if (!internalTrack && !embeddedAlias) refreshedCues[original.url]?.sourceBytes else null,
                     embeddedSource = internalTrack || embeddedAlias, promptContext = promptContext,
                     retranslate = retranslate, selectedEngine = engine,
+                    sourceReferer = sourcePageReferer(target),
                     previewEnabled = { foregroundTask === task },
                     preview = { text -> updates.trySend(text) })
                 renderer.cancel()
@@ -2005,6 +2126,7 @@ internal class ElevateSubtitleController(
         observedRoot?.removeOnLayoutChangeListener(playerLayoutListener)
         observedRoot = null
         observedPlayer?.removeListener(playerListener)
+        watchSubtitleErrors(null)
         observedPlayer = null
         selectedUrl = null
         clearRefreshState()
@@ -2027,6 +2149,7 @@ internal class ElevateSubtitleHook(
 ) : Application.ActivityLifecycleCallbacks {
     private val controller = ElevateSubtitleController(pluginResources, onManualSubtitle, presentation, cast)
     fun enableAlignment(enabled: Boolean) = controller.enableAlignment(enabled)
+    fun enableRefererRetry(enabled: Boolean) = controller.enableRefererRetry(enabled)
     private var activity: FragmentActivity? = null
     private val lifecycle = object : FragmentManager.FragmentLifecycleCallbacks() {
         override fun onFragmentViewCreated(

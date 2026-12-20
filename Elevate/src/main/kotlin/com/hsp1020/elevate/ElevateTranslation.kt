@@ -37,7 +37,9 @@ import java.util.Locale
 
 internal const val GEMINI_MODEL = "gemini-3.1-flash-lite"
 internal const val GEMINI_ENDPOINT = "https://generativelanguage.googleapis.com/v1beta/models/$GEMINI_MODEL:generateContent"
-internal val geminiHttpGate = Semaphore(3)
+private const val GEMINI_HTTP_PARALLELISM = 3
+private const val NORMAL_HTTP_PARALLELISM = 6
+internal val geminiHttpGate = Semaphore(GEMINI_HTTP_PARALLELISM)
 
 // Request-local diagnostics only: no text, credentials, extra requests or event parsing.
 internal class TranslationPerformance(
@@ -274,7 +276,7 @@ internal class ElevateTranslation(
     private companion object {
         const val LLM_MAX_ITEMS = 200
         val workGate = Semaphore(6)
-        val normalHttpGate = Semaphore(6)
+        val normalHttpGate = Semaphore(NORMAL_HTTP_PARALLELISM)
     }
 
     private val gemini = engine == TranslationEngine.Gemini
@@ -724,7 +726,37 @@ internal class ElevateTranslation(
             }
         }
 
-        // Only an unlocked Auto run must probe its first batch sequentially.
+        // Plan from all uncached entries, not just when a request-size limit is reached.
+        // Each contiguous part preserves split-text ordering; the original limits
+        // remain a safety ceiling, including for a particularly large part.
+        fun slots(selected: TranslationEngine): Int = when (selected) {
+            TranslationEngine.GptApi, TranslationEngine.GptAccount -> GPT_HTTP_PARALLELISM
+            TranslationEngine.Gemini, TranslationEngine.GeminiAccount -> GEMINI_HTTP_PARALLELISM
+            else -> NORMAL_HTTP_PARALLELISM
+        }
+        fun partition(group: List<Chunk>, start: Int, limit: Int): List<IntRange> {
+            if (start >= group.size) return emptyList()
+            val count = minOf(limit, group.size - start)
+            var remaining = group.subList(start, group.size).sumOf { it.text.length.toLong() + 24L }
+            var offset = start
+            val parts = ArrayList<IntRange>(count)
+            repeat(count) { index ->
+                val left = count - index
+                val targetCost = (remaining + left - 1) / left
+                val maxEnd = group.size - left + 1
+                var end = offset
+                var cost = 0L
+                while (end < maxEnd && (end == offset || cost < targetCost || left == 1)) {
+                    cost += group[end++].text.length.toLong() + 24L
+                }
+                parts.add(offset until end)
+                remaining -= cost
+                offset = end
+            }
+            return parts
+        }
+
+        // Only an unlocked Auto run must probe its first part sequentially.
         // Afterwards the engine is fixed for every still-pending batch.
         data class Batch(val chunks: List<Chunk>, val allowRetry: Boolean)
         val batches = ArrayList<Batch>()
@@ -733,7 +765,8 @@ internal class ElevateTranslation(
             var switchedUntil = 0
             if (run.needsProbe) {
                 val papago = run.engine == TranslationEngine.Papago
-                val end = batchEnd(group, 0, papago)
+                val firstPart = partition(group, 0, slots(run.engine)).first()
+                val end = minOf(batchEnd(group, 0, papago), firstPart.last + 1)
                 check(end > 0)
                 val first = group.subList(0, end)
                 val values = requestValues(first, papago)
@@ -749,13 +782,14 @@ internal class ElevateTranslation(
                 }
             }
             val papago = run.engine == TranslationEngine.Papago
-            while (offset < group.size) {
-                val end = batchEnd(group, offset, papago).let {
-                    if (offset < switchedUntil) minOf(it, switchedUntil) else it
+            for (part in partition(group, offset, slots(run.engine))) {
+                while (offset <= part.last) {
+                    var end = minOf(batchEnd(group, offset, papago), part.last + 1)
+                    if (offset < switchedUntil) end = minOf(end, switchedUntil)
+                    check(end > offset)
+                    batches.add(Batch(group.subList(offset, end), offset >= switchedUntil))
+                    offset = end
                 }
-                check(end > offset)
-                batches.add(Batch(group.subList(offset, end), offset >= switchedUntil))
-                offset = end
             }
         }
 
@@ -771,7 +805,7 @@ internal class ElevateTranslation(
         // remain ordered and shared result maps are never written concurrently.
         if (batches.size > 1) {
             android.util.Log.i("ElevateTransPerf",
-                "event=METADATA_BATCH_PLAN engine=${run.engine} batches=${batches.size} items=${chunks.size}")
+                "event=METADATA_BATCH_PLAN engine=${run.engine} batches=${batches.size} items=${chunks.size} parallelism=${slots(run.engine)} batchItems=${batches.joinToString(",") { it.chunks.size.toString() }}")
             val results = coroutineScope { batches.map { batch -> async { process(batch) } }.awaitAll() }
             batches.forEachIndexed { index, batch -> collect(batch.chunks, results[index]) }
         } else if (batches.isNotEmpty()) {

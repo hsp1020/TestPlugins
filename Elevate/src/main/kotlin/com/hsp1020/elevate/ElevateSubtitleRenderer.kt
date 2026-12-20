@@ -45,6 +45,7 @@ import java.util.concurrent.TimeUnit
 import okhttp3.CacheControl
 import okhttp3.Request
 import okhttp3.OkHttpClient
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import java.io.ByteArrayOutputStream
 import android.net.Uri
 import com.lagradost.cloudstream3.CloudStreamApp
@@ -105,16 +106,22 @@ internal object ElevateSubtitleLoader {
     }
     private val cacheControl = CacheControl.Builder().noCache().noStore().build()
     private const val MAX_SUB_BYTES = 4 * 1024 * 1024
+    private class HttpFailure(val status: Int) : IOException("HTTP $status")
+    private fun retryEnabled() = CloudStreamApp.context?.let {
+        ElevateFeaturePrefs.enabled(it, ElevateFeature.SUBTITLE_RETRY)
+    } == true
 
     // Share only identical in-flight HTTP requests, not completed downloads.
     private data class DownloadKey(
-        val client: OkHttpClient, val url: String, val headers: Map<String, List<String>>, val max: Int
+        val client: OkHttpClient, val url: String, val headers: Map<String, List<String>>, val max: Int,
+        val referers: List<String>, val forbidden: Boolean
     )
     private class Download(val task: Deferred<ByteArray>, var users: Int = 0)
     private val downloadScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val downloads = mutableMapOf<DownloadKey, Download>()
 
-    internal suspend fun readBytes(url: String, headers: Map<String, String>, max: Int): ByteArray {
+    internal suspend fun readBytes(url: String, headers: Map<String, String>, max: Int,
+                                   sourceReferer: String? = null, afterForbidden: Boolean = false): ByteArray {
         val requestUrl = subtitleRequestUrl(url)
         if (requestUrl.startsWith("content://", true) || requestUrl.startsWith("file://", true)) {
             return withContext(Dispatchers.IO) {
@@ -143,18 +150,22 @@ internal object ElevateSubtitleLoader {
             headers.forEach { (name, value) -> header(name, value) }
         }.build()
         val client = noCacheClient()
+        // The original provider headers always win on the initial request. A
+        // supplied playback page is only a candidate, not proof of provenance.
+        val page = sourceReferer?.toHttpUrlOrNull()?.newBuilder()
+            ?.username("")?.password("")?.query(null)?.fragment(null)?.build()?.toString()
+        val origin = request.url.newBuilder().username("").password("")
+            .encodedPath("/").query(null).fragment(null).build().toString()
+        val initial = request.header("Referer")?.toHttpUrlOrNull()?.toString()
+        val referers = if (retryEnabled()) listOfNotNull(page, origin).distinct().filter { it != initial }
+            else emptyList()
         val key = DownloadKey(client, request.url.toString(), request.headers.names().associate {
             it.lowercase(Locale.ROOT) to request.headers.values(it)
-        }, max)
+        }, max, referers, afterForbidden)
         val download = synchronized(downloads) {
             downloads.getOrPut(key) {
                 Download(downloadScope.async(start = CoroutineStart.LAZY) {
-                    try {
-                        fetchBytes(client, request, max)
-                    } catch (_: SocketTimeoutException) {
-                        currentCoroutineContext().ensureActive()
-                        fetchBytes(client, request, max)
-                    }
+                    fetchWithReferers(client, request, max, referers, afterForbidden)
                 })
             }.also { it.users++ }
         }
@@ -171,6 +182,46 @@ internal object ElevateSubtitleLoader {
         }
     }
 
+    private suspend fun fetchWithReferers(client: OkHttpClient, request: Request, max: Int,
+                                          referers: List<String>, afterForbidden: Boolean): ByteArray {
+        var failure: IOException = HttpFailure(403)
+        if (!afterForbidden) {
+            try {
+                return try {
+                    fetchBytes(client, request, max)
+                } catch (_: SocketTimeoutException) {
+                    currentCoroutineContext().ensureActive()
+                    fetchBytes(client, request, max)
+                }
+            } catch (e: HttpFailure) {
+                if (e.status != 403) throw e
+                failure = e
+            }
+        }
+        if (!retryEnabled()) throw failure
+        val id = SubtitleDiagnostics.key(request.url.toString())
+        SubtitleDiagnostics.log("REFERER_RETRY_START",
+            "id=$id http=403 candidates=${referers.size} native=$afterForbidden")
+        for ((index, referer) in referers.withIndex()) {
+            currentCoroutineContext().ensureActive()
+            if (!retryEnabled()) break
+            val started = android.os.SystemClock.elapsedRealtime()
+            val host = referer.toHttpUrlOrNull()?.host
+            try {
+                val bytes = fetchBytes(client, request.newBuilder().header("Referer", referer).build(), max)
+                SubtitleDiagnostics.log("REFERER_RETRY_RESULT",
+                    "id=$id attempt=${index + 1} host=$host result=success bytes=${bytes.size} ms=${android.os.SystemClock.elapsedRealtime() - started}")
+                return bytes
+            } catch (e: IOException) {
+                currentCoroutineContext().ensureActive()
+                failure = e
+                SubtitleDiagnostics.log("REFERER_RETRY_RESULT",
+                    "id=$id attempt=${index + 1} host=$host result=${(e as? HttpFailure)?.status ?: e.javaClass.simpleName} ms=${android.os.SystemClock.elapsedRealtime() - started}")
+            }
+        }
+        throw failure
+    }
+
     private suspend fun fetchBytes(client: OkHttpClient, request: Request, max: Int): ByteArray =
         suspendCancellableCoroutine { continuation ->
             val call = client.newCall(request)
@@ -182,7 +233,7 @@ internal object ElevateSubtitleLoader {
                 override fun onResponse(call: Call, response: Response) {
                     try {
                         val bytes = response.use {
-                            check(response.isSuccessful) { "HTTP " + response.code }
+                            if (!response.isSuccessful) throw HttpFailure(response.code)
                             val body = response.body ?: error("Empty subtitle response")
                             require(body.contentLength() <= max || body.contentLength() < 0)
                             body.byteStream().use { stream ->
@@ -206,8 +257,9 @@ internal object ElevateSubtitleLoader {
             })
         }
 
-    suspend fun refresh(entry: Entry): Prepared = withContext(Dispatchers.IO) {
-        val bytes = readBytes(entry.originalUrl, entry.headers, MAX_SUB_BYTES)
+    suspend fun refresh(entry: Entry, sourceReferer: String? = null,
+                        afterForbidden: Boolean = false): Prepared = withContext(Dispatchers.IO) {
+        val bytes = readBytes(entry.originalUrl, entry.headers, MAX_SUB_BYTES, sourceReferer, afterForbidden)
         check(bytes.isNotEmpty()) { "Empty subtitle" }
         val decoded = decode(bytes)
         decoded.copy(sourceBytes = bytes.takeIf { it.size <= 1024 * 1024 }, sourceEntry = entry)

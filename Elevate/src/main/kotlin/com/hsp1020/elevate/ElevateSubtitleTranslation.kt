@@ -270,6 +270,7 @@ internal object ElevateSubtitleTranslation {
                           sourceBytes: ByteArray? = null, embeddedSource: Boolean = false,
                           promptContext: String = "", retranslate: Boolean = false,
                           selectedEngine: TranslationEngine = engine(context),
+                          sourceReferer: String? = null,
                           previewEnabled: () -> Boolean = { false },
                           preview: (String) -> Unit = {}): SubtitleData = withContext(Dispatchers.IO) {
         val engine = selectedEngine
@@ -280,7 +281,7 @@ internal object ElevateSubtitleTranslation {
         val config = version(engine)
         val sourceLang = SubtitleLanguageNormalizer.languageTag(sub) ?: "und"
         val bytes = sourceBytes?.takeIf { it.size <= MAX_BYTES }
-            ?: ElevateSubtitleLoader.readBytes(sub.getFixedUrl(), sub.headers, MAX_BYTES)
+            ?: ElevateSubtitleLoader.readBytes(sub.getFixedUrl(), sub.headers, MAX_BYTES, sourceReferer)
         val original = withContext(Dispatchers.Default) { readSourceText(context, bytes, embeddedSource) }
         val reference = when (engine) {
             TranslationEngine.Gemini, TranslationEngine.GeminiAccount, TranslationEngine.GptApi, TranslationEngine.GptAccount -> promptContext
