@@ -24,7 +24,6 @@ import org.json.JSONObject
 import java.io.File
 import java.io.IOException
 import java.security.MessageDigest
-import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
@@ -102,13 +101,6 @@ internal object ElevateSubtitleTranslation {
 
     fun targetLanguage(context: Context): String =
         requireNotNull(translationTargetLanguage(context, subtitle = true))
-
-    private val geminiClient by lazy {
-        okhttp3.OkHttpClient.Builder().followRedirects(false).followSslRedirects(false)
-            // Match the existing long subtitle request timeouts. Do not replay a paid POST.
-            .retryOnConnectionFailure(false)
-            .readTimeout(480, TimeUnit.SECONDS).callTimeout(600, TimeUnit.SECONDS).build()
-    }
 
     private fun targetTag(code: String) = SubtitleHelper.fromCodeToLangTagIETF(code)
         ?: SubtitleHelper.fromCodeToLangTagIETF(code.substringBefore('-'))
@@ -317,19 +309,19 @@ internal object ElevateSubtitleTranslation {
             }
             // Keep the last complete file and marker readable until atomic replacement.
             val translated = if (engine.isLlm) {
-                val parallelism = if (engine.isGpt) GPT_HTTP_PARALLELISM else 1
+                val parallelism = if (engine.isGpt) GPT_HTTP_PARALLELISM else GEMINI_HTTP_PARALLELISM
+                val httpGate = if (engine.isGpt) gptHttpGate else geminiHttpGate
                 SubtitleTranslation.translate(original, lang, promptContext,
-                    sourceLang, previewEnabled, preview,
-                    gptParallelism = parallelism, antigravity = engine == TranslationEngine.GeminiAccount) { payload, stream ->
-                    if (engine.isGpt) {
-                        val queued = System.nanoTime()
-                        gptHttpGate.withPermit {
-                            android.util.Log.i("ElevateTransPerf", "event=GPT_SUB_HTTP id=${stream.performanceId} " +
-                                "parallelism=$parallelism inFlight=${GPT_HTTP_PARALLELISM - gptHttpGate.availablePermits} " +
-                                "waitMs=${(System.nanoTime() - queued) / 1_000_000L}")
-                            ElevateGptTranslation.subtitle(context, engine, payload, stream)
-                        }
-                    } else geminiHttpGate.withPermit { request(context, engine, geminiKey, payload, stream) }
+                    sourceLang, previewEnabled, preview, engine, parallelism) { payload, stream ->
+                    val queued = System.nanoTime()
+                    httpGate.withPermit {
+                        val event = if (engine.isGpt) "GPT_SUB_HTTP" else "GEMINI_SUB_HTTP"
+                        android.util.Log.i("ElevateTransPerf", "event=$event id=${stream.performanceId} engine=$engine " +
+                            "parallelism=$parallelism inFlight=${parallelism - httpGate.availablePermits} " +
+                            "waitMs=${(System.nanoTime() - queued) / 1_000_000L}")
+                        if (engine.isGpt) ElevateGptTranslation.subtitle(context, engine, payload, stream)
+                        else request(context, engine, geminiKey, payload, stream)
+                    }
                 }
             } else {
                 val translator = ElevateTranslation(context, engine)
