@@ -87,7 +87,8 @@ internal class ElevatePlayerPanel(
     private val episodeList: RecyclerView?,
     private val seasonSelector: () -> View?,
     private val openNative: () -> Boolean,
-    private val onManualSubtitle: (Int, SubtitleData?) -> Unit
+    private val onManualSubtitle: (Int, SubtitleData?) -> Unit,
+    private val presentation: (LoadResponse) -> ElevateMetadataSwap.PlayerPresentation?
 ) {
     enum class Tab { SOURCES, AUDIO, SUBTITLES, EPISODES }
     private data class Row(val label: String, val action: () -> Unit,
@@ -463,6 +464,7 @@ internal class ElevatePlayerPanel(
         addView(subtitleOptions, LinearLayout.LayoutParams(0, -1, .65f))
     }
     // All subtitle origins share the same language and option lists.
+    private var anissiaPicker: ElevateAnissiaPicker? = null
     private var beforeImport: Set<String>? = null
     private var resumeAfterFileImport: ElevateHostAccess.SubtitlePlayback? = null
     private var importInstance = -1
@@ -470,11 +472,14 @@ internal class ElevatePlayerPanel(
     private fun syncImportInstance() {
         if (importInstance == vm.state.instance) return
         importInstance = vm.state.instance
+        anissiaPicker?.close()
+        anissiaPicker = null
         subtitleDetails.clear()
         beforeImport = null
         resumeAfterFileImport = null
     }
-    private fun importAction(label: Int, action: () -> Unit) = LinearLayout(ctx).apply {
+    private fun importAction(label: Int, action: () -> Unit) = importAction(ctx.getString(label), action)
+    private fun importAction(label: String, action: () -> Unit) = LinearLayout(ctx).apply {
         orientation = LinearLayout.HORIZONTAL
         gravity = Gravity.CENTER_VERTICAL
         minimumHeight = dp(48)
@@ -484,7 +489,7 @@ internal class ElevatePlayerPanel(
             gravity = Gravity.CENTER
         }, LinearLayout.LayoutParams(dp(24), dp(48)))
         addView(TextView(ctx).apply {
-            text = ctx.getString(label)
+            text = label
             styleRow(this, false)
         }, LinearLayout.LayoutParams(0, -2, 1f))
         setOnClickListener {
@@ -569,10 +574,44 @@ internal class ElevatePlayerPanel(
             }
         }
     }
+    private val anissiaImport = importAction(anissiaImportLabel(ctx)) {
+        // The same presentation snapshot as the player title, not a provider-specific title.
+        beforeImport = null
+        val instance = vm.state.instance
+        withSubtitleMetadata { response ->
+            val request = anissiaRequest(vm, presentation, response)
+            if (request != null && fragment.isAdded && vm.state.instance == instance &&
+                ElevateFeaturePrefs.enabled(ctx, ElevateFeature.ANISSIA_SUBTITLES)) {
+                anissiaPicker?.close()
+                anissiaPicker = ElevateAnissiaPicker(fragment, request,
+                    { fragment.isAdded && vm.state.instance == instance }) { subtitle ->
+                    val previous = ElevateHostAccess.captureSubtitlePlayback(fragment)
+                    beforeImport = vm.state.subtitles.map { it.url }.toSet()
+                    resumeAfterFileImport = previous
+                    val alreadyAdded = subtitle.url in beforeImport.orEmpty()
+                    runCatching {
+                        importAnissiaSubtitle(fragment, subtitle)
+                    }.onSuccess {
+                        if (alreadyAdded) {
+                            beforeImport = null
+                            resumeAfterFileImport = null
+                            onManualSubtitle(instance, subtitle)
+                            ElevateHostAccess.restoreSubtitlePlayback(fragment, previous)
+                        }
+                    }.onFailure {
+                        beforeImport = null
+                        resumeAfterFileImport = null
+                        android.util.Log.w("ElevateAnissia", "Native subtitle import failed", it)
+                    }
+                }.also { it.open() }
+            }
+        }
+    }
     private val importActions = LinearLayout(ctx).apply {
         orientation = LinearLayout.VERTICAL
         addView(fileImport, LinearLayout.LayoutParams(-1, dp(48)))
         addView(onlineImport, LinearLayout.LayoutParams(-1, dp(48)))
+        addView(anissiaImport, LinearLayout.LayoutParams(-1, dp(48)))
         addView(firstImport, LinearLayout.LayoutParams(-1, dp(48)))
     }
     private val subtitleContent = LinearLayout(ctx).apply {
@@ -1096,6 +1135,8 @@ internal class ElevatePlayerPanel(
         stopSyncPosition()
         vm.currentLinks.removeObserver(linksChanged)
         vm.currentSubtitles.removeObserver(subtitlesChanged)
+        anissiaPicker?.close()
+        anissiaPicker = null
         beforeImport = null
         resumeAfterFileImport = null
         importInstance = -1
@@ -1198,6 +1239,8 @@ internal class ElevatePlayerPanel(
                 val state = vm.state.generatorState
                 val query = (state?.meta as? ResultEpisode)?.headerName
                     ?: (state?.meta as? ExtractorUri)?.headerName ?: state?.response?.name
+                anissiaImport.visibility = if (ElevateFeaturePrefs.enabled(ctx, ElevateFeature.ANISSIA_SUBTITLES) && !query.isNullOrBlank())
+                    View.VISIBLE else View.GONE
                 firstImport.visibility = if (providers && !query.isNullOrBlank())
                     View.VISIBLE else View.GONE
                 renderSubtitles()

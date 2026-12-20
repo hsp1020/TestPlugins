@@ -29,6 +29,8 @@ import android.util.LruCache
 import android.text.Spanned
 import android.view.View
 import android.view.ViewTreeObserver
+import android.view.LayoutInflater
+import com.lagradost.cloudstream3.LoadResponse
 import android.widget.AdapterView
 import android.widget.ArrayAdapter
 import android.widget.HeaderViewListAdapter
@@ -60,7 +62,8 @@ import java.util.Locale
  * Localize plugin subtitle groups before the native picker builds its originalName groups.
  * Keep each URL, headers and language code; the native picker still owns selection/options.
  */
-internal class SubtitleLanguageNormalizer(private val application: Application) :
+internal class SubtitleLanguageNormalizer(private val application: Application,
+    private val presentation: (LoadResponse) -> ElevateMetadataSwap.PlayerPresentation? = { null }) :
     Application.ActivityLifecycleCallbacks {
     private var host: FragmentActivity? = null
     private var fragment: GeneratorPlayer? = null
@@ -70,6 +73,45 @@ internal class SubtitleLanguageNormalizer(private val application: Application) 
     private val focusListener = ViewTreeObserver.OnWindowFocusChangeListener {
         fragment?.view?.post { inspectSingleOptionDialog() }
     }
+    private var anissiaFooter: TextView? = null
+    private var anissiaList: ListView? = null
+    private var anissiaPicker: ElevateAnissiaPicker? = null
+
+    private fun removeAnissiaFooter() {
+        anissiaFooter?.let { anissiaList?.removeFooterView(it) }
+        anissiaFooter = null
+        anissiaList = null
+    }
+
+    private fun attachAnissiaFooter(dialog: Dialog, f: GeneratorPlayer, vm: PlayerGeneratorViewModel) {
+        val list = dialog.findViewById<ListView>(R.id.sort_subtitles) ?: return
+        val enabled = ElevateFeaturePrefs.enabled(application, ElevateFeature.ANISSIA_SUBTITLES) &&
+            !ElevateFeaturePrefs.enabled(application, ElevateFeature.PLAYER_PANEL)
+        if (!enabled) { removeAnissiaFooter(); return }
+        if (anissiaList === list && anissiaFooter != null) return
+        removeAnissiaFooter()
+        if (anissiaRequest(vm, presentation) == null) return
+        val row = LayoutInflater.from(dialog.context).inflate(R.layout.sort_bottom_footer_add_choice, null) as TextView
+        row.text = anissiaImportLabel(dialog.context)
+        row.setOnClickListener {
+            val request = anissiaRequest(vm, presentation) ?: return@setOnClickListener
+            val instance = vm.state.instance
+            if (!ElevateFeaturePrefs.enabled(application, ElevateFeature.ANISSIA_SUBTITLES)) return@setOnClickListener
+            anissiaPicker?.close()
+            anissiaPicker = ElevateAnissiaPicker(f, request,
+                { fragment === f && vm.state.instance == instance }) { subtitle ->
+                val before = ElevateHostAccess.captureSubtitlePlayback(f)
+                runCatching { importAnissiaSubtitle(f, subtitle) }.onSuccess {
+                    markManualSubtitle(f, instance, subtitle)
+                    ElevateHostAccess.restoreSubtitlePlayback(f, before)
+                }.onFailure { android.util.Log.w("ElevateAnissia", "Native subtitle import failed", it) }
+            }.also { it.open() }
+        }
+        list.addFooterView(row, null, false)
+        anissiaList = list
+        anissiaFooter = row
+    }
+
     private var singleDialog: Dialog? = null
     private var singleGroups: ListView? = null
     private var singleOptions: ListView? = null
@@ -87,6 +129,7 @@ internal class SubtitleLanguageNormalizer(private val application: Application) 
             if (pendingDialogView !== view) return
             view.removeOnAttachStateChangeListener(this)
             pendingDialogView = null
+            removeAnissiaFooter()
             clearSingleOptionDialog()
             val f = fragment ?: return
             val vm = model ?: return
@@ -669,8 +712,9 @@ internal class SubtitleLanguageNormalizer(private val application: Application) 
                 decor.addOnAttachStateChangeListener(onDialogDetached)
             }
         }
-        if (singleDialog === dialog) return
         val vm = model ?: return
+        attachAnissiaFooter(dialog, f, vm)
+        if (singleDialog === dialog) return
         val list = dialog.findViewById<ListView>(R.id.sort_subtitles) ?: return
         val options = dialog.findViewById<ListView>(R.id.sort_subtitles_options) ?: return
         if (options.adapter == null) return
@@ -869,6 +913,9 @@ internal class SubtitleLanguageNormalizer(private val application: Application) 
         if (candidate != null && candidate !== fragment) return
         pendingDialogView?.removeOnAttachStateChangeListener(onDialogDetached)
         pendingDialogView = null
+        removeAnissiaFooter()
+        anissiaPicker?.close()
+        anissiaPicker = null
         clearSingleOptionDialog()
         focusTree?.takeIf { it.isAlive }?.removeOnWindowFocusChangeListener(focusListener)
         focusTree = null

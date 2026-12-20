@@ -569,9 +569,9 @@ class ElevatePlugin : Plugin() {
             skipController = null
         }
         if (enabled(ElevateFeature.SUBTITLE_LANGUAGE_NAMES) || panelEnabled ||
-            enabled(ElevateFeature.EXTERNAL_DOWNLOADS)) {
+            enabled(ElevateFeature.EXTERNAL_DOWNLOADS) || enabled(ElevateFeature.ANISSIA_SUBTITLES)) {
             if (subtitleLanguageNormalizer == null) {
-                subtitleLanguageNormalizer = SubtitleLanguageNormalizer(application).also { it.start() }
+                subtitleLanguageNormalizer = SubtitleLanguageNormalizer(application, ::playerPresentation).also { it.start() }
             }
         } else {
             subtitleLanguageNormalizer?.stop()
@@ -1125,7 +1125,7 @@ internal class NativeEpisodeOverlayHook(
         private val playerPanel: ElevatePlayerPanel? =
             if (playerPanelEnabled && overlay != null) ElevatePlayerPanel(
                 fragment, root, overlay, title, list, { selector }, { openWithoutPause() },
-                { instance, subtitle -> onManualSubtitle(fragment, instance, subtitle) }
+                { instance, subtitle -> onManualSubtitle(fragment, instance, subtitle) }, presentation
             ) else null
         private val nativePanelButtons = if (playerPanel != null) listOf(
             R.id.player_subtitle_offset_btt, R.id.player_sources_btt, R.id.player_tracks_btt
