@@ -7,28 +7,21 @@ import android.util.Base64
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import okhttp3.CacheControl
-import okhttp3.Call
-import okhttp3.Callback
-import okhttp3.Response
 import okhttp3.FormBody
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
-import java.io.IOException
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.concurrent.TimeUnit
-import kotlin.coroutines.resume
-import kotlin.coroutines.resumeWithException
 
 internal const val ANTIGRAVITY_MODEL = "gemini-3.5-flash-lite"
 
@@ -51,9 +44,6 @@ internal object ElevateAntigravityAuth {
         OkHttpClient.Builder().followRedirects(false).followSslRedirects(false)
             .retryOnConnectionFailure(false).callTimeout(30, TimeUnit.SECONDS).build()
     }
-    // Match GPT's generation read timeout; keep the existing 30-second overall
-    // deadline and the OAuth/quota client unchanged.
-    private val metadataHttp by lazy { http.newBuilder().readTimeout(480, TimeUnit.SECONDS).build() }
     val supported get() = storage.supported
     fun clientConfigured() = OAUTH_CLIENT_ID.isNotBlank()
     fun configured(ctx: Context) = storage.exists(ctx, RECORD)
@@ -194,30 +184,6 @@ internal object ElevateAntigravityAuth {
             .header("Authorization", "Bearer " + record.getString("access"))
             .cacheControl(CacheControl.Builder().noCache().noStore().build())
             .post(body.toString().toRequestBody("application/json".toMediaType())).build()
-    }
-
-    suspend fun metadata(ctx: Context, prompt: JSONObject, timing: TranslationPerformance): JSONObject {
-        val request = generationRequest(ctx, prompt, false)
-        return suspendCancellableCoroutine { continuation ->
-            val call = metadataHttp.newCall(request)
-            continuation.invokeOnCancellation { call.cancel() }
-            call.enqueue(object : Callback {
-                override fun onFailure(call: Call, e: IOException) {
-                    if (continuation.isActive) continuation.resumeWithException(e)
-                }
-                override fun onResponse(call: Call, response: Response) {
-                    try {
-                        val result = response.use {
-                            timing.headers()
-                            it.accountJson(4L * 1024 * 1024).also { timing.eof() }
-                        }
-                        if (continuation.isActive) continuation.resume(result)
-                    } catch (e: Exception) {
-                        if (continuation.isActive) continuation.resumeWithException(e)
-                    }
-                }
-            })
-        }
     }
 
     private fun revoke(refresh: String): Boolean =

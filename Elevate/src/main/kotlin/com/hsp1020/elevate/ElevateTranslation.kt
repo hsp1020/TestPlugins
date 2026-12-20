@@ -26,20 +26,70 @@ import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import org.json.JSONArray
 import org.json.JSONObject
 import okhttp3.FormBody
+import okhttp3.CacheControl
+import okhttp3.Call
+import okhttp3.Callback
+import okhttp3.Dispatcher
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.Response
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.RequestBody.Companion.toRequestBody
 import java.util.Locale
+import java.io.IOException
+import java.util.concurrent.TimeUnit
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 
 internal const val GEMINI_MODEL = "gemini-3.1-flash-lite"
 internal const val GEMINI_ENDPOINT = "https://generativelanguage.googleapis.com/v1beta/models/$GEMINI_MODEL:generateContent"
-private const val GEMINI_HTTP_PARALLELISM = 3
+internal const val GEMINI_HTTP_PARALLELISM = 15
 private const val NORMAL_HTTP_PARALLELISM = 6
 internal val geminiHttpGate = Semaphore(GEMINI_HTTP_PARALLELISM)
+
+// One generation dispatcher and connection pool for both Gemini modes.
+// Keep the host app's global HTTP client and OAuth control-plane client unchanged.
+internal val geminiClient by lazy {
+    OkHttpClient.Builder().dispatcher(Dispatcher().apply {
+        maxRequestsPerHost = GEMINI_HTTP_PARALLELISM
+    }).followRedirects(false).followSslRedirects(false)
+        // Match the existing long subtitle request timeouts. Do not replay a paid POST.
+        .retryOnConnectionFailure(false)
+        .readTimeout(480, TimeUnit.SECONDS).callTimeout(600, TimeUnit.SECONDS).build()
+}
+private val geminiMetadataClient by lazy {
+    geminiClient.newBuilder().readTimeout(480, TimeUnit.SECONDS)
+        .callTimeout(30, TimeUnit.SECONDS).build()
+}
+
+private suspend fun requestGeminiMetadata(request: Request, timing: TranslationPerformance): JSONObject {
+    return suspendCancellableCoroutine { continuation ->
+        val call = geminiMetadataClient.newCall(request)
+        continuation.invokeOnCancellation { call.cancel() }
+        call.enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) {
+                if (continuation.isActive) continuation.resumeWithException(e)
+            }
+            override fun onResponse(call: Call, response: Response) {
+                try {
+                    val result = response.use {
+                        timing.headers()
+                        it.accountJson(4L * 1024 * 1024).also { timing.eof() }
+                    }
+                    if (continuation.isActive) continuation.resume(result)
+                } catch (e: Exception) {
+                    if (continuation.isActive) continuation.resumeWithException(e)
+                }
+            }
+        })
+    }
+}
 
 // Request-local diagnostics only: no text, credentials, extra requests or event parsing.
 internal class TranslationPerformance(
@@ -607,24 +657,12 @@ internal class ElevateTranslation(
                     chunks.map { it.source.type.tag }.distinct().joinToString(","), false, encoded.length)
                 var outcome = "failed"
                 try {
-                    val message = if (antigravity) ElevateAntigravityAuth.metadata(context, payload, timing)
-                    else {
-                        val response = app.post(
-                            GEMINI_ENDPOINT,
-                            headers = mapOf("x-goog-api-key" to geminiKey),
-                            requestBody = encoded.toRequestBody("application/json".toMediaType()),
-                            cacheTime = 0, timeout = 30L)
-                        if (response.code !in 200..299) {
-                            outcome = "http-${response.code}"
-                            // Avoid a retry storm on invalid credentials or exhausted quota.
-                            if (response.code == 400 || response.code == 401 || response.code == 403 || response.code == 429)
-                                llmBlockedUntil = android.os.SystemClock.elapsedRealtime() + 60_000L
-                            return@withPermit emptyList()
-                        }
-                        val responseText = response.text
-                        timing.eof()
-                        JSONObject(responseText)
-                    }
+                    val request = if (antigravity) ElevateAntigravityAuth.generationRequest(context, payload, false)
+                    else Request.Builder().url(GEMINI_ENDPOINT)
+                        .header("x-goog-api-key", geminiKey)
+                        .cacheControl(CacheControl.Builder().noCache().noStore().build())
+                        .post(encoded.toRequestBody("application/json".toMediaType())).build()
+                    val message = requestGeminiMetadata(request, timing)
                     timing.geminiUsage(message.optJSONObject("usageMetadata"))
                     val candidate = message.optJSONArray("candidates")?.optJSONObject(0)
                         ?: return@withPermit emptyList()
@@ -730,9 +768,13 @@ internal class ElevateTranslation(
             }
         }
 
-        // Only GPT splits uncached metadata before the original request-size limits.
-        // Other engines keep their original sequential batch processing and HTTP gates.
-        fun slots(selected: TranslationEngine): Int = if (selected.isGpt) GPT_HTTP_PARALLELISM else 1
+        // GPT and Gemini split uncached metadata before the original request-size limits.
+        // Google/Papago keep their sequential batches and original HTTP gates.
+        fun slots(selected: TranslationEngine): Int = when {
+            selected.isGpt -> GPT_HTTP_PARALLELISM
+            selected.isLlm -> GEMINI_HTTP_PARALLELISM
+            else -> 1
+        }
         fun partition(group: List<Chunk>, start: Int, limit: Int): List<IntRange> {
             if (start >= group.size) return emptyList()
             if (limit == 1) return listOf(start until group.size)
@@ -806,7 +848,7 @@ internal class ElevateTranslation(
         if (batches.size > 1) {
             android.util.Log.i("ElevateTransPerf",
                 "event=METADATA_BATCH_PLAN engine=${run.engine} batches=${batches.size} items=${chunks.size} parallelism=${slots(run.engine)} batchItems=${batches.joinToString(",") { it.chunks.size.toString() }}")
-            if (run.engine.isGpt) {
+            if (run.engine.isLlm) {
                 val results = coroutineScope { batches.map { batch -> async { process(batch) } }.awaitAll() }
                 batches.forEachIndexed { index, batch -> collect(batch.chunks, results[index]) }
             } else {
