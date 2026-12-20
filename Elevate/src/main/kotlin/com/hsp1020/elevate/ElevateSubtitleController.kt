@@ -1512,7 +1512,6 @@ internal class ElevateSubtitleController(
         if (isOverlaySelection(target)) return
         bindPlayer()
         val id = sub.getId()
-        val prefix = Regex("""^\d+:""")
         var initial = true
         var early = false
         var retried = false
@@ -1526,22 +1525,18 @@ internal class ElevateSubtitleController(
             val player = observedPlayer ?: return@verify
             if (player !== target.playerView?.player) return@verify
             val ready = player.playbackState == Player.STATE_READY
-            for (group in player.currentTracks.groups) {
-                if (group.type != androidx.media3.common.C.TRACK_TYPE_TEXT) continue
-                for (i in 0 until group.length) {
-                    if (group.getTrackFormat(i).id?.replace(prefix, "") != id) continue
-                    if (group.isTrackSelected(i) && target.player.getCurrentPreferredSubtitle()?.url == sub.url) {
-                        if (ready) stopVerification()
-                    } else if (!retried && (ready || !early)) {
-                        // Correct the first mismatched track list before rendering. Keep
-                        // the READY retry if Media3 replaces it during preparation.
-                        early = true
-                        // The import may already have installed an override on a READY player.
-                        retried = ready && !initial
-                        runCatching { ElevateHostAccess.select(target, sub, if (retried) "readyRetry" else "verify") }
-                    }
-                    return@verify
-                }
+            val (group, index) = SubtitleLanguageNormalizer.textTracks(player.currentTracks)[id]
+                ?: return@verify
+            if (!group.isTrackSupported(index)) return@verify
+            if (group.isTrackSelected(index) && target.player.getCurrentPreferredSubtitle()?.url == sub.url) {
+                if (ready) stopVerification()
+            } else if (!retried && (ready || !early)) {
+                // Correct the first mismatched track list before rendering. Keep
+                // the READY retry if Media3 replaces it during preparation.
+                early = true
+                // The import may already have installed an override on a READY player.
+                retried = ready && !initial
+                runCatching { ElevateHostAccess.select(target, sub, if (retried) "readyRetry" else "verify") }
             }
         }
         verificationTimeout = refreshScope.launch {

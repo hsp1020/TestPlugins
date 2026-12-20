@@ -283,8 +283,11 @@ internal class EmbeddedSubtitleController(private val application: Application) 
         }.getOrDefault(false)
 
     private fun activeEmbedded(f: GeneratorPlayer, available: Map<String, Pair<Tracks.Group, Int>>): Set<SubtitleData> {
-        val embedded = model?.state?.subtitles.orEmpty().filter {
-            it.origin == SubtitleOrigin.EMBEDDED_IN_VIDEO && it.url in available
+        val embedded = model?.state?.subtitles.orEmpty().filter { sub ->
+            sub.origin == SubtitleOrigin.EMBEDDED_IN_VIDEO &&
+                available[sub.url]?.let { (group, index) ->
+                    SubtitleLanguageNormalizer.matchesEmbeddedFormat(sub, group.getTrackFormat(index))
+                } == true
         }.distinctBy { it.url }.toSet()
         if (embedded.isNotEmpty()) markActive(f, embedded)
         return embedded
@@ -347,6 +350,8 @@ internal class EmbeddedSubtitleController(private val application: Application) 
         }
         val (group, index) = available[target.getId()] ?: return
         if (!group.isTrackSupported(index)) return
+        if (target.origin == SubtitleOrigin.EMBEDDED_IN_VIDEO &&
+            !SubtitleLanguageNormalizer.matchesEmbeddedFormat(target, group.getTrackFormat(index))) return
         if (group.isTrackSelected(index) && selectedByHost(f) == target) return
         // Update both GeneratorPlayer and CS3IPlayer so onRenderFirst cannot
         // reapply a stale track. Never reload the video from a track callback.

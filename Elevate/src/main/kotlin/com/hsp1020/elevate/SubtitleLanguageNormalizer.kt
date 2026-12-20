@@ -6,6 +6,8 @@ import android.content.Context
 import android.net.Uri
 import com.lagradost.cloudstream3.mvvm.Resource
 import androidx.media3.common.C
+import androidx.media3.common.Format
+import androidx.media3.common.MimeTypes
 import androidx.media3.common.Tracks
 import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.Dispatchers
@@ -170,18 +172,39 @@ internal class SubtitleLanguageNormalizer(private val application: Application) 
         private val embeddedTrackPrefix = Regex("""^\d+:""")
 
         private const val ADDON_BASE = 1L shl 32
+        internal const val SYNTHETIC_TEXT_TRACK_PREFIX = "cs3:"
+
+        internal fun realTextTrackId(id: String?): String? =
+            id?.replace(embeddedTrackPrefix, "")?.takeIf { it.isNotBlank() }
+
         internal fun textTracks(tracks: Tracks?): Map<String, Pair<Tracks.Group, Int>> {
             if (tracks == null) return emptyMap()
             val index = LinkedHashMap<String, Pair<Tracks.Group, Int>>()
+            var groupIndex = 0
             for (group in tracks.groups) {
                 if (group.type != C.TRACK_TYPE_TEXT) continue
+                // Match CS3IPlayer: count every text group, even unsupported ones.
+                val textGroupIndex = groupIndex++
+                val supported = group.isSupported
                 for (i in 0 until group.length) {
-                    val id = group.getTrackFormat(i).id?.replace(embeddedTrackPrefix, "") ?: continue
-                    index.putIfAbsent(id, group to i)
+                    val id = realTextTrackId(group.getTrackFormat(i).id)
+                        ?: if (supported) "$SYNTHETIC_TEXT_TRACK_PREFIX$textGroupIndex:$i" else continue
+                    // Real container IDs remain usable by AutoSync even when playback
+                    // cannot render the track. A supported host track wins collisions.
+                    val previous = index[id]
+                    if (previous == null || (supported && !previous.first.isSupported))
+                        index[id] = group to i
                 }
             }
             return index
         }
+
+        // A positional host ID can be reused after the HLS track list changes.
+        // Embedded SubtitleData preserves the native label, language and MIME.
+        internal fun matchesEmbeddedFormat(sub: SubtitleData, format: Format): Boolean =
+            realTextTrackId(format.id) != null ||
+                (sub.languageCode == format.language && sub.nameSuffix == format.label.orEmpty() &&
+                    sub.mimeType == (format.sampleMimeType ?: MimeTypes.APPLICATION_SUBRIP))
 
         internal fun embeddedFlags(format: androidx.media3.common.Format?, description: String): Pair<Boolean, Boolean> {
             val sdh = (format?.roleFlags?.and(
@@ -305,7 +328,7 @@ internal class SubtitleLanguageNormalizer(private val application: Application) 
         ): Boolean {
             if (sub.origin != SubtitleOrigin.EMBEDDED_IN_VIDEO) return false
             val (group, index) = tracks[sub.url] ?: return false
-            return group.isTrackSupported(index)
+            return group.isTrackSupported(index) && matchesEmbeddedFormat(sub, group.getTrackFormat(index))
         }
 
         internal fun automaticSubtitle(
@@ -1058,6 +1081,9 @@ internal class SubtitleLanguageNormalizer(private val application: Application) 
         // modifyState is synchronized in CloudStream. Normalize the latest collection
         // inside the atomic update to avoid overwriting newly received subtitle URLs.
         val picker = PickerLanguages(application)
+        val syntheticTracks = if (panel && state.subtitles.any {
+                it.origin == SubtitleOrigin.EMBEDDED_IN_VIDEO && it.url.startsWith(SYNTHETIC_TEXT_TRACK_PREFIX)
+            }) textTracks(f.playerView?.player?.currentTracks) else emptyMap()
         vm.modifyState {
             if (instance != state.instance || subtitles.isEmpty()) return@modifyState this
             val before = subtitles
@@ -1079,7 +1105,16 @@ internal class SubtitleLanguageNormalizer(private val application: Application) 
                 }
                 localized
             }.let { items ->
-                if (!panel) items else items.filter { selectableInPlayer(it, picker.enabled) }.distinctBy {
+                if (!panel) items else items.filter { sub ->
+                    if (!selectableInPlayer(sub, picker.enabled)) false
+                    else if (sub.origin == SubtitleOrigin.EMBEDDED_IN_VIDEO &&
+                        sub.url.startsWith(SYNTHETIC_TEXT_TRACK_PREFIX)) {
+                        // Drop a stale row only when its current positional track is known.
+                        syntheticTracks[sub.url]?.let { (group, index) ->
+                            matchesEmbeddedFormat(sub, group.getTrackFormat(index))
+                        } ?: true
+                    } else true
+                }.distinctBy {
                     if (it.origin == SubtitleOrigin.EMBEDDED_IN_VIDEO) it.origin to it.url else it
                 }
             }

@@ -10,6 +10,7 @@ import androidx.annotation.OptIn
 import androidx.fragment.app.Fragment
 import androidx.fragment.app.FragmentActivity
 import androidx.fragment.app.FragmentManager
+import androidx.media3.common.C
 import androidx.media3.common.Format
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.Player
@@ -23,6 +24,7 @@ import com.lagradost.cloudstream3.R
 import com.lagradost.cloudstream3.ui.player.CustomSubtitleDecoderFactory
 import com.lagradost.cloudstream3.ui.player.GeneratorPlayer
 import com.lagradost.cloudstream3.ui.player.SubtitleCue
+import com.lagradost.cloudstream3.ui.player.SubtitleData
 import com.lagradost.cloudstream3.ui.player.SubtitleOffsetItemAdapter
 
 /** Recover the native sync list from the active renderer if CloudStream loses its shared decoder reference. */
@@ -117,7 +119,6 @@ internal class SubtitleSyncCueRepair(private val application: Application) : App
             TextRenderer::class.java.getDeclaredField("streamFormat")
                 .apply { isAccessible = true }
         }.getOrNull()
-        private val trackIdPrefix = Regex("^\\d+:")
         private val latestDecoderField = runCatching {
             CustomSubtitleDecoderFactory::class.java.getDeclaredField("latestDecoder").apply { isAccessible = true }
         }.getOrNull()
@@ -139,24 +140,53 @@ internal class SubtitleSyncCueRepair(private val application: Application) : App
             // Media3 CUES bypass the legacy decoder factory. Its last decoder may
             // still contain an entirely different subtitle (including another language).
             if (selected.mimeType == MimeTypes.APPLICATION_MEDIA3_CUES) return emptyList()
-            return validCues(rendererCues(active, selected.getId()))
+            return validCues(rendererCues(active, selected))
         }
 
-        private fun rendererCues(exo: ExoPlayer, selectedId: String): List<SubtitleCue> {
+        private fun rendererCues(exo: ExoPlayer, selected: SubtitleData): List<SubtitleCue> {
+            val selectedId = selected.getId()
             val field = decoderField ?: return emptyList()
             return runCatching {
+                val syntheticFormat = if (
+                    selectedId.startsWith(SubtitleLanguageNormalizer.SYNTHETIC_TEXT_TRACK_PREFIX)
+                ) {
+                    val tracks = exo.currentTracks
+                    val (group, index) = SubtitleLanguageNormalizer.textTracks(tracks)[selectedId]
+                        ?: return@runCatching emptyList()
+                    val candidate = group.getTrackFormat(index)
+                    if (SubtitleLanguageNormalizer.realTextTrackId(candidate.id) != null) null
+                    else {
+                        if (!group.isTrackSupported(index) || !group.isTrackSelected(index) ||
+                            !SubtitleLanguageNormalizer.matchesEmbeddedFormat(selected, candidate))
+                            return@runCatching emptyList()
+                        // A synthetic ID exists only in the host picker. Media3 passes the
+                        // selected TrackGroup's Format instance to its renderer and decoder.
+                        // Refuse ambiguous or stale matches rather than equating null IDs.
+                        val matches = tracks.groups.sumOf { other ->
+                            if (other.type != C.TRACK_TYPE_TEXT) 0
+                            else (0 until other.length).count { other.getTrackFormat(it) === candidate }
+                        }
+                        if (matches != 1) return@runCatching emptyList()
+                        candidate
+                    }
+                } else null
+                fun matches(format: Format): Boolean =
+                    if (syntheticFormat != null) format === syntheticFormat
+                    else SubtitleLanguageNormalizer.realTextTrackId(format.id) == selectedId
+
                 for (index in 0 until exo.rendererCount) {
                     val renderer = exo.getRenderer(index) as? TextRenderer ?: continue
                     val format = formatField?.get(renderer) as? Format ?: continue
-                    if (format.sampleMimeType == MimeTypes.APPLICATION_MEDIA3_CUES ||
-                        format.id?.replace(trackIdPrefix, "") != selectedId) continue
+                    if (format.sampleMimeType == MimeTypes.APPLICATION_MEDIA3_CUES || !matches(format)) continue
                     val factory = AssDrawingFix.nativeDecoderFactory(field.get(renderer)) ?: continue
                     // The renderer can have switched streams before its legacy decoder is replaced.
                     val decoder = latestDecoderField?.get(factory) as? java.lang.ref.WeakReference<*>
                     val parser = decoder?.get() ?: continue
                     val decoderFormat = decoderFormatField?.get(parser) as? Format ?: continue
-                    if (decoderFormat.id?.replace(trackIdPrefix, "") != selectedId) continue
+                    if (!matches(decoderFormat)) continue
                     val cues = factory.getSubtitleCues()?.toList().orEmpty()
+                    if (syntheticFormat != null && (formatField.get(renderer) !== format ||
+                            latestDecoderField.get(factory) !== decoder)) continue
                     if (cues.isNotEmpty()) return@runCatching cues
                 }
                 emptyList()
