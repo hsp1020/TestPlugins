@@ -1,7 +1,6 @@
 package com.hsp1020.elevate
 
 import android.net.Uri
-import android.util.Log
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -160,7 +159,6 @@ internal object ElevateAnissiaSearch {
     private const val API = "https://api.anissia.net"
     private const val UA = "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
     private const val MAX_HTML = 2 * 1024 * 1024
-    private const val TAG = "ElevateAnissia"
     private val linkExt = Regex("""(?i)\.(ass|ssa|srt|vtt|zip)(?:[?#]|$)""")
     private val attachment = Regex("""(?i)(?:encodedAttachFileUrl|attachFileUrl)["']?\s*[:=]\s*["']([^"']+)["']""")
     private val directLink = Regex("""(?i)https?://[^\s"'<>\\]+?\.(?:ass|ssa|srt|vtt|zip)(?![\w.])(?:\?[^\s"'<>\\]*)?""")
@@ -199,14 +197,38 @@ internal object ElevateAnissiaSearch {
         } ?: return emptyList()
         return (0 until a.length()).mapNotNull { a.optJSONObject(it) }
     }
-    private fun json(url: String, referrer: String = "$BASE/"): JSONObject = JSONObject(Jsoup.connect(url).userAgent(UA)
-        .header("Accept", "application/json").referrer(referrer)
-        .timeout(8000).maxBodySize(MAX_HTML).ignoreContentType(true).execute().body())
-    private fun document(url: String, referrer: String = url, xml: Boolean = false): Document {
+    private fun json(url: String, referrer: String = "$BASE/", trace: AnissiaTrace): JSONObject {
+        val started = System.nanoTime()
+        val host = AnissiaTrace.host(url)
+        return try {
+            val response = Jsoup.connect(url).userAgent(UA)
+                .header("Accept", "application/json").referrer(referrer)
+                .timeout(8000).maxBodySize(MAX_HTML).ignoreContentType(true).execute()
+            val body = response.body()
+            trace.event("SEARCH_HTTP", "kind=json host=$host status=${response.statusCode()} chars=${body.length} ms=${(System.nanoTime()-started)/1000000}")
+            JSONObject(body)
+        } catch (e: CancellationException) { throw e }
+        catch (e: Exception) {
+            trace.failure("SEARCH_HTTP_FAILED", e, "kind=json host=$host status=${(e as? org.jsoup.HttpStatusException)?.statusCode} ms=${(System.nanoTime()-started)/1000000}")
+            throw e
+        }
+    }
+    private fun document(url: String, referrer: String = url, xml: Boolean = false, trace: AnissiaTrace): Document {
+        val started = System.nanoTime()
+        val host = AnissiaTrace.host(url)
         val conn = Jsoup.connect(url).userAgent(UA).referrer(referrer)
             .timeout(8000).maxBodySize(MAX_HTML).ignoreContentType(true)
         if (xml) conn.parser(Parser.xmlParser())
-        return conn.get()
+        return try {
+            val response = conn.execute()
+            val doc = response.parse()
+            trace.event("SEARCH_HTTP", "kind=${if (xml) "xml" else "html"} host=$host finalHost=${AnissiaTrace.host(doc.location())} status=${response.statusCode()} ms=${(System.nanoTime()-started)/1000000}")
+            doc
+        } catch (e: CancellationException) { throw e }
+        catch (e: Exception) {
+            trace.failure("SEARCH_HTTP_FAILED", e, "kind=html host=$host status=${(e as? org.jsoup.HttpStatusException)?.statusCode} ms=${(System.nanoTime()-started)/1000000}")
+            throw e
+        }
     }
     private fun work(item: JSONObject): Work? {
         val id = item.optLong("animeNo")
@@ -216,19 +238,19 @@ internal object ElevateAnissiaSearch {
     }
     private fun works(raw: JSONObject): List<Work> = array(raw.opt("data")).mapNotNull(::work)
 
-    private suspend fun catalogue(title: String): List<Work> {
+    private suspend fun catalogue(title: String, trace: AnissiaTrace): List<Work> {
         currentCoroutineContext().ensureActive()
         val key = title.trim()
         ElevateMetadataDiskCache.read("anissia_title", key)?.let {
-            bestEffort { works(JSONObject(it.body)) }?.takeIf { it.isNotEmpty() }?.let { return it }
+            bestEffort { works(JSONObject(it.body)) }?.takeIf { it.isNotEmpty() }?.let { trace.event("CATALOGUE_CACHE", "hit=true works=${it.size}"); return it }
         }
-        val data = bestEffort { json("$API/anime/list/0?q=${enc(key)}") }
+        val data = bestEffort { json("$API/anime/list/0?q=${enc(key)}", trace = trace) }
         val list = data?.let(::works).orEmpty()
         if (list.isNotEmpty()) {
             ElevateMetadataDiskCache.write("anissia_title", key, data.toString(), 6 * 60 * 60 * 1000L)
             return list
         }
-        val suggestions = bestEffort { json("$API/anime/autocorrect?q=${enc(key)}").optJSONArray("data") }
+        val suggestions = bestEffort { json("$API/anime/autocorrect?q=${enc(key)}", trace = trace).optJSONArray("data") }
             ?: return emptyList()
         val resolved = JSONArray()
         for (i in 0 until minOf(suggestions.length(), 6)) {
@@ -238,7 +260,7 @@ internal object ElevateAnissiaSearch {
             val id = item?.optLong("animeNo")?.takeIf { it > 0 }
                 ?: Regex("""^\s*(\d+)""").find(value)?.groupValues?.getOrNull(1)?.toLongOrNull()
                 ?: continue
-            val detail = bestEffort { json("$API/anime/animeNo/$id").optJSONObject("data") }
+            val detail = bestEffort { json("$API/anime/animeNo/$id", trace = trace).optJSONObject("data") }
             if (detail != null && work(detail) != null) resolved.put(detail)
         }
         val fallback = JSONObject().put("data", resolved)
@@ -247,7 +269,7 @@ internal object ElevateAnissiaSearch {
         }
     }
 
-    private suspend fun resolve(request: Request, query: String): Work? {
+    private suspend fun resolve(request: Request, query: String, trace: AnissiaTrace): Work? {
         suspend fun find(names: List<String>, year: Int?): Work? {
             val seen = hashSetOf<String>()
             val candidates = linkedMapOf<Long, Pair<Work, Int>>()
@@ -257,7 +279,9 @@ internal object ElevateAnissiaSearch {
                 for (options in variants) {
                     val q = options.getOrNull(index) ?: continue
                     if (seen.size >= 12 || !seen.add(AnissiaTitle.norm(q))) continue
-                    for (w in catalogue(q)) {
+                    val found = catalogue(q, trace)
+                    trace.event("CATALOGUE_QUERY", "ordinal=${seen.size} length=${q.length} works=${found.size}")
+                    for (w in found) {
                         if (request.explicitYear && request.year != null && w.year != request.year) continue
                         val requested = AnissiaTitle.split(query)
                         val candidatesParts = listOf(AnissiaTitle.split(w.title), AnissiaTitle.split(w.original))
@@ -270,22 +294,27 @@ internal object ElevateAnissiaSearch {
                     val ranked = candidates.values.sortedByDescending { it.second }
                     val top = ranked.firstOrNull()
                     if (top != null && top.second >= 120 &&
-                        (ranked.size == 1 || top.second > ranked[1].second)) return top.first
+                        (ranked.size == 1 || top.second > ranked[1].second)) {
+                        trace.event("CATALOGUE_MATCH", "id=${top.first.id} year=${top.first.year} score=${top.second} candidates=${ranked.size} early=true")
+                        return top.first
+                    }
                 }
             }
             val ranked = candidates.values.sortedByDescending { it.second }
             val top = ranked.firstOrNull() ?: return null
-            return top.first.takeIf { ranked.size == 1 || top.second - ranked[1].second >= 8 }
+            return top.first.takeIf { ranked.size == 1 || top.second - ranked[1].second >= 8 }.also {
+                trace.event("CATALOGUE_MATCH", "accepted=${it != null} id=${top.first.id} year=${top.first.year} score=${top.second} candidates=${ranked.size} runnerUp=${ranked.getOrNull(1)?.second}")
+            }
         }
         // Only already available metadata is used. Never request TMDB or another
         // metadata service merely to find an Anissia year or title.
         return find(if (query == request.title) listOf(query) + request.aliases else listOf(query), request.year)
     }
 
-    private fun makers(work: Work, episode: Int?): List<Maker> {
-        val endpoint = bestEffort { json("$API/anime/caption/animeNo/${work.id}").opt("data") }
+    private fun makers(work: Work, episode: Int?, trace: AnissiaTrace): List<Maker> {
+        val endpoint = bestEffort { json("$API/anime/caption/animeNo/${work.id}", trace = trace).opt("data") }
         val captions = array(endpoint).ifEmpty {
-            val detail = bestEffort { json("$API/anime/animeNo/${work.id}").optJSONObject("data") }
+            val detail = bestEffort { json("$API/anime/animeNo/${work.id}", trace = trace).optJSONObject("data") }
             array(detail?.opt("captions"))
         }
         return captions.mapNotNull { item ->
@@ -294,7 +323,7 @@ internal object ElevateAnissiaSearch {
             val latest = raw.toDoubleOrNull()?.toInt() ?: AnissiaTitle.episodeLabel(raw)
             if (episode != null && latest != null && latest < episode) return@mapNotNull null
             Maker(item.optString("name").ifBlank { "Anissia" }, site, latest)
-        }.distinctBy { it.site.trimEnd('/') to it.name }.take(8)
+        }.distinctBy { it.site.trimEnd('/') to it.name }.take(8).also { trace.event("MAKERS_FILTER", "registered=${captions.size} accepted=${it.size} episode=$episode") }
     }
 
     private fun filename(url: String): String = bestEffort {
@@ -320,7 +349,7 @@ internal object ElevateAnissiaSearch {
     }
 
     // Index links are ranked before fetching full posts. The initial registered URL is always tried.
-    private fun index(maker: Maker, title: String): List<Pair<String, String>> {
+    private fun index(maker: Maker, title: String, trace: AnissiaTrace): List<Pair<String, String>> {
         val uri = Uri.parse(maker.site)
         val host = uri.host.orEmpty()
         val origin = "${uri.scheme}://${uri.encodedAuthority}"
@@ -332,7 +361,7 @@ internal object ElevateAnissiaSearch {
         if (host in setOf("blog.naver.com", "m.blog.naver.com")) {
             val blog = uri.getQueryParameter("blogId") ?: uri.pathSegments.firstOrNull()
             if (!blog.isNullOrBlank() && blog != "PostView.naver") {
-                val root = bestEffort { json("https://m.blog.naver.com/api/blogs/${enc(blog)}/search/post?query=${enc(title)}&page=1", "https://m.blog.naver.com/${enc(blog)}") }
+                val root = bestEffort { json("https://m.blog.naver.com/api/blogs/${enc(blog)}/search/post?query=${enc(title)}&page=1", "https://m.blog.naver.com/${enc(blog)}", trace) }
                 val items = root?.optJSONObject("result")?.let { it.optJSONArray("items") ?: it.optJSONArray("list") }
                 array(items).forEach {
                     val log = it.optString("logNo").ifBlank { it.optString("logNoStr") }
@@ -342,14 +371,14 @@ internal object ElevateAnissiaSearch {
                 // The archive can contain bundled episodes absent from recent search results.
                 if (links.none { AnissiaTitle.sameTitle(title, it.value) }) {
                     val recent = bestEffort { json("https://m.blog.naver.com/api/blogs/${enc(blog)}/post-list?categoryNo=0&itemCount=30&page=1",
-                        "https://m.blog.naver.com/${enc(blog)}") }
+                        "https://m.blog.naver.com/${enc(blog)}", trace) }
                     array(recent?.optJSONObject("result")?.optJSONArray("items")).forEach {
                         val log = it.optString("logNo")
                         if (log.isNotBlank()) add("https://m.blog.naver.com/$blog/$log",
                             Jsoup.parse(it.optString("titleWithInspectMessage").ifBlank { it.optString("title") }).text())
                     }
                     bestEffort {
-                        document("https://rss.blog.naver.com/${enc(blog)}.xml", maker.site, true)
+                        document("https://rss.blog.naver.com/${enc(blog)}.xml", maker.site, true, trace)
                             .select("item").forEach { add(it.selectFirst("link")?.text(), it.selectFirst("title")?.text().orEmpty()) }
                     }
                 }
@@ -357,17 +386,18 @@ internal object ElevateAnissiaSearch {
         } else if (host.endsWith(".tistory.com") || host.contains(".blogspot.")) {
             val search = if (host.endsWith(".tistory.com")) "$origin/search/${enc(title).replace("+", "%20")}"
                 else "$origin/search?q=${enc(title)}"
-            bestEffort { document(search, maker.site).select("a[href]").forEach { add(it.absUrl("href"), it.text()) } }
+            bestEffort { document(search, maker.site, trace = trace).select("a[href]").forEach { add(it.absUrl("href"), it.text()) } }
             if (links.isEmpty() && host.endsWith(".tistory.com")) bestEffort {
-                document("$origin/rss", maker.site, true).select("item").forEach {
+                document("$origin/rss", maker.site, true, trace).select("item").forEach {
                     add(it.selectFirst("link")?.text(), it.selectFirst("title")?.text().orEmpty())
                 }
             }
         }
-        return links.toList()
+        return links.toList().also { trace.event("MAKER_INDEX", "host=$host links=${it.size}") }
     }
 
-    private suspend fun discover(maker: Maker, work: Work, episode: Int?, season: Int?): List<Hit> {
+    private suspend fun discover(maker: Maker, work: Work, episode: Int?, season: Int?, trace: AnissiaTrace): List<Hit> {
+        trace.event("MAKER_START", "host=${AnissiaTrace.host(maker.site)} creator=${maker.name.filter { it.isLetterOrDigit() || it in " _-." }.take(60)} episode=$episode latest=${maker.latest}")
         val titles = listOf(work.title, work.original).filter { it.isNotBlank() }
         fun titleOk(text: String): Boolean {
             if (!AnissiaEpisodeEvidence.matchesSeason(text, season)) return false
@@ -390,6 +420,7 @@ internal object ElevateAnissiaSearch {
         val seen = hashSetOf<String>()
         val result = linkedMapOf<String, Hit>()
         var matchingPage: String? = null
+        var failedPages = 0
         val deadline = System.nanoTime() + 32_000_000_000L
         fun enqueue(url: String, label: String, forced: Int = 0) {
             if (!sameSite(maker.site, url) || isFile(url)) return
@@ -405,12 +436,16 @@ internal object ElevateAnissiaSearch {
             if (next == null) {
                 if (indexed) break
                 indexed = true
-                index(maker, work.title).forEach { (url, label) -> enqueue(url, label) }
+                index(maker, work.title, trace).forEach { (url, label) -> enqueue(url, label) }
                 continue
             }
             queue.remove(next)
             if (!seen.add(next)) continue
-            val doc = bestEffort { document(next, maker.site) } ?: continue
+            val doc = bestEffort { document(next, maker.site, trace = trace) } ?: run {
+                failedPages++
+                trace.event("MAKER_PAGE_RESULT", "host=${AnissiaTrace.host(next)} page=${seen.size} reason=fetch_failed")
+                null
+            } ?: continue
             val page = webUrl(doc.location()) ?: next
             val heading = doc.selectFirst("h1")?.text().orEmpty()
             val context = "${doc.title()} $heading"
@@ -420,20 +455,29 @@ internal object ElevateAnissiaSearch {
             val pageMatches = postTitles.any { AnissiaTitle.episodeMatch(it, episode, season) }
             val bundled = postTitles.any { AnissiaEpisodeEvidence.bundled(AnissiaEpisodeEvidence.spans(it)) }
             if (pageMatches && matchingPage == null) matchingPage = page
+            var offered = 0
+            var protectedOffered = 0
+            var wrongEpisode = 0
+            var combined = 0
+            var ambiguousBundle = 0
+            var unverified = 0
+            val before = result.size
             fun offer(url: String, label: String, browser: Boolean = false) {
+                offered++
+                if (browser) protectedOffered++
                 val file = filename(url)
                 val name = file.takeIf { linkExt.containsMatchIn(it) } ?: label.ifBlank { file.ifBlank { work.title } }
                 val evidence = AnissiaEpisodeEvidence.spans(file).ifEmpty { AnissiaEpisodeEvidence.spans(label) }
                 val matches = AnissiaEpisodeEvidence.match(evidence, episode, season)
-                if (episode != null && evidence.isNotEmpty() && !matches) return
+                if (episode != null && evidence.isNotEmpty() && !matches) { wrongEpisode++; return }
                 // A range/list in a ZIP is useful, but a combined ASS/SRT cannot be split by episode.
                 val archive = file.endsWith(".zip", true) || label.endsWith(".zip", true)
                 val fileMatches = AnissiaEpisodeEvidence.single(evidence, episode, season) ||
                     (archive && evidence.isNotEmpty() && matches)
-                if (episode != null && AnissiaEpisodeEvidence.bundled(evidence) && !archive) return
-                if (bundled && episode != null && !fileMatches) return
+                if (episode != null && AnissiaEpisodeEvidence.bundled(evidence) && !archive) { combined++; return }
+                if (bundled && episode != null && !fileMatches) { ambiguousBundle++; return }
                 val verified = pageMatches || (titleOk("$name $file") && (episode == null || fileMatches))
-                if (!verified) return
+                if (!verified) { unverified++; return }
                 result.putIfAbsent(url, Hit(name, maker.name, page, if (browser) null else url, browser))
             }
             // This identifies a site-provided download control, not a downloadable URL.
@@ -468,14 +512,15 @@ internal object ElevateAnissiaSearch {
                 directLink.findAll(html).forEach { absolute(page, it.value)?.let { u -> offer(u, filename(u)) } }
                 drive.findAll(html).forEach { absolute(page, it.value)?.let { u -> if (isDrive(u)) offer(u, "") } }
             }
+            trace.event("MAKER_PAGE_RESULT", "host=${AnissiaTrace.host(page)} page=${seen.size} titleMatched=${postTitles.isNotEmpty()} episodeMatched=$pageMatches bundled=$bundled offered=$offered protected=$protectedOffered wrongEpisode=$wrongEpisode combined=$combined ambiguousBundle=$ambiguousBundle unverified=$unverified accepted=${result.size-before} queued=${queue.size}")
             if (result.isNotEmpty()) break
             // Search the author's archive before spending the entire page budget on unrelated recent posts.
             if (!indexed && seen.size == 1) {
                 indexed = true
-                index(maker, work.title).forEach { (url, label) -> enqueue(url, label) }
+                index(maker, work.title, trace).forEach { (url, label) -> enqueue(url, label) }
             }
         }
-        Log.d(TAG, "MAKER_RESULT creator=${maker.name} episode=$episode pages=${seen.size} rows=${result.size}")
+        trace.event("MAKER_RESULT", "host=${AnissiaTrace.host(maker.site)} episode=$episode pages=${seen.size} failed=$failedPages rows=${result.size} fallback=${result.isEmpty()} verifiedPost=${matchingPage != null} deadline=${System.nanoTime() >= deadline} queued=${queue.size}")
         // A registered creator is still a valid user-selectable source when attachment extraction fails.
         // Never pretend that a file was found: open the verified post or the registered blog.
         return result.values.take(12).ifEmpty {
@@ -507,20 +552,20 @@ internal object ElevateAnissiaSearch {
             yearSource = request.fallbackYear?.let { "WORK_METADATA" })
     }
 
-    suspend fun search(input: Request, query: String): List<Hit> = withContext(Dispatchers.IO) {
-        if (query.isBlank()) return@withContext emptyList()
+    suspend fun search(input: Request, query: String, trace: AnissiaTrace = AnissiaTrace()): List<Hit> = withContext(Dispatchers.IO) {
+        if (query.isBlank()) { trace.event("SEARCH_NO_WORK", "reason=blank_query"); return@withContext emptyList() }
         val request = cachedHints(input)
-        Log.i(TAG, "SEARCH_REQUEST season=${request.season} episode=${request.episode} year=${request.year} source=${if (request.explicitYear) "USER" else request.yearSource} aliases=${request.aliases.size}")
-        val work = resolve(request, query) ?: run {
-            Log.d(TAG, "SEARCH_NO_WORK season=${request.season} episode=${request.episode} year=${request.year}")
+        trace.event("SEARCH_REQUEST", "season=${request.season} episode=${request.episode} year=${request.year} source=${if (request.explicitYear) "USER" else request.yearSource} aliases=${request.aliases.size}")
+        val work = resolve(request, query, trace) ?: run {
+            trace.event("SEARCH_NO_WORK", "season=${request.season} episode=${request.episode} year=${request.year}")
             return@withContext emptyList()
         }
-        val makers = makers(work, request.episode)
-        Log.d(TAG, "SEARCH_WORK id=${work.id} episode=${request.episode} makers=${makers.size}")
+        val makers = makers(work, request.episode, trace)
+        trace.event("SEARCH_WORK", "id=${work.id} year=${work.year} episode=${request.episode} makers=${makers.size}")
         val permits = Semaphore(3)
         coroutineScope {
-            makers.map { maker -> async {
-                permits.withPermit { discover(maker, work, request.episode, request.season) }
+            makers.mapIndexed { makerIndex, maker -> async {
+                permits.withPermit { discover(maker, work, request.episode, request.season, trace.child("maker-$makerIndex")) }
             } }.awaitAll().flatten().distinctBy { Triple(it.creator, it.url ?: it.page, it.label) }
         }
     }

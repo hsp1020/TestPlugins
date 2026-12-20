@@ -48,6 +48,19 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.delay
+import android.os.Build
+import android.os.SystemClock
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import android.view.MotionEvent
+import android.webkit.ConsoleMessage
+import android.webkit.RenderProcessGoneDetail
+import android.webkit.WebViewRenderProcess
+import android.webkit.WebViewRenderProcessClient
+import android.webkit.SslErrorHandler
+import android.net.http.SslError
+import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -61,6 +74,27 @@ import java.nio.charset.CodingErrorAction
 import java.security.MessageDigest
 import java.util.Locale
 import java.util.zip.ZipInputStream
+
+/** One picker trace, shared by concurrent search and download jobs. Never log URL paths,
+ * query strings, cookies, subtitle bodies, exception messages or raw JS console messages. */
+internal class AnissiaTrace private constructor(private val id: String, private val start: Long, private val flow: String) {
+    constructor() : this(java.util.UUID.randomUUID().toString().take(8), SystemClock.elapsedRealtime(), "picker")
+    fun child(name: String) = AnissiaTrace(id, start, "$flow/$name")
+    fun event(name: String, detail: String = "") {
+        Log.i("ElevateAnissia", "$name trace=$id flow=$flow elapsedMs=${SystemClock.elapsedRealtime() - start} $detail")
+    }
+    fun failure(name: String, error: Throwable, detail: String = "") {
+        val chain = generateSequence(error) { it.cause?.takeUnless { cause -> cause === it } }
+            .take(5).joinToString("/") { it.javaClass.simpleName }
+        val frame = error.stackTrace.firstOrNull()?.let { "${it.className}.${it.methodName}:${it.lineNumber}" }
+        event(name, "$detail type=$chain frame=$frame")
+    }
+    companion object {
+        private val hostPattern = Regex("[a-zA-Z0-9.:-]{1,253}")
+        fun host(url: String?): String = runCatching { Uri.parse(url.orEmpty()).host }
+            .getOrNull()?.takeIf { it.matches(hostPattern) } ?: "-"
+    }
+}
 
 /** Localized menu label; the provider name remains unchanged. */
 internal fun anissiaImportLabel(context: Context): String =
@@ -200,9 +234,10 @@ private object AnissiaFiles {
         return ext to text.toByteArray(Charsets.UTF_8)
     }
 
-    private suspend fun unpack(bytes: ByteArray, episode: Int?, season: Int?, strict: Boolean = true): Pair<String, ByteArray>? {
+    private suspend fun unpack(bytes: ByteArray, episode: Int?, season: Int?, strict: Boolean = true, trace: AnissiaTrace): Pair<String, ByteArray>? {
+        trace.event("SUBTITLE_EXTRACT_START", "bytes=${bytes.size} season=$season episode=$episode strict=$strict")
         if (bytes.size < 4 || bytes[0] != 'P'.code.toByte() || bytes[1] != 'K'.code.toByte())
-            return textSubtitle(bytes)
+            return textSubtitle(bytes).also { trace.event("SUBTITLE_EXTRACT_RESULT", "archive=false valid=${it != null} format=${it?.first}") }
         val candidates = mutableListOf<Pair<String, Pair<String, ByteArray>>>()
         var expanded = 0
         var count = 0
@@ -221,20 +256,23 @@ private object AnissiaFiles {
                 zip.closeEntry()
             }
         }
+        trace.event("SUBTITLE_ARCHIVE", "entries=$count expanded=$expanded candidates=${candidates.size}")
         if (candidates.size == 1) {
             val only = candidates.single()
             val evidence = AnissiaEpisodeEvidence.fileSpans(only.first)
             return only.second.takeUnless {
                 strict && episode != null && evidence.isNotEmpty() &&
                     !AnissiaEpisodeEvidence.single(evidence, episode, season)
-            }
+            }.also { trace.event("SUBTITLE_EXTRACT_RESULT", "archive=true valid=${it != null} candidates=1 episodeEvidence=${evidence.isNotEmpty()} format=${it?.first}") }
         }
         val matched = candidates.filter {
             episode == null || AnissiaEpisodeEvidence.single(AnissiaEpisodeEvidence.fileSpans(it.first), episode, season)
         }
         // Multiple different files may represent different episodes or cuts; don't guess.
-        return matched.singleOrNull()?.second
-            ?: matched.distinctBy { digest(it.second.second) }.singleOrNull()?.second
+        return (matched.singleOrNull()?.second
+            ?: matched.distinctBy { digest(it.second.second) }.singleOrNull()?.second).also {
+            trace.event("SUBTITLE_EXTRACT_RESULT", "archive=true valid=${it != null} candidates=${candidates.size} matched=${matched.size} format=${it?.first}")
+        }
     }
 
     private fun dir(ctx: Context) = File(ctx.cacheDir, "elevate-anissia").apply { mkdirs() }
@@ -270,14 +308,15 @@ private object AnissiaFiles {
         return track(file, creator)
     }
 
-    suspend fun cachedTrack(ctx: Context, hit: ElevateAnissiaSearch.Hit, request: ElevateAnissiaSearch.Request): SubtitleData? =
-        withContext(Dispatchers.IO) { cached(ctx, cacheKey(hit, request))?.let { track(it, hit.creator) } }
+    suspend fun cachedTrack(ctx: Context, hit: ElevateAnissiaSearch.Hit, request: ElevateAnissiaSearch.Request, trace: AnissiaTrace): SubtitleData? =
+        withContext(Dispatchers.IO) { cached(ctx, cacheKey(hit, request))?.let { track(it, hit.creator) }.also { trace.event("CACHE_LOOKUP", "hit=${it != null} browser=true") } }
 
-    suspend fun direct(ctx: Context, hit: ElevateAnissiaSearch.Hit, request: ElevateAnissiaSearch.Request): SubtitleData? =
+    suspend fun direct(ctx: Context, hit: ElevateAnissiaSearch.Hit, request: ElevateAnissiaSearch.Request, trace: AnissiaTrace): SubtitleData? =
         withContext(Dispatchers.IO) {
             val key = cacheKey(hit, request)
-            cached(ctx, key)?.let { return@withContext track(it, hit.creator) }
-            val url = hit.url ?: return@withContext null
+            cached(ctx, key)?.let { trace.event("CACHE_LOOKUP", "hit=true browser=false"); return@withContext track(it, hit.creator) }
+            trace.event("CACHE_LOOKUP", "hit=false browser=false")
+            val url = hit.url ?: run { trace.event("DOWNLOAD_RESULT", "mode=direct reason=missing_url"); return@withContext null }
             // Google Drive's public file-view links are HTML. Use its documented web download link.
             val uri = Uri.parse(url)
             val resolved = if (uri.host == "drive.google.com" && uri.pathSegments.firstOrNull() == "file" &&
@@ -285,20 +324,23 @@ private object AnissiaFiles {
                 Uri.parse("https://drive.google.com/uc").buildUpon().appendQueryParameter("export", "download")
                     .appendQueryParameter("id", it).build().toString()
             } ?: url else url
+            trace.event("DOWNLOAD_START", "mode=direct host=${AnissiaTrace.host(resolved)}")
             val payload = ElevateSubtitleLoader.readBytes(resolved, mapOf("Referer" to hit.page),
                 MAX_BYTES, hit.page)
-            val material = unpack(payload, request.episode, request.season) ?: return@withContext null
-            store(ctx, material, key, hit.creator)
+            trace.event("DOWNLOAD_RESULT", "mode=direct bytes=${payload.size}")
+            val material = unpack(payload, request.episode, request.season, trace = trace) ?: return@withContext null
+            store(ctx, material, key, hit.creator).also { trace.event("CACHE_STORE", "format=${material.first} bytes=${material.second.size}") }
         }
 
     /** Download initiated by the user's normal interaction with a loaded website.
      * Cookies are read separately per redirect origin, never copied across hosts. */
     suspend fun browser(ctx: Context, url: String, agent: String, creator: String,
-        request: ElevateAnissiaSearch.Request, hit: ElevateAnissiaSearch.Hit?): SubtitleData? =
+        request: ElevateAnissiaSearch.Request, hit: ElevateAnissiaSearch.Hit?, trace: AnissiaTrace): SubtitleData? =
         withContext(Dispatchers.IO) {
-            var next = ElevateAnissiaSearch.webUrl(url) ?: return@withContext null
+            var next = ElevateAnissiaSearch.webUrl(url) ?: run { trace.event("DOWNLOAD_RESULT", "mode=browser reason=invalid_url"); return@withContext null }
             val cookieManager = CookieManager.getInstance()
-            repeat(6) {
+            repeat(6) { hop ->
+                trace.event("DOWNLOAD_REQUEST", "hop=$hop host=${AnissiaTrace.host(next)}")
                 currentCoroutineContext().ensureActive()
                 val conn = URL(next).openConnection() as HttpURLConnection
                 try {
@@ -310,22 +352,25 @@ private object AnissiaFiles {
                         conn.setRequestProperty("Cookie", it)
                     }
                     val code = conn.responseCode
+                    trace.event("DOWNLOAD_HTTP", "hop=$hop status=$code bytes=${conn.contentLength} host=${AnissiaTrace.host(next)}")
                     conn.headerFields.entries.firstOrNull { it.key?.equals("Set-Cookie", true) == true }
                         ?.value?.forEach { cookieManager.setCookie(next, it) }
                     if (code in 300..399) {
-                        val location = conn.getHeaderField("Location") ?: return@withContext null
+                        val location = conn.getHeaderField("Location") ?: run { trace.event("DOWNLOAD_RESULT", "reason=missing_location"); return@withContext null }
                         val target = URI(next).resolve(location).toString()
-                        next = ElevateAnissiaSearch.webUrl(target) ?: return@withContext null
+                        next = ElevateAnissiaSearch.webUrl(target) ?: run { trace.event("DOWNLOAD_RESULT", "reason=invalid_redirect"); return@withContext null }
                     } else {
-                        if (code !in 200..299) return@withContext null
-                        if (conn.contentLength > MAX_BYTES) return@withContext null
+                        if (code !in 200..299) { trace.event("DOWNLOAD_RESULT", "reason=http status=$code"); return@withContext null }
+                        if (conn.contentLength > MAX_BYTES) { trace.event("DOWNLOAD_RESULT", "reason=size_limit"); return@withContext null }
                         val bytes = conn.inputStream.use { bounded(it, MAX_BYTES) }
-                        val material = unpack(bytes, request.episode, request.season, strict = hit != null) ?: return@withContext null
+                        trace.event("DOWNLOAD_RESULT", "mode=browser bytes=${bytes.size}")
+                        val material = unpack(bytes, request.episode, request.season, strict = hit != null, trace = trace) ?: return@withContext null
                         val key = hit?.let { cacheKey(it, request) } ?: digest(material.second)
-                        return@withContext store(ctx, material, key, creator)
+                        return@withContext store(ctx, material, key, creator).also { trace.event("CACHE_STORE", "format=${material.first} bytes=${material.second.size}") }
                     }
                 } finally { conn.disconnect() }
             }
+            trace.event("DOWNLOAD_RESULT", "reason=redirect_limit")
             null
         }
 }
@@ -339,6 +384,7 @@ internal class ElevateAnissiaPicker(
     private val ctx = fragment.requireContext()
     private val owner = fragment.viewLifecycleOwner
     private val scope = owner.lifecycleScope
+    private val trace = AnissiaTrace()
     private var dialog: Dialog? = null
     private var browser: Dialog? = null
     private var searchJob: Job? = null
@@ -346,7 +392,9 @@ internal class ElevateAnissiaPicker(
     private var browserJob: Job? = null
     private var disposed = false
     private var serial = 0
+    private var webSerial = 0
     private val observer = LifecycleEventObserver { _, event ->
+        trace.event("WEB_LIFECYCLE", "event=$event searchShown=${dialog?.isShowing} browserShown=${browser?.isShowing}")
         if (event == Lifecycle.Event.ON_DESTROY) close()
     }
 
@@ -354,6 +402,7 @@ internal class ElevateAnissiaPicker(
         ElevateFeaturePrefs.enabled(ctx, ElevateFeature.ANISSIA_SUBTITLES)
     fun close() {
         if (disposed) return
+        trace.event("PICKER_CLOSE", "searchActive=${searchJob?.isActive} applyActive=${applyJob?.isActive} downloadActive=${browserJob?.isActive}")
         disposed = true
         serial++
         searchJob?.cancel(); applyJob?.cancel(); browserJob?.cancel()
@@ -365,15 +414,38 @@ internal class ElevateAnissiaPicker(
         if (active()) Toast.makeText(ctx, R.string.no_subtitles, Toast.LENGTH_SHORT).show()
     }
     private fun finish(subtitle: SubtitleData) {
-        if (!active()) { close(); return }
+        if (!active()) { trace.event("SUBTITLE_APPLY_ABORT", "reason=inactive"); close(); return }
+        trace.event("SUBTITLE_APPLY_START")
         close()
-        applySubtitle(subtitle)
+        try {
+            applySubtitle(subtitle)
+            trace.event("SUBTITLE_APPLIED", "nativeCallbackReturned=true")
+        } catch (e: Exception) {
+            trace.failure("SUBTITLE_APPLY_FAILED", e)
+            throw e
+        }
     }
 
     fun open() {
-        if (!active()) return
+        if (!active()) { trace.event("PICKER_ABORT", "reason=inactive"); return }
+        trace.event("PICKER_OPEN", "season=${request.season} episode=${request.episode}")
         // Inflate the actual CloudStream layout/rows; no replacement of its online provider registry.
-        val picker = Dialog(ctx, R.style.DialogFullscreenPlayer)
+        var manualTarget: View? = null
+        val picker = object : Dialog(ctx, R.style.DialogFullscreenPlayer) {
+            override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+                val target = manualTarget
+                val bounds = android.graphics.Rect()
+                val monitor = target != null && event.actionMasked in setOf(MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL) &&
+                    target.getGlobalVisibleRect(bounds) && bounds.contains(event.rawX.toInt(), event.rawY.toInt())
+                if (monitor) trace.event("MANUAL_DISPATCH", "action=${event.actionMasked} enabled=${target?.isEnabled}")
+                return super.dispatchTouchEvent(event).also { if (monitor) trace.event("MANUAL_DISPATCH_RESULT", "action=${event.actionMasked} consumed=$it") }
+            }
+            override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+                val monitor = manualTarget?.hasFocus() == true && event.keyCode in setOf(KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_SPACE)
+                if (monitor) trace.event("MANUAL_KEY_DISPATCH", "key=${event.keyCode} action=${event.action}")
+                return super.dispatchKeyEvent(event).also { if (monitor) trace.event("MANUAL_KEY_DISPATCH_RESULT", "consumed=$it") }
+            }
+        }
         val root = LayoutInflater.from(picker.context).inflate(R.layout.dialog_online_subtitles, null, false)
         picker.setContentView(root)
         fixSystemBarsPadding(root)
@@ -395,6 +467,7 @@ internal class ElevateAnissiaPicker(
         manual.id = View.generateViewId()
         manual.text = "Manual Search"
         footer.addView(manual, 0, manualParams)
+        manualTarget = manual
         val korean = fromTagToLanguageName("ko", getCurrentLocale(ctx).replace('_', '-')) ?: "Korean"
         var selected: ElevateAnissiaSearch.Hit? = null
         // Metadata year remains a soft matching hint, never a default user filter.
@@ -415,14 +488,18 @@ internal class ElevateAnissiaPicker(
         }
         list.adapter = adapter
         list.choiceMode = AbsListView.CHOICE_MODE_SINGLE
-        list.setOnItemClickListener { _, _, position, _ -> selected = adapter.getItem(position) }
+        list.setOnItemClickListener { _, _, position, _ ->
+            selected = adapter.getItem(position)
+            trace.event("SEARCH_SELECT", "position=$position browser=${selected?.browser}")
+        }
         fun setBusy(busy: Boolean) {
             loading.visibility = if (busy) View.VISIBLE else View.GONE
             apply.isEnabled = !busy
         }
         fun runSearch(value: String) {
-            if (!active()) return
+            if (!active()) { trace.event("SEARCH_ABORT", "reason=inactive"); return }
             val id = ++serial
+            trace.event("SEARCH_START", "serial=$id queryLength=${value.length}")
             searchJob?.cancel()
             applyJob?.cancel()
             selected = null
@@ -431,12 +508,13 @@ internal class ElevateAnissiaPicker(
             setBusy(true)
             searchJob = scope.launch {
                 try {
-                    val hits = ElevateAnissiaSearch.search(request.copy(year = if (explicitYear) year else request.year, explicitYear = explicitYear), value)
-                    if (id != serial || !active()) return@launch
+                    val hits = ElevateAnissiaSearch.search(request.copy(year = if (explicitYear) year else request.year, explicitYear = explicitYear), value, trace.child("search-$id"))
+                    if (id != serial || !active()) { trace.event("SEARCH_ABORT", "serial=$id reason=stale_or_inactive"); return@launch }
                     adapter.addAll(hits)
-                } catch (e: CancellationException) { throw e }
+                    trace.event("SEARCH_COMPLETE", "serial=$id hits=${hits.size} browser=${hits.count { it.browser }}")
+                } catch (e: CancellationException) { trace.event("SEARCH_CANCEL", "serial=$id"); throw e }
                 catch (e: Exception) {
-                    Log.w("ElevateAnissia", "Search failed: ${e.javaClass.simpleName}")
+                    trace.failure("SEARCH_FAILED", e, "serial=$id")
                     toast()
                 } finally {
                     if (id == serial && active()) setBusy(false)
@@ -470,25 +548,37 @@ internal class ElevateAnissiaPicker(
                 .show()
         }
         cancel.setOnClickListener { close() }
+        manual.setOnTouchListener { v, event ->
+            if (event.actionMasked in setOf(MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL))
+                trace.event("MANUAL_TOUCH", "action=${event.actionMasked} enabled=${v.isEnabled} clickable=${v.isClickable}")
+            false
+        }
+        manual.setOnKeyListener { _, key, event ->
+            if (key in setOf(KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_SPACE))
+                trace.event("MANUAL_KEY", "key=$key action=${event.action}")
+            false
+        }
         manual.setOnClickListener {
-            Log.i("ElevateAnissia", "MANUAL_SEARCH_CLICK disposed=$disposed added=${fragment.isAdded} searchShown=${dialog?.isShowing} browserShown=${browser?.isShowing}")
+            trace.event("MANUAL_SEARCH_CLICK", "disposed=$disposed added=${fragment.isAdded} searchShown=${dialog?.isShowing} browserShown=${browser?.isShowing}")
             applyJob?.cancel()
             val q = search.query.toString().ifBlank { request.title }
             openWeb(ElevateAnissiaSearch.manualUrl(q), null)
         }
         apply.setOnClickListener {
-            val hit = selected ?: return@setOnClickListener
-            if (!active() || applyJob?.isActive == true) return@setOnClickListener
+            trace.event("APPLY_CLICK", "selected=${selected != null} active=${active()} busy=${applyJob?.isActive}")
+            val hit = selected ?: run { trace.event("APPLY_ABORT", "reason=no_selection"); return@setOnClickListener }
+            if (!active() || applyJob?.isActive == true) { trace.event("APPLY_ABORT", "reason=inactive_or_busy"); return@setOnClickListener }
             setBusy(true)
             val id = serial
             applyJob = scope.launch {
                 try {
-                    val subtitle = if (hit.browser) AnissiaFiles.cachedTrack(ctx, hit, request)
-                        else AnissiaFiles.direct(ctx, hit, request)
-                    if (!active() || id != serial) return@launch
-                    if (subtitle != null) finish(subtitle) else openWeb(hit.page, hit)
-                } catch (e: CancellationException) { throw e }
+                    val subtitle = if (hit.browser) AnissiaFiles.cachedTrack(ctx, hit, request, trace)
+                        else AnissiaFiles.direct(ctx, hit, request, trace)
+                    if (!active() || id != serial) { trace.event("APPLY_ABORT", "reason=stale_or_inactive"); return@launch }
+                    if (subtitle != null) finish(subtitle) else { trace.event("APPLY_WEB_FALLBACK", "browserHit=${hit.browser}"); openWeb(hit.page, hit) }
+                } catch (e: CancellationException) { trace.event("APPLY_CANCEL", "serial=$id"); throw e }
                 catch (e: Exception) {
+                    trace.failure("APPLY_FAILED", e)
                     // A direct link may need the site's ordinary download flow.
                     if (active() && id == serial) openWeb(hit.page, hit)
                 } finally { if (active() && id == serial) setBusy(false) }
@@ -498,42 +588,76 @@ internal class ElevateAnissiaPicker(
         picker.setOnDismissListener { close() }
         owner.lifecycle.addObserver(observer)
         picker.show()
+        manual.post { trace.event("MANUAL_READY", "shown=${manual.isShown} enabled=${manual.isEnabled} clickable=${manual.isClickable} focusable=${manual.isFocusable} size=${manual.width}x${manual.height}") }
         search.setQuery(request.title, false)
         runSearch(request.title)
     }
 
     private fun openWeb(address: String, hit: ElevateAnissiaSearch.Hit?) {
-        Log.i("ElevateAnissia", "WEB_REQUEST manual=${hit == null} disposed=$disposed added=${fragment.isAdded} current=${stillCurrent()} enabled=${ElevateFeaturePrefs.enabled(ctx, ElevateFeature.ANISSIA_SUBTITLES)} browserShown=${browser?.isShowing}")
+        val session = ++webSerial
+        trace.event("WEB_REQUEST_ENTER", "web=$session manual=${hit == null}")
+        fun webEvent(name: String, detail: String = "") = trace.event(name, "web=$session $detail")
+        webEvent("WEB_REQUEST", "manual=${hit == null} disposed=$disposed added=${fragment.isAdded} lifecycle=${owner.lifecycle.currentState} current=${stillCurrent()} enabled=${ElevateFeaturePrefs.enabled(ctx, ElevateFeature.ANISSIA_SUBTITLES)} browserShown=${browser?.isShowing}")
         if (!active() || browser?.isShowing == true) {
-            Log.w("ElevateAnissia", "WEB_ABORT inactive_or_existing_browser")
+            webEvent("WEB_ABORT", "reason=inactive_or_existing_browser")
             return
         }
         val url = ElevateAnissiaSearch.webUrl(address) ?: run {
-            Log.w("ElevateAnissia", "WEB_ABORT invalid_url"); toast(); return
+            webEvent("WEB_ABORT", "reason=invalid_url"); toast(); return
         }
         var stage = "DIALOG_CREATE"
         var createdWindow: Dialog? = null
         var createdWeb: WebView? = null
         var cleaned = false
+        var diagnosticJob: Job? = null
+        var dispatchWatch: Job? = null
+        var mainWatch: Job? = null
+        val loadPhase = AtomicInteger(0) // 0 posted, 1 entered, 2 returned, 3 aborted
+        val resourceCount = AtomicInteger()
+        val resourceErrors = AtomicInteger()
+        val documentRequests = AtomicInteger()
+        var pageStarts = 0
+        var pageFinishes = 0
+        var pageVisible = 0
+        var consoleErrors = 0
+        var lastProgress = -1
         fun cleanup() {
             if (cleaned) return
             cleaned = true
+            diagnosticJob?.cancel()
+            dispatchWatch?.cancel()
+            mainWatch?.cancel()
+            webEvent("WEB_CLEANUP", "requests=${resourceCount.get()} documents=${documentRequests.get()} errors=${resourceErrors.get()} starts=$pageStarts visible=$pageVisible finishes=$pageFinishes progress=$lastProgress consoleErrors=$consoleErrors")
             browserJob?.cancel(); browserJob = null
             if (browser === createdWindow) browser = null
             createdWeb?.let { web ->
-                runCatching { web.stopLoading() }
-                runCatching { (web.parent as? ViewGroup)?.removeView(web) }
-                runCatching { web.destroy() }
+                runCatching { web.stopLoading() }.onFailure { trace.failure("WEB_CLEANUP_FAILED", it, "web=$session step=stop") }
+                runCatching { (web.parent as? ViewGroup)?.removeView(web) }.onFailure { trace.failure("WEB_CLEANUP_FAILED", it, "web=$session step=detach") }
+                runCatching { web.destroy() }.onFailure { trace.failure("WEB_CLEANUP_FAILED", it, "web=$session step=destroy") }
             }
         }
         try {
+            webEvent("WEB_STAGE", "stage=$stage")
             val window = Dialog(fragment.requireActivity(), R.style.DialogFullscreenPlayer)
             createdWindow = window
             stage = "WEBVIEW_CREATE"
+            webEvent("WEB_STAGE", "stage=$stage")
             val web = WebView(fragment.requireActivity())
             createdWeb = web
-            Log.i("ElevateAnissia", "WEB_INIT webview_created")
+            webEvent("WEB_INIT", "webview_created sdk=${Build.VERSION.SDK_INT} mainThread=${android.os.Looper.myLooper() == android.os.Looper.getMainLooper()}")
+            if (Build.VERSION.SDK_INT >= 26) runCatching {
+                WebView.getCurrentWebViewPackage()?.let { webEvent("WEB_PROVIDER", "package=${it.packageName} version=${it.versionName}") }
+            }.onFailure { trace.failure("WEB_PROVIDER_FAILED", it, "web=$session") }
+            web.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
+                override fun onViewAttachedToWindow(v: View) { webEvent("WEB_ATTACH", "attached=true") }
+                override fun onViewDetachedFromWindow(v: View) { webEvent("WEB_ATTACH", "attached=false") }
+            })
+            web.addOnLayoutChangeListener { _, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom ->
+                if (right-left != oldRight-oldLeft || bottom-top != oldBottom-oldTop)
+                    webEvent("WEB_LAYOUT", "size=${right-left}x${bottom-top}")
+            }
             stage = "LAYOUT_CONFIG"
+            webEvent("WEB_STAGE", "stage=$stage")
             val progress = ProgressBar(window.context, null, android.R.attr.progressBarStyleHorizontal).apply {
                 max = 100
             }
@@ -555,6 +679,7 @@ internal class ElevateAnissiaPicker(
             window.setContentView(view)
             fixSystemBarsPadding(view)
             stage = "SETTINGS"
+            webEvent("WEB_STAGE", "stage=$stage")
             web.settings.apply {
                 javaScriptEnabled = true
                 domStorageEnabled = true
@@ -566,114 +691,242 @@ internal class ElevateAnissiaPicker(
                 loadWithOverviewMode = true
             }
             CookieManager.getInstance().setAcceptThirdPartyCookies(web, true)
+            runCatching { webEvent("WEB_CONFIG", "js=${web.settings.javaScriptEnabled} dom=${web.settings.domStorageEnabled} blockNetwork=${web.settings.blockNetworkLoads} cacheMode=${web.settings.cacheMode} images=${web.settings.loadsImagesAutomatically} cookies=${CookieManager.getInstance().acceptCookie()} thirdParty=${CookieManager.getInstance().acceptThirdPartyCookies(web)}") }.onFailure { trace.failure("WEB_CONFIG_DIAG_FAILED", it, "web=$session") }
+            fun networkState() {
+                runCatching {
+                    val manager = ctx.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+                    val caps = if (Build.VERSION.SDK_INT >= 23) manager?.let { it.getNetworkCapabilities(it.activeNetwork) } else null
+                    webEvent("WEB_NETWORK_STATE", "connected=${manager?.activeNetworkInfo?.isConnected} internet=${caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)} validated=${caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)} vpn=${caps?.hasTransport(NetworkCapabilities.TRANSPORT_VPN)} wifi=${caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)} cellular=${caps?.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)} proxy=${if (Build.VERSION.SDK_INT >= 23) manager?.defaultProxy != null else null}")
+                }.onFailure { trace.failure("WEB_NETWORK_STATE_FAILED", it, "web=$session") }
+            }
+            networkState()
             var pageFailed = false
+            var expectedClient: WebViewClient? = null
+            var expectedChrome: WebChromeClient? = null
+            fun watchNavigation() {
+                diagnosticJob?.cancel()
+                mainWatch?.cancel()
+                val startedAt = SystemClock.elapsedRealtime()
+                val lastTick = java.util.concurrent.atomic.AtomicLong(startedAt)
+                mainWatch = scope.launch(Dispatchers.Default) {
+                    // Independent of the UI looper: distinguish no page callbacks from a stalled UI watchdog.
+                    for (wait in listOf(7000L, 8000L, 15000L, 20000L, 15000L)) {
+                        delay(wait)
+                        val gap = SystemClock.elapsedRealtime() - lastTick.get()
+                        if (gap > 25000L || (gap > 6000L && lastTick.get() == startedAt))
+                            webEvent("WEB_MAIN_STALL", "lastStateGapMs=$gap")
+                    }
+                }
+                val finishedBefore = pageFinishes
+                diagnosticJob = scope.launch {
+                    var previous = 0L
+                    for (at in listOf(2000L, 5000L, 10000L, 20000L, 40000L, 60000L)) {
+                        delay(at - previous); previous = at
+                        if (cleaned || !window.isShowing) break
+                        lastTick.set(SystemClock.elapsedRealtime())
+                        runCatching {
+                            webEvent("WEB_STATE", "afterMs=$at host=${AnissiaTrace.host(web.url)} originalHost=${AnissiaTrace.host(web.originalUrl)} progress=${web.progress} attached=${web.isAttachedToWindow} shown=${web.isShown} focused=${web.hasWindowFocus()} size=${web.width}x${web.height} contentHeight=${web.contentHeight} requests=${resourceCount.get()} documents=${documentRequests.get()} errors=${resourceErrors.get()} starts=$pageStarts visible=$pageVisible finishes=$pageFinishes clientSame=${if (Build.VERSION.SDK_INT >= 26) web.webViewClient === expectedClient else null} chromeSame=${if (Build.VERSION.SDK_INT >= 26) web.webChromeClient === expectedChrome else null}")
+                        }.onFailure { trace.failure("WEB_STATE_FAILED", it, "web=$session") }
+                        if (at == 20000L && pageFinishes == finishedBefore) networkState()
+                        if (pageFinishes > finishedBefore && web.progress == 100) { mainWatch?.cancel(); break }
+                    }
+                    mainWatch?.cancel()
+                }
+            }
             fun pageError(reason: String) {
                 pageFailed = true
                 progress.visibility = View.GONE
                 status.visibility = View.VISIBLE
                 status.text = reason
-                status.setOnClickListener { web.reload() }
-                Log.w("ElevateAnissia", "WEB_ERROR $reason")
+                status.setOnClickListener { webEvent("WEB_RELOAD"); watchNavigation(); web.reload() }
+                webEvent("WEB_ERROR", reason)
             }
-            web.webChromeClient = object : WebChromeClient() {
+            val chrome = object : WebChromeClient() {
                 override fun onProgressChanged(view: WebView, newProgress: Int) {
+                    if (newProgress != lastProgress) { lastProgress = newProgress; webEvent("WEB_PROGRESS", "progress=$newProgress host=${AnissiaTrace.host(view.url)}") }
                     progress.progress = newProgress
                     progress.visibility = if (!pageFailed && newProgress < 100) View.VISIBLE else View.GONE
                 }
+                override fun onConsoleMessage(consoleMessage: ConsoleMessage): Boolean {
+                    if (consoleMessage.messageLevel() == ConsoleMessage.MessageLevel.ERROR || consoleMessage.messageLevel() == ConsoleMessage.MessageLevel.WARNING) {
+                        val count = ++consoleErrors
+                        // Source host/line and level only: JS may print credentials or tokens.
+                        if (count <= 20) {
+                            val msg = consoleMessage.message().orEmpty()
+                            val category = when {
+                                msg.contains("Content Security Policy", true) -> "csp"
+                                msg.contains("CORS", true) -> "cors"
+                                msg.contains("ERR_", true) -> "network"
+                                msg.contains("turnstile", true) -> "turnstile"
+                                msg.contains("TypeError", true) -> "type_error"
+                                msg.contains("ReferenceError", true) -> "reference_error"
+                                msg.contains("SyntaxError", true) -> "syntax_error"
+                                else -> "other"
+                            }
+                            webEvent("WEB_CONSOLE_ERROR", "level=${consoleMessage.messageLevel()} category=$category host=${AnissiaTrace.host(consoleMessage.sourceId())} line=${consoleMessage.lineNumber()} length=${msg.length}")
+                        }
+                    }
+                    return super.onConsoleMessage(consoleMessage)
+                }
             }
-            web.webViewClient = object : WebViewClient() {
+            expectedChrome = chrome
+            web.webChromeClient = chrome
+            val client = object : WebViewClient() {
                 @Suppress("DEPRECATION")
-                override fun shouldOverrideUrlLoading(view: WebView, url: String): Boolean =
-                    ElevateAnissiaSearch.webUrl(url) == null
-                override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean =
-                    request.isForMainFrame && ElevateAnissiaSearch.webUrl(request.url.toString()) == null
+                override fun shouldOverrideUrlLoading(view: WebView, url: String): Boolean {
+                    val blocked = ElevateAnissiaSearch.webUrl(url) == null
+                    webEvent("WEB_NAVIGATION", "legacy=true host=${AnissiaTrace.host(url)} blocked=$blocked")
+                    if (!blocked) watchNavigation()
+                    return blocked
+                }
+                override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
+                    val blocked = request.isForMainFrame && ElevateAnissiaSearch.webUrl(request.url.toString()) == null
+                    if (request.isForMainFrame || blocked) webEvent("WEB_NAVIGATION", "host=${AnissiaTrace.host(request.url.toString())} main=${request.isForMainFrame} redirect=${if (Build.VERSION.SDK_INT >= 24) request.isRedirect else null} blocked=$blocked")
+                    if (request.isForMainFrame && !blocked) watchNavigation()
+                    return blocked
+                }
+                override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
+                    val count = resourceCount.incrementAndGet()
+                    if (request.isForMainFrame) documentRequests.incrementAndGet()
+                    if (request.isForMainFrame || count <= 12) webEvent("WEB_RESOURCE_REQUEST", "count=$count main=${request.isForMainFrame} host=${AnissiaTrace.host(request.url.toString())}")
+                    return super.shouldInterceptRequest(view, request)
+                }
                 override fun onPageStarted(view: WebView, url: String?, favicon: android.graphics.Bitmap?) {
+                    pageStarts++
+                    watchNavigation()
                     pageFailed = false
                     status.setOnClickListener(null)
                     status.text = ctx.getString(R.string.loading)
                     status.visibility = View.VISIBLE
                     progress.visibility = View.VISIBLE
-                    Log.i("ElevateAnissia", "WEB_START host=${url?.let { Uri.parse(it).host }}")
+                    webEvent("WEB_START", "host=${AnissiaTrace.host(url)} starts=$pageStarts")
                 }
                 override fun onPageCommitVisible(view: WebView, url: String?) {
                     if (!pageFailed) status.visibility = View.GONE
-                    Log.i("ElevateAnissia", "WEB_VISIBLE host=${url?.let { Uri.parse(it).host }}")
+                    pageVisible++
+                    webEvent("WEB_VISIBLE", "host=${AnissiaTrace.host(url)}")
                 }
                 override fun onPageFinished(view: WebView, url: String?) {
                     if (!pageFailed) status.visibility = View.GONE
-                    Log.i("ElevateAnissia", "WEB_FINISH host=${url?.let { Uri.parse(it).host }}")
+                    pageFinishes++
+                    webEvent("WEB_FINISH", "host=${AnissiaTrace.host(url)} progress=${view.progress} contentHeight=${view.contentHeight}")
+                }
+                @Suppress("DEPRECATION")
+                override fun onReceivedError(view: WebView, errorCode: Int, description: String?, failingUrl: String?) {
+                    if (Build.VERSION.SDK_INT < 23) webEvent("WEB_RESOURCE_ERROR", "legacy=true host=${AnissiaTrace.host(failingUrl)} code=$errorCode")
+                    super.onReceivedError(view, errorCode, description, failingUrl)
                 }
                 override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError) {
+                    val count = resourceErrors.incrementAndGet()
+                    if (request.isForMainFrame || count <= 20) webEvent("WEB_RESOURCE_ERROR", "main=${request.isForMainFrame} host=${AnissiaTrace.host(request.url.toString())} code=${error.errorCode} count=$count")
                     if (request.isForMainFrame) pageError("WebView error ${error.errorCode}")
                 }
                 override fun onReceivedHttpError(view: WebView, request: WebResourceRequest, errorResponse: WebResourceResponse) {
+                    val count = resourceErrors.incrementAndGet()
+                    if (request.isForMainFrame || count <= 20) webEvent("WEB_HTTP_ERROR", "main=${request.isForMainFrame} host=${AnissiaTrace.host(request.url.toString())} status=${errorResponse.statusCode} count=$count")
                     if (request.isForMainFrame) pageError("HTTP ${errorResponse.statusCode}")
                 }
+                override fun onReceivedSslError(view: WebView, handler: SslErrorHandler, error: SslError) {
+                    webEvent("WEB_SSL_ERROR", "host=${AnissiaTrace.host(error.url)} primary=${error.primaryError}")
+                    super.onReceivedSslError(view, handler, error)
+                }
+                override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
+                    webEvent("WEB_RENDER_GONE", "crashed=${detail.didCrash()} priority=${detail.rendererPriorityAtExit()}")
+                    return super.onRenderProcessGone(view, detail)
+                }
             }
+            expectedClient = client
+            web.webViewClient = client
+            if (Build.VERSION.SDK_INT >= 29) runCatching {
+                web.setWebViewRenderProcessClient(object : WebViewRenderProcessClient() {
+                    override fun onRenderProcessUnresponsive(view: WebView, renderer: WebViewRenderProcess?) {
+                        webEvent("WEB_RENDER_UNRESPONSIVE", "host=${AnissiaTrace.host(view.url)}")
+                    }
+                    override fun onRenderProcessResponsive(view: WebView, renderer: WebViewRenderProcess?) {
+                        webEvent("WEB_RENDER_RESPONSIVE", "host=${AnissiaTrace.host(view.url)}")
+                    }
+                })
+            }.onFailure { trace.failure("WEB_RENDER_OBSERVER_FAILED", it, "web=$session") }
+            webEvent("WEB_CLIENT_READY")
             stage = "DOWNLOAD_LISTENER"
+            webEvent("WEB_STAGE", "stage=$stage")
             web.setDownloadListener { downloadUrl, userAgent, disposition, mime, _ ->
-                Log.i("ElevateAnissia", "WEB_DOWNLOAD active=${active()} busy=${browserJob?.isActive}")
-                if (!active() || browserJob?.isActive == true) return@setDownloadListener
+                webEvent("WEB_DOWNLOAD", "active=${active()} busy=${browserJob?.isActive} host=${AnissiaTrace.host(downloadUrl)}")
+                if (!active() || browserJob?.isActive == true) { webEvent("DOWNLOAD_ABORT", "reason=inactive_or_busy"); return@setDownloadListener }
                 val fileName = URLUtil.guessFileName(downloadUrl, disposition, mime)
                 val ext = fileName.substringAfterLast('.').lowercase(Locale.ROOT)
                 // A downloaded item must be a subtitle or ZIP. Never install or open other files.
                 if (ext !in setOf("ass", "ssa", "srt", "vtt", "zip") &&
                     mime?.substringBefore(';') !in setOf("application/zip", "application/octet-stream", "text/plain")) {
-                    toast(); return@setDownloadListener
+                    webEvent("DOWNLOAD_ABORT", "reason=unsupported_type"); toast(); return@setDownloadListener
                 }
                 val agent = userAgent ?: web.settings.userAgentString
                 browserJob = scope.launch {
                     try {
                         val subtitle = AnissiaFiles.browser(ctx, downloadUrl, agent,
-                            hit?.creator ?: "Anissia", request, hit)
-                        if (!active() || !window.isShowing) return@launch
-                        if (subtitle != null) finish(subtitle) else toast()
-                    } catch (e: CancellationException) { throw e }
-                    catch (e: Exception) { toast() }
+                            hit?.creator ?: "Anissia", request, hit, trace.child("web-$session-download"))
+                        if (!active() || !window.isShowing) { webEvent("DOWNLOAD_ABORT", "reason=inactive_or_closed"); return@launch }
+                        if (subtitle != null) finish(subtitle) else { webEvent("DOWNLOAD_RESULT", "subtitle=false"); toast() }
+                    } catch (e: CancellationException) { webEvent("DOWNLOAD_CANCEL"); throw e }
+                    catch (e: Exception) { trace.failure("DOWNLOAD_FAILED", e, "web=$session"); toast() }
                 }
             }
             window.setOnKeyListener { _, keyCode, event ->
                 if (keyCode == KeyEvent.KEYCODE_BACK && event.action == KeyEvent.ACTION_UP && web.canGoBack()) {
-                    web.goBack(); true
+                    webEvent("WEB_BACK"); watchNavigation(); web.goBack(); true
                 } else false
             }
             browser = window
             window.setOnDismissListener {
-                Log.i("ElevateAnissia", "WEB_DISMISS active=${active()}")
+                webEvent("WEB_DISMISS", "active=${active()}")
                 cleanup()
                 if (active()) dialog?.show()
             }
             stage = "HIDE_SEARCH"
+            webEvent("WEB_STAGE", "stage=$stage")
             // Avoid two competing fullscreen dialog windows and restore the search on Back.
             dialog?.hide()
             stage = "SHOW_DIALOG"
+            webEvent("WEB_STAGE", "stage=$stage")
             window.show()
-            Log.i("ElevateAnissia", "WEB_SHOW showing=${window.isShowing}")
+            webEvent("WEB_SHOW", "showing=${window.isShowing}")
             window.window?.apply {
                 setLayout(WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.MATCH_PARENT)
                 clearFlags(WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE)
             }
-            Log.i("ElevateAnissia", "WEB_OPEN host=${Uri.parse(url).host}")
+            webEvent("WEB_OPEN", "host=${AnissiaTrace.host(url)}")
             stage = "POST_LOAD"
+            webEvent("WEB_STAGE", "stage=$stage")
+            dispatchWatch = scope.launch(Dispatchers.Default) {
+                delay(5000)
+                if (loadPhase.get() < 2) webEvent("WEB_DISPATCH_STALL", "phase=${loadPhase.get()} afterMs=5000")
+                delay(15000)
+                if (loadPhase.get() < 2) webEvent("WEB_DISPATCH_STALL", "phase=${loadPhase.get()} afterMs=20000")
+            }
             val posted = web.post {
-                Log.i("ElevateAnissia", "WEB_LOAD_CALLBACK showing=${window.isShowing} active=${active()}")
+                loadPhase.set(1)
+                webEvent("WEB_LOAD_CALLBACK", "showing=${window.isShowing} active=${active()}")
                 if (window.isShowing && active()) {
                     try {
-                        Log.i("ElevateAnissia", "WEB_LOAD host=${Uri.parse(url).host}")
+                        webEvent("WEB_LOAD", "host=${AnissiaTrace.host(url)}")
+                        watchNavigation()
                         web.loadUrl(url)
-                        web.requestFocus()
+                        loadPhase.set(2)
+                        dispatchWatch?.cancel()
+                        webEvent("WEB_LOAD_RETURN", "progress=${web.progress} host=${AnissiaTrace.host(web.url)}")
+                        val focused = web.requestFocus()
+                        webEvent("WEB_FOCUS", "requested=$focused hasFocus=${web.hasFocus()}")
                     } catch (e: Exception) {
-                        Log.e("ElevateAnissia", "WEB_OPEN_FAILED stage=LOAD_URL type=${e.javaClass.name}")
-                        Log.e("ElevateAnissia", e.stackTrace.joinToString("\n"))
+                        loadPhase.set(3)
+                        trace.failure("WEB_OPEN_FAILED", e, "web=$session stage=LOAD_URL")
                         window.dismiss(); toast()
                     }
-                } else Log.w("ElevateAnissia", "WEB_ABORT load_callback_inactive")
+                } else { loadPhase.set(3); dispatchWatch?.cancel(); webEvent("WEB_ABORT", "reason=load_callback_inactive") }
             }
-            Log.i("ElevateAnissia", "WEB_POST accepted=$posted")
+            webEvent("WEB_POST", "accepted=$posted")
             if (!posted) { window.dismiss(); toast() }
         } catch (e: Exception) {
-            Log.e("ElevateAnissia", "WEB_OPEN_FAILED stage=$stage type=${e.javaClass.name}")
-            Log.e("ElevateAnissia", e.stackTrace.joinToString("\n"))
+            trace.failure("WEB_OPEN_FAILED", e, "web=$session stage=$stage")
             runCatching { createdWindow?.dismiss() }
             cleanup()
             if (active()) {
