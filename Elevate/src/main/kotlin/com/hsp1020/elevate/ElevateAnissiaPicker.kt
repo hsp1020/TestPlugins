@@ -177,7 +177,7 @@ private object AnissiaFiles {
         return ext to text.toByteArray(Charsets.UTF_8)
     }
 
-    private suspend fun unpack(bytes: ByteArray, episode: Int?, strict: Boolean = true): Pair<String, ByteArray>? {
+    private suspend fun unpack(bytes: ByteArray, episode: Int?, season: Int?, strict: Boolean = true): Pair<String, ByteArray>? {
         if (bytes.size < 4 || bytes[0] != 'P'.code.toByte() || bytes[1] != 'K'.code.toByte())
             return textSubtitle(bytes)
         val candidates = mutableListOf<Pair<String, Pair<String, ByteArray>>>()
@@ -200,10 +200,15 @@ private object AnissiaFiles {
         }
         if (candidates.size == 1) {
             val only = candidates.single()
-            val explicit = AnissiaTitle.explicitEpisode(only.first)
-            return only.second.takeUnless { strict && episode != null && explicit != null && explicit != episode }
+            val evidence = AnissiaEpisodeEvidence.fileSpans(only.first)
+            return only.second.takeUnless {
+                strict && episode != null && evidence.isNotEmpty() &&
+                    !AnissiaEpisodeEvidence.single(evidence, episode, season)
+            }
         }
-        val matched = candidates.filter { AnissiaTitle.episodeMatch(it.first, episode) }
+        val matched = candidates.filter {
+            episode == null || AnissiaEpisodeEvidence.single(AnissiaEpisodeEvidence.fileSpans(it.first), episode, season)
+        }
         // Multiple different files may represent different episodes or cuts; don't guess.
         return matched.singleOrNull()?.second
             ?: matched.distinctBy { digest(it.second.second) }.singleOrNull()?.second
@@ -259,7 +264,7 @@ private object AnissiaFiles {
             } ?: url else url
             val payload = ElevateSubtitleLoader.readBytes(resolved, mapOf("Referer" to hit.page),
                 MAX_BYTES, hit.page)
-            val material = unpack(payload, request.episode) ?: return@withContext null
+            val material = unpack(payload, request.episode, request.season) ?: return@withContext null
             store(ctx, material, key, hit.creator)
         }
 
@@ -292,7 +297,7 @@ private object AnissiaFiles {
                         if (code !in 200..299) return@withContext null
                         if (conn.contentLength > MAX_BYTES) return@withContext null
                         val bytes = conn.inputStream.use { bounded(it, MAX_BYTES) }
-                        val material = unpack(bytes, request.episode, strict = hit != null) ?: return@withContext null
+                        val material = unpack(bytes, request.episode, request.season, strict = hit != null) ?: return@withContext null
                         val key = hit?.let { cacheKey(it, request) } ?: digest(material.second)
                         return@withContext store(ctx, material, key, creator)
                     }

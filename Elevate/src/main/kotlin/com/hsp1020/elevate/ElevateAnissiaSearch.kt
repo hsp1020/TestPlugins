@@ -30,7 +30,6 @@ internal object AnissiaTitle {
     )
     private val courEnd = Regex("""(?i)\s*[-:·]?\s*(?:(?:part|cour|파트)\s*(\d{1,2})|(\d{1,2})\s*(?:쿨|부))\s*$""")
     private val edition = Regex("""(?i)\s*(?:\(\s*(?:자막|더빙)\s*\)|(?:자막|더빙)판)\s*$""")
-    private val epEnd = Regex("""(?i)\s*(?:자막\s*)?(?:\(\s*0*(\d{1,4})\s*\)|0*(\d{1,4})\s*(?:화|회|話|편)|(?:ep(?:isode)?\s*|e)0*(\d{1,4}))\s*$""")
     private val tokenRegex = Regex("[^\\p{L}\\p{N}]+")
     data class Parts(val base: String, val season: Int?, val cour: Int?, val conflict: Boolean, val seasonCount: Int)
     fun split(title: String): Parts {
@@ -106,34 +105,16 @@ internal object AnissiaTitle {
             (if (yearMatches) 10 else 0)
     }
 
-    fun episodeLabel(label: String): Int? = epEnd.find(label.trim().replace(
-        Regex("""(?i)\.(ass|ssa|srt|vtt|zip)$"""), ""))?.groupValues
-        ?.drop(1)?.firstNotNullOfOrNull { it.toIntOrNull() }
-    private val rangePattern = Regex("""(?i)(?:^|[\s(\[_-])0*(\d{1,3})\s*[~～–-]\s*0*(\d{1,3})(?=\s*(?:화|회|話|편|[)\].]|$))""")
-    fun episodeRange(name: String): IntRange? = rangePattern.find(name)?.let {
-        val first = it.groupValues[1].toIntOrNull() ?: return@let null
-        val last = it.groupValues[2].toIntOrNull() ?: return@let null
-        (first..last).takeIf { first < last && last - first <= 200 }
-    }
-    private val releaseEpisode = Regex("""(?i)(?:^|\s[-–]\s|[._-])0*(\d{1,3})(?=\s*(?:\(|\[|\.(?:ass|ssa|srt|vtt|zip)$|$))""")
-    fun explicitEpisode(name: String): Int? {
-        if (episodeRange(name) != null) return null
-        return episodeLabel(name) ?:
-        Regex("""(?i)(?:^|[^a-z0-9])(?:s\d{1,2}e|ep(?:isode)?\s*|e)0*(\d{1,4})(?!\d)""")
-            .find(name)?.groupValues?.getOrNull(1)?.toIntOrNull() ?:
-        Regex("""(?:^|[^0-9])0*(\d{1,4})\s*(?:화|회|話|편)(?!\d)""")
-            .find(name)?.groupValues?.getOrNull(1)?.toIntOrNull() ?:
-        releaseEpisode.find(name)?.groupValues?.getOrNull(1)?.toIntOrNull()
-    }
+    fun episodeLabel(label: String): Int? = explicitEpisode(label)
 
-    fun episodeMatch(name: String, episode: Int?): Boolean {
-        if (episode == null) return true
-        episodeRange(name)?.let { return episode in it }
-        explicitEpisode(name)?.let { return it == episode }
-        // Common subtitle release filenames: title - 01 (1080p). Ignore resolution and year.
-        return Regex("""(?:^|[\s._-])0*(\d{1,3})(?=\s*[.(\[]|$)""").findAll(name)
-            .any { it.groupValues[1].toIntOrNull() == episode }
-    }
+    fun episodeRange(name: String): IntRange? =
+        AnissiaEpisodeEvidence.spans(name).singleOrNull()?.takeIf { it.multiple }?.let { it.first..it.last }
+
+    fun explicitEpisode(name: String): Int? =
+        AnissiaEpisodeEvidence.spans(name).singleOrNull()?.takeUnless { it.multiple }?.first
+
+    fun episodeMatch(name: String, episode: Int?, season: Int? = null): Boolean =
+        AnissiaEpisodeEvidence.match(AnissiaEpisodeEvidence.spans(name), episode, season)
 
     fun sameTitle(a: String, b: String): Boolean {
         val x = split(a).base
@@ -360,7 +341,7 @@ internal object ElevateAnissiaSearch {
         return links.toList()
     }
 
-    private suspend fun discover(maker: Maker, work: Work, episode: Int?): List<Hit> {
+    private suspend fun discover(maker: Maker, work: Work, episode: Int?, season: Int?): List<Hit> {
         val titles = listOf(work.title, work.original).filter { it.isNotBlank() }
         fun titleOk(text: String): Boolean {
             val candidate = AnissiaTitle.split(text.replace(Regex("""\s*(?:\(\d+\)|\d+\s*(?:화|회|話|편))\s*$"""), ""))
@@ -373,7 +354,7 @@ internal object ElevateAnissiaSearch {
         }
         fun grade(label: String): Int {
             val matches = titleOk(label)
-            val ep = AnissiaTitle.episodeMatch(label, episode)
+            val ep = AnissiaTitle.episodeMatch(label, episode, season)
             return (if (matches) 30 else 0) + (if (ep && matches) 100 else 0)
         }
         val queue = linkedMapOf(naverPost(maker.site) to 200)
@@ -405,22 +386,24 @@ internal object ElevateAnissiaSearch {
             val heading = doc.selectFirst("h1")?.text().orEmpty()
             val context = "${doc.title()} $heading"
             val postTitles = listOf(heading, doc.selectFirst("meta[property=og:title]")?.attr("content").orEmpty(), doc.title()).filter { titleOk(it) }
-            val postTitle = postTitles.firstOrNull { AnissiaTitle.episodeMatch(it, episode) }
+            val postTitle = postTitles.firstOrNull { AnissiaTitle.episodeMatch(it, episode, season) }
                 ?: postTitles.firstOrNull().orEmpty()
-            val pageMatches = postTitles.any { AnissiaTitle.episodeMatch(it, episode) }
-            val bundled = postTitles.any { AnissiaTitle.episodeRange(it) != null }
+            val pageMatches = postTitles.any { AnissiaTitle.episodeMatch(it, episode, season) }
+            val bundled = postTitles.any { AnissiaEpisodeEvidence.bundled(AnissiaEpisodeEvidence.spans(it)) }
             if (pageMatches && matchingPage == null) matchingPage = page
             fun offer(url: String, label: String, browser: Boolean = false) {
                 val file = filename(url)
                 val name = file.takeIf { linkExt.containsMatchIn(it) } ?: label.ifBlank { file.ifBlank { work.title } }
-                val explicit = AnissiaTitle.explicitEpisode(file) ?: AnissiaTitle.explicitEpisode(label)
-                val range = AnissiaTitle.episodeRange(file) ?: AnissiaTitle.episodeRange(label)
-                if (episode != null && (explicit != null && explicit != episode || range != null && episode !in range)) return
-                val fileMatches = explicit == episode && explicit != null ||
-                    (range != null && episode != null && episode in range && file.endsWith(".zip", true))
-                val verified = (pageMatches && (!bundled || episode == null || fileMatches)) ||
-                    (titleOk("$name $file") && AnissiaTitle.episodeMatch("$name $file", episode))
+                val evidence = AnissiaEpisodeEvidence.spans(file).ifEmpty { AnissiaEpisodeEvidence.spans(label) }
+                val matches = AnissiaEpisodeEvidence.match(evidence, episode, season)
+                if (episode != null && evidence.isNotEmpty() && !matches) return
+                // A range/list in a ZIP is useful, but a combined ASS/SRT cannot be split by episode.
+                val archive = file.endsWith(".zip", true) || label.endsWith(".zip", true)
+                val fileMatches = AnissiaEpisodeEvidence.single(evidence, episode, season) ||
+                    (archive && evidence.isNotEmpty() && matches)
+                if (episode != null && AnissiaEpisodeEvidence.bundled(evidence) && !archive) return
                 if (bundled && episode != null && !fileMatches) return
+                val verified = pageMatches || (titleOk("$name $file") && (episode == null || fileMatches))
                 if (!verified) return
                 result.putIfAbsent(url, Hit(name, maker.name, page, if (browser) null else url, browser))
             }
@@ -483,7 +466,7 @@ internal object ElevateAnissiaSearch {
         val permits = Semaphore(3)
         coroutineScope {
             makers.map { maker -> async {
-                permits.withPermit { discover(maker, work, request.episode) }
+                permits.withPermit { discover(maker, work, request.episode, request.season) }
             } }.awaitAll().flatten().distinctBy { Triple(it.creator, it.url ?: it.page, it.label) }
         }
     }
