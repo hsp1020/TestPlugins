@@ -133,7 +133,7 @@ internal fun anissiaRequest(vm: PlayerGeneratorViewModel,
     val firstYear = sourceSeason?.let { sn ->
         year(ElevateEpisodeMapping.sourceEpisodeStatuses(sync)[sn to 1]?.date)
             ?: ElevateMediaIdentity.episodes(metadata).filter { (it.season ?: 1) == sn && it.episode == 1 }
-                .mapNotNull { ep -> ep.airDate?.let { date ->
+                .mapNotNull { ep -> ep.date?.let { date ->
                     java.util.Calendar.getInstance(java.util.TimeZone.getTimeZone("UTC")).apply {
                         timeInMillis = date
                     }.get(java.util.Calendar.YEAR).takeIf { it in 1800..2100 }
