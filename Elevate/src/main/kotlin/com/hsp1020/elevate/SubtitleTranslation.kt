@@ -802,7 +802,7 @@ internal object SubtitleTranslation {
 
     suspend fun translate(source: String, target: String,
                           promptContext: String, sourceLang: String, previewEnabled: () -> Boolean,
-                          preview: (String) -> Unit, engine: TranslationEngine, parallelism: Int,
+                          preview: (String) -> Unit, gptParallelism: Int = 1, antigravity: Boolean = false,
                           request: suspend (JSONObject, Stream) -> Unit): Result {
         val lines = source.lines()
         val separator = if ("\r\n" in source) "\r\n" else "\n"
@@ -817,15 +817,9 @@ internal object SubtitleTranslation {
         val previewInterval = if (cues.size >= 1000 || source.length >= 200_000) 1_000_000_000L else 500_000_000L
         val started = System.nanoTime()
         val trace = started.toString()
-        val gpt = engine.isGpt
-        val antigravity = engine == TranslationEngine.GeminiAccount
-        val eventPrefix = when {
-            gpt -> "GPT"
-            antigravity -> "ANTIGRAVITY"
-            else -> "GEMINI"
-        }
+        val measureGpt = gptParallelism > 1
         val shape = when {
-            gpt -> ResponseShape.ITEMS
+            measureGpt -> ResponseShape.ITEMS
             antigravity -> ResponseShape.ARRAY
             else -> ResponseShape.MAP
         }
@@ -834,8 +828,8 @@ internal object SubtitleTranslation {
             ResponseShape.ARRAY -> "antigravity"
             ResponseShape.MAP -> null
         }
-        android.util.Log.i("ElevateTransPerf",
-            "event=LLM_SUB_START id=$trace engine=${if (gpt) "GPT" else engine.name} parallelism=$parallelism source=$sourceLang target=$target cues=${cues.size}")
+        if (measureGpt || antigravity) android.util.Log.i("ElevateTransPerf",
+            "event=LLM_SUB_START id=$trace engine=${if (measureGpt) "GPT" else "GeminiAccount"} parallelism=$gptParallelism source=$sourceLang target=$target cues=${cues.size}")
         // The exact same context is included in each payload when nonblank.
         // Log once per uncached translation, not once per parallel request/repair.
         runCatching {
@@ -855,14 +849,16 @@ internal object SubtitleTranslation {
             cue.text.length - ascii + (ascii + 3) / 4 + "\"${cue.id}\":\"\",".length
         }
 
-        // Both LLM families share the measured partition rule while retaining their
-        // own response shape, validation, and HTTP gate.
+        // Split only sufficiently large GPT batches; balance estimated output work,
+        // keep contiguous cue ranges and leave small/cheap requests single-batch.
         fun partition(batch: List<Cue>): List<List<Cue>> {
-            if (parallelism <= 1) return listOf(batch)
+            if (!measureGpt) return listOf(batch)
             var remainingCost = batch.sumOf { costs[it.id] }
-            val minimumCues = (300 / parallelism).coerceAtLeast(1)
-            val minimumCost = (6000 / parallelism).coerceAtLeast(1)
-            val count = minOf(parallelism, batch.size / minimumCues, remainingCost / minimumCost).coerceAtLeast(1)
+            // Scale the former three-way minimums to the fixed GPT concurrency
+            // so sufficiently large subtitles can actually use the full concurrency.
+            val minimumCues = (300 / gptParallelism).coerceAtLeast(1)
+            val minimumCost = (6000 / gptParallelism).coerceAtLeast(1)
+            val count = minOf(gptParallelism, batch.size / minimumCues, remainingCost / minimumCost).coerceAtLeast(1)
             if (count == 1) return listOf(batch)
             val parts = ArrayList<List<Cue>>(count)
             // Match the measured partition rule, including the 15-way small-cue case.
@@ -966,7 +962,7 @@ internal object SubtitleTranslation {
                     requests++
                     val limited = try {
                         generate(part, attempt > 0, failures, boundaryContext,
-                            "$trace:${batch.first().id}:$attempt")
+                            if (measureGpt || antigravity) "$trace:${batch.first().id}:$attempt" else null)
                     } catch (e: CancellationException) {
                         cancelled = true
                         throw e
@@ -982,9 +978,9 @@ internal object SubtitleTranslation {
                 }
                 return failure
             } finally {
-                if (!antigravity) {
+                if (measureGpt) {
                     val accepted = synchronized(previewLock) { batch.count { values[it.id] != null } }
-                    android.util.Log.i("ElevateTransPerf", "event=${eventPrefix}_SUB_BATCH id=$trace first=${batch.first().id} " +
+                    android.util.Log.i("ElevateTransPerf", "event=GPT_SUB_BATCH id=$trace first=${batch.first().id} " +
                         "cues=${batch.size} accepted=$accepted failed=${batch.size - accepted} requests=$requests " +
                         "elapsedMs=${(System.nanoTime() - batchStarted) / 1_000_000L} " +
                         "outcome=${if (cancelled) "cancelled" else if (failure != null) "error" else if (accepted == batch.size) "complete" else "partial"}")
@@ -1011,8 +1007,8 @@ internal object SubtitleTranslation {
                 val parts = partition(cues.subList(start, end))
                 batchCount += parts.size
                 peakParts = maxOf(peakParts, parts.size)
-                android.util.Log.i("ElevateTransPerf", "event=${eventPrefix}_SUB_PLAN id=$trace " +
-                    "first=$start cues=${end - start} parallelism=$parallelism parts=${parts.size} " +
+                if (measureGpt) android.util.Log.i("ElevateTransPerf", "event=GPT_SUB_PLAN id=$trace " +
+                    "first=$start cues=${end - start} parallelism=$gptParallelism parts=${parts.size} " +
                     "partCues=${parts.joinToString(",") { it.size.toString() }}")
                 val error = if (parts.size == 1) processBatch(parts.single(), false)
                     else coroutineScope {
@@ -1047,9 +1043,11 @@ internal object SubtitleTranslation {
         } finally {
             val translated = synchronized(previewLock) { values.count { it != null } }
             val elapsed = (System.nanoTime() - started) / 1_000_000L
-            android.util.Log.i("ElevateTransPerf", "event=${eventPrefix}_SUB_FINAL id=$trace " +
-                "batches=$batchCount parallelism=$parallelism parallelParts=$peakParts translated=$translated cues=${cues.size} " +
+            if (measureGpt) android.util.Log.i("ElevateTransPerf", "event=GPT_SUB_FINAL id=$trace " +
+                "batches=$batchCount parallelism=$gptParallelism parallelParts=$peakParts translated=$translated cues=${cues.size} " +
                 "elapsedMs=$elapsed outcome=$outcome")
+            if (antigravity) android.util.Log.i("ElevateTransPerf", "event=ANTIGRAVITY_SUB_FINAL id=$trace " +
+                "translated=$translated cues=${cues.size} elapsedMs=$elapsed outcome=$outcome")
         }
     }
 }
