@@ -13,6 +13,9 @@ import org.json.JSONArray
 import org.json.JSONObject
 import com.lagradost.cloudstream3.utils.getQualityFromName
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -333,6 +336,8 @@ internal class ElevateSubtitleController(
     }
     private var autoEnabled = false
     private var autoJob: Job? = null
+    // The selected auto-sync download can be handed to native 403 recovery.
+    private var autoDownload: CompletableDeferred<ElevateSubtitleLoader.Prepared>? = null
     private var attemptedUrl: String? = null
     private var references: List<ElevateHostAccess.SyncTrack>? = null
     private val ttmlReferences = mutableMapOf<Int, ElevateHostAccess.SyncTrack>()
@@ -366,6 +371,7 @@ internal class ElevateSubtitleController(
             "id=${SubtitleDiagnostics.key(attemptedUrl)} sourceChanged=$sourceChanged")
         autoJob?.cancel()
         autoJob = null
+        autoDownload = null
         attemptedUrl = null
         corrected = null
         correctedFit = null
@@ -447,7 +453,23 @@ internal class ElevateSubtitleController(
                 if (refs.isEmpty() && ttmlIds.isEmpty()) return@launch trace("STOP", "reason=no-eligible-tracks")
                 trace("REFS", "tracks=" + refs.joinToString { "${it.id}:${it.language}:${it.starts.size}" })
                 val cached = cachedCues(url, analysis = true)
-                val raw = cached ?: loadExternal(f, sub, entry).copy(analysisOnly = true)
+                val raw = cached ?: run {
+                    // Publish only this selected HTTP load, including decoding.
+                    // Native recovery may consume it without cancelling or fetching again.
+                    val pending = if (canRetryNative(f, sub))
+                        CompletableDeferred<ElevateSubtitleLoader.Prepared>() else null
+                    if (pending != null) autoDownload = pending
+                    try {
+                        val loaded = loadExternal(f, sub, entry)
+                        pending?.complete(loaded)
+                        loaded.copy(analysisOnly = true)
+                    } catch (e: Throwable) {
+                        pending?.completeExceptionally(e)
+                        throw e
+                    } finally {
+                        if (autoDownload === pending) autoDownload = null
+                    }
+                }
                 trace("INPUT", "cues=${raw.cues.size} cached=${cached != null}")
                 if (!current() || cachedCues(url, analysis = true) !== cached)
                     return@launch trace("STOP", "reason=stale-input")
@@ -679,7 +701,9 @@ internal class ElevateSubtitleController(
         val source = ElevateHostAccess.currentLink(target)
         val page = sourcePageReferer(target)
         nativeRetryAttempt = sub.url
-        resetAlignment()
+        val shared = autoDownload?.takeIf { attemptedUrl == sub.url && autoJob?.isActive == true }
+        if (shared == null) resetAlignment()
+        else SubtitleDiagnostics.log("REFERER_RETRY_JOIN", "id=${SubtitleDiagnostics.key(sub.url)} owner=auto-sync")
         fun current() = fragment === target && model === vm &&
             vm.state.instance == instance && embedded.generation == epoch &&
             target.playerView?.player === media && ElevateHostAccess.currentLink(target) == source &&
@@ -689,7 +713,21 @@ internal class ElevateSubtitleController(
             var recovered = false
             try {
                 val prepared = cachedCues(sub.url, analysis = true)?.copy(analysisOnly = false)
-                    ?: ElevateSubtitleLoader.refresh(entry, page, afterForbidden = true)
+                    ?: if (shared == null) ElevateSubtitleLoader.refresh(entry, page, afterForbidden = true)
+                    else try {
+                        shared.await()
+                    } catch (e: CancellationException) {
+                        // The auto-sync feature may be switched off independently.
+                        // Never restart after cancellation of the native consumer or selection.
+                        currentCoroutineContext().ensureActive()
+                        if (!current()) return@launch
+                        ElevateSubtitleLoader.refresh(entry, page, afterForbidden = true)
+                    } catch (e: ElevateSubtitleLoader.InitialDownloadFailure) {
+                        // Auto-sync failed before entering Referer retry. The native
+                        // request did receive 403, so its own retry is still warranted.
+                        if (!current()) return@launch
+                        ElevateSubtitleLoader.refresh(entry, page, afterForbidden = true)
+                    }
                 if (!current()) return@launch
                 showResult(target, sub.url, prepared)
                 recovered = true

@@ -107,6 +107,8 @@ internal object ElevateSubtitleLoader {
     private val cacheControl = CacheControl.Builder().noCache().noStore().build()
     private const val MAX_SUB_BYTES = 4 * 1024 * 1024
     private class HttpFailure(val status: Int) : IOException("HTTP $status")
+    // Only an initial request failure, never a failed Referer retry or decode.
+    internal class InitialDownloadFailure(cause: IOException) : IOException(cause.message, cause)
     private fun retryEnabled() = CloudStreamApp.context?.let {
         ElevateFeaturePrefs.enabled(it, ElevateFeature.SUBTITLE_RETRY)
     } == true
@@ -194,8 +196,10 @@ internal object ElevateSubtitleLoader {
                     fetchBytes(client, request, max)
                 }
             } catch (e: HttpFailure) {
-                if (e.status != 403) throw e
+                if (e.status != 403) throw if (referers.isNotEmpty()) InitialDownloadFailure(e) else e
                 failure = e
+            } catch (e: IOException) {
+                throw if (referers.isNotEmpty()) InitialDownloadFailure(e) else e
             }
         }
         if (!retryEnabled()) throw failure
