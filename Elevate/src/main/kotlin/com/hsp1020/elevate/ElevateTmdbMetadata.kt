@@ -105,6 +105,20 @@ internal object ElevateTmdbMetadata {
         }
     }
 
+    fun memoryAnimation(id: String, movie: Boolean): Boolean? {
+        val key = "${if (movie) "movie" else "tv"}:$id"
+        return synchronized(cache) {
+            animationCache[key]?.takeIf { System.currentTimeMillis() - it.first in 0 until TTL }?.let { return@synchronized it.second }
+            cache[key]?.fresh(System.currentTimeMillis())?.details?.let {
+                animationFromGenres(it.optJSONArray("genres"))
+            }
+        }
+    }
+    fun memoryOriginalLanguage(id: String, movie: Boolean): String? {
+        val key = "${if (movie) "movie" else "tv"}:$id"
+        return synchronized(cache) { cache[key]?.fresh(System.currentTimeMillis())?.originalLanguage }
+    }
+
     // Only reuse already fetched TMDB genres; never issue a classification request.
     suspend fun cachedAnimation(id: String, movie: Boolean, locale: String): Boolean? {
         val key = "${if (movie) "movie" else "tv"}:$id"

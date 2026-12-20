@@ -271,7 +271,14 @@ internal object ElevateMediaIdentity {
                     tvdbAbsoluteOrder = row.opt("tvdbAbsoluteOrder") as? Boolean,
                     tvdbRanges = tvdbRanges,
                     imdbFromEpisode = imdbFirst,
-                    traktFromEpisode = n("traktFromEpisode"), alternateImdbId = alternate))
+                    traktFromEpisode = n("traktFromEpisode"), alternateImdbId = alternate,
+                    animeYear = n("animeYear")?.takeIf { it in 1800..2100 },
+                    title = row.optString("title").takeIf { it.isNotBlank() && it != "null" },
+                    synonyms = row.optJSONArray("synonyms")?.let { arr ->
+                        (0 until minOf(arr.length(), 48)).mapNotNull { i ->
+                            arr.optString(i).takeIf { it.isNotBlank() }
+                        }
+                    }.orEmpty()))
             }
         }
         parsedSeasonMappings = ParsedSeasonMappings(raw, identity.imdb, anchorTmdb, result)
@@ -288,14 +295,29 @@ internal object ElevateMediaIdentity {
     }
 
     fun fromMap(ids: Map<String, String>): Ids = parseSync(ids)
-    fun anime(response: LoadResponse?, episode: ResultEpisode?, ids: Ids): Boolean {
-        val type = setOf(TvType.Anime, TvType.AnimeMovie, TvType.OVA)
-        val tags = response?.tags.orEmpty().map { it.lowercase() }
-        val episodeFlag = episode?.data?.let { runCatching { JSONObject(it).optBoolean("isAnime") }.getOrDefault(false) } == true
-        return response?.type in type || episode?.tvType in type || episodeFlag ||
-            tags.any { it == "anime" } ||
-            (tags.contains("animation") && tags.contains("japanese")) ||
-            ids.animeIds || ids.simklAnime
+    fun anime(response: LoadResponse?, episode: ResultEpisode?, ids: Ids,
+        sync: Map<String, String>? = null, extraType: TvType? = null,
+        animation: Boolean? = null, originalLanguage: String? = null,
+        cachedAnime: Boolean? = null, extraEpisodeData: String? = null,
+        extraTags: List<String>? = null): Boolean {
+        val types = setOf(TvType.Anime, TvType.AnimeMovie, TvType.OVA)
+        if (response?.type in types || episode?.tvType in types || extraType in types) return true
+        val known = animation ?: response?.syncData?.get("tmdb_animation")?.toBooleanStrictOrNull()
+            ?: sync?.get("tmdb_animation")?.toBooleanStrictOrNull()
+            ?: ids.tmdb?.let { ElevateTmdbMetadata.memoryAnimation(it, response?.type in setOf(TvType.Movie, TvType.AnimeMovie) ||
+                extraType in setOf(TvType.Movie, TvType.AnimeMovie)) }
+        if (known == false) return false
+        val tags = (response?.tags.orEmpty() + extraTags.orEmpty()).map { it.lowercase() }
+        val episodeFlag = (episode?.data ?: extraEpisodeData)?.let {
+            runCatching { JSONObject(it).optBoolean("isAnime") }.getOrDefault(false)
+        } == true
+        val language = originalLanguage ?: sync?.get("original_language")
+            ?: response?.syncData?.get("original_language")
+            ?: ids.tmdb?.let { ElevateTmdbMetadata.memoryOriginalLanguage(it,
+                response?.type in setOf(TvType.Movie, TvType.AnimeMovie) || extraType in setOf(TvType.Movie, TvType.AnimeMovie)) }
+        return cachedAnime == true || episodeFlag || tags.any { it == "anime" } ||
+            (tags.contains("animation") && (tags.contains("japanese") || language.equals("ja", true))) ||
+            ids.animeIds || ids.simklAnime || (known == true && language.equals("ja", true))
     }
     // Provider metadata is an input, not a shared StremioC cache or API dependency.
     suspend fun confirmedNonAnimation(response: LoadResponse?, sync: Map<String, String>?,

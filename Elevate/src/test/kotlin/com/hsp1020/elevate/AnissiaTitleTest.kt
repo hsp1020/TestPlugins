@@ -54,4 +54,13 @@ class AnissiaTitleTest {
         assertTrue(AnissiaTitle.episodeMatch("[Group] Title - 01 (1080p).ass", 1))
         assertFalse(AnissiaTitle.episodeMatch("Title - S01E11.zip", 1))
     }
+    @Test fun seasonAliasesAndPartVariantsUseSameIdentity() {
+        listOf("Season 3", "S03", "3rd Season", "Third Season", "Season III", "3기", "第三期", "시즌3")
+            .forEach { assertEquals(it, 3, AnissiaTitle.split("Title $it").season) }
+        assertNull(AnissiaTitle.split("Title 3nd Season").season)
+        listOf("Part 2", "Pt2", "P2", "Cour 2", "파트2", "2쿨", "2부")
+            .forEach { assertEquals(it, 2, AnissiaTitle.split("Title Season 3 $it").cour) }
+        assertEquals(0, AnissiaTitle.rankWork("Title Season 3", "Title Season 3", "Title Season 2", 3, null, null))
+        assertTrue(AnissiaTitle.rankWork("Title Season 3", "제목 3기", "Title", 3, null, null) > 0)
+    }
 }

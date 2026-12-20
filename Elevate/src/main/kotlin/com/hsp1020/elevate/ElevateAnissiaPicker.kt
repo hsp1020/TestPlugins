@@ -106,7 +106,7 @@ internal fun anissiaImportLabel(context: Context): String =
 /** Use exactly the work-title component of the player's metadata presentation. */
 internal fun anissiaRequest(vm: PlayerGeneratorViewModel,
     presentation: (LoadResponse) -> ElevateMetadataSwap.PlayerPresentation?,
-    metadata: LoadResponse? = vm.state.generatorState?.response): ElevateAnissiaSearch.Request? {
+    metadata: LoadResponse? = vm.state.generatorState?.response, context: Context? = null): ElevateAnissiaSearch.Request? {
     val state = vm.state.generatorState
     val episode = state?.meta as? ResultEpisode
     val offline = state?.meta as? ExtractorUri
@@ -117,11 +117,34 @@ internal fun anissiaRequest(vm: PlayerGeneratorViewModel,
     val row = episode?.let { shown?.present(it) ?: it }
     val type = row?.tvType ?: offline?.tvType ?: metadata?.type
     val movie = type?.isMovieType() == true
+    val sync = metadata?.syncData.orEmpty() + shown?.sync.orEmpty()
     val ids = ElevateMediaIdentity.collect(metadata, episodeData = episode?.data, extraSync = shown?.sync)
-    return ElevateAnissiaSearch.Request(title,
-        if (movie) null else row?.season ?: offline?.season,
-        if (movie) null else row?.episode ?: offline?.episode,
-        vm.currentSubtitleYear.value ?: metadata?.year, ids.tmdb, movie)
+    if (!ElevateMediaIdentity.anime(metadata, row, ids, sync, extraType = offline?.tvType,
+            cachedAnime = context?.let { ElevateOfflineMedia.anime(it, offline?.parentId) },
+            extraTags = shown?.genres)) return null
+    val season = if (movie) null else row?.season ?: offline?.season
+    val number = if (movie) null else row?.episode ?: offline?.episode
+    val sourceSeason = ids.imdbSeason ?: season
+    fun year(value: String?) = value?.take(4)?.toIntOrNull()?.takeIf { it in 1800..2100 }
+    val seasonYear = sourceSeason?.let { sn ->
+        runCatching { org.json.JSONObject(sync["metadata_season_years"].orEmpty()).optInt(sn.toString()) }
+            .getOrNull()?.takeIf { it in 1800..2100 }
+    }
+    val firstYear = sourceSeason?.let { sn ->
+        year(ElevateEpisodeMapping.sourceEpisodeStatuses(sync)[sn to 1]?.date)
+            ?: ElevateMediaIdentity.episodes(metadata).filter { (it.season ?: 1) == sn && it.episode == 1 }
+                .mapNotNull { ep -> ep.airDate?.let { date ->
+                    java.util.Calendar.getInstance(java.util.TimeZone.getTimeZone("UTC")).apply {
+                        timeInMillis = date
+                    }.get(java.util.Calendar.YEAR).takeIf { it in 1800..2100 }
+                } }.distinct().singleOrNull()
+    }
+    val mapping = ElevateMediaIdentity.seasonMapping(sync, ids, sourceSeason)
+    return ElevateAnissiaSearch.Request(title, season, number, seasonYear ?: firstYear, ids.tmdb, movie,
+        ids = ids, mapping = mapping, sourceSeason = sourceSeason,
+        fallbackYear = metadata?.year?.takeIf { movie || sourceSeason == 1 },
+        yearSource = if (seasonYear != null) "SEASON_METADATA" else if (firstYear != null) "SEASON_E1" else null)
+
 }
 
 internal fun importAnissiaSubtitle(fragment: GeneratorPlayer, subtitle: SubtitleData) {
@@ -448,6 +471,7 @@ internal class ElevateAnissiaPicker(
         }
         cancel.setOnClickListener { close() }
         manual.setOnClickListener {
+            Log.i("ElevateAnissia", "MANUAL_SEARCH_CLICK disposed=$disposed added=${fragment.isAdded} searchShown=${dialog?.isShowing} browserShown=${browser?.isShowing}")
             applyJob?.cancel()
             val q = search.query.toString().ifBlank { request.title }
             openWeb(ElevateAnissiaSearch.manualUrl(q), null)
@@ -479,137 +503,179 @@ internal class ElevateAnissiaPicker(
     }
 
     private fun openWeb(address: String, hit: ElevateAnissiaSearch.Hit?) {
-        if (!active() || browser?.isShowing == true) return
-        val url = ElevateAnissiaSearch.webUrl(address) ?: return
-        val window = Dialog(fragment.requireActivity(), R.style.DialogFullscreenPlayer)
-        val web = WebView(fragment.requireActivity())
-        val progress = ProgressBar(window.context, null, android.R.attr.progressBarStyleHorizontal).apply {
-            max = 100
+        Log.i("ElevateAnissia", "WEB_REQUEST manual=${hit == null} disposed=$disposed added=${fragment.isAdded} current=${stillCurrent()} enabled=${ElevateFeaturePrefs.enabled(ctx, ElevateFeature.ANISSIA_SUBTITLES)} browserShown=${browser?.isShowing}")
+        if (!active() || browser?.isShowing == true) {
+            Log.w("ElevateAnissia", "WEB_ABORT inactive_or_existing_browser")
+            return
         }
-        val status = TextView(window.context).apply {
-            text = ctx.getString(R.string.loading)
-            gravity = android.view.Gravity.CENTER
-            setTextColor(android.graphics.Color.WHITE)
+        val url = ElevateAnissiaSearch.webUrl(address) ?: run {
+            Log.w("ElevateAnissia", "WEB_ABORT invalid_url"); toast(); return
         }
-        val view = LinearLayout(window.context).apply {
-            orientation = LinearLayout.VERTICAL
-            addView(progress, LinearLayout.LayoutParams(-1, -2))
-            addView(status, LinearLayout.LayoutParams(-1, -2))
-            addView(web, LinearLayout.LayoutParams(-1, 0, 1f))
-            addView(MaterialButton(ContextThemeWrapper(window.context, R.style.BlackButton)).apply {
-                text = ctx.getString(R.string.sort_cancel)
-                setOnClickListener { window.dismiss() }
-            }, LinearLayout.LayoutParams(-1, -2))
-        }
-        window.setContentView(view)
-        fixSystemBarsPadding(view)
-        web.settings.apply {
-            javaScriptEnabled = true
-            domStorageEnabled = true
-            allowFileAccess = false
-            allowContentAccess = false
-            javaScriptCanOpenWindowsAutomatically = false
-            setSupportMultipleWindows(false)
-            useWideViewPort = true
-            loadWithOverviewMode = true
-        }
-        CookieManager.getInstance().setAcceptThirdPartyCookies(web, true)
-        var pageFailed = false
-        fun pageError(reason: String) {
-            pageFailed = true
-            progress.visibility = View.GONE
-            status.visibility = View.VISIBLE
-            status.text = reason
-            status.setOnClickListener { web.reload() }
-            Log.w("ElevateAnissia", "WEB_ERROR $reason")
-        }
-        web.webChromeClient = object : WebChromeClient() {
-            override fun onProgressChanged(view: WebView, newProgress: Int) {
-                progress.progress = newProgress
-                progress.visibility = if (!pageFailed && newProgress < 100) View.VISIBLE else View.GONE
-            }
-        }
-        web.webViewClient = object : WebViewClient() {
-            @Suppress("DEPRECATION")
-            override fun shouldOverrideUrlLoading(view: WebView, url: String): Boolean =
-                ElevateAnissiaSearch.webUrl(url) == null
-            override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean =
-                request.isForMainFrame && ElevateAnissiaSearch.webUrl(request.url.toString()) == null
-            override fun onPageStarted(view: WebView, url: String?, favicon: android.graphics.Bitmap?) {
-                pageFailed = false
-                status.setOnClickListener(null)
-                status.text = ctx.getString(R.string.loading)
-                status.visibility = View.VISIBLE
-                progress.visibility = View.VISIBLE
-                Log.d("ElevateAnissia", "WEB_START host=${url?.let { Uri.parse(it).host }}")
-            }
-            override fun onPageCommitVisible(view: WebView, url: String?) {
-                if (!pageFailed) status.visibility = View.GONE
-                Log.d("ElevateAnissia", "WEB_VISIBLE host=${url?.let { Uri.parse(it).host }}")
-            }
-            override fun onPageFinished(view: WebView, url: String?) {
-                if (!pageFailed) status.visibility = View.GONE
-                Log.d("ElevateAnissia", "WEB_FINISH host=${url?.let { Uri.parse(it).host }}")
-            }
-            override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError) {
-                if (request.isForMainFrame) pageError(error.description.toString())
-            }
-            override fun onReceivedHttpError(view: WebView, request: WebResourceRequest, errorResponse: WebResourceResponse) {
-                if (request.isForMainFrame) pageError("HTTP ${errorResponse.statusCode}")
-            }
-        }
-        web.setDownloadListener { downloadUrl, userAgent, disposition, mime, _ ->
-            if (!active() || browserJob?.isActive == true) return@setDownloadListener
-            val fileName = URLUtil.guessFileName(downloadUrl, disposition, mime)
-            val ext = fileName.substringAfterLast('.').lowercase(Locale.ROOT)
-            // A downloaded item must be a subtitle or ZIP. Never install or open other files.
-            if (ext !in setOf("ass", "ssa", "srt", "vtt", "zip") &&
-                mime?.substringBefore(';') !in setOf("application/zip", "application/octet-stream", "text/plain")) {
-                toast(); return@setDownloadListener
-            }
-            val agent = userAgent ?: web.settings.userAgentString
-            browserJob = scope.launch {
-                try {
-                    val subtitle = AnissiaFiles.browser(ctx, downloadUrl, agent,
-                        hit?.creator ?: "Anissia", request, hit)
-                    if (!active() || !window.isShowing) return@launch
-                    if (subtitle != null) finish(subtitle) else toast()
-                } catch (e: CancellationException) { throw e }
-                catch (e: Exception) { toast() }
-            }
-        }
-        window.setOnKeyListener { _, keyCode, event ->
-            if (keyCode == KeyEvent.KEYCODE_BACK && event.action == KeyEvent.ACTION_UP && web.canGoBack()) {
-                web.goBack(); true
-            } else false
-        }
-        browser = window
-        window.setOnDismissListener {
+        var stage = "DIALOG_CREATE"
+        var createdWindow: Dialog? = null
+        var createdWeb: WebView? = null
+        var cleaned = false
+        fun cleanup() {
+            if (cleaned) return
+            cleaned = true
             browserJob?.cancel(); browserJob = null
-            browser = null
-            web.stopLoading()
-            (web.parent as? ViewGroup)?.removeView(web)
-            web.destroy()
-            if (active()) dialog?.show()
+            if (browser === createdWindow) browser = null
+            createdWeb?.let { web ->
+                runCatching { web.stopLoading() }
+                runCatching { (web.parent as? ViewGroup)?.removeView(web) }
+                runCatching { web.destroy() }
+            }
         }
-        // Avoid two competing fullscreen dialog windows and restore the search on Back.
-        dialog?.hide()
         try {
+            val window = Dialog(fragment.requireActivity(), R.style.DialogFullscreenPlayer)
+            createdWindow = window
+            stage = "WEBVIEW_CREATE"
+            val web = WebView(fragment.requireActivity())
+            createdWeb = web
+            Log.i("ElevateAnissia", "WEB_INIT webview_created")
+            stage = "LAYOUT_CONFIG"
+            val progress = ProgressBar(window.context, null, android.R.attr.progressBarStyleHorizontal).apply {
+                max = 100
+            }
+            val status = TextView(window.context).apply {
+                text = ctx.getString(R.string.loading)
+                gravity = android.view.Gravity.CENTER
+                setTextColor(android.graphics.Color.WHITE)
+            }
+            val view = LinearLayout(window.context).apply {
+                orientation = LinearLayout.VERTICAL
+                addView(progress, LinearLayout.LayoutParams(-1, -2))
+                addView(status, LinearLayout.LayoutParams(-1, -2))
+                addView(web, LinearLayout.LayoutParams(-1, 0, 1f))
+                addView(MaterialButton(ContextThemeWrapper(window.context, R.style.BlackButton)).apply {
+                    text = ctx.getString(R.string.sort_cancel)
+                    setOnClickListener { window.dismiss() }
+                }, LinearLayout.LayoutParams(-1, -2))
+            }
+            window.setContentView(view)
+            fixSystemBarsPadding(view)
+            stage = "SETTINGS"
+            web.settings.apply {
+                javaScriptEnabled = true
+                domStorageEnabled = true
+                allowFileAccess = false
+                allowContentAccess = false
+                javaScriptCanOpenWindowsAutomatically = false
+                setSupportMultipleWindows(false)
+                useWideViewPort = true
+                loadWithOverviewMode = true
+            }
+            CookieManager.getInstance().setAcceptThirdPartyCookies(web, true)
+            var pageFailed = false
+            fun pageError(reason: String) {
+                pageFailed = true
+                progress.visibility = View.GONE
+                status.visibility = View.VISIBLE
+                status.text = reason
+                status.setOnClickListener { web.reload() }
+                Log.w("ElevateAnissia", "WEB_ERROR $reason")
+            }
+            web.webChromeClient = object : WebChromeClient() {
+                override fun onProgressChanged(view: WebView, newProgress: Int) {
+                    progress.progress = newProgress
+                    progress.visibility = if (!pageFailed && newProgress < 100) View.VISIBLE else View.GONE
+                }
+            }
+            web.webViewClient = object : WebViewClient() {
+                @Suppress("DEPRECATION")
+                override fun shouldOverrideUrlLoading(view: WebView, url: String): Boolean =
+                    ElevateAnissiaSearch.webUrl(url) == null
+                override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean =
+                    request.isForMainFrame && ElevateAnissiaSearch.webUrl(request.url.toString()) == null
+                override fun onPageStarted(view: WebView, url: String?, favicon: android.graphics.Bitmap?) {
+                    pageFailed = false
+                    status.setOnClickListener(null)
+                    status.text = ctx.getString(R.string.loading)
+                    status.visibility = View.VISIBLE
+                    progress.visibility = View.VISIBLE
+                    Log.i("ElevateAnissia", "WEB_START host=${url?.let { Uri.parse(it).host }}")
+                }
+                override fun onPageCommitVisible(view: WebView, url: String?) {
+                    if (!pageFailed) status.visibility = View.GONE
+                    Log.i("ElevateAnissia", "WEB_VISIBLE host=${url?.let { Uri.parse(it).host }}")
+                }
+                override fun onPageFinished(view: WebView, url: String?) {
+                    if (!pageFailed) status.visibility = View.GONE
+                    Log.i("ElevateAnissia", "WEB_FINISH host=${url?.let { Uri.parse(it).host }}")
+                }
+                override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError) {
+                    if (request.isForMainFrame) pageError("WebView error ${error.errorCode}")
+                }
+                override fun onReceivedHttpError(view: WebView, request: WebResourceRequest, errorResponse: WebResourceResponse) {
+                    if (request.isForMainFrame) pageError("HTTP ${errorResponse.statusCode}")
+                }
+            }
+            stage = "DOWNLOAD_LISTENER"
+            web.setDownloadListener { downloadUrl, userAgent, disposition, mime, _ ->
+                Log.i("ElevateAnissia", "WEB_DOWNLOAD active=${active()} busy=${browserJob?.isActive}")
+                if (!active() || browserJob?.isActive == true) return@setDownloadListener
+                val fileName = URLUtil.guessFileName(downloadUrl, disposition, mime)
+                val ext = fileName.substringAfterLast('.').lowercase(Locale.ROOT)
+                // A downloaded item must be a subtitle or ZIP. Never install or open other files.
+                if (ext !in setOf("ass", "ssa", "srt", "vtt", "zip") &&
+                    mime?.substringBefore(';') !in setOf("application/zip", "application/octet-stream", "text/plain")) {
+                    toast(); return@setDownloadListener
+                }
+                val agent = userAgent ?: web.settings.userAgentString
+                browserJob = scope.launch {
+                    try {
+                        val subtitle = AnissiaFiles.browser(ctx, downloadUrl, agent,
+                            hit?.creator ?: "Anissia", request, hit)
+                        if (!active() || !window.isShowing) return@launch
+                        if (subtitle != null) finish(subtitle) else toast()
+                    } catch (e: CancellationException) { throw e }
+                    catch (e: Exception) { toast() }
+                }
+            }
+            window.setOnKeyListener { _, keyCode, event ->
+                if (keyCode == KeyEvent.KEYCODE_BACK && event.action == KeyEvent.ACTION_UP && web.canGoBack()) {
+                    web.goBack(); true
+                } else false
+            }
+            browser = window
+            window.setOnDismissListener {
+                Log.i("ElevateAnissia", "WEB_DISMISS active=${active()}")
+                cleanup()
+                if (active()) dialog?.show()
+            }
+            stage = "HIDE_SEARCH"
+            // Avoid two competing fullscreen dialog windows and restore the search on Back.
+            dialog?.hide()
+            stage = "SHOW_DIALOG"
             window.show()
+            Log.i("ElevateAnissia", "WEB_SHOW showing=${window.isShowing}")
             window.window?.apply {
                 setLayout(WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.MATCH_PARENT)
                 clearFlags(WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE)
             }
-            Log.d("ElevateAnissia", "WEB_OPEN host=${Uri.parse(url).host}")
-            web.post {
+            Log.i("ElevateAnissia", "WEB_OPEN host=${Uri.parse(url).host}")
+            stage = "POST_LOAD"
+            val posted = web.post {
+                Log.i("ElevateAnissia", "WEB_LOAD_CALLBACK showing=${window.isShowing} active=${active()}")
                 if (window.isShowing && active()) {
-                    web.loadUrl(url)
-                    web.requestFocus()
-                }
+                    try {
+                        Log.i("ElevateAnissia", "WEB_LOAD host=${Uri.parse(url).host}")
+                        web.loadUrl(url)
+                        web.requestFocus()
+                    } catch (e: Exception) {
+                        Log.e("ElevateAnissia", "WEB_OPEN_FAILED stage=LOAD_URL type=${e.javaClass.name}")
+                        Log.e("ElevateAnissia", e.stackTrace.joinToString("\n"))
+                        window.dismiss(); toast()
+                    }
+                } else Log.w("ElevateAnissia", "WEB_ABORT load_callback_inactive")
             }
+            Log.i("ElevateAnissia", "WEB_POST accepted=$posted")
+            if (!posted) { window.dismiss(); toast() }
         } catch (e: Exception) {
-            Log.w("ElevateAnissia", "WEB_OPEN_FAILED: ${e.javaClass.simpleName}")
-            window.dismiss()
+            Log.e("ElevateAnissia", "WEB_OPEN_FAILED stage=$stage type=${e.javaClass.name}")
+            Log.e("ElevateAnissia", e.stackTrace.joinToString("\n"))
+            runCatching { createdWindow?.dismiss() }
+            cleanup()
             if (active()) {
                 dialog?.show()
                 toast()

@@ -579,7 +579,7 @@ internal class ElevatePlayerPanel(
         beforeImport = null
         val instance = vm.state.instance
         withSubtitleMetadata { response ->
-            val request = anissiaRequest(vm, presentation, response)
+            val request = anissiaRequest(vm, presentation, response, ctx)
             if (request != null && fragment.isAdded && vm.state.instance == instance &&
                 ElevateFeaturePrefs.enabled(ctx, ElevateFeature.ANISSIA_SUBTITLES)) {
                 anissiaPicker?.close()
@@ -1239,7 +1239,7 @@ internal class ElevatePlayerPanel(
                 val state = vm.state.generatorState
                 val query = (state?.meta as? ResultEpisode)?.headerName
                     ?: (state?.meta as? ExtractorUri)?.headerName ?: state?.response?.name
-                anissiaImport.visibility = if (ElevateFeaturePrefs.enabled(ctx, ElevateFeature.ANISSIA_SUBTITLES) && !query.isNullOrBlank())
+                anissiaImport.visibility = if (ElevateFeaturePrefs.enabled(ctx, ElevateFeature.ANISSIA_SUBTITLES) && anissiaRequest(vm, presentation, context = ctx) != null)
                     View.VISIBLE else View.GONE
                 firstImport.visibility = if (providers && !query.isNullOrBlank())
                     View.VISIBLE else View.GONE

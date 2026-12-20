@@ -25,35 +25,31 @@ import java.util.Locale
 
 /** Work title, season and episode are independent. Nothing here reads another plugin's state. */
 internal object AnissiaTitle {
-    private val seasonEnd = Regex(
-        """(?i)\s*[-:·]?\s*(?:(?:시즌|season\s*|第)\s*(\d{1,2})(?:期|シーズン)?|(\d{1,2})\s*(?:기|期|シーズン))\s*$"""
-    )
-    private val courEnd = Regex("""(?i)\s*[-:·]?\s*(?:(?:part|cour|파트)\s*(\d{1,2})|(\d{1,2})\s*(?:쿨|부))\s*$""")
-    private val edition = Regex("""(?i)\s*(?:\(\s*(?:자막|더빙)\s*\)|(?:자막|더빙)판)\s*$""")
+    private val edition = Regex("""(?i)\s*(?:\(\s*(?:자막|더빙)\s*\)|(?:자막|더빙)판|리마스터(?:링)?|앙코르|encore)\s*$""")
+    private val act = Regex("""(?i)\s+act\s*(?:II|III|IV|2|3|4)\s*[-–]?\s*$""")
     private val tokenRegex = Regex("[^\\p{L}\\p{N}]+")
     data class Parts(val base: String, val season: Int?, val cour: Int?, val conflict: Boolean, val seasonCount: Int)
     fun split(title: String): Parts {
-        var base = edition.replace(title.trim(), "").trim()
+        var base = title.trim()
         var season: Int? = null
         var cour: Int? = null
         var conflict = false
         var seasonCount = 0
         while (true) {
-            val c = courEnd.find(base)
-            val s = seasonEnd.find(base)
-            val m = c ?: s ?: break
-            val n = m.groupValues.drop(1).firstNotNullOfOrNull { it.toIntOrNull() } ?: break
-            val rest = base.substring(0, m.range.first).trim()
-            if (rest.isBlank()) break
-            if (c != null) {
+            val cleaned = edition.replace(base, "").trim()
+            if (cleaned != base && cleaned.isNotBlank()) { base = cleaned; continue }
+            val suffix = AnissiaEpisodeEvidence.suffix(base) ?: break
+            suffix.part?.let { n ->
                 if (cour != null && cour != n) conflict = true
                 cour = cour ?: n
-            } else {
+            }
+            suffix.season?.let { n ->
                 seasonCount++
                 if (season != null && season != n) conflict = true
                 season = season ?: n
             }
-            base = rest
+            base = suffix.base
+            if (season != null) base = act.replace(base, "").trim()
         }
         return Parts(base, season, cour, conflict, seasonCount)
     }
@@ -84,6 +80,14 @@ internal object AnissiaTitle {
                 add("${p.base} Season $n${p.cour?.let { " Part $it" }.orEmpty()}")
             }
             add(p.base)
+            // Reduced spelling variants are search hints only, never identity proof.
+            add(p.base.replace(" ", ""))
+            add(p.base.replace(Regex("""\[[^]]*]|\([^)]*\)|「[^」]*」"""), "").trim())
+            add(p.base.replace(Regex("""(?i)\s+since\s+\d{4}.*$"""), "").trim())
+            add(p.base.replace(Regex("""(?i)\s*(?:몰아보기|무인편)$"""), "").trim())
+            add(p.base.split(Regex("[:：~～,，]"), limit = 2).first().trim())
+            add(p.base.replace(Regex("""\s+\d+$"""), "").trim())
+            add(p.base.replace(Regex("""^([가-힣][가-힣\s]*)\s+[A-Za-z][A-Za-z0-9\s'&-]*$"""), "$1").trim())
         }.filter { it.isNotBlank() }.distinctBy(::norm)
     }
 
@@ -105,6 +109,30 @@ internal object AnissiaTitle {
             (if (yearMatches) 10 else 0)
     }
 
+    fun rankWork(query: String, title: String, original: String, season: Int?,
+        expectedYear: Int?, year: Int?): Int {
+        val a = split(query)
+        val b = split(title)
+        val c = split(original)
+        val wanted = a.season ?: season
+        val seasons = setOfNotNull(b.season, c.season)
+        val parts = setOfNotNull(b.cour, c.cour)
+        if (a.conflict || b.conflict || c.conflict || seasons.size > 1 || parts.size > 1 ||
+            AnissiaEpisodeEvidence.seasons(title).size > 1 || AnissiaEpisodeEvidence.seasons(original).size > 1 ||
+            AnissiaEpisodeEvidence.parts(title).size > 1 || AnissiaEpisodeEvidence.parts(original).size > 1 ||
+            (wanted != null && seasons.isNotEmpty() && wanted !in seasons) ||
+            (a.cour != null && parts.isNotEmpty() && a.cour !in parts)) return 0
+        val claimed = seasons.singleOrNull()
+        val part = parts.singleOrNull()
+        // The translated title and original are aliases of the SAME catalogue row.
+        fun scoped(value: String): String {
+            val p = split(value)
+            return p.base + (claimed?.let { " Season $it" } ?: "") + (part?.let { " Part $it" } ?: "")
+        }
+        return maxOf(rank(query, scoped(title), season, expectedYear, year),
+            rank(query, scoped(original), season, expectedYear, year))
+    }
+
     fun episodeLabel(label: String): Int? = explicitEpisode(label)
 
     fun episodeRange(name: String): IntRange? =
@@ -114,7 +142,8 @@ internal object AnissiaTitle {
         AnissiaEpisodeEvidence.spans(name).singleOrNull()?.takeUnless { it.multiple }?.first
 
     fun episodeMatch(name: String, episode: Int?, season: Int? = null): Boolean =
-        AnissiaEpisodeEvidence.match(AnissiaEpisodeEvidence.spans(name), episode, season)
+        AnissiaEpisodeEvidence.matchesSeason(name, season) &&
+            AnissiaEpisodeEvidence.match(AnissiaEpisodeEvidence.spans(name), episode, season)
 
     fun sameTitle(a: String, b: String): Boolean {
         val x = split(a).base
@@ -137,7 +166,11 @@ internal object ElevateAnissiaSearch {
     private val directLink = Regex("""(?i)https?://[^\s"'<>\\]+?\.(?:ass|ssa|srt|vtt|zip)(?![\w.])(?:\?[^\s"'<>\\]*)?""")
     private val drive = Regex("""(?i)https?://(?:drive\.google\.com|drive\.usercontent\.google\.com)/[^\s"'<>\\]+""")
     data class Request(val title: String, val season: Int?, val episode: Int?, val year: Int?,
-        val tmdb: String?, val movie: Boolean, val explicitYear: Boolean = false)
+        val tmdb: String?, val movie: Boolean, val explicitYear: Boolean = false,
+        val aliases: List<String> = emptyList(),
+        val ids: ElevateMediaIdentity.Ids = ElevateMediaIdentity.Ids(),
+        val mapping: ElevateAnimeIdResolver.Mapping? = null,
+        val sourceSeason: Int? = season, val fallbackYear: Int? = null, val yearSource: String? = null)
     data class Hit(val label: String, val creator: String, val page: String,
         val url: String?, val browser: Boolean)
     private data class Work(val id: Long, val title: String, val original: String, val year: Int?)
@@ -218,15 +251,20 @@ internal object ElevateAnissiaSearch {
         suspend fun find(names: List<String>, year: Int?): Work? {
             val seen = hashSetOf<String>()
             val candidates = linkedMapOf<Long, Pair<Work, Int>>()
-            for (name in names.filter { it.isNotBlank() }.distinct()) {
-                for (q in AnissiaTitle.queries(name, request.season)) {
-                    if (!seen.add(AnissiaTitle.norm(q)) || seen.size > 12) continue
+            val sources = names.filter { it.isNotBlank() }.distinct().take(12)
+            val variants = sources.map { name -> AnissiaTitle.queries(name, request.season) }
+            for (index in 0 until (variants.maxOfOrNull { it.size } ?: 0)) {
+                for (options in variants) {
+                    val q = options.getOrNull(index) ?: continue
+                    if (seen.size >= 12 || !seen.add(AnissiaTitle.norm(q))) continue
                     for (w in catalogue(q)) {
-                        if (request.explicitYear && request.year != null && w.year != null && w.year != request.year) continue
-                        val grade = maxOf(
-                            AnissiaTitle.rank(name, w.title, request.season, year, w.year),
-                            AnissiaTitle.rank(name, w.original, request.season, year, w.year)
-                        )
+                        if (request.explicitYear && request.year != null && w.year != request.year) continue
+                        val requested = AnissiaTitle.split(query)
+                        val candidatesParts = listOf(AnissiaTitle.split(w.title), AnissiaTitle.split(w.original))
+                        if (requested.cour != null && candidatesParts.none { it.cour == requested.cour }) continue
+                        if (requested.season != null && candidatesParts.any { it.season != null && it.season != requested.season }) continue
+                        val grade = sources.maxOf { name -> AnissiaTitle.rankWork(name, w.title, w.original,
+                            requested.season ?: request.season, year, w.year) }
                         if (grade > (candidates[w.id]?.second ?: 0)) candidates[w.id] = w to grade
                     }
                     val ranked = candidates.values.sortedByDescending { it.second }
@@ -239,21 +277,9 @@ internal object ElevateAnissiaSearch {
             val top = ranked.firstOrNull() ?: return null
             return top.first.takeIf { ranked.size == 1 || top.second - ranked[1].second >= 8 }
         }
-        val knownYear = request.year.takeUnless { !request.explicitYear && (request.season ?: 1) > 1 }
-        find(listOf(query), knownYear)?.let { return it }
-        // Preserve the player's visible title as the query; localized metadata is a fallback only.
-        if (query != request.title || request.tmdb == null) return null
-        val details = ElevateTmdbMetadata.details(request.tmdb, request.movie, "ko-KR")
-        val seasonMeta = request.season?.takeIf { !request.movie && it > 0 }
-            ?.let { ElevateTmdbMetadata.season(request.tmdb, it, "ko-KR", "ANISSIA") }
-        val year = if (request.explicitYear) request.year else seasonMeta?.optString("air_date")?.take(4)?.toIntOrNull() ?: knownYear
-        val main = if (request.movie) "title" else "name"
-        val original = if (request.movie) "original_title" else "original_name"
-        val translations = details?.optJSONObject("translations")?.optJSONArray("translations")
-        val aliases = array(translations).filter { it.optString("iso_639_1") in setOf("ko", "ja", "en") }
-            .mapNotNull { it.optJSONObject("data")?.optString(main)?.takeIf(String::isNotBlank) }
-        val names = listOfNotNull(details?.optString(main), details?.optString(original)) + aliases
-        return find((listOf(query) + names).distinct(), year)
+        // Only already available metadata is used. Never request TMDB or another
+        // metadata service merely to find an Anissia year or title.
+        return find(if (query == request.title) listOf(query) + request.aliases else listOf(query), request.year)
     }
 
     private fun makers(work: Work, episode: Int?): List<Maker> {
@@ -344,12 +370,15 @@ internal object ElevateAnissiaSearch {
     private suspend fun discover(maker: Maker, work: Work, episode: Int?, season: Int?): List<Hit> {
         val titles = listOf(work.title, work.original).filter { it.isNotBlank() }
         fun titleOk(text: String): Boolean {
-            val candidate = AnissiaTitle.split(text.replace(Regex("""\s*(?:\(\d+\)|\d+\s*(?:화|회|話|편))\s*$"""), ""))
+            if (!AnissiaEpisodeEvidence.matchesSeason(text, season)) return false
+            val candidate = AnissiaTitle.split(AnissiaEpisodeEvidence.titleWithoutEpisode(text))
+            val declaredParts = AnissiaEpisodeEvidence.parts(text)
             return titles.any {
                 val expected = AnissiaTitle.split(it)
                 (expected.season == null || candidate.season == null || expected.season == candidate.season) &&
+                    (expected.cour == null || declaredParts.isEmpty() || expected.cour in declaredParts) &&
                     (expected.cour == null || candidate.cour == null || expected.cour == candidate.cour) &&
-                    AnissiaTitle.sameTitle(it, text)
+                    AnissiaTitle.sameTitle(it, candidate.base)
             }
         }
         fun grade(label: String): Int {
@@ -455,8 +484,33 @@ internal object ElevateAnissiaSearch {
         }
     }
 
-    suspend fun search(request: Request, query: String): List<Hit> = withContext(Dispatchers.IO) {
+    private suspend fun cachedHints(request: Request): Request {
+        val mapping = request.mapping?.let { existing ->
+            if (existing.animeYear != null && existing.title != null) existing
+            else ElevateAnimeIdResolver.supplementSeason(existing, ElevateAnimeIdResolver.cachedAnissiaMapping(
+                request.ids, request.sourceSeason, request.episode))
+        } ?: ElevateAnimeIdResolver.cachedAnissiaMapping(request.ids, request.sourceSeason, request.episode)
+        val aliases = (request.aliases + listOfNotNull(mapping?.title) + mapping?.synonyms.orEmpty()).distinct()
+        if (request.explicitYear || request.year != null) return request.copy(aliases = aliases)
+        val local = request.movie || request.sourceSeason == 1 ||
+            request.ids.original?.substringBefore(':') in setOf("kitsu", "mal", "anilist")
+        val kitsu = mapping?.kitsu ?: request.ids.kitsu.takeIf { local }
+        val simkl = mapping?.simkl ?: request.ids.simkl.takeIf { local && request.ids.simklAnime }
+        val aioYear = mapping?.animeYear
+        if (aioYear != null) return request.copy(year = aioYear, aliases = aliases, yearSource = "AIO_CACHE")
+        val kitsuYear = ElevateAnimeIdResolver.cachedKitsuYear(kitsu, request.ids.imdb, request.sourceSeason)
+        if (kitsuYear != null) return request.copy(year = kitsuYear, aliases = aliases, yearSource = "KITSU_CACHE")
+        val simklYear = simkl?.let { SimklCatalog.cachedAnimeYear(it, request.sourceSeason)
+            ?: ElevateIdResolver.cachedSimklAnimeYear(it, request.movie) }
+        if (simklYear != null) return request.copy(year = simklYear, aliases = aliases, yearSource = "SIMKL_CACHE")
+        return request.copy(year = request.fallbackYear, aliases = aliases,
+            yearSource = request.fallbackYear?.let { "WORK_METADATA" })
+    }
+
+    suspend fun search(input: Request, query: String): List<Hit> = withContext(Dispatchers.IO) {
         if (query.isBlank()) return@withContext emptyList()
+        val request = cachedHints(input)
+        Log.i(TAG, "SEARCH_REQUEST season=${request.season} episode=${request.episode} year=${request.year} source=${if (request.explicitYear) "USER" else request.yearSource} aliases=${request.aliases.size}")
         val work = resolve(request, query) ?: run {
             Log.d(TAG, "SEARCH_NO_WORK season=${request.season} episode=${request.episode} year=${request.year}")
             return@withContext emptyList()

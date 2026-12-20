@@ -13,7 +13,7 @@ internal object AnissiaEpisodeEvidence {
     private const val DASH = """(?:[-~–—−〜～]|至|到|\bto\b|\bthrough\b)"""
     private const val NUMBER = """(\d{1,4})(?:v\d+)?(?![A-Za-z0-9])"""
     private const val EN_NUMBER = """(\d{1,4})(?:v\d+)?(?:(?![A-Za-z0-9])|(?=e\d))"""
-    private const val EP = """(?:episodes?|ep|e)[ ._-]*"""
+    private const val EP = """(?:episodes?|에피소드|ep|e)[ ._-]*"""
     private const val UNIT = """(?:화|회|부(?!작)|편|話|话|集)"""
     private const val PREFIX = """(?:제|第)\s*"""
     private const val FILE_END = """\.(?:ass|ssa|srt|vtt|smi|zip|rar|7z)$"""
@@ -25,7 +25,95 @@ internal object AnissiaEpisodeEvidence {
         """(?i)(?:\s*[,、+]\s*|(?=e\d))(?:s(\d{1,2})[ ._-]*)?(?:$EP)?$EN_NUMBER""" +
             """(?:\s*$DASH\s*(?:s(\d{1,2})[ ._-]*)?(?:$EP)?$EN_NUMBER)?"""
     )
-    private val seasonToken = Regex("""(?i)(?<![A-Za-z0-9])s(?:eason)?[ ._-]*(\d{1,2})(?!\d)|(?:(?:시즌|シーズン)\s*(\d{1,2})|第\s*(\d{1,2})\s*(?:季|期))|(?<!\d)(\d{1,2})\s*(?:기|期)(?!\d)""")
+    private const val SEASON_NUM = """(?:\d{1,2}|[IVXLCDM]+|[一二三四五六七八九十]{1,3})"""
+    private const val SEASON_MARK = """(?:seasons?|시즌|シーズン)"""
+    private val seasonToken = Regex(
+        """(?i)(?<![A-Za-z0-9])(?:$SEASON_MARK[ ._-]*($SEASON_NUM)(?![A-Za-z0-9])|s[ ._-]*(\d{1,2})(?!\d)|""" +
+            """(\d{1,2})(st|nd|rd|th)[ ._-]*season\b|(first|second|third|fourth|fifth|sixth|seventh|eighth|ninth|tenth)[ ._-]+season\b|""" +
+            """(퍼스트|세컨드|서드|포스)\s*시즌|第\s*($SEASON_NUM)\s*(?:季|期)|(?<!\d)(\d{1,2})\s*(?:기|期|シーズン)(?!\d))"""
+    )
+    private val seasonRange = Regex("""(?i)(?<![A-Za-z0-9])s[ ._-]*(\d{1,2})\s*([-~–—+])\s*s[ ._-]*(\d{1,2})(?![A-Za-z0-9])""")
+    private val partToken = Regex("""(?i)(?<![A-Za-z0-9])(?:part(?:ie)?|cour|pt|p|파트|volume|볼륨|class)[ ._-]*(\d{1,2})(?![A-Za-z0-9])|(?<!\d)(\d{1,2})\s*(?:쿨|부)(?!작)""")
+    private val partRange = Regex("""(?i)(?<![A-Za-z0-9])(?:part(?:ie)?|cour|pt|p|파트)[ ._-]*(\d{1,2})\s*([-~–—+])\s*(?:(?:part(?:ie)?|cour|pt|p|파트)[ ._-]*)?(\d{1,2})(?![A-Za-z0-9])""")
+    private val roman = listOf("XC" to 90,"L" to 50,"XL" to 40,"X" to 10,"IX" to 9,"V" to 5,"IV" to 4,"I" to 1)
+    private val words = listOf("first","second","third","fourth","fifth","sixth","seventh","eighth","ninth","tenth")
+    private fun number(raw: String): Int? {
+        raw.toIntOrNull()?.let { return it.takeIf { n -> n in 0..99 } }
+        val word = words.indexOf(raw.lowercase())
+        if (word >= 0) return word + 1
+        val ko = listOf("퍼스트","세컨드","서드","포스").indexOf(raw)
+        if (ko >= 0) return ko + 1
+        val cn = "一二三四五六七八九"
+        if (raw.all { it == '十' || it in cn } && raw.isNotEmpty()) {
+            fun digit(c: Char) = cn.indexOf(c) + 1
+            val parts = raw.split('十')
+            if (parts.size == 1 && raw.length == 1) return digit(raw[0])
+            if (parts.size == 2 && parts.all { it.length <= 1 })
+                return (parts[0].firstOrNull()?.let(::digit) ?: 1) * 10 + (parts[1].firstOrNull()?.let(::digit) ?: 0)
+        }
+        val value = raw.uppercase(java.util.Locale.ROOT)
+        var rest = value
+        var n = 0
+        for ((symbol, count) in roman) while (rest.startsWith(symbol)) { n += count; rest = rest.drop(symbol.length) }
+        if (rest.isNotEmpty() || n !in 1..99) return null
+        var left = n
+        val canonical = buildString {
+            for ((symbol, count) in roman) while (left >= count) { append(symbol); left -= count }
+        }
+        return n.takeIf { canonical == value }
+    }
+    private fun seasonNumber(m: MatchResult): Int? {
+        val g = m.groupValues
+        if (g[3].isNotEmpty()) {
+            val n = g[3].toIntOrNull() ?: return null
+            val expected = if (n % 100 in 11..13) "th" else when (n % 10) { 1 -> "st"; 2 -> "nd"; 3 -> "rd"; else -> "th" }
+            return n.takeIf { g[4].equals(expected, true) }
+        }
+        return listOf(g[1],g[2],g[5],g[6],g[7],g[8]).firstOrNull { it.isNotEmpty() }?.let(::number)
+    }
+    private fun partNumber(m: MatchResult) = m.groupValues.drop(1).firstNotNullOfOrNull { it.toIntOrNull() }
+    private fun normalized(raw: String) = Normalizer.normalize(raw, Normalizer.Form.NFKC)
+    fun seasons(raw: String): Set<Int> {
+        val name = normalized(raw)
+        val ranges = seasonRange.findAll(name).toList()
+        return buildSet {
+            ranges.forEach { m ->
+                val (a, sep, b) = m.destructured
+                val first = a.toInt(); val last = b.toInt()
+                if (first <= last) addAll(if (sep == "+") listOf(first,last) else (first..last).toList())
+            }
+            seasonToken.findAll(name).filter { token -> ranges.none { token.range.first in it.range } }
+                .mapNotNull(::seasonNumber).forEach(::add)
+        }
+    }
+    fun parts(raw: String): Set<Int> {
+        val name = normalized(raw)
+        val ranges = partRange.findAll(name).toList()
+        return buildSet {
+            ranges.forEach { m ->
+                val (a, sep, b) = m.destructured
+                val first = a.toInt(); val last = b.toInt()
+                if (first <= last) addAll(if (sep == "+") listOf(first, last) else (first..last).toList())
+            }
+            partToken.findAll(name).filter { token -> ranges.none { token.range.first in it.range } }
+                .filter { it.groupValues[1].isNotEmpty() || it.value.endsWith("쿨") }
+                .mapNotNull(::partNumber).forEach(::add)
+        }
+    }
+    data class Suffix(val base: String, val season: Int? = null, val part: Int? = null)
+    fun suffix(raw: String): Suffix? {
+        val value = normalized(raw).trim()
+        val name = value.trimEnd(')',']','】').trimEnd()
+        val s = seasonToken.findAll(name).lastOrNull { it.range.last == name.lastIndex }
+        val p = partToken.findAll(name).lastOrNull { it.range.last == name.lastIndex }
+        val m = s ?: p ?: return null
+        val n = if (s != null) seasonNumber(m) else partNumber(m)
+        if (n == null) return null
+        val base = name.substring(0, m.range.first).trimEnd(' ', '-', ':','·','(','[','【')
+        return base.takeIf { it.isNotBlank() }?.let { Suffix(it, n.takeIf { s != null }, n.takeIf { p != null && s == null }) }
+    }
+    private val coordinate = Regex("""(?i)(?<![A-Za-z0-9])(?:s\s*(\d{1,2})[ ._-]+(\d{1,4})|(?:(?:시즌|シーズン)\s*(\d{1,2})\s*(?:화|회|부|에피소드)\s*(\d{1,4}))|(\d{1,2})[xх](\d{1,4}))(?![A-Za-z0-9])""")
+    private val ofTotal = Regex("""(?i)(?<![A-Za-z0-9])(?:$EP)?(\d{1,4})[ ._-]*(?:of|из|iz)[ ._-]*(\d{1,4})(?![A-Za-z0-9])""")
     private val full = Regex("""(?i)(?:(?:총|전체)\s*$NUMBER\s*(?:부작|화|회)|全\s*$NUMBER\s*(?:集|話|话)|$NUMBER\s*부작)""")
     // One term can carry an episode unit on either endpoint. A list can mix singles and ranges.
     private const val TERM = """(?:$PREFIX)?$NUMBER(?:\s*$UNIT)?(?:\s*$DASH\s*(?:$PREFIX)?$NUMBER(?:\s*$UNIT)?)?"""
@@ -36,12 +124,10 @@ internal object AnissiaEpisodeEvidence {
     private val bareEnd = Regex("""(?i)^\s*(?:[)\],+:;.(\[]|완결|完|end\b|$FILE_END|$)""")
     private val bracketSingle = Regex("""(?i)[(\[]\s*$NUMBER\s*[)\]]""")
     private val releaseSingle = Regex("""(?i)(?:^|\s[-–—]\s|[._-]|\s)$NUMBER(?=\s*(?:\(|\[|$FILE_END|$))""")
-    private val date = Regex("""(?<!\d)(?:18|19|20)\d{2}[-./]\d{1,2}[-./]\d{1,2}(?!\d)""")
+    private val date = Regex("""(?<!\d)(?:(?:18|19|20)\d{2}[-./ ]?\d{2}[-./ ]?\d{2}|\d{2}[-./ ]?(?:0[1-9]|1[0-2])[-./ ]?(?:0[1-9]|[12]\d|3[01]))(?!\d)""")
     private val technicalNumbers = setOf(360, 480, 540, 576, 720, 1080, 1440, 2160, 4320)
     private fun bareNumber(n: Int) = n > 0 && n !in 1800..2099 && n !in technicalNumbers
-    private fun seasonOf(name: String): Int? = seasonToken.findAll(name)
-        .mapNotNull { m -> m.groupValues.drop(1).firstNotNullOfOrNull { it.toIntOrNull() } }
-        .distinct().singleOrNull()
+    private fun seasonOf(name: String): Int? = seasons(name).singleOrNull()
 
     /** Do not treat an archive's folder range as the identity of every file inside it. */
     fun fileSpans(path: String): List<Span> {
@@ -54,12 +140,23 @@ internal object AnissiaEpisodeEvidence {
     }
 
     fun spans(raw: String): List<Span> {
-        val name = date.replace(Normalizer.normalize(raw, Normalizer.Form.NFKC), " ")
+        val name = date.replace(normalized(raw), " ")
         val inheritedSeason = seasonOf(name)
         val result = mutableListOf<Span>()
         fun add(season: Int?, a: Int?, b: Int? = a) {
             if (a != null && b != null && a > 0 && a <= b) result += Span(season, a, b)
         }
+        // Explicit coordinate and episode-of-total forms cannot become bare range/list numbers.
+        for (m in coordinate.findAll(name)) {
+            val g = m.groupValues
+            val pair = listOf(1, 3, 5).firstOrNull { g[it].isNotEmpty() } ?: continue
+            add(g[pair].toIntOrNull(), g[pair + 1].toIntOrNull())
+        }
+        for (m in ofTotal.findAll(name)) {
+            val a = m.groupValues[1].toInt(); val total = m.groupValues[2].toInt()
+            if (a in 1..total) add(inheritedSeason, a)
+        }
+        if (coordinate.containsMatchIn(name) || ofTotal.containsMatchIn(name)) return result.distinct()
         // The explicit E token takes priority over all unqualified numbers.
         var consumed = -1
         for (firstMatch in englishFirst.findAll(name)) {
@@ -92,6 +189,11 @@ internal object AnissiaEpisodeEvidence {
             add(inheritedSeason, 1, count)
             used += m.range
         }
+        val scoped = (seasonToken.findAll(name).map { it.range } +
+            seasonRange.findAll(name).map { it.range } +
+            partRange.findAll(name).map { it.range } +
+            partToken.findAll(name).filter { it.groupValues[1].isNotEmpty() || it.value.endsWith("쿨") }.map { it.range }).toList()
+        used += scoped
         val ranges = expression.findAll(name).toList()
         // Prefer locally marked spans or lists (화/회/集 etc.) over bare numbers.
         for (marked in listOf(true, false)) {
@@ -115,15 +217,44 @@ internal object AnissiaEpisodeEvidence {
                 used += m.range
             }
         }
-        if (result.isEmpty() && used.isEmpty()) {
-            bracketSingle.findAll(name).forEach { m ->
+        if (result.isEmpty() && used.size == scoped.size) {
+            val bareName = name.mapIndexed { i, c -> if (scoped.any { i in it }) ' ' else c }.joinToString("")
+            bracketSingle.findAll(bareName).forEach { m ->
                 m.groupValues[1].toIntOrNull()?.takeIf(::bareNumber)?.let { add(inheritedSeason, it) }
             }
-            if (result.isEmpty()) releaseSingle.findAll(name).forEach { m ->
+            if (result.isEmpty()) releaseSingle.findAll(bareName).forEach { m ->
                 m.groupValues[1].toIntOrNull()?.takeIf(::bareNumber)?.let { add(inheritedSeason, it) }
             }
         }
         return result.distinct()
+    }
+
+    /** Strip only recognised episode notation for title comparison; keep the season/part label. */
+    fun titleWithoutEpisode(raw: String): String {
+        var text = normalized(raw).trim()
+        val names = listOf(englishFirst, ofTotal, coordinate, full)
+        val partScopes = partRange.findAll(text).map { it.range }.toList() +
+            partToken.findAll(text).filter { it.groupValues[1].isNotEmpty() || it.value.endsWith("쿨") }.map { it.range }
+        val marks = names.flatMap { it.findAll(text).toList() } +
+            expression.findAll(text).filter { m -> markedUnit.containsMatchIn(m.value) &&
+                partScopes.none { m.range.first <= it.last && it.first <= m.range.last } }.toList()
+        val first = marks.minOfOrNull { it.range.first }
+        if (first != null && first > 0) {
+            // A coordinate itself contains season information; callers also check seasons(raw).
+            text = text.substring(0, first).trimEnd(' ', '-', ':','·','(','[','【')
+        }
+        return text
+    }
+
+    fun matchesSeason(raw: String, season: Int?): Boolean {
+        if (season == null) return true
+        val explicit = seasons(raw)
+        // A list of scoped episode spans may deliberately cover multiple seasons.
+        if (explicit.size > 1 && !seasonRange.containsMatchIn(normalized(raw))) {
+            val scopes = spans(raw).mapNotNull { it.season }.toSet()
+            return scopes.size > 1 && season in scopes
+        }
+        return explicit.isEmpty() || season in explicit
     }
 
     fun match(spans: List<Span>, episode: Int?, season: Int? = null): Boolean =

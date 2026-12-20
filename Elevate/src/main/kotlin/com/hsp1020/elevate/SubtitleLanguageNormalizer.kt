@@ -87,14 +87,13 @@ internal class SubtitleLanguageNormalizer(private val application: Application,
         val list = dialog.findViewById<ListView>(R.id.sort_subtitles) ?: return
         val enabled = ElevateFeaturePrefs.enabled(application, ElevateFeature.ANISSIA_SUBTITLES) &&
             !ElevateFeaturePrefs.enabled(application, ElevateFeature.PLAYER_PANEL)
-        if (!enabled) { removeAnissiaFooter(); return }
+        if (!enabled || anissiaRequest(vm, presentation, context = application) == null) { removeAnissiaFooter(); return }
         if (anissiaList === list && anissiaFooter != null) return
         removeAnissiaFooter()
-        if (anissiaRequest(vm, presentation) == null) return
         val row = LayoutInflater.from(dialog.context).inflate(R.layout.sort_bottom_footer_add_choice, null) as TextView
         row.text = anissiaImportLabel(dialog.context)
         row.setOnClickListener {
-            val request = anissiaRequest(vm, presentation) ?: return@setOnClickListener
+            val request = anissiaRequest(vm, presentation, context = application) ?: return@setOnClickListener
             val instance = vm.state.instance
             if (!ElevateFeaturePrefs.enabled(application, ElevateFeature.ANISSIA_SUBTITLES)) return@setOnClickListener
             anissiaPicker?.close()

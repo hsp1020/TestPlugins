@@ -22,7 +22,7 @@ internal object ElevateIdResolver {
     data class Mapping(
         val imdb: String?, val tmdb: String?, val mal: String?,
         val anilist: String?, val kitsu: String?, val movie: Boolean,
-        val segment: String
+        val segment: String, val animeYear: Int? = null
     )
     private data class Cached<T>(val at: Long, val value: T)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -81,9 +81,16 @@ internal object ElevateIdResolver {
         return Mapping(ids.optString("imdb").takeIf(imdbPattern::matches), numeric("tmdb"),
             if (segment == "anime") numeric("mal") else null,
             if (segment == "anime") numeric("anilist") else null,
-            if (segment == "anime") numeric("kitsu") else null, actualMovie, segment)
+            if (segment == "anime") numeric("kitsu") else null, actualMovie, segment,
+            detail.optInt("year").takeIf { segment == "anime" && it in 1800..2100 })
             .takeIf { it.imdb != null || it.tmdb != null || it.mal != null ||
                 it.anilist != null || it.kitsu != null || segment == "anime" }
+    }
+
+    fun cachedSimklAnimeYear(id: String, movie: Boolean): Int? = synchronized(simklCache) {
+        simklCache["$id:$movie:anime"]?.takeIf {
+            System.currentTimeMillis() - it.at in 0 until 3_600_000L
+        }?.value?.animeYear
     }
 
     private suspend fun publicSimklRedirect(field: String, value: String, movie: Boolean): Pair<String, String>? {

@@ -1305,10 +1305,8 @@ internal object ElevateSkipRepository {
             (!common.animeIds || common.imdb == null && common.tmdb == null))
             ElevateMediaIdentity.enrichSimkl(common, movie) else common
         val episodeIds = ElevateMediaIdentity.collect(episodeData = data)
-        val anime = type in setOf(TvType.Anime, TvType.OVA, TvType.AnimeMovie) ||
-            ElevateMediaIdentity.anime(response, null, ids) ||
-            ctx?.let { ElevateOfflineMedia.anime(it, header.id) } == true ||
-            runCatching { JSONObject(data.orEmpty()).optBoolean("isAnime") }.getOrDefault(false)
+        val anime = ElevateMediaIdentity.anime(response, null, ids, extraType = type,
+            cachedAnime = ctx?.let { ElevateOfflineMedia.anime(it, header.id) }, extraEpisodeData = data)
         val found = if (ids.asMap().isEmpty()) null else Identity(
             ids.imdb, ids.tmdb, ids.mal, ids.anilist, ids.kitsu,
             file.season ?: matched?.season ?: ids.imdbSeason, file.episode ?: 0,

@@ -701,15 +701,12 @@ internal class ElevateWatchProgressReporter(private val application: Application
                 mapped.anilist?.let { ids.putIfAbsent("anilist", it) }
             }
         }
-        val extra = runCatching { JSONObject(episodeData.orEmpty()) }.getOrNull()
         val movie = file.tvType in setOf(TvType.Movie, TvType.AnimeMovie) ||
             header.type in setOf(TvType.Movie, TvType.AnimeMovie) ||
             detail?.type in setOf(TvType.Movie, TvType.AnimeMovie)
-        val anime = file.tvType in setOf(TvType.Anime, TvType.AnimeMovie, TvType.OVA) ||
-            header.type in setOf(TvType.Anime, TvType.AnimeMovie, TvType.OVA) ||
-            detail?.type in setOf(TvType.Anime, TvType.AnimeMovie, TvType.OVA) ||
-            ids.keys.any { it in ElevateWatchHistoryRules.animePrefixes } ||
-            extra?.optBoolean("isAnime") == true
+        val anime = ElevateMediaIdentity.anime(detail, null, ElevateMediaIdentity.fromMap(ids),
+            extraType = if (header.type in setOf(TvType.Anime, TvType.AnimeMovie, TvType.OVA)) header.type else file.tvType,
+            extraEpisodeData = episodeData)
         val urlId = Regex("/meta/(?:movie|series)/([^/?]+)[.]json").find(header.url)
             ?.groupValues?.getOrNull(1)?.let(Uri::decode)
         val resolved = item.copy(

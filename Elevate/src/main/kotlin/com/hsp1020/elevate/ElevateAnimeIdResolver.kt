@@ -33,7 +33,8 @@ internal object ElevateAnimeIdResolver {
         val tvdbFromEpisode: Int? = null, val tvdbAbsoluteOrder: Boolean? = null,
         val tvdbRanges: List<TvdbRange> = emptyList(),
         val imdbFromEpisode: Int? = null, val traktFromEpisode: Int? = null,
-        val alternateImdbId: String? = null
+        val alternateImdbId: String? = null,
+        val animeYear: Int? = null, val title: String? = null, val synonyms: List<String> = emptyList()
     ) {
         // IMDb S/E belongs to the nested IMDb object, not the merged catalog ID.
         val episodeImdb: String? get() = alternateImdbId ?: imdb
@@ -64,6 +65,8 @@ internal object ElevateAnimeIdResolver {
             imdbSeason = primary.imdbSeason ?: other.imdbSeason,
             traktSeason = primary.traktSeason ?: other.traktSeason,
             alternateImdbId = primary.alternateImdbId ?: other.alternateImdbId,
+            animeYear = primary.animeYear ?: other.animeYear, title = primary.title ?: other.title,
+            synonyms = (primary.synonyms + other.synonyms).distinct().take(48),
             imdbFromEpisode = if (primary.episodeImdb == (primary.alternateImdbId ?: other.alternateImdbId ?: primary.imdb ?: other.imdb))
                 primary.imdbFromEpisode ?: other.imdbFromEpisode.takeIf { other.episodeImdb == primary.episodeImdb }
             else other.imdbFromEpisode)
@@ -601,6 +604,59 @@ internal object ElevateAnimeIdResolver {
                 ?.second
         }
 
+    /** Cache-only subtitle hints; do not trigger mapping or metadata lookups. */
+    suspend fun cachedAnissiaMapping(ids: ElevateMediaIdentity.Ids, season: Int?, episode: Int?): Mapping? {
+        val imdb = ids.imdb
+        if (imdb != null && season != null && episode != null)
+            cachedVerifiedEpisode(imdb, season, episode)?.mapping?.let { return it }
+        val original = ids.original?.split(':')
+        if (original?.size == 2) {
+            val field = ElevateMediaIdentity.animeSourceField(original[0])
+            if (field != null) synchronized(cache) {
+                cache["$field:${original[1]}"]?.takeIf {
+                    System.currentTimeMillis() - it.first in 0 until POSITIVE_TTL
+                }?.second
+            }?.let { return it }
+            if (field != null) resolveByField(field, original[1], null, cacheOnly = true)?.let { return it }
+        }
+        if (imdb != null && season != null) {
+            val exact = if (episode != null) resolveByField("imdbId", imdb, season, allowSplitSeasons = true,
+                episode = episode, cacheOnly = true) else null
+            return (exact ?: cachedImdbSeason(imdb, season)
+                ?: resolveByField("imdbId", imdb, season, allowSplitSeasons = true, cacheOnly = true))
+                ?.takeIf { it.matchesSeason(season) && it.episodeImdb == imdb }
+        }
+        return null
+    }
+
+    suspend fun cachedKitsuYear(kitsu: String?, imdb: String?, season: Int?): Int? {
+        suspend fun meta(key: String): JSONObject? {
+            val memory = synchronized(kitsuApiCache) {
+                kitsuApiCache[key]?.takeIf { System.currentTimeMillis() - it.at in 0 until it.ttl }?.root
+            }
+            return (memory ?: ElevateMetadataDiskCache.read("kitsuapi", key)?.let {
+                runCatching { JSONObject(it.body) }.getOrNull()
+            })?.optJSONObject("meta")
+        }
+        fun year(obj: JSONObject?, vararg fields: String): Int? = fields.firstNotNullOfOrNull { field ->
+            obj?.optString(field)?.take(4)?.toIntOrNull()?.takeIf { it in 1800..2100 }
+        }
+        fun first(meta: JSONObject?, sn: Int?): Int? {
+            val videos = meta?.optJSONArray("videos") ?: return null
+            return (0 until videos.length()).mapNotNull { i ->
+                val v = videos.optJSONObject(i) ?: return@mapNotNull null
+                if (v.optInt("episode", v.optInt("number", -1)) != 1 ||
+                    sn != null && v.optInt("season", -1) != sn) null
+                else year(v, "released", "firstAired", "airdate")
+            }.distinct().singleOrNull()
+        }
+        if (kitsu != null) {
+            val local = meta(kitsu)
+            (year(local, "startDate", "released", "year", "releaseInfo") ?: first(local, null))?.let { return it }
+        }
+        return if (imdb != null && season != null) first(meta(imdb), season) else null
+    }
+
     /** Exact source coordinates, for presentation-only episode metadata. */
     suspend fun kitsuApiImdbIdentities(imdb: String): Map<Pair<Int, Int>, Pair<String, Int>> =
         imdbIdentities(kitsuApiRoot(imdb))
@@ -702,10 +758,10 @@ internal object ElevateAnimeIdResolver {
                 if (value is String || value is Number) to.put(field, value)
             }
         }
-        if (!imdb) copyFields(meta, compact, listOf("id", "kitsu_id"))
+        if (!imdb) copyFields(meta, compact, listOf("id", "kitsu_id", "year", "releaseInfo", "released", "startDate"))
         val fields = if (imdb)
-            listOf("season", "episode", "number", "kitsu_id", "kitsuEpisode", "absoluteEpisode")
-        else listOf("id", "season", "episode", "number", "absoluteEpisode")
+            listOf("season", "episode", "number", "kitsu_id", "kitsuEpisode", "absoluteEpisode", "released", "firstAired", "airdate")
+        else listOf("id", "season", "episode", "number", "absoluteEpisode", "released", "firstAired", "airdate")
         val videos = meta.optJSONArray("videos")
         if (videos != null) {
             val rows = JSONArray()
@@ -857,13 +913,14 @@ internal object ElevateAnimeIdResolver {
 
     private suspend fun resolveByField(
         field: String, id: String, season: Int?, allowTrackerOnly: Boolean = false,
-        trace: String? = null, allowSplitSeasons: Boolean = false, episode: Int? = null
+        trace: String? = null, allowSplitSeasons: Boolean = false, episode: Int? = null, cacheOnly: Boolean = false
     ): Mapping? {
         val queryKey = field + ":" + id + (season?.let { ":$it" } ?: "") +
             (episode?.let { ":episode=$it" } ?: "")
         val key = queryKey + (if (allowTrackerOnly) ":watch-history" else "") +
             (if (allowSplitSeasons) ":episode-mapping" else "")
         val now = System.currentTimeMillis()
+        val flightKey = if (cacheOnly) "$key:cache-only" else key
 
         synchronized(cache) {
             cache[key]?.takeIf {
@@ -881,7 +938,7 @@ internal object ElevateAnimeIdResolver {
 
                 return it.second
             }
-            flights[key] ?: scope.async(start = CoroutineStart.LAZY) {
+            flights[flightKey] ?: scope.async(start = CoroutineStart.LAZY) {
                 val raw = synchronized(rawMappings) {
                     rawMappings[queryKey]?.takeIf { System.currentTimeMillis() - it.at in 0 until POSITIVE_TTL }
                 }
@@ -895,6 +952,7 @@ internal object ElevateAnimeIdResolver {
                     return@async null
                 }
                 val diskRoot = disk?.let { runCatching { JSONObject(it.body) }.getOrNull() }
+                if (cacheOnly && diskRoot == null) return@async null
                 var noMapping = false
                 var acceptedBody: String? = null
                 var acceptedAt = 0L
@@ -902,7 +960,7 @@ internal object ElevateAnimeIdResolver {
             withTimeoutOrNull(15_000L) {
                 limiter.withPermit {
                     var result: Mapping? = null
-                    for (host in (if (diskRoot != null) listOf("DISK") else emptyList()) + hosts) {
+                    for (host in (if (diskRoot != null) listOf("DISK") else emptyList()) + if (cacheOnly) emptyList() else hosts) {
                         val url = "https://" + host + "/api/v1/anime?idType=" + field +
                             "&idValue=" + id + (season?.let { "&season=$it" } ?: "") +
                             (episode?.let { "&episode=$it" } ?: "")
@@ -1019,7 +1077,14 @@ internal object ElevateAnimeIdResolver {
                             tvdbRanges,
                             data.optJSONObject("imdb")?.optInt("fromEpisode")?.takeIf { it > 0 },
                             data.optJSONObject("trakt")?.optInt("fromEpisode")?.takeIf { it > 0 },
-                            data.optJSONObject("imdb")?.optString("id")?.takeIf { it.matches(Regex("tt[0-9]+")) }
+                            data.optJSONObject("imdb")?.optString("id")?.takeIf { it.matches(Regex("tt[0-9]+")) },
+                            animeYear = data.optJSONObject("animeSeason")?.optInt("year")?.takeIf { it in 1800..2100 },
+                            title = data.optString("title").takeIf { it.isNotBlank() },
+                            synonyms = data.optJSONArray("synonyms")?.let { arr ->
+                                (0 until minOf(arr.length(), 48)).mapNotNull { i ->
+                                    arr.optString(i).takeIf { it.isNotBlank() }
+                                }
+                            }.orEmpty()
                         )
                         acceptedAt = if (host == "DISK") disk?.at ?: System.currentTimeMillis() else System.currentTimeMillis()
                         if (host != "DISK") acceptedBody = root.toString()
@@ -1048,9 +1113,9 @@ internal object ElevateAnimeIdResolver {
                 }
                 found
             }.also { task ->
-                flights[key] = task
+                flights[flightKey] = task
                 task.invokeOnCompletion {
-                    synchronized(cache) { if (flights[key] === task) flights.remove(key) }
+                    synchronized(cache) { if (flights[flightKey] === task) flights.remove(flightKey) }
                 }
             }
         }

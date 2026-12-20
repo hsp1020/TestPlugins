@@ -3386,7 +3386,8 @@ open class StremioC(
         val alternateImdbId: String? = null,
         val alternateImdbFromEpisode: Int? = null,
         val nonImdbEpisodes: List<Int> = emptyList(),
-        val traktFromEpisode: Int? = null
+        val traktFromEpisode: Int? = null,
+        val animeYear: Int? = null, val synonyms: List<String> = emptyList()
     )
 
     private suspend fun fetchKitsuApiAbsoluteEpisodes(rawId: String?): Map<Int, Int> {
@@ -3720,7 +3721,10 @@ open class StremioC(
                     ?.takeIf { it > 0 },
                 nonImdbEpisodes = data.get("imdb")?.get("nonImdbEpisodes")?.takeIf { it.isArray }
                     ?.mapNotNull { it.intOrNull()?.takeIf { n -> n > 0 } }?.distinct().orEmpty(),
-                traktFromEpisode = data.get("trakt")?.get("fromEpisode").intOrNull()?.takeIf { it > 0 }
+                traktFromEpisode = data.get("trakt")?.get("fromEpisode").intOrNull()?.takeIf { it > 0 },
+                animeYear = data.get("animeSeason")?.get("year").intOrNull()?.takeIf { it in 1800..2100 },
+                synonyms = data.get("synonyms")?.takeIf { it.isArray }
+                    ?.mapNotNull { it.textOrNull() }?.take(48).orEmpty()
             )
             }
             MetaTrace.log("ANIME_HOST", "query=$query origin=$origin host=$host event=END ms=${MetaTrace.now() - hostStarted} result=${if (noMapping) "NO_MAPPING" else if (outcome.getOrNull() != null) "MATCH" else if (acceptedResponse) "REJECTED_ID" else "RETRY"} error=${outcome.exceptionOrNull()?.javaClass?.simpleName}")
@@ -4903,7 +4907,8 @@ open class StremioC(
         @JsonProperty("type") val type: String? = null,
         @JsonProperty("original_language") val original_language: String? = null,
         @JsonProperty("_providerArt") val providerArt: ProviderArtInfo? = null,
-        @JsonProperty("videos") val videos: List<Video>? = null, 
+        @JsonProperty("videos") val videos: List<Video>? = null,
+        @JsonProperty("seasons") val seasons: JsonNode? = null,
         @JsonProperty("genre") val genre: List<String>? = null, 
         @JsonProperty("genres") val genres: List<String>? = null,
         @JsonProperty("cast") val cast: List<String>? = null, 
@@ -6642,6 +6647,17 @@ open class StremioC(
                         )
                     }
                     if (mappings.isNotEmpty()) syncData["metadata_season_mappings"] = mappings.toJson()
+                    val seasonYears = (detailedEntry.seasons ?: this@CatalogEntry.seasons)
+                        ?.takeIf { it.isArray }?.mapNotNull { row ->
+                            val sn = (row.get("season") ?: row.get("season_number") ?: row.get("seasonNumber")).intOrNull()
+                            val yr = sequenceOf("year", "air_date", "firstAired", "released")
+                                .mapNotNull { row.get(it)?.asText()?.take(4)?.toIntOrNull() }
+                                .firstOrNull { it in 1800..2100 }
+                            if (sn != null && sn >= 0 && yr != null) sn.toString() to yr else null
+                        }.orEmpty().groupBy({ it.first }, { it.second }).mapNotNull { (sn, years) ->
+                            years.distinct().singleOrNull()?.let { sn to it }
+                        }.toMap()
+                    if (seasonYears.isNotEmpty()) syncData["metadata_season_years"] = seasonYears.toJson()
                     MetaTrace.log("SOURCE_MAPPING", "imdb=$cleanImdbId tmdb=$cleanTmdbId result=PUBLISHED seasons=${mappings.keys} excluded=${animeEpisodeSeasons.keys - mappings.keys} payload=${syncData["metadata_season_mappings"]?.hashCode()}")
                     sourceStatuses?.takeIf { it.length() > 0 }?.let {
                         syncData["metadata_episode_source_status"] = it.toString()

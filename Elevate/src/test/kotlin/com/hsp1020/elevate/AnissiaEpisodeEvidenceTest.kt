@@ -68,4 +68,16 @@ class AnissiaEpisodeEvidenceTest {
             AnissiaEpisodeEvidence.fileSpans("S02/Title 01~07.ass"), 3, 2))
         assertTrue(AnissiaEpisodeEvidence.bundled(AnissiaEpisodeEvidence.spans("01~07")))
     }
+    @Test fun spacedAndUnspacedEpisodeAndSeasonForms() {
+        listOf("에피소드7", "에피소드 7", "episode7", "Episode 7", "EP07", "7화", "7회", "7부",
+            "S03-07", "3x07", "7 of 12", "시즌 3 에피소드 7").forEach {
+            assertEquals(it, listOf(7 to 7), bounds(it))
+        }
+        listOf("01~07화", "01~07회", "01~07부", "01 ~ 07 화", "에피소드01~에피소드07")
+            .forEach { assertEquals(it, listOf(1 to 7), bounds(it)) }
+        assertTrue(bounds("Title Season III").isEmpty())
+        assertTrue(bounds("Title S03 Part 2").isEmpty())
+        assertEquals(setOf(1, 2, 3), AnissiaEpisodeEvidence.seasons("Title S01-S03"))
+        assertEquals(setOf(1, 2), AnissiaEpisodeEvidence.parts("Title Pt1-Pt2"))
+    }
 }

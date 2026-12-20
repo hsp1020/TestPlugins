@@ -521,8 +521,9 @@ internal object ElevateEpisodeMapping {
             (!source.tmdbAnimation && ElevateMediaIdentity.confirmedNonAnimation(nativeResponse,
                 syncData, ids.tmdb, ids.imdb, false,
                 classificationLocale)))
-        val anime = !confirmedNonAnimation && (ElevateMediaIdentity.anime(nativeResponse, base.firstOrNull(), ids) ||
-            (source.originalLanguage.equals("ja", true) && source.tmdbAnimation))
+        val anime = ElevateMediaIdentity.anime(nativeResponse, base.firstOrNull(), ids,
+            sync = syncData, animation = if (confirmedNonAnimation) false else source.tmdbAnimation.takeIf { it },
+            originalLanguage = source.originalLanguage)
         val titleId = titleScopedAnimeId(ids.original)
             ?: if (completeAio) titleScopedAnimeId(source.aioId) else null
         val animeLookup = if (anime) titleId?.let {

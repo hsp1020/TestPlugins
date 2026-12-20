@@ -11,7 +11,7 @@ import org.json.JSONObject
 
 /** Public catalog only. Never use a user's token or cache personal history here. */
 internal object SimklCatalog {
-    data class Title(val ids: Map<String, String>, val type: String) {
+    data class Title(val ids: Map<String, String>, val type: String, val year: Int? = null) {
         val id: String get() = ids.getValue("simkl")
         val keys: Set<String> get() = listOf("simkl", "mal", "anilist", "kitsu")
             .mapNotNull { kind -> ids[kind]?.let { "$kind:$it" } }.toSet()
@@ -69,7 +69,7 @@ internal object SimklCatalog {
             .mapNotNull { k -> positive(ids.text(k))?.let { k to it } }.toMap().toMutableMap()
         if ("simkl" !in values) return null
         ids.text("imdb")?.takeIf { it.matches(Regex("tt[0-9]+")) }?.let { values["imdb"] = it }
-        return Title(values, row.text("anime_type")?.lowercase().orEmpty())
+        return Title(values, row.text("anime_type")?.lowercase().orEmpty(), row.optInt("year").takeIf { it in 1800..2100 })
     }
 
     internal fun clientId(): String? = runCatching {
@@ -266,6 +266,20 @@ internal object SimklCatalog {
         }
         val retried = tvIdentities.get(cacheKey) { resolve() } ?: return null
         return if (matches(retried)) retried else null
+    }
+
+    fun cachedAnimeYear(id: String, season: Int?): Int? {
+        fun dateYear(value: String?) = value?.take(4)?.toIntOrNull()?.takeIf { it in 1800..2100 }
+        val detail = synchronized(details.values) {
+            details.values["anime/$id"]?.takeIf { System.currentTimeMillis() - it.first in 0 until TTL }?.second
+        }
+        val rows = synchronized(episodes.values) {
+            episodes.values["anime/$id"]?.takeIf { System.currentTimeMillis() - it.first in 0 until TTL }?.second?.rows
+        }.orEmpty()
+        // A franchise entry may cover more than one numbered TVDB season.
+        if (season != null) rows.filter { it.season == season && it.episode == 1 }
+            .mapNotNull { dateYear(it.date) }.distinct().singleOrNull()?.let { return it }
+        return detail?.title?.year ?: rows.firstOrNull { it.local == 1 }?.let { dateYear(it.date) }
     }
 
     fun cachedHistoryTitle(id: Int): Title? = synchronized(details.values) {
