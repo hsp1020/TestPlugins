@@ -726,16 +726,12 @@ internal class ElevateTranslation(
             }
         }
 
-        // Plan from all uncached entries, not just when a request-size limit is reached.
-        // Each contiguous part preserves split-text ordering; the original limits
-        // remain a safety ceiling, including for a particularly large part.
-        fun slots(selected: TranslationEngine): Int = when (selected) {
-            TranslationEngine.GptApi, TranslationEngine.GptAccount -> GPT_HTTP_PARALLELISM
-            TranslationEngine.Gemini, TranslationEngine.GeminiAccount -> GEMINI_HTTP_PARALLELISM
-            else -> NORMAL_HTTP_PARALLELISM
-        }
+        // Only GPT splits uncached metadata before the original request-size limits.
+        // Other engines keep their original sequential batch processing and HTTP gates.
+        fun slots(selected: TranslationEngine): Int = if (selected.isGpt) GPT_HTTP_PARALLELISM else 1
         fun partition(group: List<Chunk>, start: Int, limit: Int): List<IntRange> {
             if (start >= group.size) return emptyList()
+            if (limit == 1) return listOf(start until group.size)
             val count = minOf(limit, group.size - start)
             var remaining = group.subList(start, group.size).sumOf { it.text.length.toLong() + 24L }
             var offset = start
@@ -806,8 +802,12 @@ internal class ElevateTranslation(
         if (batches.size > 1) {
             android.util.Log.i("ElevateTransPerf",
                 "event=METADATA_BATCH_PLAN engine=${run.engine} batches=${batches.size} items=${chunks.size} parallelism=${slots(run.engine)} batchItems=${batches.joinToString(",") { it.chunks.size.toString() }}")
-            val results = coroutineScope { batches.map { batch -> async { process(batch) } }.awaitAll() }
-            batches.forEachIndexed { index, batch -> collect(batch.chunks, results[index]) }
+            if (run.engine.isGpt) {
+                val results = coroutineScope { batches.map { batch -> async { process(batch) } }.awaitAll() }
+                batches.forEachIndexed { index, batch -> collect(batch.chunks, results[index]) }
+            } else {
+                for (batch in batches) collect(batch.chunks, process(batch))
+            }
         } else if (batches.isNotEmpty()) {
             collect(batches.single().chunks, process(batches.single()))
         }
