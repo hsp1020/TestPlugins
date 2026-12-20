@@ -109,14 +109,26 @@ internal object AnissiaTitle {
     fun episodeLabel(label: String): Int? = epEnd.find(label.trim().replace(
         Regex("""(?i)\.(ass|ssa|srt|vtt|zip)$"""), ""))?.groupValues
         ?.drop(1)?.firstNotNullOfOrNull { it.toIntOrNull() }
-    fun explicitEpisode(name: String): Int? = episodeLabel(name) ?:
+    private val rangePattern = Regex("""(?i)(?:^|[\s(\[_-])0*(\d{1,3})\s*[~～–-]\s*0*(\d{1,3})(?=\s*(?:화|회|話|편|[)\].]|$))""")
+    fun episodeRange(name: String): IntRange? = rangePattern.find(name)?.let {
+        val first = it.groupValues[1].toIntOrNull() ?: return@let null
+        val last = it.groupValues[2].toIntOrNull() ?: return@let null
+        (first..last).takeIf { first < last && last - first <= 200 }
+    }
+    private val releaseEpisode = Regex("""(?i)(?:^|\s[-–]\s|[._-])0*(\d{1,3})(?=\s*(?:\(|\[|\.(?:ass|ssa|srt|vtt|zip)$|$))""")
+    fun explicitEpisode(name: String): Int? {
+        if (episodeRange(name) != null) return null
+        return episodeLabel(name) ?:
         Regex("""(?i)(?:^|[^a-z0-9])(?:s\d{1,2}e|ep(?:isode)?\s*|e)0*(\d{1,4})(?!\d)""")
             .find(name)?.groupValues?.getOrNull(1)?.toIntOrNull() ?:
         Regex("""(?:^|[^0-9])0*(\d{1,4})\s*(?:화|회|話|편)(?!\d)""")
-            .find(name)?.groupValues?.getOrNull(1)?.toIntOrNull()
+            .find(name)?.groupValues?.getOrNull(1)?.toIntOrNull() ?:
+        releaseEpisode.find(name)?.groupValues?.getOrNull(1)?.toIntOrNull()
+    }
 
     fun episodeMatch(name: String, episode: Int?): Boolean {
         if (episode == null) return true
+        episodeRange(name)?.let { return episode in it }
         explicitEpisode(name)?.let { return it == episode }
         // Common subtitle release filenames: title - 01 (1080p). Ignore resolution and year.
         return Regex("""(?:^|[\s._-])0*(\d{1,3})(?=\s*[.(\[]|$)""").findAll(name)
@@ -173,8 +185,8 @@ internal object ElevateAnissiaSearch {
         } ?: return emptyList()
         return (0 until a.length()).mapNotNull { a.optJSONObject(it) }
     }
-    private fun json(url: String): JSONObject = JSONObject(Jsoup.connect(url).userAgent(UA)
-        .header("Accept", "application/json").referrer("$BASE/")
+    private fun json(url: String, referrer: String = "$BASE/"): JSONObject = JSONObject(Jsoup.connect(url).userAgent(UA)
+        .header("Accept", "application/json").referrer(referrer)
         .timeout(8000).maxBodySize(MAX_HTML).ignoreContentType(true).execute().body())
     private fun document(url: String, referrer: String = url, xml: Boolean = false): Document {
         val conn = Jsoup.connect(url).userAgent(UA).referrer(referrer)
@@ -297,7 +309,7 @@ internal object ElevateAnissiaSearch {
         val blog = u.getQueryParameter("blogId") ?: u.pathSegments.getOrNull(0) ?: return url
         val log = u.getQueryParameter("logNo") ?: u.pathSegments.getOrNull(1) ?: return url
         if (!log.all(Char::isDigit) || blog.isBlank()) return url
-        return "https://blog.naver.com/PostView.naver?blogId=${enc(blog)}&logNo=${enc(log)}"
+        return "https://m.blog.naver.com/${enc(blog)}/${enc(log)}"
     }
 
     // Index links are ranked before fetching full posts. The initial registered URL is always tried.
@@ -313,16 +325,26 @@ internal object ElevateAnissiaSearch {
         if (host in setOf("blog.naver.com", "m.blog.naver.com")) {
             val blog = uri.getQueryParameter("blogId") ?: uri.pathSegments.firstOrNull()
             if (!blog.isNullOrBlank() && blog != "PostView.naver") {
-                val root = bestEffort { json("https://m.blog.naver.com/api/blogs/${enc(blog)}/search/post?query=${enc(title)}&page=1") }
+                val root = bestEffort { json("https://m.blog.naver.com/api/blogs/${enc(blog)}/search/post?query=${enc(title)}&page=1", "https://m.blog.naver.com/${enc(blog)}") }
                 val items = root?.optJSONObject("result")?.let { it.optJSONArray("items") ?: it.optJSONArray("list") }
                 array(items).forEach {
                     val log = it.optString("logNo").ifBlank { it.optString("logNoStr") }
                     if (log.isNotBlank()) add("https://blog.naver.com/$blog/$log",
                         Jsoup.parse(it.optString("title").ifBlank { it.optString("titleWithInspectMessage") }).text())
                 }
-                if (links.isEmpty()) bestEffort {
-                    document("https://rss.blog.naver.com/${enc(blog)}.xml", maker.site, true)
-                        .select("item").forEach { add(it.selectFirst("link")?.text(), it.selectFirst("title")?.text().orEmpty()) }
+                // The archive can contain bundled episodes absent from recent search results.
+                if (links.none { AnissiaTitle.sameTitle(title, it.value) }) {
+                    val recent = bestEffort { json("https://m.blog.naver.com/api/blogs/${enc(blog)}/post-list?categoryNo=0&itemCount=30&page=1",
+                        "https://m.blog.naver.com/${enc(blog)}") }
+                    array(recent?.optJSONObject("result")?.optJSONArray("items")).forEach {
+                        val log = it.optString("logNo")
+                        if (log.isNotBlank()) add("https://m.blog.naver.com/$blog/$log",
+                            Jsoup.parse(it.optString("titleWithInspectMessage").ifBlank { it.optString("title") }).text())
+                    }
+                    bestEffort {
+                        document("https://rss.blog.naver.com/${enc(blog)}.xml", maker.site, true)
+                            .select("item").forEach { add(it.selectFirst("link")?.text(), it.selectFirst("title")?.text().orEmpty()) }
+                    }
                 }
             }
         } else if (host.endsWith(".tistory.com") || host.contains(".blogspot.")) {
@@ -357,6 +379,7 @@ internal object ElevateAnissiaSearch {
         val queue = linkedMapOf(naverPost(maker.site) to 200)
         val seen = hashSetOf<String>()
         val result = linkedMapOf<String, Hit>()
+        var matchingPage: String? = null
         val deadline = System.nanoTime() + 32_000_000_000L
         fun enqueue(url: String, label: String, forced: Int = 0) {
             if (!sameSite(maker.site, url) || isFile(url)) return
@@ -381,17 +404,23 @@ internal object ElevateAnissiaSearch {
             val page = webUrl(doc.location()) ?: next
             val heading = doc.selectFirst("h1")?.text().orEmpty()
             val context = "${doc.title()} $heading"
-            val postTitle = listOf(heading, doc.selectFirst("meta[property=og:title]")?.attr("content").orEmpty(), doc.title()).firstOrNull { titleOk(it) }.orEmpty()
-            val pageMatches = postTitle.isNotBlank() &&
-                (AnissiaTitle.episodeMatch(postTitle, episode) ||
-                    AnissiaTitle.episodeMatch(heading, episode))
+            val postTitles = listOf(heading, doc.selectFirst("meta[property=og:title]")?.attr("content").orEmpty(), doc.title()).filter { titleOk(it) }
+            val postTitle = postTitles.firstOrNull { AnissiaTitle.episodeMatch(it, episode) }
+                ?: postTitles.firstOrNull().orEmpty()
+            val pageMatches = postTitles.any { AnissiaTitle.episodeMatch(it, episode) }
+            val bundled = postTitles.any { AnissiaTitle.episodeRange(it) != null }
+            if (pageMatches && matchingPage == null) matchingPage = page
             fun offer(url: String, label: String, browser: Boolean = false) {
                 val file = filename(url)
-                val name = label.ifBlank { file.ifBlank { work.title } }
-                val explicit = AnissiaTitle.explicitEpisode(label) ?: AnissiaTitle.explicitEpisode(file)
-                if (episode != null && explicit != null && explicit != episode) return
-                val verified = (pageMatches || (titleOk("$name $file") &&
-                    AnissiaTitle.episodeMatch("$name $file", episode)))
+                val name = file.takeIf { linkExt.containsMatchIn(it) } ?: label.ifBlank { file.ifBlank { work.title } }
+                val explicit = AnissiaTitle.explicitEpisode(file) ?: AnissiaTitle.explicitEpisode(label)
+                val range = AnissiaTitle.episodeRange(file) ?: AnissiaTitle.episodeRange(label)
+                if (episode != null && (explicit != null && explicit != episode || range != null && episode !in range)) return
+                val fileMatches = explicit == episode && explicit != null ||
+                    (range != null && episode != null && episode in range && file.endsWith(".zip", true))
+                val verified = (pageMatches && (!bundled || episode == null || fileMatches)) ||
+                    (titleOk("$name $file") && AnissiaTitle.episodeMatch("$name $file", episode))
+                if (bundled && episode != null && !fileMatches) return
                 if (!verified) return
                 result.putIfAbsent(url, Hit(name, maker.name, page, if (browser) null else url, browser))
             }
@@ -428,15 +457,29 @@ internal object ElevateAnissiaSearch {
                 drive.findAll(html).forEach { absolute(page, it.value)?.let { u -> if (isDrive(u)) offer(u, "") } }
             }
             if (result.isNotEmpty()) break
+            // Search the author's archive before spending the entire page budget on unrelated recent posts.
+            if (!indexed && seen.size == 1) {
+                indexed = true
+                index(maker, work.title).forEach { (url, label) -> enqueue(url, label) }
+            }
         }
-        Log.d(TAG, "MAKER_RESULT pages=${seen.size} rows=${result.size}")
-        return result.values.take(12)
+        Log.d(TAG, "MAKER_RESULT creator=${maker.name} episode=$episode pages=${seen.size} rows=${result.size}")
+        // A registered creator is still a valid user-selectable source when attachment extraction fails.
+        // Never pretend that a file was found: open the verified post or the registered blog.
+        return result.values.take(12).ifEmpty {
+            val label = work.title + (if (matchingPage != null) episode?.let { " · E$it" }.orEmpty() else "") + " · Website"
+            listOf(Hit(label, maker.name, matchingPage ?: maker.site, null, true))
+        }
     }
 
     suspend fun search(request: Request, query: String): List<Hit> = withContext(Dispatchers.IO) {
         if (query.isBlank()) return@withContext emptyList()
-        val work = resolve(request, query) ?: return@withContext emptyList()
+        val work = resolve(request, query) ?: run {
+            Log.d(TAG, "SEARCH_NO_WORK season=${request.season} episode=${request.episode} year=${request.year}")
+            return@withContext emptyList()
+        }
         val makers = makers(work, request.episode)
+        Log.d(TAG, "SEARCH_WORK id=${work.id} episode=${request.episode} makers=${makers.size}")
         val permits = Semaphore(3)
         coroutineScope {
             makers.map { maker -> async {

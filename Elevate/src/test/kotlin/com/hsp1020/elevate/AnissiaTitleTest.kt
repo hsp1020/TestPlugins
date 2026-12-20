@@ -32,6 +32,22 @@ class AnissiaTitleTest {
         assertTrue(AnissiaTitle.rank("작품", "작품", 2, 2022, 2022) > 0)
     }
 
+    @Test fun bundledPostsAndReleaseFilesUseDifferentEpisodeEvidence() {
+        val post = "[자막] 로멜리아 전기 (01~07화) : 네이버 블로그"
+        assertEquals(1..7, AnissiaTitle.episodeRange(post))
+        assertNull(AnissiaTitle.explicitEpisode(post))
+        assertTrue(AnissiaTitle.episodeMatch(post, 1))
+        assertTrue(AnissiaTitle.episodeMatch(post, 7))
+        assertFalse(AnissiaTitle.episodeMatch(post, 8))
+        for (ep in 1..7) {
+            val file = "[SubsPlease] Romelia Senki - %02d (1080p).ass".format(ep)
+            assertEquals(ep, AnissiaTitle.explicitEpisode(file))
+            assertEquals(ep == 1, AnissiaTitle.episodeMatch(file, 1))
+        }
+        assertEquals(1..8, AnissiaTitle.episodeRange("ロメリア戦記_01-08.zip"))
+        assertNull(AnissiaTitle.explicitEpisode("ロメリア戦記_01-08.zip"))
+    }
+
     @Test fun filenamesMatchSpecificEpisode() {
         assertEquals(1, AnissiaTitle.explicitEpisode("치트부여 (1)"))
         assertEquals(1, AnissiaTitle.explicitEpisode("Title - s01e01.zip"))

@@ -9,6 +9,11 @@ import android.view.KeyEvent
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
+import android.view.WindowManager
+import android.webkit.WebChromeClient
+import android.webkit.WebResourceError
+import android.webkit.WebResourceResponse
+import android.widget.ProgressBar
 import android.webkit.CookieManager
 import android.webkit.URLUtil
 import android.webkit.WebResourceRequest
@@ -352,17 +357,21 @@ internal class ElevateAnissiaPicker(
         val yearButton = root.findViewById<MaterialButton>(R.id.year_btt)
         val filter = root.findViewById<View>(R.id.search_filter)
         val footer = root.findViewById<LinearLayout>(R.id.apply_btt_holder)
-        val manual = MaterialButton(ContextThemeWrapper(picker.context, R.style.BlackButton)).apply {
-            text = "Manual Search"
-            isFocusable = true
-        }
-        footer.addView(manual, 0, LinearLayout.LayoutParams(-2, -2).apply {
-            gravity = android.view.Gravity.CENTER_VERTICAL
-        })
+        // Inflate the host's actual Apply button, retaining its XML style, theme, padding,
+        // font, text colors, background, min size and layout params.
+        val buttonTemplate = LayoutInflater.from(picker.context)
+            .inflate(R.layout.dialog_online_subtitles, null, false)
+        val manual = buttonTemplate.findViewById<MaterialButton>(R.id.apply_btt)
+        val manualParams = LinearLayout.LayoutParams(apply.layoutParams as LinearLayout.LayoutParams)
+        (manual.parent as ViewGroup).removeView(manual)
+        manual.id = View.generateViewId()
+        manual.text = "Manual Search"
+        footer.addView(manual, 0, manualParams)
         val korean = fromTagToLanguageName("ko", getCurrentLocale(ctx).replace('_', '-')) ?: "Korean"
         var selected: ElevateAnissiaSearch.Hit? = null
-        var year = request.year
-        var explicitYear = request.explicitYear
+        // Metadata year remains a soft matching hint, never a default user filter.
+        var year: Int? = null
+        var explicitYear = false
         val adapter = object : ArrayAdapter<ElevateAnissiaSearch.Hit>(picker.context,
             R.layout.sort_bottom_single_choice_double_text) {
             override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
@@ -394,7 +403,7 @@ internal class ElevateAnissiaPicker(
             setBusy(true)
             searchJob = scope.launch {
                 try {
-                    val hits = ElevateAnissiaSearch.search(request.copy(year = year, explicitYear = explicitYear), value)
+                    val hits = ElevateAnissiaSearch.search(request.copy(year = if (explicitYear) year else request.year, explicitYear = explicitYear), value)
                     if (id != serial || !active()) return@launch
                     adapter.addAll(hits)
                 } catch (e: CancellationException) { throw e }
@@ -467,10 +476,20 @@ internal class ElevateAnissiaPicker(
     private fun openWeb(address: String, hit: ElevateAnissiaSearch.Hit?) {
         if (!active() || browser?.isShowing == true) return
         val url = ElevateAnissiaSearch.webUrl(address) ?: return
-        val window = Dialog(ctx, R.style.DialogFullscreenPlayer)
-        val web = WebView(window.context)
+        val window = Dialog(fragment.requireActivity(), R.style.DialogFullscreenPlayer)
+        val web = WebView(fragment.requireActivity())
+        val progress = ProgressBar(window.context, null, android.R.attr.progressBarStyleHorizontal).apply {
+            max = 100
+        }
+        val status = TextView(window.context).apply {
+            text = ctx.getString(R.string.loading)
+            gravity = android.view.Gravity.CENTER
+            setTextColor(android.graphics.Color.WHITE)
+        }
         val view = LinearLayout(window.context).apply {
             orientation = LinearLayout.VERTICAL
+            addView(progress, LinearLayout.LayoutParams(-1, -2))
+            addView(status, LinearLayout.LayoutParams(-1, -2))
             addView(web, LinearLayout.LayoutParams(-1, 0, 1f))
             addView(MaterialButton(ContextThemeWrapper(window.context, R.style.BlackButton)).apply {
                 text = ctx.getString(R.string.sort_cancel)
@@ -486,13 +505,53 @@ internal class ElevateAnissiaPicker(
             allowContentAccess = false
             javaScriptCanOpenWindowsAutomatically = false
             setSupportMultipleWindows(false)
+            useWideViewPort = true
+            loadWithOverviewMode = true
+        }
+        CookieManager.getInstance().setAcceptThirdPartyCookies(web, true)
+        var pageFailed = false
+        fun pageError(reason: String) {
+            pageFailed = true
+            progress.visibility = View.GONE
+            status.visibility = View.VISIBLE
+            status.text = reason
+            status.setOnClickListener { web.reload() }
+            Log.w("ElevateAnissia", "WEB_ERROR $reason")
+        }
+        web.webChromeClient = object : WebChromeClient() {
+            override fun onProgressChanged(view: WebView, newProgress: Int) {
+                progress.progress = newProgress
+                progress.visibility = if (!pageFailed && newProgress < 100) View.VISIBLE else View.GONE
+            }
         }
         web.webViewClient = object : WebViewClient() {
             @Suppress("DEPRECATION")
             override fun shouldOverrideUrlLoading(view: WebView, url: String): Boolean =
                 ElevateAnissiaSearch.webUrl(url) == null
             override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean =
-                ElevateAnissiaSearch.webUrl(request.url.toString()) == null
+                request.isForMainFrame && ElevateAnissiaSearch.webUrl(request.url.toString()) == null
+            override fun onPageStarted(view: WebView, url: String?, favicon: android.graphics.Bitmap?) {
+                pageFailed = false
+                status.setOnClickListener(null)
+                status.text = ctx.getString(R.string.loading)
+                status.visibility = View.VISIBLE
+                progress.visibility = View.VISIBLE
+                Log.d("ElevateAnissia", "WEB_START host=${url?.let { Uri.parse(it).host }}")
+            }
+            override fun onPageCommitVisible(view: WebView, url: String?) {
+                if (!pageFailed) status.visibility = View.GONE
+                Log.d("ElevateAnissia", "WEB_VISIBLE host=${url?.let { Uri.parse(it).host }}")
+            }
+            override fun onPageFinished(view: WebView, url: String?) {
+                if (!pageFailed) status.visibility = View.GONE
+                Log.d("ElevateAnissia", "WEB_FINISH host=${url?.let { Uri.parse(it).host }}")
+            }
+            override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError) {
+                if (request.isForMainFrame) pageError(error.description.toString())
+            }
+            override fun onReceivedHttpError(view: WebView, request: WebResourceRequest, errorResponse: WebResourceResponse) {
+                if (request.isForMainFrame) pageError("HTTP ${errorResponse.statusCode}")
+            }
         }
         web.setDownloadListener { downloadUrl, userAgent, disposition, mime, _ ->
             if (!active() || browserJob?.isActive == true) return@setDownloadListener
@@ -526,9 +585,30 @@ internal class ElevateAnissiaPicker(
             web.stopLoading()
             (web.parent as? ViewGroup)?.removeView(web)
             web.destroy()
+            if (active()) dialog?.show()
         }
-        window.show()
-        web.loadUrl(url)
-        web.requestFocus()
+        // Avoid two competing fullscreen dialog windows and restore the search on Back.
+        dialog?.hide()
+        try {
+            window.show()
+            window.window?.apply {
+                setLayout(WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.MATCH_PARENT)
+                clearFlags(WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE)
+            }
+            Log.d("ElevateAnissia", "WEB_OPEN host=${Uri.parse(url).host}")
+            web.post {
+                if (window.isShowing && active()) {
+                    web.loadUrl(url)
+                    web.requestFocus()
+                }
+            }
+        } catch (e: Exception) {
+            Log.w("ElevateAnissia", "WEB_OPEN_FAILED: ${e.javaClass.simpleName}")
+            window.dismiss()
+            if (active()) {
+                dialog?.show()
+                toast()
+            }
+        }
     }
 }
