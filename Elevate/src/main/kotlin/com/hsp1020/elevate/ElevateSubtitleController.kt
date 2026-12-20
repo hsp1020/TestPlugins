@@ -67,7 +67,6 @@ import androidx.media3.datasource.HttpDataSource
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.analytics.AnalyticsListener
 import androidx.media3.exoplayer.source.LoadEventInfo
-import androidx.media3.exoplayer.source.MediaLoadData
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import com.google.android.material.chip.ChipGroup
 import androidx.core.content.ContextCompat
@@ -631,67 +630,93 @@ internal class ElevateSubtitleController(
 
     // Only the current HTTP subtitle owns a native error subscription.
     // No polling, map of other subtitles or global HTTP interceptor.
-    private val subtitleErrorListener = object : AnalyticsListener {
-        override fun onLoadError(eventTime: AnalyticsListener.EventTime, loadEventInfo: LoadEventInfo,
-                                 mediaLoadData: MediaLoadData, error: java.io.IOException, wasCanceled: Boolean) {
-            val cause = generateSequence<Throwable>(error) { it.cause }
-                .filterIsInstance<HttpDataSource.InvalidResponseCodeException>().firstOrNull()
-            if (cause?.responseCode != 403) return
-            val target = fragment ?: return
-            val media = nativeRetryPlayer ?: return
-            if (observedPlayer !== media || target.playerView?.player !== media || mirrorTransition) return
-            val sub = target.player.getCurrentPreferredSubtitle() ?: return
-            if (selected(target) != sub.url || !canRetryNative(target, sub)) return
-            val requestUrl = subtitleRequestUrl(sub.url).toHttpUrlOrNull() ?: return
-            if (requestUrl != loadEventInfo.dataSpec.uri.toString().toHttpUrlOrNull() &&
-                requestUrl != loadEventInfo.uri.toString().toHttpUrlOrNull()) return
-            if (nativeRetryAttempt == sub.url || lateSelectionJob?.isActive == true) return
-            val vm = model ?: return
-            val entry = ElevateSubtitleLoader.entryFor(sub) ?: return
-            val instance = vm.state.instance
-            val epoch = embedded.generation
-            val source = ElevateHostAccess.currentLink(target)
-            val page = sourcePageReferer(target)
-            nativeRetryAttempt = sub.url
-            resetAlignment()
-            fun current() = fragment === target && model === vm &&
-                vm.state.instance == instance && embedded.generation == epoch &&
-                target.playerView?.player === media && ElevateHostAccess.currentLink(target) == source &&
-                !mirrorTransition && selected(target) == sub.url &&
-                target.player.getCurrentPreferredSubtitle()?.url == sub.url && canRetryNative(target, sub)
-            val job = refreshScope.launch(start = kotlinx.coroutines.CoroutineStart.LAZY) {
-                var recovered = false
-                try {
-                    val prepared = cachedCues(sub.url, analysis = true)?.copy(analysisOnly = false)
-                        ?: ElevateSubtitleLoader.refresh(entry, page, afterForbidden = true)
-                    if (!current()) return@launch
-                    showResult(target, sub.url, prepared)
-                    recovered = true
-                    SubtitleDiagnostics.log("REFERER_NATIVE_RESTORED",
-                        "id=${SubtitleDiagnostics.key(sub.url)} cues=${prepared.cues.size}")
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    if (current()) SubtitleDiagnostics.log("REFERER_NATIVE_FAILED",
-                        "id=${SubtitleDiagnostics.key(sub.url)} " + SubtitleDiagnostics.failure(e))
-                } catch (e: LinkageError) {
-                    if (current()) SubtitleDiagnostics.log("REFERER_NATIVE_FAILED",
-                        "id=${SubtitleDiagnostics.key(sub.url)} " + SubtitleDiagnostics.failure(e))
-                } finally {
-                    if (lateSelectionJob === coroutineContext[Job]) {
-                        lateSelectionJob = null
-                        if (current()) {
-                            if (recovered && autoEnabled) alignSelected(target)
-                            else if (!recovered && autoEnabled) attemptedUrl = sub.url
-                            panelListener?.invoke(target, sub.url)
-                            runAppliedRefresh()
-                        }
+    // CloudStream can run a newer Media3 interface than the compile stubs.
+    // Resolve all callbacks against the installed interface, like playerListener.
+    // In particular, don't let new abstract callbacks crash playback.
+    private val subtitleErrorListener = java.lang.reflect.Proxy.newProxyInstance(
+        AnalyticsListener::class.java.classLoader,
+        arrayOf(AnalyticsListener::class.java)
+    ) { proxy, method, args ->
+        when (method.name) {
+            "onLoadError" -> {
+                val info = args?.getOrNull(1) as? LoadEventInfo
+                val error = args?.getOrNull(3) as? java.io.IOException
+                if (info != null && error != null) {
+                    try {
+                        onSubtitleLoadError(info, error)
+                    } catch (e: Exception) {
+                        android.util.Log.w("ElevateSubtitleOverlay", "Subtitle load callback failed", e)
+                    } catch (e: LinkageError) {
+                        android.util.Log.w("ElevateSubtitleOverlay", "Incompatible subtitle load callback", e)
+                    }
+                }
+                null
+            }
+            "equals" -> proxy === args?.getOrNull(0)
+            "hashCode" -> System.identityHashCode(proxy)
+            "toString" -> "ElevateSubtitleErrorListener"
+            else -> null
+        }
+    } as AnalyticsListener
+
+    private fun onSubtitleLoadError(loadEventInfo: LoadEventInfo, error: java.io.IOException) {
+        val cause = generateSequence<Throwable>(error) { it.cause }
+            .filterIsInstance<HttpDataSource.InvalidResponseCodeException>().firstOrNull()
+        if (cause?.responseCode != 403) return
+        val target = fragment ?: return
+        val media = nativeRetryPlayer ?: return
+        if (observedPlayer !== media || target.playerView?.player !== media || mirrorTransition) return
+        val sub = target.player.getCurrentPreferredSubtitle() ?: return
+        if (selected(target) != sub.url || !canRetryNative(target, sub)) return
+        val requestUrl = subtitleRequestUrl(sub.url).toHttpUrlOrNull() ?: return
+        if (requestUrl != loadEventInfo.dataSpec.uri.toString().toHttpUrlOrNull() &&
+            requestUrl != loadEventInfo.uri.toString().toHttpUrlOrNull()) return
+        if (nativeRetryAttempt == sub.url || lateSelectionJob?.isActive == true) return
+        val vm = model ?: return
+        val entry = ElevateSubtitleLoader.entryFor(sub) ?: return
+        val instance = vm.state.instance
+        val epoch = embedded.generation
+        val source = ElevateHostAccess.currentLink(target)
+        val page = sourcePageReferer(target)
+        nativeRetryAttempt = sub.url
+        resetAlignment()
+        fun current() = fragment === target && model === vm &&
+            vm.state.instance == instance && embedded.generation == epoch &&
+            target.playerView?.player === media && ElevateHostAccess.currentLink(target) == source &&
+            !mirrorTransition && selected(target) == sub.url &&
+            target.player.getCurrentPreferredSubtitle()?.url == sub.url && canRetryNative(target, sub)
+        val job = refreshScope.launch(start = kotlinx.coroutines.CoroutineStart.LAZY) {
+            var recovered = false
+            try {
+                val prepared = cachedCues(sub.url, analysis = true)?.copy(analysisOnly = false)
+                    ?: ElevateSubtitleLoader.refresh(entry, page, afterForbidden = true)
+                if (!current()) return@launch
+                showResult(target, sub.url, prepared)
+                recovered = true
+                SubtitleDiagnostics.log("REFERER_NATIVE_RESTORED",
+                    "id=${SubtitleDiagnostics.key(sub.url)} cues=${prepared.cues.size}")
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (current()) SubtitleDiagnostics.log("REFERER_NATIVE_FAILED",
+                    "id=${SubtitleDiagnostics.key(sub.url)} " + SubtitleDiagnostics.failure(e))
+            } catch (e: LinkageError) {
+                if (current()) SubtitleDiagnostics.log("REFERER_NATIVE_FAILED",
+                    "id=${SubtitleDiagnostics.key(sub.url)} " + SubtitleDiagnostics.failure(e))
+            } finally {
+                if (lateSelectionJob === coroutineContext[Job]) {
+                    lateSelectionJob = null
+                    if (current()) {
+                        if (recovered && autoEnabled) alignSelected(target)
+                        else if (!recovered && autoEnabled) attemptedUrl = sub.url
+                        panelListener?.invoke(target, sub.url)
+                        runAppliedRefresh()
                     }
                 }
             }
-            lateSelectionJob = job
-            job.start()
         }
+        lateSelectionJob = job
+        job.start()
     }
 
     private fun watchSubtitleErrors(player: ExoPlayer?) {
