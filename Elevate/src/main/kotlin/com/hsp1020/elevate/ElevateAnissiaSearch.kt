@@ -161,6 +161,8 @@ internal object ElevateAnissiaSearch {
     const val BASE = "https://anissia.net"
     private const val API = "https://api.anissia.net"
     private const val UA = "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+    // Tistory redirects the mobile search path to a page that returns 404.
+    private const val TISTORY_SEARCH_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
     private const val MAX_HTML = 2 * 1024 * 1024
     private val linkExt = Regex("""(?i)\.(ass|ssa|srt|vtt|smi|sami|zip)(?:[?#]|$)""")
     private val attachment = Regex("""(?i)(?:encodedAttachFileUrl|attachFileUrl)["']?\s*[:=]\s*["']([^"']+)["']""")
@@ -217,10 +219,11 @@ internal object ElevateAnissiaSearch {
             throw e
         }
     }
-    private fun document(url: String, referrer: String = url, xml: Boolean = false, trace: AnissiaTrace): Document {
+    private fun document(url: String, referrer: String = url, xml: Boolean = false,
+        trace: AnissiaTrace, userAgent: String = UA): Document {
         val started = System.nanoTime()
         val host = AnissiaTrace.host(url)
-        val conn = Jsoup.connect(url).userAgent(UA).referrer(referrer)
+        val conn = Jsoup.connect(url).userAgent(userAgent).referrer(referrer)
             .timeout(8000).maxBodySize(MAX_HTML).ignoreContentType(true)
         if (xml) conn.parser(Parser.xmlParser())
         return try {
@@ -531,10 +534,14 @@ internal object ElevateAnissiaSearch {
                 }
             }
         } else if (host.endsWith(".tistory.com") || host.contains(".blogspot.")) {
-            val search = if (host.endsWith(".tistory.com")) "$origin/search/${enc(title).replace("+", "%20")}"
+            val tistory = host.endsWith(".tistory.com")
+            val search = if (tistory) "$origin/search/${enc(title).replace("+", "%20")}"
                 else "$origin/search?q=${enc(title)}"
-            bestEffort { document(search, maker.site, trace = trace).select("a[href]").forEach { add(it.absUrl("href"), it.text()) } }
-            if (links.isEmpty() && host.endsWith(".tistory.com")) bestEffort {
+            bestEffort {
+                document(search, maker.site, trace = trace, userAgent = if (tistory) TISTORY_SEARCH_UA else UA)
+                    .select("a[href]").forEach { add(it.absUrl("href"), it.text()) }
+            }
+            if (links.isEmpty() && tistory) bestEffort {
                 document("$origin/rss", maker.site, true, trace).select("item").forEach {
                     add(it.selectFirst("link")?.text(), it.selectFirst("title")?.text().orEmpty())
                 }
