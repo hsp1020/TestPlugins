@@ -91,7 +91,7 @@ internal class SubtitleLanguageNormalizer(private val application: Application,
         if (anissiaList === list && anissiaFooter != null) return
         removeAnissiaFooter()
         val row = LayoutInflater.from(dialog.context).inflate(R.layout.sort_bottom_footer_add_choice, null) as TextView
-        row.text = ANISSIA_IMPORT_LABEL
+        row.text = anissiaImportLabel(dialog.context)
         row.setOnClickListener {
             val request = anissiaRequest(vm, presentation, context = application) ?: return@setOnClickListener
             val instance = vm.state.instance

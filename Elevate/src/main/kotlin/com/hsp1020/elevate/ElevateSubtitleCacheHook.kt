@@ -323,7 +323,7 @@ internal object ElevateSubtitleCacheHook {
         val file = File(ctx.cacheDir, "elevate-gemini-subtitles/$name")
         val local = Uri.fromFile(file).toString()
         val marker = File(file.path + ".complete")
-        if (!file.isFile || !marker.isFile || System.currentTimeMillis() - marker.lastModified() >= 7L * 86_400_000L) return null
+        if (!file.isFile || !marker.isFile || System.currentTimeMillis() - marker.lastModified() >= ElevateSubtitleTranslation.CACHE_TTL_MS) return null
         return SubtitleData(meta.getString("target"), meta.getString("suffix"), local,
             SubtitleOrigin.DOWNLOADED_FILE, ElevateSubtitleTranslation.subtitleMime(file), emptyMap(), meta.optString("lang"))
     }

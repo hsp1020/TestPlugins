@@ -151,11 +151,6 @@ class ElevatePlugin : Plugin() {
             app = application
             try {
                 val preferences = application.getSharedPreferences(ElevateFeaturePrefs.FILE, Context.MODE_PRIVATE)
-                // Keep SAMI working for users who already enabled Anissia before this switch existed.
-                if (!preferences.contains(ElevateFeature.SMI_SUBTITLES.name)) {
-                    preferences.edit().putBoolean(ElevateFeature.SMI_SUBTITLES.name,
-                        preferences.getBoolean(ElevateFeature.ANISSIA_SUBTITLES.name, false)).apply()
-                }
                 featurePrefs = preferences
                 featureListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
                     val credentialEngine = when (key) {

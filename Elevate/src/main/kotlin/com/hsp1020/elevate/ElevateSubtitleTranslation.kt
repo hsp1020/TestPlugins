@@ -28,6 +28,7 @@ import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
 internal object ElevateSubtitleTranslation {
+    const val CACHE_TTL_MS = 7L * 86_400_000L
     private const val MAX_BYTES = 4 * 1024 * 1024
     // Waiters recheck the file under the same key. Keep the mutex until
     // the last waiter leaves, including cancellation before acquiring it.
@@ -304,7 +305,7 @@ internal object ElevateSubtitleTranslation {
                     "$engineLabel · ${SubtitleHelper.fromTagToLanguageName(sourceLang, getCurrentLocale(context).replace('_', '-')) ?: name(sourceLang)}"
                 else legacySuffix
             if (hasComplete && (!retranslate || gate.published) &&
-                System.currentTimeMillis() - marker.lastModified() < 7L * 86_400_000L) {
+                System.currentTimeMillis() - marker.lastModified() < ElevateSubtitleTranslation.CACHE_TTL_MS) {
                 path.setLastModified(System.currentTimeMillis())
                 return@withTranslationKey remember(fileTrack(path, lang, suffix))
             }

@@ -574,7 +574,7 @@ internal class ElevatePlayerPanel(
             }
         }
     }
-    private val anissiaImport = importAction(ANISSIA_IMPORT_LABEL) {
+    private val anissiaImport = importAction(anissiaImportLabel(ctx)) {
         // The same presentation snapshot as the player title, not a provider-specific title.
         beforeImport = null
         resumeAfterFileImport = null
