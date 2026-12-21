@@ -746,11 +746,12 @@ internal object ElevateAnissiaSearch {
             yearSource = request.fallbackYear?.let { "WORK_METADATA" })
     }
 
-    suspend fun search(input: Request, query: String, trace: AnissiaTrace = AnissiaTrace()): List<Hit> = withContext(Dispatchers.IO) {
+    suspend fun search(input: Request, query: String, trace: AnissiaTrace = AnissiaTrace(),
+        onCreators: (suspend (List<Pair<String, String>>) -> Unit)? = null): List<Hit> = withContext(Dispatchers.IO) {
         if (query.isBlank()) { trace.event("SEARCH_NO_WORK", "reason=blank_query"); return@withContext emptyList() }
         val request = cachedHints(input)
         val work = searchWork(request, query, trace) ?: return@withContext emptyList()
-        discoverWork(request, work, trace)
+        discoverWork(request, work, trace, onCreators)
     }
 
     suspend fun searchAutomatic(input: Request, trace: AnissiaTrace,
@@ -781,8 +782,10 @@ internal object ElevateAnissiaSearch {
         }
     }
 
-    private suspend fun discoverWork(request: Request, work: Work, trace: AnissiaTrace): List<Hit> {
+    private suspend fun discoverWork(request: Request, work: Work, trace: AnissiaTrace,
+        onCreators: (suspend (List<Pair<String, String>>) -> Unit)? = null): List<Hit> {
         val makers = makers(work, request.episode, trace)
+        if (onCreators != null) onCreators(makers.map { it.site to it.name })
         trace.event("SEARCH_WORK", "id=${work.id} year=${work.year} episode=${request.episode} makers=${makers.size}")
         val permits = Semaphore(3)
         return coroutineScope {

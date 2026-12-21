@@ -82,6 +82,25 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.charset.CharacterCodingException
 
+/** Match a registered post, not an entire host. Tistory's mobile path is the same post. */
+internal fun anissiaCreatorPageKey(raw: String?): String? {
+    if (raw.isNullOrBlank()) return null
+    val url = try { java.net.URI(raw) } catch (_: java.net.URISyntaxException) { return null }
+    val scheme = url.scheme?.lowercase(Locale.ROOT)
+    if ((scheme != "http" && scheme != "https") || url.rawUserInfo != null) return null
+    val host = url.host?.lowercase(Locale.ROOT) ?: return null
+    val defaultPort = if (scheme == "https") 443 else 80
+    val port = url.port.takeUnless { it < 0 || it == defaultPort }
+    val path = url.rawPath.orEmpty().trimEnd('/').ifEmpty { "/" }
+    val post = if (path.startsWith("/m/")) path.removePrefix("/m/") else path.removePrefix("/")
+    val tistoryPost = host.endsWith(".tistory.com") &&
+        ((post.isNotEmpty() && post.all { it in '0'..'9' }) ||
+            (post.startsWith("entry/") && post.length > 6))
+    val authority = host + (port?.let { ":$it" } ?: "")
+    return if (tistoryPost) "$authority/$post"
+    else authority + path + (url.rawQuery?.let { "?$it" } ?: "")
+}
+
 /** One picker trace, shared by concurrent search and download jobs. Never log URL paths,
  * query strings, cookies, subtitle bodies, exception messages or raw JS console messages. */
 internal class AnissiaTrace private constructor(private val id: String, private val start: Long, private val flow: String) {
@@ -756,6 +775,15 @@ internal class ElevateAnissiaPicker(
     private var disposed = false
     private var serial = 0
     private var webSerial = 0
+    private val webCreators = HashMap<String, String?>()
+
+    private fun rememberWebCreator(url: String, creator: String) {
+        if (creator.isBlank() || creator.equals("Anissia", true) || creator.equals("Unknown", true)) return
+        val key = anissiaCreatorPageKey(url) ?: return
+        if (!webCreators.containsKey(key)) webCreators[key] = creator
+        else if (webCreators[key] != creator) webCreators[key] = null
+    }
+
     private val observer = LifecycleEventObserver { _, event ->
         trace.event("WEB_LIFECYCLE", "event=$event searchShown=${dialog?.isShowing} browserShown=${browser?.isShowing}")
         if (event == Lifecycle.Event.ON_DESTROY) close()
@@ -769,6 +797,7 @@ internal class ElevateAnissiaPicker(
         disposed = true
         serial++
         searchJob?.cancel(); applyJob?.cancel(); browserJob?.cancel()
+        webCreators.clear()
         browser?.dismiss(); browser = null
         dialog?.dismiss(); dialog = null
         owner.lifecycle.removeObserver(observer)
@@ -879,6 +908,7 @@ internal class ElevateAnissiaPicker(
             trace.event("SEARCH_START", "serial=$id queryLength=${value.length}")
             searchJob?.cancel()
             applyJob?.cancel()
+            webCreators.clear()
             selected = null
             list.clearChoices()
             adapter.clear()
@@ -894,9 +924,17 @@ internal class ElevateAnissiaPicker(
                             setBusy(false)
                         }
                     }
-                    val hits = ElevateAnissiaSearch.search(request.copy(year = if (explicitYear) year else request.year, explicitYear = explicitYear), value, trace.child("search-$id"))
+                    val hits = ElevateAnissiaSearch.search(
+                        request.copy(year = if (explicitYear) year else request.year, explicitYear = explicitYear),
+                        value, trace.child("search-$id")) { creators ->
+                        withContext(Dispatchers.Main.immediate) {
+                            if (id == serial && active())
+                                creators.forEach { (url, name) -> rememberWebCreator(url, name) }
+                        }
+                    }
                     val rows = AnissiaFiles.resolveChoices(ctx, request, hits, local, trace)
                     if (id != serial || !active()) { trace.event("SEARCH_ABORT", "serial=$id reason=stale_or_inactive"); return@launch }
+                    hits.forEach { rememberWebCreator(it.page, it.creator) }
                     adapter.addAll(rows)
                     trace.event("SEARCH_COMPLETE", "serial=$id hits=${hits.size} browser=${hits.count { it.browser }}")
                 } catch (e: CancellationException) { trace.event("SEARCH_CANCEL", "serial=$id"); throw e }
@@ -1025,6 +1063,7 @@ internal class ElevateAnissiaPicker(
         var lastProgress = -1
         var retryRequested = false
         var rendererGone = false
+        var visibleCreatorPage: String? = null
         fun cleanup() {
             if (cleaned) return
             cleaned = true
@@ -1341,6 +1380,7 @@ internal class ElevateAnissiaPicker(
                 override fun onPageStarted(view: WebView, url: String?, favicon: android.graphics.Bitmap?) {
                     if (cleaned || !active() || !actualPage(url)) return
                     pageStarts++
+                    visibleCreatorPage = null
                     watchNavigation()
                     pageFailed = false
                     clearRetry()
@@ -1357,6 +1397,7 @@ internal class ElevateAnissiaPicker(
                         clearRetry()
                         status.visibility = View.GONE
                     }
+                    if (!pageFailed) visibleCreatorPage = anissiaCreatorPageKey(url)
                     pageVisible++
                     webEvent("WEB_VISIBLE", "host=${AnissiaTrace.host(url)}")
                 }
@@ -1368,6 +1409,7 @@ internal class ElevateAnissiaPicker(
                         clearRetry()
                         status.visibility = View.GONE
                     }
+                    if (!pageFailed && url == view.url) visibleCreatorPage = anissiaCreatorPageKey(url)
                     pageFinishes++
                     webEvent("WEB_FINISH", "host=${AnissiaTrace.host(url)} progress=${view.progress} contentHeight=${view.contentHeight}")
                 }
@@ -1432,10 +1474,15 @@ internal class ElevateAnissiaPicker(
                     webEvent("DOWNLOAD_ABORT", "reason=unsupported_type"); toast(); return@setDownloadListener
                 }
                 val agent = userAgent ?: web.settings.userAgentString
+                val pageKey = visibleCreatorPage.takeUnless { pageFailed }
+                val verifiedHit = hit?.takeIf { pageKey != null && anissiaCreatorPageKey(it.page) == pageKey }
+                val creator = if (pageKey != null && webCreators.containsKey(pageKey)) webCreators[pageKey]
+                    else verifiedHit?.creator?.takeUnless { it.isBlank() || it.equals("Anissia", true) }
+                webEvent("WEB_CREATOR", "matched=${creator != null}")
                 browserJob = scope.launch {
                     try {
                         val subtitle = AnissiaFiles.browser(ctx, downloadUrl, agent,
-                            hit?.creator ?: "Anissia", request, hit, trace.child("web-$session-download"),
+                            creator ?: "Unknown", request, verifiedHit, trace.child("web-$session-download"),
                             browserCookies, fileName, ::chooseSubtitle)
                         if (!active() || !window.isShowing) { webEvent("DOWNLOAD_ABORT", "reason=inactive_or_closed"); return@launch }
                         if (subtitle != null) finish(subtitle.subtitle, subtitle.notice)
