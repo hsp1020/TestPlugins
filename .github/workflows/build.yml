@@ -49,7 +49,20 @@ jobs:
         run: |
           cd "$GITHUB_WORKSPACE/src"
           chmod +x gradlew
-          ./gradlew make makePluginsJson --no-daemon
+          build_log="$RUNNER_TEMP/plugin-build.log"
+          if ! (set -o pipefail; ./gradlew make makePluginsJson --no-daemon --console=plain 2>&1 | tee "$build_log"); then
+            # Keep the build failing, but surface compiler diagnostics in the job summary.
+            awk '
+              /^e: file:\/\/\/.*\.kt:[0-9]+:[0-9]+/ {
+                sub(/^e: file:\/\/\//, "", $0)
+                sub(/^.*\/src\//, "", $0)
+                gsub(/%/, "%25", $0)
+                printf "::error::%s\n", substr($0, 1, 500)
+                if (++count == 12) exit
+              }
+            ' "$build_log"
+            exit 1
+          fi
           python3 .github/scripts/publish_plugins.py publish "$GITHUB_WORKSPACE/src" "$GITHUB_WORKSPACE/builds"
           cp **/build/*.jar "$GITHUB_WORKSPACE/builds/" || true
           cp repo.json "$GITHUB_WORKSPACE/builds/"
