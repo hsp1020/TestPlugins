@@ -1240,7 +1240,12 @@ internal object ElevateSkipRepository {
             episode.tvType in setOf(TvType.Movie, TvType.AnimeMovie)
         return Identity(ids.imdb, ids.tmdb, ids.mal, ids.anilist, ids.kitsu,
             episode.season ?: ids.imdbSeason, episode.episode,
-            ElevateMediaIdentity.anime(response, episode, ids, traceFeature = "SKIP_ONLINE"),
+            ElevateMediaIdentity.anime(response, episode, ids, traceFeature = "SKIP_ONLINE",
+                cachedSourceAnime = {
+                    !movie && ElevateAnimeIdResolver.cachedSourceKitsuEpisode(
+                        ids.imdb, ids.imdbSeason ?: episode.season, ids.imdbEpisode ?: episode.episode,
+                        response.syncData["metadata_kitsu_imdb_episodes"])
+                }),
             movie, duration, episode.totalEpisodeIndex, ids.simkl, ids.original,
             ids.imdbSeason, ids.imdbEpisode, episodeIds.mal, episodeIds.anilist,
             singleSeason, ElevateMediaIdentity.seasonMapping(response.syncData, ids,
