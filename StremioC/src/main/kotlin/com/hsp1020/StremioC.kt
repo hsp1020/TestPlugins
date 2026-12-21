@@ -6598,7 +6598,7 @@ open class StremioC(
                         }).toString()
                 }
                 if (genreIds.isNotEmpty()) syncData["tmdb_animation"] = (16 in genreIds).toString()
-                syncData["metadata_swap_allowed"] = StremioC.isMetadataSwapAllowed(provider.mainUrl,
+                val metadataSwapAllowed = StremioC.isMetadataSwapAllowed(provider.mainUrl,
                     finalImdbId?.takeIf { StremioC.IMDB_ID_REGEX.matches(it) } ?: "-")
                 syncData["metadata_swap_allowed"] = metadataSwapAllowed.toString()
                 syncData["watch_progress_allowed"] = StremioC.isWatchProgressAllowed(provider.mainUrl).toString()
