@@ -15,6 +15,7 @@ class AnilifePlugin: Plugin() {
     override fun load(context: Context) {
         // Anilife 프로바이더 등록
         registerMainAPI(Anilife())
+        registerExtractorAPI(AnilifeExtractor())
         (context.applicationContext as? Application)?.let { application ->
             val hook = AnilifeCardHook(application)
             cards = hook
@@ -23,6 +24,7 @@ class AnilifePlugin: Plugin() {
     }
 
     override fun beforeUnload() {
+        AnilifeExtractor.stop()
         val hook = cards
         cards = null
         if (hook != null) main.post { hook.stop() }
