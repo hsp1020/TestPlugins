@@ -640,10 +640,11 @@ internal class ElevatePlayerPanel(
         gravity = Gravity.CENTER
         applyElevateNativeFont(bold = true)
     }
+    private val subtitleHeaderHeight = dp(36)
     private val syncButton = LinearLayout(ctx).apply {
         gravity = Gravity.CENTER
         orientation = LinearLayout.HORIZONTAL
-        minimumHeight = dp(44)
+        minimumHeight = subtitleHeaderHeight
         addView(syncBack, LinearLayout.LayoutParams(dp(14), dp(14)))
         addView(syncLabel, LinearLayout.LayoutParams(-2, -1).apply {
             marginStart = dp(4)
@@ -661,14 +662,14 @@ internal class ElevatePlayerPanel(
         setPadding(dp(8), 0, dp(8), 0)
         maxLines = 1
         ellipsize = TextUtils.TruncateAt.END
-        minimumHeight = dp(44)
+        minimumHeight = subtitleHeaderHeight
         setOnClickListener { showEncodingDialog() }
         enableTvFocus()
     }
     private val subtitleSettingsButton = ImageView(ctx).apply {
         setImageResource(R.drawable.ic_outline_settings_24)
         scaleType = ImageView.ScaleType.CENTER_INSIDE
-        setPadding(dp(10), dp(10), dp(10), dp(10))
+        setPadding(dp(10), dp(6), dp(10), dp(6))
         foreground = androidx.appcompat.content.res.AppCompatResources.getDrawable(
             ctx, R.drawable.outline_drawable_forced
         )
@@ -691,21 +692,19 @@ internal class ElevatePlayerPanel(
     private val subtitleTools = LinearLayout(ctx).apply {
         orientation = LinearLayout.HORIZONTAL
         gravity = Gravity.CENTER_VERTICAL
-        addView(encodingButton, LinearLayout.LayoutParams(-2, dp(44)).apply {
+        addView(encodingButton, LinearLayout.LayoutParams(-2, subtitleHeaderHeight).apply {
             marginEnd = dp(4)
         })
-        addView(subtitleSettingsButton, LinearLayout.LayoutParams(dp(44), dp(44)))
+        addView(subtitleSettingsButton, LinearLayout.LayoutParams(dp(44), subtitleHeaderHeight))
     }
     private val subtitleActions = FrameLayout(ctx).apply {
         visibility = View.GONE
-        addView(syncButton, FrameLayout.LayoutParams(-2, dp(44), Gravity.CENTER))
+        addView(syncButton, FrameLayout.LayoutParams(-2, subtitleHeaderHeight, Gravity.CENTER))
         addView(subtitleTools, FrameLayout.LayoutParams(
-            -2, dp(44), Gravity.END or Gravity.CENTER_VERTICAL
+            -2, subtitleHeaderHeight, Gravity.END or Gravity.CENTER_VERTICAL
         ))
     }
     private fun updateSyncHeader(back: Boolean) {
-        // Bring the visible title closer to the list without shrinking the 44dp touch row.
-        syncButton.setPadding(0, if (back) dp(12) else 0, 0, 0)
         syncBack.visibility = if (back) View.VISIBLE else View.GONE
         syncForward.visibility = if (back) View.GONE else View.VISIBLE
         syncLabel.text = ctx.getString(if (back) R.string.pick_subtitle
@@ -716,7 +715,7 @@ internal class ElevatePlayerPanel(
         visibility = View.GONE
         addView(sourceActions, LinearLayout.LayoutParams(-1, dp(44)))
         addView(groupScroll, LinearLayout.LayoutParams(-1, dp(84)))
-        addView(subtitleActions, LinearLayout.LayoutParams(-1, dp(44)))
+        addView(subtitleActions, LinearLayout.LayoutParams(-1, subtitleHeaderHeight))
         addView(list, LinearLayout.LayoutParams(-1, 0, 1f))
     }
     private var tab = Tab.EPISODES
