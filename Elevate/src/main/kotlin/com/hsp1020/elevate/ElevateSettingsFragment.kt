@@ -102,7 +102,7 @@ internal enum class ElevateFeature(
     COMPACT_PLAYER_CONTROLS("Playback & Subtitles", "Compact Player Controls",
         "Show compact icon-only player controls when player button names are hidden."),
     ANISSIA_SUBTITLES("Playback & Subtitles", "Anissia Subtitles",
-        "Search and load Korean anime subtitles from Anissia."),
+        "Automatically add available Korean anime subtitles to the player. Use the Anissia menu for manual downloads."),
     SUBTITLE_TRANSLATION("Playback & Subtitles", "Subtitle Translation",
         "Translate external and embedded text subtitles into the app language."),
     AUTOMATIC_SUBTITLE_SYNC("Playback & Subtitles", "Automatic Subtitle Sync",

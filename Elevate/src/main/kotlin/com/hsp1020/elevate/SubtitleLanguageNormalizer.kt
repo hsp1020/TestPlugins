@@ -10,6 +10,7 @@ import androidx.media3.common.Format
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.Tracks
 import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.Job
@@ -904,6 +905,7 @@ internal class SubtitleLanguageNormalizer(private val application: Application,
         val loaded = Observer<VideoLive<Resource<Unit>>> { event ->
             if (event != null && event.instance == vm.state.instance && fragment === candidate) {
                 restoreAutomatic(candidate, event.instance)
+                syncAnissia()
                 if (event.value is Resource.Success) scheduleOnlineSelection(vm, candidate)
             }
         }
@@ -933,6 +935,7 @@ internal class SubtitleLanguageNormalizer(private val application: Application,
         selectionBeforeDialog = null
         onlineSelection?.cancel()
         onlineSelection = null
+        cancelAnissia()
         removeObserver?.invoke()
         removeObserver = null
         fragment?.let { restoreAutomatic(it) }
@@ -943,15 +946,65 @@ internal class SubtitleLanguageNormalizer(private val application: Application,
         trackedDownloadedUrls = emptySet()
     }
 
+    private var anissiaInstance: Int? = null
+    private var anissiaJob: Job? = null
+
+    private fun cancelAnissia() {
+        anissiaJob?.cancel()
+        anissiaJob = null
+        anissiaInstance = null
+    }
+
+    fun syncAnissia() {
+        val vm = model ?: return
+        val f = fragment ?: return
+        val instance = vm.state.instance
+        if (!ElevateFeaturePrefs.enabled(application, ElevateFeature.ANISSIA_SUBTITLES)) {
+            cancelAnissia()
+            return
+        }
+        if (anissiaInstance == instance) return
+        cancelAnissia()
+        if (vm.state.generatorState?.meta == null) return
+        val online = vm.generator !is DownloadFileGenerator
+        anissiaInstance = instance
+        anissiaJob = f.viewLifecycleOwner.lifecycleScope.launch {
+            val trace = AnissiaTrace().child("auto-$instance")
+            try {
+                val request = anissiaRequest(vm, presentation, context = application) ?: return@launch
+                if (!request.movie && request.episode == null) return@launch
+                trace.event("AUTO_START", "season=${request.season} episode=${request.episode} online=$online")
+                loadAutomaticAnissia(application, request, online, trace) { tracks ->
+                    withContext(Dispatchers.Main.immediate) {
+                        if (fragment !== f || model !== vm || vm.state.instance != instance ||
+                            !ElevateFeaturePrefs.enabled(application, ElevateFeature.ANISSIA_SUBTITLES))
+                            throw CancellationException("Anissia playback changed")
+                        var added = 0
+                        vm.modifyState {
+                            if (this.instance != instance) return@modifyState this
+                            val fresh = tracks.filter { sub -> subtitles.none { it.url == sub.url } }
+                            added = fresh.size
+                            if (fresh.isEmpty()) this else add(fresh)
+                        }
+                        trace.event("AUTO_REGISTER", "added=$added candidates=${tracks.size}")
+                    }
+                }
+            } catch (e: CancellationException) { throw e }
+            catch (e: Exception) { trace.failure("AUTO_FAILED", e) }
+        }
+    }
+
     private var onlineSelection: Job? = null
 
     // Native selection can run before the full set arrives and keeps the first
     // language match. Only upgrade an automatic choice, never a tie or an import.
     private fun scheduleOnlineSelection(vm: PlayerGeneratorViewModel, f: GeneratorPlayer) {
         onlineSelection?.cancel()
-        if (vm.generator !is RepoLinkGenerator || vm.state.loading !is Resource.Success ||
-            vm.state.subtitles.none { it.origin == SubtitleOrigin.URL }) return
-        if (!ElevateFeaturePrefs.enabled(application, ElevateFeature.PLAYER_PANEL)) return
+        if (vm.generator !is RepoLinkGenerator || vm.state.loading !is Resource.Success) return
+        val panel = ElevateFeaturePrefs.enabled(application, ElevateFeature.PLAYER_PANEL)
+        val anissia = ElevateFeaturePrefs.enabled(application, ElevateFeature.ANISSIA_SUBTITLES) &&
+            vm.state.subtitles.any { isAnissiaDownloadedSubtitle(application, it) }
+        if (!anissia && (!panel || vm.state.subtitles.none { it.origin == SubtitleOrigin.URL })) return
         val instance = vm.state.instance
         onlineSelection = f.viewLifecycleOwner.lifecycleScope.launch {
             delay(150)
@@ -959,9 +1012,11 @@ internal class SubtitleLanguageNormalizer(private val application: Application,
             for (attempt in 0 until 36) {
                 if (fragment !== f || model !== vm || vm.state.instance != instance ||
                     manuallyChanged(f, instance) ||
-                    !ElevateFeaturePrefs.enabled(application, ElevateFeature.PLAYER_PANEL)) return@launch
+                    panel != ElevateFeaturePrefs.enabled(application, ElevateFeature.PLAYER_PANEL) ||
+                    (anissia && !ElevateFeaturePrefs.enabled(application, ElevateFeature.ANISSIA_SUBTITLES))) return@launch
                 val media = f.playerView?.player
-                if (media == null || media.currentTracks.groups.isEmpty()) {
+                if (media == null || media.currentTracks.groups.isEmpty() ||
+                    (anissia && media.playbackState != androidx.media3.common.Player.STATE_READY)) {
                     delay(if (attempt < 8) 250L else 1000L)
                     continue
                 }
@@ -975,9 +1030,28 @@ internal class SubtitleLanguageNormalizer(private val application: Application,
                 val ranks = activeStremioRanks(vm)
                 val tracks = textTracks(media.currentTracks)
                 val candidates = vm.state.subtitles.asSequence().filter { sub ->
-                    sub.origin == SubtitleOrigin.URL || supportedEmbedded(sub, tracks)
+                    sub.origin == SubtitleOrigin.URL || supportedEmbedded(sub, tracks) ||
+                        (anissia && current == null && isAnissiaDownloadedSubtitle(application, sub))
                 }
                 val best = automaticSubtitle(candidates, preferred, ranks, tracks) ?: return@launch
+                // The native observer skips late DOWNLOADED_FILE tracks. Only fill an empty
+                // selection, preserving both user choices and the host's subtitle-off setting.
+                if (isAnissiaDownloadedSubtitle(application, best)) {
+                    if (f.player.getCurrentPreferredSubtitle() != null) return@launch
+                    runCatching {
+                        val language = ElevateHostAccess.autoLanguage?.get(f) as? String
+                        if (language.isNullOrBlank() || ElevateHostAccess.selected?.get(f) != null) return@launch
+                        val hook = ElevateSubtitleHook.active() ?: return@launch
+                        val selected = when (ElevateHostAccess.select(f, best, "auto")) {
+                            true -> hook.selectLateExternal(f, best)
+                            false -> true
+                            null -> false
+                        }
+                        AnissiaTrace().event("AUTO_SELECT", "instance=$instance selected=$selected")
+                    }.onFailure { AnissiaTrace().failure("AUTO_SELECT_FAILED", it) }
+                    return@launch
+                }
+                if (!panel) return@launch
                 // EmbeddedSubtitleController owns the actual Media3 override.
                 if (best.origin != SubtitleOrigin.URL || current?.url == best.url ||
                     (current != null && subtitlePriority(current, ranks, tracks) <=

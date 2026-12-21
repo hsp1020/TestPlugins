@@ -215,7 +215,7 @@ private object AnissiaFiles {
 
     private suspend fun unpack(
         bytes: ByteArray, ctx: Context, request: ElevateAnissiaSearch.Request, creator: String,
-        strict: Boolean = true, trace: AnissiaTrace, choose: suspend (List<String>) -> Int
+        strict: Boolean = true, source: String? = null, trace: AnissiaTrace, choose: suspend (List<String>) -> Int
     ): Pair<String, ByteArray>? {
         val episode = request.episode
         val season = request.season
@@ -288,6 +288,7 @@ private object AnissiaFiles {
                     val key = episodePrefix(request, span.first) + digest(content.second)
                     val file = File(folder, "$key.${content.first}")
                     val info = org.json.JSONObject().put("creator", creator).put("label", name)
+                        .put("source", source)
                     synchronized(this) {
                         write(file, content.second)
                         write(File(folder, "${file.name}.json"), info.toString().toByteArray(Charsets.UTF_8))
@@ -326,7 +327,7 @@ private object AnissiaFiles {
     }
 
     data class Choice(val label: String, val creator: String,
-        val hit: ElevateAnissiaSearch.Hit? = null, val file: File? = null)
+        val hit: ElevateAnissiaSearch.Hit? = null, val file: File? = null, val source: String = "")
 
     private fun fresh(file: File) = file.isFile && System.currentTimeMillis() - file.lastModified() in 0 until TTL
 
@@ -342,7 +343,7 @@ private object AnissiaFiles {
                 if (!fresh(file)) return@mapNotNull null
                 runCatching {
                     val info = org.json.JSONObject(marker.readText())
-                    Choice(info.getString("label"), info.getString("creator"), file = file)
+                    Choice(info.getString("label"), info.getString("creator"), file = file, source = info.optString("source"))
                 }.getOrNull()
             }.sortedBy { it.label }
         }
@@ -396,7 +397,8 @@ private object AnissiaFiles {
             trace.event("DOWNLOAD_RESULT", "mode=direct bytes=${payload.size}")
             // Invalid or oversized archives must never trigger browser navigation.
             val material = try {
-                unpack(payload, ctx, request, hit.creator, trace = trace, choose = choose)
+                unpack(payload, ctx, request, hit.creator, source = digest(url.toByteArray()),
+                    trace = trace, choose = choose)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: RejectedArchive) {
@@ -408,6 +410,48 @@ private object AnissiaFiles {
             } ?: if (isArchive(payload)) throw RejectedArchive() else return@withContext null
             store(ctx, material, key, hit.creator).also { trace.event("CACHE_STORE", "format=${material.first} bytes=${material.second.size}") }
         }
+
+    suspend fun automatic(ctx: Context, request: ElevateAnissiaSearch.Request, online: Boolean,
+        trace: AnissiaTrace, publish: suspend (List<SubtitleData>) -> Unit) = withContext(Dispatchers.IO) {
+        val seen = hashSetOf<String>()
+        val sources = hashSetOf<String>()
+        val local = bundleChoices(ctx, request).mapNotNull { choice ->
+            val file = choice.file ?: return@mapNotNull null
+            val sub = bundleTrack(choice) ?: return@mapNotNull null
+            sources.add(choice.source)
+            seen.add(file.nameWithoutExtension.substringAfterLast('-'))
+            sub
+        }
+        if (local.isNotEmpty()) publish(local)
+        if (!online) return@withContext
+
+        val hits = ElevateAnissiaSearch.search(request, request.title, trace)
+        for (hit in hits) {
+            currentCoroutineContext().ensureActive()
+            if (!ElevateFeaturePrefs.enabled(ctx, ElevateFeature.ANISSIA_SUBTITLES)) break
+            val url = hit.url ?: continue
+            if (hit.browser || !sources.add(digest(url.toByteArray()))) continue
+            try {
+                // Never show a dialog or fall back to a browser during discovery.
+                val sub = direct(ctx, hit, request, trace) { throw RejectedArchive() } ?: continue
+                val path = Uri.parse(sub.url).path ?: continue
+                val hash = File(path).inputStream().use { stream ->
+                    val md = MessageDigest.getInstance("SHA-256")
+                    val buffer = ByteArray(8192)
+                    while (true) {
+                        currentCoroutineContext().ensureActive()
+                        val count = stream.read(buffer)
+                        if (count < 0) break
+                        md.update(buffer, 0, count)
+                    }
+                    md.digest().joinToString("") { "%02x".format(it.toInt() and 0xff) }
+                }
+                if (seen.add(hash)) publish(listOf(sub))
+            } catch (e: CancellationException) { throw e }
+            catch (_: RejectedArchive) { trace.event("AUTO_SKIP", "reason=archive_requires_review") }
+            catch (e: Exception) { trace.failure("AUTO_DOWNLOAD_FAILED", e) }
+        }
+    }
 
     /** Download initiated by the user's normal interaction with a loaded website.
      * Cookies are read separately per redirect origin, never copied across hosts. */
@@ -450,6 +494,11 @@ private object AnissiaFiles {
             trace.event("DOWNLOAD_RESULT", "reason=redirect_limit")
             null
         }
+}
+
+internal suspend fun loadAutomaticAnissia(ctx: Context, request: ElevateAnissiaSearch.Request,
+    online: Boolean, trace: AnissiaTrace, publish: suspend (List<SubtitleData>) -> Unit) {
+    AnissiaFiles.automatic(ctx, request, online, trace, publish)
 }
 
 internal class ElevateAnissiaPicker(
