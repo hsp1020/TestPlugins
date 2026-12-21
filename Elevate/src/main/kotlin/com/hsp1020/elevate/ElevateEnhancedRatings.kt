@@ -1059,6 +1059,7 @@ internal class ElevateEnhancedRatings(
     }
 
     private fun attach(fragment: Fragment, root: View) {
+        val fragmentClass = fragment.javaClass
         if (fragment is GeneratorPlayer) {
             if (fragment !in players) players[fragment] = PlayerBinding(fragment).also { it.start() }
             return
@@ -1067,10 +1068,10 @@ internal class ElevateEnhancedRatings(
             !episodeBindings.containsKey(fragment)) {
             runCatching { EpisodeBinding(fragment, root).also { episodeBindings[fragment] = it; it.start() } }
                 .onFailure {
-                    android.util.Log.i("ElevateAnimeTrace", "feature=EPISODE_RATINGS stage=ATTACH_FAILED fragment=${fragment.javaClass.simpleName} exception=${it.javaClass.simpleName}")
+                    android.util.Log.i("ElevateAnimeTrace", "feature=EPISODE_RATINGS stage=ATTACH_FAILED fragment=${fragmentClass.simpleName} exception=${it.javaClass.simpleName}")
                 }
         }
-        if (bindings.containsKey(fragment) || fragment.javaClass.name !in setOf(
+        if (bindings.containsKey(fragment) || fragmentClass.name !in setOf(
             "com.lagradost.cloudstream3.ui.result.ResultFragmentPhone",
             "com.lagradost.cloudstream3.ui.result.ResultFragmentTv",
             "com.lagradost.cloudstream3.ui.result.ResultTrailerPlayer"
