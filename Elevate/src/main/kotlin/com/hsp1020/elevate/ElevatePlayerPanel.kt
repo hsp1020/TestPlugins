@@ -603,7 +603,7 @@ internal class ElevatePlayerPanel(
                 anissiaPicker = ElevateAnissiaPicker(fragment, request,
                     { fragment.isAdded && vm.state.instance == instance }) { subtitle ->
                     val previous = ElevateHostAccess.captureSubtitlePlayback(fragment)
-                    if (tryImportAnissiaWithoutReload(fragment, subtitle)) {
+                    if (ElevateSubtitleHook.tryImport(fragment, subtitle)) {
                         browsingSubtitleGroup = false
                         pendingSubtitleUrl = null
                         if (tab == Tab.SUBTITLES && !inSync) renderSubtitles()
@@ -1551,11 +1551,10 @@ internal class ElevatePlayerPanel(
         pendingSubtitleUrl = sub?.url
         pendingSubtitleInstance = vm.state.instance
         runCatching {
-            val requiresReload = ElevateHostAccess.select(fragment, sub) == true
+            val requiresReload = ElevateSubtitleHook.needsReload(fragment, sub, "manual") == true
             SubtitleDiagnostics.log("PANEL_SELECT_RESULT", "id=${SubtitleDiagnostics.key(sub?.url)} reload=$requiresReload " +
                 "preferred=${SubtitleDiagnostics.key(fragment.player.getCurrentPreferredSubtitle()?.url)}")
-            if (requiresReload && !(sub != null &&
-                    ElevateSubtitleHook.active()?.selectLateExternal(fragment, sub) == true)) {
+            if (requiresReload) {
                 currentLink()?.let { link ->
                     ElevateHostAccess.loadLink.invoke(fragment, link, true)
                     ElevateHostAccess.restoreSubtitlePlayback(fragment, before)

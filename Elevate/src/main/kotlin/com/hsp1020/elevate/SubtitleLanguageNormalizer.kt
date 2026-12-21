@@ -18,7 +18,6 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import com.lagradost.cloudstream3.ui.player.RepoLinkGenerator
 import kotlinx.coroutines.withContext
-import com.lagradost.cloudstream3.ui.player.CSPlayerEvent
 import com.lagradost.cloudstream3.ui.player.DownloadFileGenerator
 import com.lagradost.cloudstream3.ui.player.ExtractorUri
 import com.lagradost.cloudstream3.ui.player.PlayerSubtitleHelper.Companion.toSubtitleMimeType
@@ -102,13 +101,6 @@ internal class SubtitleLanguageNormalizer(private val application: Application,
             anissiaPicker = ElevateAnissiaPicker(f, request,
                 { fragment === f && vm.state.instance == instance }) { subtitle ->
                 val before = ElevateHostAccess.captureSubtitlePlayback(f)
-                if (tryImportAnissiaWithoutReload(f, subtitle)) {
-                    dialog.dismiss()
-                    runCatching {
-                        if (ElevateHostAccess.sourceDialog?.get(f) === dialog) ElevateHostAccess.sourceDialog?.set(f, null)
-                    }
-                    return@ElevateAnissiaPicker
-                }
                 runCatching { importAnissiaSubtitle(f, subtitle) }.onSuccess {
                     markManualSubtitle(f, instance, subtitle)
                     ElevateHostAccess.restoreSubtitlePlayback(f, before)
@@ -187,7 +179,10 @@ internal class SubtitleLanguageNormalizer(private val application: Application,
     // without modifying nameSuffix, which is part of the native track identity.
     companion object {
         // Main thread only. A choice with no subtitle means an explicit "Off".
-        internal class ManualChoice(val instance: Int, val subtitle: SubtitleData?, val saved: String?)
+        internal class ManualChoice(val instance: Int, val subtitle: SubtitleData?, val saved: String?) {
+            // A projected auto-selection must suppress host reloads without blocking a better late match.
+            var automatic = false
+        }
         private val manualChoices = java.util.WeakHashMap<GeneratorPlayer, ManualChoice>()
 
         internal fun markManualSubtitle(player: GeneratorPlayer, instance: Int, subtitle: SubtitleData?) {
@@ -196,8 +191,7 @@ internal class SubtitleLanguageNormalizer(private val application: Application,
             // Closing the native picker can report the already projected import again.
             // Do not reset the active overlay or its pending decode on this duplicate notification.
             if (previous != null && previous.instance == instance && previous.subtitle?.url == subtitle?.url &&
-                subtitle != null && player.context?.let { isAnissiaDownloadedSubtitle(it, subtitle) } == true &&
-                ElevateSubtitleHook.active()?.isOverlaySelection(player) == true) return
+                subtitle != null && ElevateSubtitleHook.active()?.isOverlaySelection(player) == true) return
             val field = ElevateHostAccess.autoLanguage
             val language = runCatching { field?.get(player) as? String }.getOrNull()
             val saved = if (previous != null && language == "") previous.saved else language
@@ -221,7 +215,7 @@ internal class SubtitleLanguageNormalizer(private val application: Application,
             manualChoices[player]?.takeIf { it.instance == instance }
 
         private fun manuallyChanged(player: GeneratorPlayer, instance: Int): Boolean =
-            manualChoice(player, instance) != null
+            manualChoice(player, instance)?.automatic == false
 
         private val embeddedSdhLabel = Regex("""(?i)\b(?:SDH|CC|HOH|HI)\b|hearing[\s-]*impaired""")
         private val embeddedForcedLabel = Regex("""(?i)\bforced?\b|강제""")
@@ -1043,34 +1037,34 @@ internal class SubtitleLanguageNormalizer(private val application: Application,
                 // A late candidate can replace only a lower-ranked automatic URL selection.
                 if (current != null && (current.url == best.url || subtitlePriority(current, ranks, tracks) <=
                         subtitlePriority(best, ranks, tracks))) return@launch
-                if (isAnissiaDownloadedSubtitle(application, best)) {
-                    if (f.player.getCurrentPreferredSubtitle()?.url != current?.url) return@launch
-                    runCatching {
-                        val language = ElevateHostAccess.autoLanguage?.get(f) as? String
+                // EmbeddedSubtitleController owns the actual Media3 override.
+                val fromAnissia = isAnissiaDownloadedSubtitle(application, best)
+                if (!fromAnissia && (!panel || best.origin != SubtitleOrigin.URL)) return@launch
+                val ctx = f.context ?: return@launch
+                runCatching {
+                    val prior = manualChoice(f, instance)?.takeIf { it.automatic }
+                    if (fromAnissia) {
+                        if (f.player.getCurrentPreferredSubtitle()?.url != current?.url) return@launch
+                        val language = prior?.saved ?: (ElevateHostAccess.autoLanguage?.get(f) as? String)
                         val selectedTrack = ElevateHostAccess.selected?.get(f) as? SubtitleData
                         if (language.isNullOrBlank() || !matchesPreference(best, language) ||
                             (selectedTrack != null && selectedTrack.url != current?.url)) return@launch
-                        val hook = ElevateSubtitleHook.active() ?: return@launch
-                        val selected = when (ElevateHostAccess.select(f, best, "auto")) {
-                            true -> hook.selectLateExternal(f, best)
-                            false -> true
-                            null -> false
-                        }
-                        AnissiaTrace().event("AUTO_SELECT", "instance=$instance selected=$selected")
-                    }.onFailure { AnissiaTrace().failure("AUTO_SELECT_FAILED", it) }
-                    return@launch
-                }
-                if (!panel) return@launch
-                // EmbeddedSubtitleController owns the actual Media3 override.
-                if (best.origin != SubtitleOrigin.URL) return@launch
-                val ctx = f.context ?: return@launch
-                val play = media.playWhenReady
-                runCatching {
-                    if (ElevateHostAccess.select(f, best, "auto") == true) {
+                    }
+                    if (prior != null) {
+                        restoreAutomatic(f)
+                        ElevateSubtitleHook.active()?.onSelection(f, instance, best)
+                    }
+                    val before = ElevateHostAccess.captureSubtitlePlayback(f)
+                    val reload = ElevateSubtitleHook.needsReload(f, best, "auto")
+                    manualChoice(f, instance)?.takeIf { it.subtitle?.url == best.url }?.automatic = true
+                    if (reload == true) {
                         f.player.saveData()
                         f.player.reloadPlayer(ctx)
-                        if (play) f.player.handleEvent(CSPlayerEvent.Play)
+                        ElevateHostAccess.restoreSubtitlePlayback(f, before)
                     }
+                    if (fromAnissia) AnissiaTrace().event("AUTO_SELECT", "instance=$instance reload=$reload")
+                }.onFailure {
+                    if (fromAnissia) AnissiaTrace().failure("AUTO_SELECT_FAILED", it)
                 }
                 return@launch
             }
@@ -1123,15 +1117,15 @@ internal class SubtitleLanguageNormalizer(private val application: Application,
             }, 250L)
             return
         }
-        val selected = runCatching {
-            ElevateHostAccess.select(playerFragment, chosen, "picker")
+        val before = ElevateHostAccess.captureSubtitlePlayback(playerFragment)
+        val reload = runCatching {
+            ElevateSubtitleHook.needsReload(playerFragment, chosen, "picker")
         }.getOrNull() ?: return
-        if (selected) {
+        if (reload) {
             val player = playerFragment.player
-            val wasPlaying = playerFragment.playerView?.player?.playWhenReady == true
             player.saveData()
             player.reloadPlayer(playerFragment.requireContext())
-            if (wasPlaying) player.handleEvent(CSPlayerEvent.Play)
+            ElevateHostAccess.restoreSubtitlePlayback(playerFragment, before)
         } else if (attempts > 0 &&
             playerFragment.player.getCurrentPreferredSubtitle() == null) {
             playerFragment.view?.postDelayed({

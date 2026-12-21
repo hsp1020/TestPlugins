@@ -277,17 +277,22 @@ class ElevatePlugin : Plugin() {
     private fun syncSubtitleHook(application: Application) {
         val manageEmbedded = enabled(ElevateFeature.EMBEDDED_SUBTITLES)
         if (!manageEmbedded && subtitleHook != null) ElevateSubtitleCacheHook.pruneEmbedded(application, include = false)
-        if (manageEmbedded || enabled(ElevateFeature.AUTOMATIC_SUBTITLE_SYNC) ||
-            enabled(ElevateFeature.SUBTITLE_RETRY) || enabled(ElevateFeature.ANISSIA_SUBTITLES) ||
-            ElevateSubtitleTranslation.translationEnabled(application)) {
-            if (!ElevateSubtitleTranslation.translationEnabled(application)) subtitleHook?.releaseTranslationOverlay()
-            if (subtitleHook == null) {
-                subtitleHook = ElevateSubtitleHook(application,
-                    resources ?: application.resources, ::manualSubtitle, ::playerPresentation,
-                    { response, season -> actorHook?.playerCharacters(response, season) }).also { it.start() }
+        // Other features need the controller for their own work, but only the panel
+        // enables projecting a new subtitle instead of reloading the media source.
+        val panel = enabled(ElevateFeature.PLAYER_PANEL)
+        if (panel || manageEmbedded || enabled(ElevateFeature.AUTOMATIC_SUBTITLE_SYNC) ||
+            enabled(ElevateFeature.SUBTITLE_RETRY) || ElevateSubtitleTranslation.translationEnabled(application)) {
+            val existing = subtitleHook
+            val hook = existing ?: ElevateSubtitleHook(application,
+                resources ?: application.resources, ::manualSubtitle, ::playerPresentation,
+                { response, season -> actorHook?.playerCharacters(response, season) })
+            hook.enableNoReload(panel)
+            if (existing == null) {
+                subtitleHook = hook
+                hook.start()
             }
-            subtitleHook?.enableAlignment(enabled(ElevateFeature.AUTOMATIC_SUBTITLE_SYNC))
-            subtitleHook?.enableRefererRetry(enabled(ElevateFeature.SUBTITLE_RETRY))
+            hook.enableAlignment(enabled(ElevateFeature.AUTOMATIC_SUBTITLE_SYNC))
+            hook.enableRefererRetry(enabled(ElevateFeature.SUBTITLE_RETRY))
         } else {
             subtitleHook?.stop()
             subtitleHook = null

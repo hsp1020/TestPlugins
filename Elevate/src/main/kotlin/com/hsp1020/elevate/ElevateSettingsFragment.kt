@@ -96,7 +96,7 @@ internal enum class ElevateFeature(
     EPISODE_OVERLAY("Playback & Subtitles", "Player Episode List",
         "Keep playback running when browsing episodes, with a season dropdown and translucent cards."),
     PLAYER_PANEL("Playback & Subtitles", "Unified Player Panel",
-        "Open Sources, Audio, Subtitles and Episodes without pausing, with subtitle ordering and automatic selection."),
+        "Browse sources, audio, subtitles and episodes without pausing. Order and auto-select subtitles, and switch supported subtitles without reloading playback."),
     SOURCE_ORDERING("Playback & Subtitles", "Source Ordering",
         "Apply CloudStream quality profiles to download, external player and Chromecast source lists."),
     COMPACT_PLAYER_CONTROLS("Playback & Subtitles", "Compact Player Controls",

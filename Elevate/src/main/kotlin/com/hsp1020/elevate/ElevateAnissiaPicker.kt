@@ -152,19 +152,6 @@ internal fun isAnissiaDownloadedSubtitle(context: Context, subtitle: SubtitleDat
     return uri.scheme == "file" && File(path).parentFile == File(context.cacheDir, ANISSIA_CACHE_DIRECTORY)
 }
 
-/** Use the shared external-subtitle selection path before any native reload. */
-internal fun tryImportAnissiaWithoutReload(fragment: GeneratorPlayer, subtitle: SubtitleData): Boolean {
-    val result = runCatching {
-        ElevateSubtitleHook.active()?.importLateExternal(fragment, subtitle) == true
-    }.getOrElse {
-        Log.w("ElevateAnissia", "IMPORT_SELECTION_FAILED type=${it.javaClass.simpleName}")
-        false
-    }
-    Log.i("ElevateAnissia", "IMPORT_SELECTION mode=${if (result) "no_reload" else "native_fallback"}")
-    if (result) showToast(fragment.getString(R.string.player_loaded_subtitles, subtitle.name), Toast.LENGTH_SHORT)
-    return result
-}
-
 internal fun importAnissiaSubtitle(fragment: GeneratorPlayer, subtitle: SubtitleData) {
     GeneratorPlayer::class.java.getDeclaredMethod("addAndSelectSubtitles", Array<SubtitleData>::class.java)
         .apply { isAccessible = true }.invoke(fragment, arrayOf(subtitle) as Any)
