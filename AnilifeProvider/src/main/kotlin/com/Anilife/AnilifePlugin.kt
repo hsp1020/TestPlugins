@@ -23,7 +23,6 @@ class AnilifePlugin: Plugin() {
     }
 
     override fun beforeUnload() {
-        AnilifeProxyExtractor.stop()
         val hook = cards
         cards = null
         if (hook != null) main.post { hook.stop() }
