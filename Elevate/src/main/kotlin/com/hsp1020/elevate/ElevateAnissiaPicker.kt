@@ -320,7 +320,7 @@ private object AnissiaFiles {
                 for ((path, content) in candidates) {
                     currentCoroutineContext().ensureActive()
                     val span = AnissiaEpisodeEvidence.fileSpans(path).singleOrNull() ?: continue
-                    if (span.multiple || span.first == episode || span.first <= 0 ||
+                    if (span.multiple || span.first <= 0 ||
                         (span.season != null && span.season != season)) continue
                     val name = path.substringAfterLast('/').substringAfterLast('\\')
                     val key = episodePrefix(request, span.first) + digest(content.second)
