@@ -19,6 +19,11 @@ class Anilife : MainAPI() {
     companion object {
         private const val BASE = "https://anilife01.tv"
         private const val PREFS = "Anilife_Domain_Cache"
+        private const val PLAYBACK_TRACE = "AnilifePlaybackTrace"
+        private val playbackEmbed = Regex(
+            """^https?://(?:[a-z0-9-]+\.)*poorcdn\.com/v/e/[^/?#]+/c\.html(?:[?#].*)?$""",
+            RegexOption.IGNORE_CASE
+        )
         private val domainMutex = Mutex()
         @Volatile private var currentDomain = BASE
         @Volatile private var domainChecked = false
@@ -241,21 +246,40 @@ class Anilife : MainAPI() {
         data: String, isCasting: Boolean, subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ): Boolean {
+        val start = android.os.SystemClock.elapsedRealtime()
+        fun trace(stage: String, detail: String = "") {
+            android.util.Log.i(PLAYBACK_TRACE, "attempt=$start stage=$stage ms=${android.os.SystemClock.elapsedRealtime() - start} $detail")
+        }
+        trace("START", "casting=$isCasting")
         checkAndUpdateDomain()
         val episodeUrl = freshUrl(data.substringBefore("?ref="))
+        val embedSeen = java.util.concurrent.atomic.AtomicBoolean(false)
         return try {
+            trace("WEBVIEW_START", "timeoutMs=18000")
             // ArtPlayer uses a blob: video element: capture its real signed HLS request.
             val (match, subtitleRequests) = WebViewResolver(
                 Regex("""https?://[^\s]+\.m3u8(?:\?[^\s]*)?$""", RegexOption.IGNORE_CASE),
-                additionalUrls = listOf(Regex("""https?://[^\s]+\.(?:vtt|srt)(?:\?[^\s]*)?$""", RegexOption.IGNORE_CASE)),
+                additionalUrls = listOf(
+                    Regex("""https?://[^\s]+\.(?:vtt|srt)(?:\?[^\s]*)?$""", RegexOption.IGNORE_CASE),
+                    playbackEmbed
+                ),
                 userAgent = userAgent, useOkhttp = false, timeout = 18000L
-            ).resolveUsingWebView(episodeUrl, headers = headers)
-            subtitleRequests.distinctBy { it.url.toString() }.forEach { request ->
-                if (request.url.encodedPath.endsWith(".vtt", true) || request.url.encodedPath.endsWith(".srt", true)) {
-                    subtitleCallback(newSubtitleFile("Korean", request.url.toString()) {
-                        headers = request.headers.toMap()
-                    })
+            ).resolveUsingWebView(episodeUrl, headers = headers, requestCallBack = { request ->
+                if (request.url.encodedPath.endsWith("/c.html", true) &&
+                    playbackEmbed.matches(request.url.toString()) && embedSeen.compareAndSet(false, true)
+                ) {
+                    trace("EMBED_REQUEST")
                 }
+                false // The observed embed must not finish the resolver.
+            })
+            val subtitles = subtitleRequests.filter { request ->
+                request.url.encodedPath.endsWith(".vtt", true) || request.url.encodedPath.endsWith(".srt", true)
+            }.distinctBy { it.url.toString() }
+            trace("WEBVIEW_END", "embedRequest=${embedSeen.get()} hlsRequest=${match != null} subtitles=${subtitles.size}")
+            subtitles.forEach { request ->
+                subtitleCallback(newSubtitleFile("Korean", request.url.toString()) {
+                    headers = request.headers.toMap()
+                })
             }
             if (match == null) {
                 return false
@@ -264,9 +288,11 @@ class Anilife : MainAPI() {
                 this.referer = mainUrl + "/"
                 this.headers = match.headers.toMap() + ("Referer" to (mainUrl + "/"))
             })
+            trace("LINK_EMITTED")
             true
         } catch (e: Exception) {
             if (e is CancellationException) throw e
+            trace("LINK_ERROR", "type=${e.javaClass.simpleName}")
             false
         }
     }
