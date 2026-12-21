@@ -4,6 +4,7 @@ import android.app.Activity
 import android.app.Application
 import android.content.Context
 import android.net.Uri
+import com.lagradost.cloudstream3.CloudStreamApp
 import com.lagradost.cloudstream3.mvvm.Resource
 import androidx.media3.common.C
 import androidx.media3.common.Format
@@ -226,6 +227,7 @@ internal class SubtitleLanguageNormalizer(private val application: Application,
         private val embeddedForcedLabel = Regex("""(?i)\bforced?\b|강제""")
         private val embeddedTrackPrefix = Regex("""^\d+:""")
 
+        private const val ANISSIA_PRIORITY = 3L
         private const val ADDON_BASE = 1L shl 32
         internal const val SYNTHETIC_TEXT_TRACK_PREFIX = "cs3:"
 
@@ -275,6 +277,10 @@ internal class SubtitleLanguageNormalizer(private val application: Application,
             tracks: Map<String, Pair<Tracks.Group, Int>> = emptyMap()
         ): Long {
             if (sub.origin != SubtitleOrigin.EMBEDDED_IN_VIDEO) {
+                // Elevate owns these files regardless of which provider supplied the video.
+                if (sub.origin == SubtitleOrigin.DOWNLOADED_FILE &&
+                    CloudStreamApp.context?.let { isAnissiaDownloadedSubtitle(it, sub) } == true)
+                    return ANISSIA_PRIORITY
                 return ADDON_BASE + ((stremioRanks?.get(sub.url) as? Number)?.toInt() ?: Int.MAX_VALUE)
             }
             val format = tracks[sub.url]?.let { (group, index) -> group.getTrackFormat(index) }
@@ -1031,16 +1037,19 @@ internal class SubtitleLanguageNormalizer(private val application: Application,
                 val tracks = textTracks(media.currentTracks)
                 val candidates = vm.state.subtitles.asSequence().filter { sub ->
                     sub.origin == SubtitleOrigin.URL || supportedEmbedded(sub, tracks) ||
-                        (anissia && current == null && isAnissiaDownloadedSubtitle(application, sub))
+                        (anissia && isAnissiaDownloadedSubtitle(application, sub))
                 }
                 val best = automaticSubtitle(candidates, preferred, ranks, tracks) ?: return@launch
-                // The native observer skips late DOWNLOADED_FILE tracks. Only fill an empty
-                // selection, preserving both user choices and the host's subtitle-off setting.
+                // A late candidate can replace only a lower-ranked automatic URL selection.
+                if (current != null && (current.url == best.url || subtitlePriority(current, ranks, tracks) <=
+                        subtitlePriority(best, ranks, tracks))) return@launch
                 if (isAnissiaDownloadedSubtitle(application, best)) {
-                    if (f.player.getCurrentPreferredSubtitle() != null) return@launch
+                    if (f.player.getCurrentPreferredSubtitle()?.url != current?.url) return@launch
                     runCatching {
                         val language = ElevateHostAccess.autoLanguage?.get(f) as? String
-                        if (language.isNullOrBlank() || ElevateHostAccess.selected?.get(f) != null) return@launch
+                        val selectedTrack = ElevateHostAccess.selected?.get(f) as? SubtitleData
+                        if (language.isNullOrBlank() || !matchesPreference(best, language) ||
+                            (selectedTrack != null && selectedTrack.url != current?.url)) return@launch
                         val hook = ElevateSubtitleHook.active() ?: return@launch
                         val selected = when (ElevateHostAccess.select(f, best, "auto")) {
                             true -> hook.selectLateExternal(f, best)
@@ -1053,9 +1062,7 @@ internal class SubtitleLanguageNormalizer(private val application: Application,
                 }
                 if (!panel) return@launch
                 // EmbeddedSubtitleController owns the actual Media3 override.
-                if (best.origin != SubtitleOrigin.URL || current?.url == best.url ||
-                    (current != null && subtitlePriority(current, ranks, tracks) <=
-                        subtitlePriority(best, ranks, tracks))) return@launch
+                if (best.origin != SubtitleOrigin.URL) return@launch
                 val ctx = f.context ?: return@launch
                 val play = media.playWhenReady
                 runCatching {
