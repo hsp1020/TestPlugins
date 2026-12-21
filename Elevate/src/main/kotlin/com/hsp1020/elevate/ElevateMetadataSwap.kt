@@ -519,6 +519,15 @@ internal class ElevateMetadataSwap(
         }
     }
     private var lastPlayerPresentation: PlayerPresentation? = null
+        set(value) {
+            if ((field?.title != value?.title || field?.url != value?.url) &&
+                ElevateFeaturePrefs.enabled(application, ElevateFeature.ANISSIA_SUBTITLES)) {
+                android.util.Log.i("ElevateAnissia", "TITLE_SNAPSHOT old=${AnissiaTrace.titleKey(field?.title)} " +
+                    "new=${AnissiaTrace.titleKey(value?.title)} page=${SubtitleDiagnostics.key(value?.url ?: field?.url)} " +
+                    "locale=${value?.locale} provider=${value?.provider}")
+            }
+            field = value
+        }
 
     private fun PlayerPresentation.matchesSettings() =
         prefs.getBoolean(ElevateFeature.METADATA_SWAP.name, false) &&

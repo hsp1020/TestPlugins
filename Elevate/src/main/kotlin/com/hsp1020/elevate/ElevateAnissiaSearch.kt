@@ -90,26 +90,29 @@ internal object AnissiaTitle {
         }.filter { it.isNotBlank() }.distinctBy(::norm)
     }
 
-    fun rank(query: String, candidate: String, season: Int?, expectedYear: Int?, year: Int?): Int {
+    fun rank(query: String, candidate: String, season: Int?, expectedYear: Int?, year: Int?, report: ((String) -> Unit)? = null): Int {
+        fun reject(reason: String): Int { report?.invoke(reason); return 0 }
         val a = split(query); val b = split(candidate)
-        if (a.conflict || b.conflict || (a.season != null && season != null && a.season != season)) return 0
+        if (a.conflict || b.conflict || (a.season != null && season != null && a.season != season)) return reject("source_conflict")
         val sn = a.season ?: season
-        if (sn != null && b.season != null && sn != b.season) return 0
-        if (a.cour != null && b.cour != null && a.cour != b.cour) return 0
+        if (sn != null && b.season != null && sn != b.season) return reject("season")
+        if (a.cour != null && b.cour != null && a.cour != b.cour) return reject("cour")
         // The main series year does not identify a later season.
         val yearMatches = expectedYear != null && expectedYear == year
-        if (expectedYear != null && year != null && !yearMatches && b.season == null && (sn ?: 1) > 1) return 0
-        if (sn != null && sn > 1 && b.season == null && !yearMatches) return 0
-        if (a.cour != null && b.cour == null) return 0
+        if (expectedYear != null && year != null && !yearMatches && b.season == null && (sn ?: 1) > 1) return reject("year")
+        if (sn != null && sn > 1 && b.season == null && !yearMatches) return reject("missing_season")
+        if (a.cour != null && b.cour == null) return reject("missing_cour")
         val baseScore = similarity(a.base, b.base)
         val exact = norm(query) == norm(candidate)
-        if (!exact && baseScore < 75) return 0
+        if (!exact && baseScore < 75) return reject("similarity_$baseScore")
+        report?.invoke("accepted_exact=${exact}_similarity=$baseScore")
         return (if (exact) 120 else baseScore) + (if (b.season == sn && sn != null) 20 else 0) +
             (if (yearMatches) 10 else 0)
     }
 
     fun rankWork(query: String, title: String, original: String, season: Int?,
-        expectedYear: Int?, year: Int?): Int {
+        expectedYear: Int?, year: Int?, report: ((String) -> Unit)? = null): Int {
+        fun reject(reason: String): Int { report?.invoke(reason); return 0 }
         val a = split(query)
         val b = split(title)
         val c = split(original)
@@ -120,7 +123,7 @@ internal object AnissiaTitle {
             AnissiaEpisodeEvidence.seasons(title).size > 1 || AnissiaEpisodeEvidence.seasons(original).size > 1 ||
             AnissiaEpisodeEvidence.parts(title).size > 1 || AnissiaEpisodeEvidence.parts(original).size > 1 ||
             (wanted != null && seasons.isNotEmpty() && wanted !in seasons) ||
-            (a.cour != null && parts.isNotEmpty() && a.cour !in parts)) return 0
+            (a.cour != null && parts.isNotEmpty() && a.cour !in parts)) return reject("season_or_part_conflict")
         val claimed = seasons.singleOrNull()
         val part = parts.singleOrNull()
         // The translated title and original are aliases of the SAME catalogue row.
@@ -128,8 +131,8 @@ internal object AnissiaTitle {
             val p = split(value)
             return p.base + (claimed?.let { " Season $it" } ?: "") + (part?.let { " Part $it" } ?: "")
         }
-        return maxOf(rank(query, scoped(title), season, expectedYear, year),
-            rank(query, scoped(original), season, expectedYear, year))
+        return maxOf(rank(query, scoped(title), season, expectedYear, year, report),
+            rank(query, scoped(original), season, expectedYear, year, report))
     }
 
     fun episodeLabel(label: String): Int? = explicitEpisode(label)
@@ -273,22 +276,46 @@ internal object ElevateAnissiaSearch {
         suspend fun find(names: List<String>, year: Int?): Work? {
             val seen = hashSetOf<String>()
             val candidates = linkedMapOf<Long, Pair<Work, Int>>()
-            val sources = names.filter { it.isNotBlank() }.distinct().take(12)
+            val distinct = names.filter { it.isNotBlank() }.distinct()
+            val sources = distinct.take(12)
+            distinct.forEachIndexed { i, name ->
+                trace.event("TITLE_ALIAS", "index=$i used=${i < sources.size} key=${AnissiaTrace.titleKey(name)}")
+            }
             val variants = sources.map { name -> AnissiaTitle.queries(name, request.season) }
             for (index in 0 until (variants.maxOfOrNull { it.size } ?: 0)) {
-                for (options in variants) {
+                for ((source, options) in variants.withIndex()) {
                     val q = options.getOrNull(index) ?: continue
-                    if (seen.size >= 12 || !seen.add(AnissiaTitle.norm(q))) continue
+                    val limit = seen.size >= 12
+                    val skip = limit || !seen.add(AnissiaTitle.norm(q))
+                    trace.event("TITLE_VARIANT", "source=$source variant=$index key=${AnissiaTrace.titleKey(q)} " +
+                        "decision=${if (limit) "limit" else if (skip) "duplicate" else "query"} ordinal=${seen.size}")
+                    if (skip) continue
                     val found = catalogue(q, trace)
                     trace.event("CATALOGUE_QUERY", "ordinal=${seen.size} length=${q.length} works=${found.size}")
                     for (w in found) {
-                        if (request.explicitYear && request.year != null && w.year != request.year) continue
+                        trace.event("CATALOGUE_ROW", "id=${w.id} year=${w.year} title=${AnissiaTrace.titleKey(w.title)} original=${AnissiaTrace.titleKey(w.original)}")
+                        if (request.explicitYear && request.year != null && w.year != request.year) {
+                            trace.event("CATALOGUE_DROP", "id=${w.id} reason=explicit_year")
+                            continue
+                        }
                         val requested = AnissiaTitle.split(query)
                         val candidatesParts = listOf(AnissiaTitle.split(w.title), AnissiaTitle.split(w.original))
-                        if (requested.cour != null && candidatesParts.none { it.cour == requested.cour }) continue
-                        if (requested.season != null && candidatesParts.any { it.season != null && it.season != requested.season }) continue
-                        val grade = sources.maxOf { name -> AnissiaTitle.rankWork(name, w.title, w.original,
-                            requested.season ?: request.season, year, w.year) }
+                        if (requested.cour != null && candidatesParts.none { it.cour == requested.cour }) {
+                            trace.event("CATALOGUE_DROP", "id=${w.id} reason=cour")
+                            continue
+                        }
+                        if (requested.season != null && candidatesParts.any { it.season != null && it.season != requested.season }) {
+                            trace.event("CATALOGUE_DROP", "id=${w.id} reason=season")
+                            continue
+                        }
+                        val scores = sources.mapIndexed { i, name ->
+                            val reasons = mutableListOf<String>()
+                            val score = AnissiaTitle.rankWork(name, w.title, w.original,
+                                requested.season ?: request.season, year, w.year) { reasons.add(it) }
+                            "$i=$score(${reasons.joinToString("/")})" to score
+                        }
+                        val grade = scores.maxOf { it.second }
+                        trace.event("CATALOGUE_SCORE", "id=${w.id} best=$grade byAlias=${scores.joinToString { it.first }}")
                         if (grade > (candidates[w.id]?.second ?: 0)) candidates[w.id] = w to grade
                     }
                     val ranked = candidates.values.sortedByDescending { it.second }
@@ -308,6 +335,7 @@ internal object ElevateAnissiaSearch {
         }
         // Only already available metadata is used. Never request TMDB or another
         // metadata service merely to find an Anissia year or title.
+        trace.event("TITLE_QUERY", "initial=${query == request.title} key=${AnissiaTrace.titleKey(query)} aliases=${request.aliases.size}")
         return find(if (query == request.title) listOf(query) + request.aliases else listOf(query), request.year)
     }
 
@@ -318,10 +346,15 @@ internal object ElevateAnissiaSearch {
             array(detail?.opt("captions"))
         }
         return captions.mapNotNull { item ->
-            val site = webUrl(item.optString("website")) ?: return@mapNotNull null
+            val site = webUrl(item.optString("website")) ?: run {
+                trace.event("MAKER_SKIP", "reason=invalid_site")
+                return@mapNotNull null
+            }
             val raw = item.optString("episode")
             val latest = raw.toDoubleOrNull()?.toInt() ?: AnissiaTitle.episodeLabel(raw)
-            if (episode != null && latest != null && latest < episode) return@mapNotNull null
+            val stale = episode != null && latest != null && latest < episode
+            trace.event("MAKER_CHECK", "site=${SubtitleDiagnostics.key(site)} host=${AnissiaTrace.host(site)} latest=$latest stale=$stale")
+            if (stale) return@mapNotNull null
             Maker(item.optString("name").ifBlank { "Anissia" }, site, latest)
         }.distinctBy { it.site.trimEnd('/') to it.name }.take(8).also { trace.event("MAKERS_FILTER", "registered=${captions.size} accepted=${it.size} episode=$episode") }
     }
@@ -427,6 +460,7 @@ internal object ElevateAnissiaSearch {
             val score = maxOf(grade(label), forced)
             if (score <= 0) return
             val key = naverPost(url)
+            trace.event("PAGE_QUEUE", "key=${SubtitleDiagnostics.key(key)} score=$score seen=${key in seen}")
             if (key !in seen) queue[key] = maxOf(queue[key] ?: 0, score)
         }
         var indexed = false
@@ -441,6 +475,7 @@ internal object ElevateAnissiaSearch {
             }
             queue.remove(next)
             if (!seen.add(next)) continue
+            trace.event("PAGE_ENTER", "page=${seen.size} key=${SubtitleDiagnostics.key(next)} host=${AnissiaTrace.host(next)}")
             val doc = bestEffort { document(next, maker.site, trace = trace) } ?: run {
                 failedPages++
                 trace.event("MAKER_PAGE_RESULT", "host=${AnissiaTrace.host(next)} page=${seen.size} reason=fetch_failed")
@@ -454,6 +489,8 @@ internal object ElevateAnissiaSearch {
                 ?: postTitles.firstOrNull().orEmpty()
             val pageMatches = postTitles.any { AnissiaTitle.episodeMatch(it, episode, season) }
             val bundled = postTitles.any { AnissiaEpisodeEvidence.bundled(AnissiaEpisodeEvidence.spans(it)) }
+            trace.event("PAGE_TITLE", "page=${seen.size} final=${SubtitleDiagnostics.key(page)} heading=${AnissiaTrace.titleKey(heading)} " +
+                "document=${AnissiaTrace.titleKey(doc.title())} matches=${postTitles.map { AnissiaTrace.titleKey(it) }} episode=$pageMatches")
             if (pageMatches && matchingPage == null) matchingPage = page
             var offered = 0
             var protectedOffered = 0
@@ -469,15 +506,20 @@ internal object ElevateAnissiaSearch {
                 val name = file.takeIf { linkExt.containsMatchIn(it) } ?: label.ifBlank { file.ifBlank { work.title } }
                 val evidence = AnissiaEpisodeEvidence.spans(file).ifEmpty { AnissiaEpisodeEvidence.spans(label) }
                 val matches = AnissiaEpisodeEvidence.match(evidence, episode, season)
-                if (episode != null && evidence.isNotEmpty() && !matches) { wrongEpisode++; return }
+                fun decision(reason: String) {
+                    trace.event("PAGE_LINK", "page=${seen.size} index=$offered key=${SubtitleDiagnostics.key(url)} host=${AnissiaTrace.host(url)} " +
+                        "label=${AnissiaTrace.titleKey(label)} protected=$browser evidence=${evidence.take(6)} matches=$matches decision=$reason")
+                }
+                if (episode != null && evidence.isNotEmpty() && !matches) { wrongEpisode++; decision("wrongEpisode"); return }
                 // A range/list in a ZIP is useful, but a combined ASS/SRT cannot be split by episode.
                 val archive = file.endsWith(".zip", true) || label.endsWith(".zip", true)
                 val fileMatches = AnissiaEpisodeEvidence.single(evidence, episode, season) ||
                     (archive && evidence.isNotEmpty() && matches)
-                if (episode != null && AnissiaEpisodeEvidence.bundled(evidence) && !archive) { combined++; return }
-                if (bundled && episode != null && !fileMatches) { ambiguousBundle++; return }
+                if (episode != null && AnissiaEpisodeEvidence.bundled(evidence) && !archive) { combined++; decision("combined"); return }
+                if (bundled && episode != null && !fileMatches) { ambiguousBundle++; decision("ambiguousBundle"); return }
                 val verified = pageMatches || (titleOk("$name $file") && (episode == null || fileMatches))
-                if (!verified) { unverified++; return }
+                if (!verified) { unverified++; decision("unverified"); return }
+                decision(if (url in result) "duplicate" else if (browser) "browser" else "direct")
                 result.putIfAbsent(url, Hit(name, maker.name, page, if (browser) null else url, browser))
             }
             // This identifies a site-provided download control, not a downloadable URL.
@@ -566,7 +608,11 @@ internal object ElevateAnissiaSearch {
         coroutineScope {
             makers.mapIndexed { makerIndex, maker -> async {
                 permits.withPermit { discover(maker, work, request.episode, request.season, trace.child("maker-$makerIndex")) }
-            } }.awaitAll().flatten().distinctBy { Triple(it.creator, it.url ?: it.page, it.label) }
+            } }.awaitAll().flatten().distinctBy { Triple(it.creator, it.url ?: it.page, it.label) }.also { rows ->
+                rows.forEachIndexed { i, hit ->
+                    trace.event("SEARCH_ROW", "index=$i page=${SubtitleDiagnostics.key(hit.page)} link=${SubtitleDiagnostics.key(hit.url)} browser=${hit.browser}")
+                }
+            }
         }
     }
 }

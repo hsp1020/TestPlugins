@@ -94,14 +94,15 @@ internal class SubtitleLanguageNormalizer(private val application: Application,
         val row = LayoutInflater.from(dialog.context).inflate(R.layout.sort_bottom_footer_add_choice, null) as TextView
         row.text = anissiaImportLabel(dialog.context)
         row.setOnClickListener {
-            val request = anissiaRequest(vm, presentation, context = application) ?: return@setOnClickListener
+            val trace = AnissiaTrace().child("footer-${vm.state.instance}")
+            val request = anissiaRequest(vm, presentation, context = application, trace = trace) ?: return@setOnClickListener
             val instance = vm.state.instance
             if (!ElevateFeaturePrefs.enabled(application, ElevateFeature.ANISSIA_SUBTITLES)) return@setOnClickListener
             anissiaPicker?.close()
-            anissiaPicker = ElevateAnissiaPicker(f, request,
+            anissiaPicker = ElevateAnissiaPicker(f, request, trace,
                 { fragment === f && vm.state.instance == instance }) { subtitle ->
                 val before = ElevateHostAccess.captureSubtitlePlayback(f)
-                runCatching { importAnissiaSubtitle(f, subtitle) }.onSuccess {
+                runCatching { importNativeSubtitles(f, listOf(subtitle)) }.onSuccess {
                     markManualSubtitle(f, instance, subtitle)
                     ElevateHostAccess.restoreSubtitlePlayback(f, before)
                 }.onFailure { android.util.Log.w("ElevateAnissia", "Native subtitle import failed", it) }
@@ -185,7 +186,30 @@ internal class SubtitleLanguageNormalizer(private val application: Application,
         }
         private val manualChoices = java.util.WeakHashMap<GeneratorPlayer, ManualChoice>()
 
+        // The host observes currentSubtitles independently. After initial playback it must
+        // not select the same late URL again while the panel is ranking/projecting it.
+        private val lateGuard = java.util.WeakHashMap<GeneratorPlayer, Pair<Int, String>>()
+
+        private fun guardLateSelection(player: GeneratorPlayer, instance: Int) {
+            if (manualChoices.containsKey(player) || lateGuard.containsKey(player)) return
+            val field = ElevateHostAccess.autoLanguage ?: return
+            runCatching {
+                val lang = (field.get(player) as? String)?.takeIf { it.isNotBlank() } ?: return
+                field.set(player, "")
+                lateGuard[player] = instance to lang
+                SubtitleDiagnostics.log("PANEL_AUTO_GUARD", "instance=$instance enabled=true")
+            }
+        }
+
+        private fun releaseLateGuard(player: GeneratorPlayer) {
+            val saved = lateGuard.remove(player) ?: return
+            val field = ElevateHostAccess.autoLanguage ?: return
+            runCatching { if (field.get(player) == "") field.set(player, saved.second) }
+            SubtitleDiagnostics.log("PANEL_AUTO_GUARD", "instance=${saved.first} enabled=false")
+        }
+
         internal fun markManualSubtitle(player: GeneratorPlayer, instance: Int, subtitle: SubtitleData?) {
+            releaseLateGuard(player)
             restoreAutomatic(player, instance)
             val previous = manualChoices[player]
             // Closing the native picker can report the already projected import again.
@@ -204,6 +228,7 @@ internal class SubtitleLanguageNormalizer(private val application: Application,
         }
 
         internal fun restoreAutomatic(player: GeneratorPlayer, instance: Int? = null) {
+            if (lateGuard[player]?.first != instance) releaseLateGuard(player)
             val choice = manualChoices[player] ?: return
             if (choice.instance == instance) return
             manualChoices.remove(player)
@@ -946,13 +971,19 @@ internal class SubtitleLanguageNormalizer(private val application: Application,
         trackedDownloadedUrls = emptySet()
     }
 
+    private var autoTrace: AnissiaTrace? = null
     private var anissiaInstance: Int? = null
     private var anissiaJob: Job? = null
 
     private fun cancelAnissia() {
         anissiaJob?.cancel()
         anissiaJob = null
+        autoTrace = null
         anissiaInstance = null
+    }
+
+    fun syncPanel(enabled: Boolean) {
+        if (!enabled) fragment?.let { releaseLateGuard(it) }
     }
 
     fun syncAnissia() {
@@ -963,15 +994,25 @@ internal class SubtitleLanguageNormalizer(private val application: Application,
             cancelAnissia()
             return
         }
-        if (anissiaInstance == instance) return
+        if (anissiaInstance == instance) {
+            if (vm.state.loading is Resource.Success) {
+                autoTrace?.child("links-ready")?.let { trace ->
+                    trace.event("AUTO_SKIP", "reason=already_started instance=$instance")
+                    anissiaRequest(vm, presentation, context = application, trace = trace)
+                }
+            }
+            return
+        }
         cancelAnissia()
         if (vm.state.generatorState?.meta == null) return
         val online = vm.generator !is DownloadFileGenerator
         anissiaInstance = instance
         anissiaJob = f.viewLifecycleOwner.lifecycleScope.launch {
             val trace = AnissiaTrace().child("auto-$instance")
+            autoTrace = trace
+            trace.event("AUTO_TRIGGER", "loading=${vm.state.loading.javaClass.simpleName} instance=$instance")
             try {
-                val request = anissiaRequest(vm, presentation, context = application) ?: return@launch
+                val request = anissiaRequest(vm, presentation, context = application, trace = trace) ?: return@launch
                 if (!request.movie && request.episode == null) return@launch
                 trace.event("AUTO_START", "season=${request.season} episode=${request.episode} online=$online")
                 loadAutomaticAnissia(application, request, online, trace) { tracks ->
@@ -979,6 +1020,7 @@ internal class SubtitleLanguageNormalizer(private val application: Application,
                         if (fragment !== f || model !== vm || vm.state.instance != instance ||
                             !ElevateFeaturePrefs.enabled(application, ElevateFeature.ANISSIA_SUBTITLES))
                             throw CancellationException("Anissia playback changed")
+                        tracks.forEach { AnissiaTrace.bind(it.url, trace) }
                         var added = 0
                         vm.modifyState {
                             if (this.instance != instance) return@modifyState this
@@ -1004,51 +1046,58 @@ internal class SubtitleLanguageNormalizer(private val application: Application,
         val panel = ElevateFeaturePrefs.enabled(application, ElevateFeature.PLAYER_PANEL)
         val anissia = ElevateFeaturePrefs.enabled(application, ElevateFeature.ANISSIA_SUBTITLES) &&
             vm.state.subtitles.any { isAnissiaDownloadedSubtitle(application, it) }
-        if (!anissia && (!panel || vm.state.subtitles.none { it.origin == SubtitleOrigin.URL })) return
+        if (!anissia && !panel) return
         val instance = vm.state.instance
         onlineSelection = f.viewLifecycleOwner.lifecycleScope.launch {
+            val trace = autoTrace?.takeIf { anissia && anissiaInstance == instance }
+            fun skip(reason: String) { trace?.event("AUTO_SELECT_SKIP", "reason=$reason") }
             delay(150)
             // Source discovery may precede player creation. Wait for the initial tracks.
             for (attempt in 0 until 36) {
                 if (fragment !== f || model !== vm || vm.state.instance != instance ||
                     manuallyChanged(f, instance) ||
                     panel != ElevateFeaturePrefs.enabled(application, ElevateFeature.PLAYER_PANEL) ||
-                    (anissia && !ElevateFeaturePrefs.enabled(application, ElevateFeature.ANISSIA_SUBTITLES))) return@launch
+                    (anissia && !ElevateFeaturePrefs.enabled(application, ElevateFeature.ANISSIA_SUBTITLES))) return@launch skip("session_or_manual_override")
                 val media = f.playerView?.player
                 if (media == null || media.currentTracks.groups.isEmpty() ||
-                    (anissia && media.playbackState != androidx.media3.common.Player.STATE_READY)) {
+                    media.playbackState != androidx.media3.common.Player.STATE_READY) {
+                    if (attempt == 0 || attempt == 35) trace?.event("AUTO_WAIT", "attempt=$attempt state=${media?.playbackState} groups=${media?.currentTracks?.groups?.size}")
                     delay(if (attempt < 8) 250L else 1000L)
                     continue
                 }
                 if (!f.isResumed || (dialogField?.get(f) as? Dialog)?.isShowing == true ||
-                    (ElevateHostAccess.subtitleDialog?.get(f) as? Dialog)?.isShowing == true) return@launch
+                    (ElevateHostAccess.subtitleDialog?.get(f) as? Dialog)?.isShowing == true) return@launch skip("dialog_or_paused")
                 val preferred = getAutoSelectLanguageTagIETF().trim().replace('_', '-')
-                if (preferred.isBlank() || preferred.equals("und", true)) return@launch
+                if (preferred.isBlank() || preferred.equals("und", true)) return@launch skip("language_disabled")
+                if (panel) guardLateSelection(f, instance)
                 val current = currentSelection(f, preferred)
+                trace?.event("AUTO_EVALUATE", "preferred=${AnissiaTrace.titleKey(preferred)} current=${SubtitleDiagnostics.key(current?.url)} origin=${current?.origin} panel=$panel")
                 if (current != null && (current.origin != SubtitleOrigin.URL ||
-                        !matchesPreference(current, preferred))) return@launch
+                        !matchesPreference(current, preferred))) return@launch skip("current_track")
                 val ranks = activeStremioRanks(vm)
                 val tracks = textTracks(media.currentTracks)
                 val candidates = vm.state.subtitles.asSequence().filter { sub ->
                     sub.origin == SubtitleOrigin.URL || supportedEmbedded(sub, tracks) ||
                         (anissia && isAnissiaDownloadedSubtitle(application, sub))
                 }
-                val best = automaticSubtitle(candidates, preferred, ranks, tracks) ?: return@launch
+                val best = automaticSubtitle(candidates, preferred, ranks, tracks)
+                trace?.event("AUTO_RANK", "winner=${SubtitleDiagnostics.key(best?.url)} priority=${best?.let { subtitlePriority(it, ranks, tracks) }} currentPriority=${current?.let { subtitlePriority(it, ranks, tracks) }}")
+                if (best == null) return@launch skip("no_matching_track")
                 // A late candidate can replace only a lower-ranked automatic URL selection.
                 if (current != null && (current.url == best.url || subtitlePriority(current, ranks, tracks) <=
-                        subtitlePriority(best, ranks, tracks))) return@launch
+                        subtitlePriority(best, ranks, tracks))) return@launch skip("existing_priority")
                 // EmbeddedSubtitleController owns the actual Media3 override.
                 val fromAnissia = isAnissiaDownloadedSubtitle(application, best)
-                if (!fromAnissia && (!panel || best.origin != SubtitleOrigin.URL)) return@launch
-                val ctx = f.context ?: return@launch
+                if (!fromAnissia && (!panel || best.origin != SubtitleOrigin.URL)) return@launch skip("managed_elsewhere")
+                val ctx = f.context ?: return@launch skip("no_context")
                 runCatching {
                     val prior = manualChoice(f, instance)?.takeIf { it.automatic }
                     if (fromAnissia) {
-                        if (f.player.getCurrentPreferredSubtitle()?.url != current?.url) return@launch
-                        val language = prior?.saved ?: (ElevateHostAccess.autoLanguage?.get(f) as? String)
+                        if (f.player.getCurrentPreferredSubtitle()?.url != current?.url) return@launch skip("preferred_changed")
+                        val language = prior?.saved ?: lateGuard[f]?.second ?: (ElevateHostAccess.autoLanguage?.get(f) as? String)
                         val selectedTrack = ElevateHostAccess.selected?.get(f) as? SubtitleData
                         if (language.isNullOrBlank() || !matchesPreference(best, language) ||
-                            (selectedTrack != null && selectedTrack.url != current?.url)) return@launch
+                            (selectedTrack != null && selectedTrack.url != current?.url)) return@launch skip("language_or_selection_changed")
                     }
                     if (prior != null) {
                         restoreAutomatic(f)
@@ -1062,9 +1111,9 @@ internal class SubtitleLanguageNormalizer(private val application: Application,
                         f.player.reloadPlayer(ctx)
                         ElevateHostAccess.restoreSubtitlePlayback(f, before)
                     }
-                    if (fromAnissia) AnissiaTrace().event("AUTO_SELECT", "instance=$instance reload=$reload")
+                    if (fromAnissia) AnissiaTrace.track(best.url)?.event("AUTO_SELECT", "instance=$instance reload=$reload")
                 }.onFailure {
-                    if (fromAnissia) AnissiaTrace().failure("AUTO_SELECT_FAILED", it)
+                    if (fromAnissia) AnissiaTrace.track(best.url)?.failure("AUTO_SELECT_FAILED", it)
                 }
                 return@launch
             }

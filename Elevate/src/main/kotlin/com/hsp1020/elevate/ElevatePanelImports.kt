@@ -1,0 +1,218 @@
+package com.hsp1020.elevate
+
+import android.app.Dialog
+import android.content.Intent
+import android.provider.OpenableColumns
+import android.view.LayoutInflater
+import android.view.View
+import android.view.ViewGroup
+import android.widget.*
+import androidx.activity.result.ActivityResultLauncher
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.widget.SearchView
+import androidx.lifecycle.lifecycleScope
+import com.lagradost.cloudstream3.CommonActivity
+import com.lagradost.cloudstream3.R
+import com.lagradost.cloudstream3.subtitles.AbstractSubtitleEntities.SubtitleEntity
+import com.lagradost.cloudstream3.subtitles.AbstractSubtitleEntities.SubtitleSearch
+import com.lagradost.cloudstream3.syncproviders.SubtitleRepo
+import com.lagradost.cloudstream3.ui.player.GeneratorPlayer
+import com.lagradost.cloudstream3.ui.player.PlayerGeneratorViewModel
+import com.lagradost.cloudstream3.ui.player.PlayerSubtitleHelper.Companion.toSubtitleMimeType
+import com.lagradost.cloudstream3.ui.player.SubtitleData
+import com.lagradost.cloudstream3.ui.player.SubtitleOrigin
+import com.lagradost.cloudstream3.utils.SingleSelectionHelper.showDialog
+import com.lagradost.cloudstream3.utils.SubtitleHelper.fromTagToLanguageName
+import com.lagradost.cloudstream3.utils.SubtitleHelper.languages
+import com.lagradost.cloudstream3.utils.UIHelper.fixSystemBarsPadding
+import kotlinx.coroutines.*
+
+/** Host pickers call addAndSelectSubtitles internally. Take ownership before that reload. */
+internal class ElevatePanelImports(
+    private val player: GeneratorPlayer,
+    private val vm: PlayerGeneratorViewModel,
+    private val deliver: (List<SubtitleData>) -> Unit
+) {
+    private val instance = vm.state.instance
+    private val ctx = player.requireContext()
+    private val scope = player.viewLifecycleOwner.lifecycleScope
+    private var picker: ActivityResultLauncher<Array<String>>? = null
+    private var dialog: Dialog? = null
+    private var job: Job? = null
+    private var closed = false
+    private fun active() = !closed && player.isAdded && player.view != null && vm.state.instance == instance
+    private fun empty() {
+        if (active()) CommonActivity.showToast(player.activity, R.string.no_subtitles, Toast.LENGTH_SHORT)
+    }
+
+    fun close() {
+        closed = true
+        job?.cancel()
+        picker?.unregister()
+        picker = null
+        dialog?.dismiss()
+        dialog = null
+    }
+
+    fun local() {
+        val registry = player.requireActivity().activityResultRegistry
+        picker = registry.register("elevate-sub-${java.util.UUID.randomUUID()}", ActivityResultContracts.OpenDocument()) { uri ->
+            picker?.unregister()
+            picker = null
+            if (uri == null || !active()) return@register
+            job = scope.launch {
+                val name = withContext(Dispatchers.IO) {
+                    val resolver = ctx.contentResolver
+                    runCatching { resolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
+                    runCatching {
+                        resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use {
+                            if (it.moveToFirst()) it.getString(0) else null
+                        }
+                    }.getOrNull() ?: uri.lastPathSegment ?: uri.toString()
+                }
+                if (active()) deliver(listOf(SubtitleData(name, "", uri.toString(),
+                    SubtitleOrigin.DOWNLOADED_FILE, name.toSubtitleMimeType(), emptyMap(), null)))
+            }
+        }
+        try {
+            picker?.launch(arrayOf("text/*", "text/plain", "text/str", "text/vtt", "text/x-ssa", "application/octet-stream", "application/ttml+xml",
+                "application/x-mp4-vtt", "application/x-subrip", "application/x-ssa", "application/x-sami"))
+        } catch (e: android.content.ActivityNotFoundException) {
+            empty()
+            close()
+        }
+    }
+
+    private suspend fun resolve(provider: SubtitleRepo, entry: SubtitleEntity): List<SubtitleData> =
+        withContext(Dispatchers.IO) {
+            val resource = provider.resource(entry).getOrNull() ?: return@withContext emptyList()
+            resource.getSubtitles().map {
+                SubtitleData(it.name ?: player.getName(entry, true), "", it.url, it.origin,
+                    it.url.toSubtitleMimeType(), entry.headers, entry.lang)
+            }
+        }
+
+    fun first(query: SubtitleSearch) {
+        job = scope.launch {
+            var selected = false
+            // Provider requests race on IO. Only the main thread can claim a result.
+            coroutineScope {
+                GeneratorPlayer.subsProviders.toList().forEach { provider ->
+                    launch {
+                        val entries = withContext(Dispatchers.IO) { provider.search(query).getOrNull().orEmpty() }
+                        for (entry in entries) {
+                            if (selected || !active()) break
+                            val rows = resolve(provider, entry)
+                            if (selected || !active()) break
+                            if (rows.isEmpty() || vm.state.subtitles.containsAll(rows)) continue
+                            selected = true
+                            deliver(rows)
+                            break
+                        }
+                    }
+                }
+            }
+            if (!selected) empty()
+        }
+    }
+
+    fun online(initial: SubtitleSearch) {
+        val providers = GeneratorPlayer.subsProviders.toList()
+        val d = Dialog(ctx, R.style.DialogFullscreenPlayer)
+        dialog = d
+        val root = LayoutInflater.from(d.context).inflate(R.layout.dialog_online_subtitles, null, false)
+        d.setContentView(root)
+        fixSystemBarsPadding(root)
+        val list = root.findViewById<ListView>(R.id.subtitle_adapter)
+        val search = root.findViewById<SearchView>(R.id.subtitles_search)
+        val progress = root.findViewById<View>(R.id.search_loading_bar)
+        val apply = root.findViewById<View>(R.id.apply_btt)
+        val year = root.findViewById<TextView>(R.id.year_btt)
+        var lang = initial.lang
+        var selectedYear = initial.year
+        val adapter = object : ArrayAdapter<SubtitleEntity>(d.context, R.layout.sort_bottom_single_choice_double_text) {
+            override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
+                val v = convertView ?: LayoutInflater.from(context).inflate(R.layout.sort_bottom_single_choice_double_text, parent, false)
+                val item = getItem(position) ?: return v
+                v.findViewById<TextView>(R.id.main_text).text = player.getName(item, false)
+                val suffix = if (providers.size > 1) " · ${item.source}" else ""
+                v.findViewById<TextView>(R.id.secondary_text).text = (fromTagToLanguageName(item.lang) ?: item.lang) + suffix
+                v.findViewById<ImageView>(R.id.drawable_end)?.setImageResource(
+                    if (item.isHearingImpaired) R.drawable.ic_baseline_hearing_24 else 0)
+                return v
+            }
+        }
+        list.choiceMode = AbsListView.CHOICE_MODE_SINGLE
+        list.adapter = adapter
+        fun busy(value: Boolean) {
+            progress.visibility = if (value) View.VISIBLE else View.GONE
+            apply.isEnabled = !value
+        }
+        fun submit(text: String) {
+            if (!active() || !d.isShowing) return
+            job?.cancel()
+            list.clearChoices()
+            adapter.clear()
+            busy(true)
+            val query = initial.copy(query = text, lang = lang, year = selectedYear)
+            job = scope.launch {
+                val groups = providers.map { repo ->
+                    async(Dispatchers.IO) { repo.search(query).getOrNull().orEmpty() }
+                }.awaitAll()
+                if (!active()) return@launch
+                val rows = (0 until (groups.maxOfOrNull { it.size } ?: 0)).flatMap { i -> groups.mapNotNull { it.getOrNull(i) } }
+                adapter.addAll(rows)
+                busy(false)
+                if (rows.isEmpty()) empty()
+            }
+        }
+        search.setOnQueryTextListener(object : SearchView.OnQueryTextListener {
+            override fun onQueryTextSubmit(query: String?): Boolean { query?.let(::submit); return true }
+            override fun onQueryTextChange(text: String?) = true
+        })
+        val none = ctx.getString(R.string.none)
+        year.text = initial.year?.toString() ?: none
+        year.setOnClickListener {
+            val years = (java.util.Calendar.getInstance().get(java.util.Calendar.YEAR) downTo 1900).toList()
+            player.activity?.showDialog(listOf(none) + years.map { it.toString() },
+                (selectedYear?.let { years.indexOf(it) } ?: -1) + 1, ctx.getString(R.string.year), true, {}) { i ->
+                if (active() && d.isShowing) {
+                    val value = years.getOrNull(i - 1)
+                    selectedYear = value
+                    vm.setSubtitleYear(value)
+                    year.text = value?.toString() ?: none
+                    submit(search.query.toString())
+                }
+            }
+        }
+        root.findViewById<View>(R.id.search_filter).setOnClickListener {
+            val options = languages.map { it.IETF_tag to it.nameNextToFlagEmoji() }.sortedBy { it.second.substringAfter('\u00a0') }
+            player.activity?.showDialog(options.map { it.second }, options.indexOfFirst { it.first == lang },
+                ctx.getString(R.string.subs_subtitle_languages), true, {}) { i ->
+                lang = options[i].first
+                submit(search.query.toString())
+            }
+        }
+        root.findViewById<View>(R.id.cancel_btt).setOnClickListener { d.dismiss() }
+        apply.setOnClickListener {
+            val index = list.checkedItemPosition
+            if (index !in 0 until adapter.count) { d.dismiss(); return@setOnClickListener }
+            val entry = adapter.getItem(index) ?: return@setOnClickListener
+            val provider = providers.firstOrNull { it.idPrefix == entry.idPrefix } ?: return@setOnClickListener
+            busy(true)
+            job = scope.launch {
+                val rows = resolve(provider, entry)
+                if (!active() || !d.isShowing) return@launch
+                busy(false)
+                if (rows.isEmpty()) empty() else {
+                    d.dismiss()
+                    deliver(rows)
+                }
+            }
+        }
+        d.setOnDismissListener { job?.cancel(); dialog = null }
+        d.show()
+        search.setQuery(initial.query, false)
+        submit(initial.query)
+    }
+}

@@ -582,6 +582,7 @@ class ElevatePlugin : Plugin() {
             if (subtitleLanguageNormalizer == null) {
                 subtitleLanguageNormalizer = SubtitleLanguageNormalizer(application, ::playerPresentation).also { it.start() }
             }
+            subtitleLanguageNormalizer?.syncPanel(panelEnabled)
             subtitleLanguageNormalizer?.syncAnissia()
         } else {
             subtitleLanguageNormalizer?.stop()

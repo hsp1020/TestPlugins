@@ -123,7 +123,8 @@ internal object ElevateSubtitleLoader {
     private val downloads = mutableMapOf<DownloadKey, Download>()
 
     internal suspend fun readBytes(url: String, headers: Map<String, String>, max: Int,
-                                   sourceReferer: String? = null, afterForbidden: Boolean = false): ByteArray {
+                                   sourceReferer: String? = null, afterForbidden: Boolean = false,
+                                   trace: AnissiaTrace? = null): ByteArray {
         val requestUrl = subtitleRequestUrl(url)
         if (requestUrl.startsWith("content://", true) || requestUrl.startsWith("file://", true)) {
             return withContext(Dispatchers.IO) {
@@ -167,7 +168,7 @@ internal object ElevateSubtitleLoader {
         val download = synchronized(downloads) {
             downloads.getOrPut(key) {
                 Download(downloadScope.async(start = CoroutineStart.LAZY) {
-                    fetchWithReferers(client, request, max, referers, afterForbidden)
+                    fetchWithReferers(client, request, max, referers, afterForbidden, trace)
                 })
             }.also { it.users++ }
         }
@@ -185,15 +186,15 @@ internal object ElevateSubtitleLoader {
     }
 
     private suspend fun fetchWithReferers(client: OkHttpClient, request: Request, max: Int,
-                                          referers: List<String>, afterForbidden: Boolean): ByteArray {
+                                          referers: List<String>, afterForbidden: Boolean, trace: AnissiaTrace?): ByteArray {
         var failure: IOException = HttpFailure(403)
         if (!afterForbidden) {
             try {
                 return try {
-                    fetchBytes(client, request, max)
+                    fetchBytes(client, request, max, trace)
                 } catch (_: SocketTimeoutException) {
                     currentCoroutineContext().ensureActive()
-                    fetchBytes(client, request, max)
+                    fetchBytes(client, request, max, trace)
                 }
             } catch (e: HttpFailure) {
                 if (e.status != 403) throw if (referers.isNotEmpty()) InitialDownloadFailure(e) else e
@@ -212,7 +213,7 @@ internal object ElevateSubtitleLoader {
             val started = android.os.SystemClock.elapsedRealtime()
             val host = referer.toHttpUrlOrNull()?.host
             try {
-                val bytes = fetchBytes(client, request.newBuilder().header("Referer", referer).build(), max)
+                val bytes = fetchBytes(client, request.newBuilder().header("Referer", referer).build(), max, trace)
                 SubtitleDiagnostics.log("REFERER_RETRY_RESULT",
                     "id=$id attempt=${index + 1} host=$host result=success bytes=${bytes.size} ms=${android.os.SystemClock.elapsedRealtime() - started}")
                 return bytes
@@ -226,17 +227,20 @@ internal object ElevateSubtitleLoader {
         throw failure
     }
 
-    private suspend fun fetchBytes(client: OkHttpClient, request: Request, max: Int): ByteArray =
+    private suspend fun fetchBytes(client: OkHttpClient, request: Request, max: Int, trace: AnissiaTrace?): ByteArray =
         suspendCancellableCoroutine { continuation ->
+            trace?.event("DOWNLOAD_ATTEMPT", "host=${request.url.host} referer=${request.header("Referer") != null}")
             val call = client.newCall(request)
             continuation.invokeOnCancellation { call.cancel() }
             call.enqueue(object : Callback {
                 override fun onFailure(call: Call, e: IOException) {
+                    trace?.failure("DOWNLOAD_ERROR", e)
                     continuation.resumeWithException(e)
                 }
                 override fun onResponse(call: Call, response: Response) {
                     try {
                         val bytes = response.use {
+                            trace?.event("DOWNLOAD_HTTP", "mode=direct status=${response.code} host=${response.request.url.host} redirected=${response.priorResponse != null} bytes=${response.body?.contentLength()}")
                             if (!response.isSuccessful) throw HttpFailure(response.code)
                             val body = response.body ?: error("Empty subtitle response")
                             require(body.contentLength() <= max || body.contentLength() < 0)
@@ -360,6 +364,7 @@ internal class ElevateSubtitleOverlay {
     private var overlay: SubtitleView? = null
     private var host: FragmentActivity? = null
     private var targetUrl: String? = null
+    private var firstCueLogged = false
     private var previewAllowed: (() -> Boolean)? = null
     private fun outputAllowed(candidate: GeneratorPlayer, url: String?) =
         previewAllowed?.invoke() ?: (candidate.player.getCurrentPreferredSubtitle()?.url == url)
@@ -452,6 +457,7 @@ internal class ElevateSubtitleOverlay {
         original = native
         originalOutput = nativeOutput
         originalOutputAlpha = nativeOutput.alpha
+        firstCueLogged = false
         targetUrl = subtitleUrl
         previewAllowed = allowed
         cues = parsed
@@ -531,6 +537,10 @@ internal class ElevateSubtitleOverlay {
                 }
             }
             view.setCues(visible)
+            if (!firstCueLogged && visible.isNotEmpty()) {
+                firstCueLogged = true
+                AnissiaTrace.track(targetUrl)?.event("PLAYER_FIRST_CUE", "id=${SubtitleDiagnostics.key(targetUrl)} position=${player.currentPosition} count=${visible.size} shown=${view.isShown}")
+            }
             rendered = indexes
         }
         if (!player.isPlaying) return

@@ -477,24 +477,49 @@ internal class ElevatePlayerPanel(
     }
     // All subtitle origins share the same language and option lists.
     private var anissiaPicker: ElevateAnissiaPicker? = null
-    private var beforeImport: Set<String>? = null
-    private var resumeAfterFileImport: ElevateHostAccess.SubtitlePlayback? = null
+    private var imports: ElevatePanelImports? = null
+    private var importSerial = 0
+    private fun cancelImports() {
+        importSerial++
+        imports?.close()
+        imports = null
+        anissiaPicker?.close()
+        anissiaPicker = null
+    }
+
+    private fun importRows(rows: List<SubtitleData>) {
+        val sub = rows.firstOrNull() ?: return
+        if (!fragment.isAdded || vm.state.instance != importInstance) return
+        val before = ElevateHostAccess.captureSubtitlePlayback(fragment)
+        val projected = ElevateSubtitleHook.tryImport(fragment, rows)
+        SubtitleDiagnostics.log("PANEL_IMPORT", "instance=$importInstance id=${SubtitleDiagnostics.key(sub.url)} count=${rows.size} handled=$projected")
+        if (!projected) {
+            // Guard the host observer before the native fallback publishes its list.
+            onManualSubtitle(importInstance, sub)
+            runCatching {
+                importNativeSubtitles(fragment, rows)
+                ElevateHostAccess.restoreSubtitlePlayback(fragment, before)
+            }.onFailure { android.util.Log.w("ElevatePanel", "Native subtitle import failed", it) }
+        }
+        browsingSubtitleGroup = false
+        pendingSubtitleUrl = null
+        if (tab == Tab.SUBTITLES && !inSync) renderSubtitles()
+    }
+
+    private fun newImports() = ElevatePanelImports(fragment, vm, ::importRows).also { imports = it }
     private var importInstance = -1
 
     private fun syncImportInstance() {
         if (importInstance == vm.state.instance) return
         importInstance = vm.state.instance
-        anissiaPicker?.close()
-        anissiaPicker = null
+        cancelImports()
         subtitleDetails.clear()
-        beforeImport = null
-        resumeAfterFileImport = null
     }
     private fun importAction(label: Int, action: () -> Unit) = importAction(ctx.getString(label), action)
     private fun importAction(label: String, action: () -> Unit) = LanguageRow(label) {
         if (fragment.isAdded) {
             syncImportInstance()
-            beforeImport = vm.state.subtitles.map { sub -> sub.url }.toSet()
+            cancelImports()
             action()
         }
     }
@@ -518,14 +543,7 @@ internal class ElevatePlayerPanel(
         return row
     }
     private val fileImport = importAction(R.string.player_load_subtitles) {
-        resumeAfterFileImport = ElevateHostAccess.captureSubtitlePlayback(fragment)
-        runCatching {
-            GeneratorPlayer::class.java.getDeclaredMethod("openSubPicker")
-                .apply { isAccessible = true }.invoke(fragment)
-        }.onFailure {
-            resumeAfterFileImport = null
-            android.util.Log.w("ElevatePanel", "Subtitle file picker failed", it)
-        }
+        newImports().local()
     }
     @Suppress("DEPRECATION_ERROR")
     private fun withSubtitleMetadata(action: (LoadResponse?) -> Unit) {
@@ -536,6 +554,7 @@ internal class ElevatePlayerPanel(
             return
         }
         val instance = vm.state.instance
+        val serial = importSerial
         fragment.viewLifecycleOwner.lifecycleScope.launch {
             val result = withContext(Dispatchers.IO) {
                 val header = ctx.getKey<DownloadObjects.DownloadHeaderCached>(
@@ -555,25 +574,26 @@ internal class ElevatePlayerPanel(
                     addAniListId(ids.anilist?.toIntOrNull())
                 }
             }
-            if (fragment.isAdded && vm.state.instance == instance) action(result ?: state.response)
+            if (fragment.isAdded && vm.state.instance == instance && serial == importSerial) action(result ?: state.response)
         }
     }
     private val onlineImport = importAction(R.string.player_load_subtitles_online) {
-        withSubtitleMetadata { response ->
-            fragment.openOnlineSubPicker(ctx, response) {}
-        }
+        searchOnline(first = false)
     }
     private val firstImport = importAction(R.string.player_load_one_subtitle_online) {
+        searchOnline(first = true)
+    }
+    private fun searchOnline(first: Boolean) {
         val state = vm.state.generatorState
         val episode = state?.meta as? ResultEpisode
         val offline = state?.meta as? ExtractorUri
         val name = episode?.headerName ?: offline?.headerName ?: state?.response?.name
-        if (!name.isNullOrBlank()) {
-            com.lagradost.cloudstream3.CommonActivity.showToast(fragment.activity, R.string.loading, android.widget.Toast.LENGTH_SHORT)
+        if (!first || !name.isNullOrBlank()) {
+            if (first) com.lagradost.cloudstream3.CommonActivity.showToast(fragment.activity, R.string.loading, android.widget.Toast.LENGTH_SHORT)
             withSubtitleMetadata { response ->
                 val type = episode?.tvType ?: offline?.tvType ?: response?.type
                 val query = SubtitleSearch(
-                    query = name,
+                    query = name.orEmpty(),
                     lang = getAutoSelectLanguageTagIETF().ifBlank { null },
                     imdbId = response?.getImdbId(),
                     tmdbId = response?.getTMDbId()?.toIntOrNull(),
@@ -583,49 +603,22 @@ internal class ElevatePlayerPanel(
                     seasonNumber = if (type?.isMovieType() == true) null else episode?.season ?: offline?.season,
                     year = vm.currentSubtitleYear.value
                 )
-                runCatching {
-                    GeneratorPlayer::class.java.getDeclaredMethod("addFirstSub", SubtitleSearch::class.java)
-                        .apply { isAccessible = true }.invoke(fragment, query)
-                }.onFailure { android.util.Log.w("ElevatePanel", "Subtitle auto-search failed", it) }
+                if (first) newImports().first(query) else newImports().online(query)
             }
         }
     }
     private val anissiaImport = importAction(anissiaImportLabel(ctx)) {
         // The same presentation snapshot as the player title, not a provider-specific title.
-        beforeImport = null
-        resumeAfterFileImport = null
         val instance = vm.state.instance
         withSubtitleMetadata { response ->
-            val request = anissiaRequest(vm, presentation, response, ctx)
+            val trace = AnissiaTrace().child("panel-$instance")
+            val request = anissiaRequest(vm, presentation, response, ctx, trace)
             if (request != null && fragment.isAdded && vm.state.instance == instance &&
                 ElevateFeaturePrefs.enabled(ctx, ElevateFeature.ANISSIA_SUBTITLES)) {
                 anissiaPicker?.close()
-                anissiaPicker = ElevateAnissiaPicker(fragment, request,
+                anissiaPicker = ElevateAnissiaPicker(fragment, request, trace,
                     { fragment.isAdded && vm.state.instance == instance }) { subtitle ->
-                    val previous = ElevateHostAccess.captureSubtitlePlayback(fragment)
-                    if (ElevateSubtitleHook.tryImport(fragment, subtitle)) {
-                        browsingSubtitleGroup = false
-                        pendingSubtitleUrl = null
-                        if (tab == Tab.SUBTITLES && !inSync) renderSubtitles()
-                        return@ElevateAnissiaPicker
-                    }
-                    beforeImport = vm.state.subtitles.map { it.url }.toSet()
-                    resumeAfterFileImport = previous
-                    val alreadyAdded = subtitle.url in beforeImport.orEmpty()
-                    runCatching {
-                        importAnissiaSubtitle(fragment, subtitle)
-                    }.onSuccess {
-                        if (alreadyAdded) {
-                            beforeImport = null
-                            resumeAfterFileImport = null
-                            onManualSubtitle(instance, subtitle)
-                            ElevateHostAccess.restoreSubtitlePlayback(fragment, previous)
-                        }
-                    }.onFailure {
-                        beforeImport = null
-                        resumeAfterFileImport = null
-                        android.util.Log.w("ElevateAnissia", "Native subtitle import failed", it)
-                    }
+                    importRows(listOf(subtitle))
                 }.also { it.open() }
             }
         }
@@ -947,32 +940,6 @@ internal class ElevatePlayerPanel(
     }
     private val subtitlesChanged = Observer<VideoLive<Set<SubtitleData>>> { update ->
         syncImportInstance()
-        beforeImport?.let { existing ->
-            val added = vm.state.subtitles.filter {
-                it.url !in existing && it.origin != SubtitleOrigin.EMBEDDED_IN_VIDEO
-            }
-            if (added.isNotEmpty()) {
-                // Native import selects the first new subtitle; protect it before player reload.
-                onManualSubtitle(vm.state.instance, added.first())
-                beforeImport = null
-                browsingSubtitleGroup = false
-                val before = resumeAfterFileImport?.takeIf {
-                    added.first().origin == SubtitleOrigin.DOWNLOADED_FILE
-                }
-                resumeAfterFileImport = null
-                if (before != null) {
-                    val instance = vm.state.instance
-                    // Runs after native addAndSelectSubtitles() has reloaded and selected the file.
-                    root.post {
-                        if (fragment.isResumed && vm.state.instance == instance &&
-                            SubtitleLanguageNormalizer.manualChoice(fragment, instance)?.subtitle?.url == added.first().url) {
-                            ElevateHostAccess.restoreSubtitlePlayback(fragment, before)
-                        }
-                    }
-                }
-            }
-        }
-        val actual = fragment.player.getCurrentPreferredSubtitle()
         onSubtitleOptionsChanged()
         if (tab == Tab.SUBTITLES) {
             if (inSync) updateSyncCues()
@@ -1145,10 +1112,7 @@ internal class ElevatePlayerPanel(
         stopSyncPosition()
         vm.currentLinks.removeObserver(linksChanged)
         vm.currentSubtitles.removeObserver(subtitlesChanged)
-        anissiaPicker?.close()
-        anissiaPicker = null
-        beforeImport = null
-        resumeAfterFileImport = null
+        cancelImports()
         importInstance = -1
         subtitleDetails.clear()
         pendingRefreshRebindUrl = null
@@ -1535,9 +1499,8 @@ internal class ElevatePlayerPanel(
 
     private fun setSubtitle(sub: SubtitleData?) {
         syncImportInstance()
+        cancelImports()
         browsingSubtitleGroup = false
-        beforeImport = null
-        resumeAfterFileImport = null
         if (ElevateSubtitleHook.active()?.isOverlaySelection(fragment) == true &&
             sub?.url == fragment.player.getCurrentPreferredSubtitle()?.url) {
             pendingSubtitleUrl = null

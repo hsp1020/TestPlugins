@@ -1402,15 +1402,17 @@ internal class ElevateSubtitleController(
     // Register new imported files in the same native list as translations, then
     // use the existing late-external projection instead of addAndSelectSubtitles().
     // Do not change the host's native fallback for an unready player/failed renderer.
-    fun importLateExternal(target: GeneratorPlayer, sub: SubtitleData): Boolean {
+    fun importLateExternal(target: GeneratorPlayer, rows: List<SubtitleData>): Boolean {
+        val sub = rows.firstOrNull() ?: return false
         val vm = model ?: return false
         val media = target.playerView?.player ?: return false
         if (fragment !== target || !externalEnabled(target, sub) ||
             media.playbackState != Player.STATE_READY) return false
-        if (isOverlaySelection(target) && overlaySelection?.track?.url == sub.url) return true
         onManualSubtitle(target, vm.state.instance, sub)
-        vm.addSubtitles(setOf(sub))
-        if (vm.state.subtitles.none { it.url == sub.url }) return false
+        vm.addSubtitles(rows.toSet())
+        val registered = vm.state.subtitles.any { it.url == sub.url }
+        AnissiaTrace.track(sub.url)?.event("PLAYER_REGISTER", "exists=$registered total=${vm.state.subtitles.size} state=${media.playbackState}")
+        if (!registered) return false
         target.player.setActiveSubtitles(vm.state.subtitles)
         return ElevateSubtitleHook.needsReload(target, sub, "externalImport") == false
     }
@@ -1449,8 +1451,12 @@ internal class ElevateSubtitleController(
             selected(target) == sub.url && isOverlaySelection(target) && externalEnabled(target, sub)
         val job = refreshScope.launch(start = kotlinx.coroutines.CoroutineStart.LAZY) {
             try {
+                AnissiaTrace.track(sub.url)?.event("PLAYER_DECODE_START", "mime=${sub.mimeType} instance=$instance")
                 val result = loadExternal(target, sub, entry)
-                if (!current()) return@launch
+                if (!current()) {
+                    AnissiaTrace.track(sub.url)?.event("PLAYER_DECODE_DROP", "reason=stale_selection")
+                    return@launch
+                }
                 showResult(target, sub.url, result)
                 // A different track's live translation may temporarily own the renderer.
                 if (!refreshedOverlay.isAttached(target, sub.url) &&
@@ -1461,6 +1467,7 @@ internal class ElevateSubtitleController(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
+                AnissiaTrace.track(sub.url)?.failure("PLAYER_OUTPUT_FAILED", e, "current=${current()}")
                 if (current()) {
                     releaseOverlaySelection()
                     runCatching { reloadExternal(target) }.onFailure {
@@ -1468,6 +1475,7 @@ internal class ElevateSubtitleController(
                     }
                 }
             } catch (e: LinkageError) {
+                AnissiaTrace.track(sub.url)?.failure("PLAYER_OUTPUT_FAILED", e, "current=${current()}")
                 if (current()) {
                     releaseOverlaySelection()
                     runCatching { reloadExternal(target) }.onFailure {
@@ -2076,6 +2084,7 @@ internal class ElevateSubtitleController(
     }
 
     private fun showResult(target: GeneratorPlayer, url: String, result: ElevateSubtitleLoader.Prepared) {
+        AnissiaTrace.track(url)?.event("PLAYER_DECODE", "id=${SubtitleDiagnostics.key(url)} cues=${result.cues.size}")
         if (attemptedUrl == url && refreshedCues[url] !== result) resetAlignment()
         cacheResult(url, result)
         if (!result.matchesDrawingPolicy()) drawingFixChanged(force = true)
@@ -2295,10 +2304,12 @@ internal class ElevateSubtitleHook(
         private var current: ElevateSubtitleHook? = null
         fun active(): ElevateSubtitleHook? = current
 
-        fun tryImport(player: GeneratorPlayer, sub: SubtitleData): Boolean {
-            val imported = runCatching { current?.controller?.importLateExternal(player, sub) == true }
+        fun tryImport(player: GeneratorPlayer, rows: List<SubtitleData>): Boolean {
+            val sub = rows.firstOrNull() ?: return false
+            val imported = runCatching { current?.controller?.importLateExternal(player, rows) == true }
                 .onFailure { android.util.Log.w("ElevateSubtitleOverlay", "Subtitle import failed", it) }
                 .getOrDefault(false)
+            AnissiaTrace.track(sub.url)?.event("PLAYER_IMPORT", "handled=$imported count=${rows.size}")
             if (imported) CommonActivity.showToast(player.getString(R.string.player_loaded_subtitles, sub.name),
                 android.widget.Toast.LENGTH_SHORT)
             return imported
@@ -2308,6 +2319,7 @@ internal class ElevateSubtitleHook(
         fun needsReload(player: GeneratorPlayer, sub: SubtitleData?, reason: String,
             prepared: ElevateSubtitleLoader.Prepared? = null): Boolean? {
             val reload = ElevateHostAccess.select(player, sub, reason)
+            AnissiaTrace.track(sub?.url)?.event("PLAYER_SELECT", "reason=$reason nativeReload=$reload")
             if (reload != true || sub == null) return reload
             val controller = current?.controller ?: return true
             return try {
