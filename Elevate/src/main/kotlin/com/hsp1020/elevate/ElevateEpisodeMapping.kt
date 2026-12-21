@@ -523,7 +523,9 @@ internal object ElevateEpisodeMapping {
                 classificationLocale)))
         val anime = ElevateMediaIdentity.anime(nativeResponse, base.firstOrNull(), ids,
             sync = syncData, animation = if (confirmedNonAnimation) false else source.tmdbAnimation.takeIf { it },
-            originalLanguage = source.originalLanguage)
+            originalLanguage = source.originalLanguage, traceFeature = "EPISODE_MAPPING")
+        val trace = "feature=$origin ctx=${url.hashCode()} imdb=${ElevateAnimeTrace.id(ids.imdb)} tmdb=$detailId"
+        android.util.Log.i("ElevateAnimeTrace", "stage=EPISODE_CLASSIFY $trace nativeType=${nativeResponse?.type} nativeAnime=$nativeAnime anime=$anime confirmedNonAnimation=$confirmedNonAnimation animeIds=${ids.animeIds} suppliedKitsu=${syncData.containsKey("metadata_kitsu_imdb_episodes")} base=${mappingBase.size}")
         val titleId = titleScopedAnimeId(ids.original)
             ?: if (completeAio) titleScopedAnimeId(source.aioId) else null
         val animeLookup = if (anime) titleId?.let {
@@ -591,6 +593,7 @@ internal object ElevateEpisodeMapping {
             detailId != null && directMapping?.tmdb == detailId
         val titleScoped = anime && (titleId != null || nativeTitleScoped) &&
             seasons.filter { it > 0 } == listOf(1)
+        android.util.Log.i("ElevateAnimeTrace", "stage=EPISODE_AXIS $trace titleScoped=$titleScoped nativeTitleScoped=$nativeTitleScoped direct=${directMapping != null} suppliedTargets=${suppliedTargets.size} seasons=$seasons")
         // AIO video matching still needs its own provider identity. Do not skip it.
         val exactSeasons = if (source.source == "TMDB" && !titleScoped)
             exactSourceSeasons(numbersBySeason, suppliedTargets).filterTo(mutableSetOf()) { season ->
@@ -617,6 +620,7 @@ internal object ElevateEpisodeMapping {
                     rows.optJSONObject(i)?.optInt("episode_number", -1)?.takeIf { it > 0 }
                 }
                 if (numbers.size == rows.length() && numbers.distinct().size == rows.length()) {
+                    android.util.Log.i("ElevateAnimeTrace", "stage=TMDB_SOURCE_ROWS $trace tmdb=$id season=$season count=${rows.length()}")
                     return payload
                 }
             }
@@ -1189,6 +1193,7 @@ internal object ElevateEpisodeMapping {
                             }
                         }.awaitAll()
                     }.orEmpty()
+                    android.util.Log.i("ElevateAnimeTrace", "stage=TVDB_FALLBACK $trace appSeason=$appSeason tvdb=$tvdbId tvdbSeason=$tvdbSeason offset=$tvdbOffset requested=${missing.size} verified=${verified.count { it.second != null }}")
                     val additionalSeasons = targets.map { (season, episodes) ->
                         (targetId to season) to episodes
                     }.toMap().toMutableMap()
@@ -1239,6 +1244,7 @@ internal object ElevateEpisodeMapping {
         val mappings = (listOfNotNull(directMapping) +
             seasonMappings.values.filterNotNull() + previous?.mappings.orEmpty()).distinct()
         val localTitle = titleId?.takeIf { titleScoped } ?: nativeLocalTitle
+        android.util.Log.i("ElevateAnimeTrace", "stage=EPISODE_MAPPING_RESULT $trace anime=$anime resolvedImdb=${ElevateAnimeTrace.id(imdb)} seasons=$seasons sourceExact=$exactSeasons mappings=${mappings.size} targets=${targetsByEpisode.size} tmdbRows=${tmdbEpisodes.size} addonRows=${verifiedAddon.size} specials=$specialSeason")
         Resolution(tmdbEpisodes, verifiedAddon, targetsByEpisode, ids, localTitle, mappings,
             anime, nativeAnime, specialSeason, imdb, exactSeasons + previous?.sourceExactSeasons.orEmpty())
     }

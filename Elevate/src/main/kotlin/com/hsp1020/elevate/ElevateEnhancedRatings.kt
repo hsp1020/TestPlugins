@@ -144,6 +144,9 @@ internal class ElevateEnhancedRatings(
         fun update() {
             val response = model.state.generatorState?.response
             val scores = lastScores?.takeIf { response != null && it.url == response.url && it.api == response.apiName }
+            ElevateAnimeTrace.emit("EPISODE_RATINGS", "PLAYER_BIND") {
+                "ctx=${response?.url?.hashCode()} response=${response != null} shared=${lastScores != null} matched=${scores != null}"
+            }
             if (scores == null) renderer.clear() else renderer.show(scores.imdb, scores.tmdb, scores.aliases)
         }
 
@@ -162,6 +165,12 @@ internal class ElevateEnhancedRatings(
         private var currentPublished: ElevateEpisodeMapping.Published? = null
         private var currentRefs = emptySet<Triple<String, Int?, Int>>()
         private var generation = 0
+        private var lastGate: String? = null
+        private fun traceGate(reason: String) {
+            if (lastGate == reason) return
+            lastGate = reason
+            android.util.Log.i("ElevateAnimeTrace", "feature=EPISODE_RATINGS stage=WAIT reason=$reason")
+        }
         private val refresh = Runnable { update() }
         private val pageObserver = Observer<Resource<ResultData>?> {
             schedule()
@@ -177,6 +186,7 @@ internal class ElevateEnhancedRatings(
         fun start() {
             model.page.observe(owner, pageObserver)
             model.episodes.observe(owner, episodeObserver)
+            android.util.Log.i("ElevateAnimeTrace", "feature=EPISODE_RATINGS stage=OBSERVERS_ATTACHED fragment=${fragment.javaClass.simpleName} lifecycle=${owner.lifecycle.currentState}")
             schedule()
         }
 
@@ -193,20 +203,22 @@ internal class ElevateEnhancedRatings(
         private fun update() {
             if (fragment.view !== root || !fragment.isAdded ||
                 !prefs.getBoolean(ElevateFeature.ENHANCED_RATINGS.name, false)) {
+                traceGate(if (!prefs.getBoolean(ElevateFeature.ENHANCED_RATINGS.name, false)) "FEATURE_OFF" else "STALE_VIEW")
                 reset(); return
             }
             val page = (model.page.value as? Resource.Success<ResultData>)?.value
-            if (page == null) { reset(); return }
+            if (page == null) { traceGate("PAGE_NOT_READY"); reset(); return }
             val rawResponse = runCatching { responseField?.get(model) as? LoadResponse }
                 .getOrNull()
             val response = rawResponse
                 ?.takeIf { it.url == page.url && it.type !in setOf(TvType.Movie, TvType.AnimeMovie) }
             if (response == null) {
+                traceGate("RESPONSE_UNAVAILABLE ctx=${page.url.hashCode()} present=${rawResponse != null} match=${rawResponse?.url == page.url} type=${rawResponse?.type}")
                 reset(); return
             }
             val visible = (model.episodes.value as? Resource.Success<List<ResultEpisode>>)?.value
-                ?: run { return }
-            if (visible.isEmpty()) { reset(); return }
+                ?: run { traceGate("EPISODES_NOT_READY ctx=${page.url.hashCode()}"); return }
+            if (visible.isEmpty()) { traceGate("EPISODES_EMPTY ctx=${page.url.hashCode()}"); reset(); return }
             val all = ElevateEpisodeMapping.hostEpisodes(model, visible)
             val published = ElevateEpisodeMapping.published(model, response, all)
             val keys = all.mapTo(HashSet()) { Triple(it.data, it.seasonIndex, it.episode) }
@@ -220,6 +232,9 @@ internal class ElevateEnhancedRatings(
             val requested = generation
             val locale = tmdbAppLocale(root.context)
             val syncData = page.syncData.toMap()
+            val trace = "feature=EPISODE_RATINGS ctx=${page.url.hashCode()} gen=$requested"
+            lastGate = null
+            android.util.Log.i("ElevateAnimeTrace", "stage=START $trace input=${if (published == null) "NATIVE" else "SWAP_PUBLISHED"} swapPolicy=${syncData["metadata_swap_allowed"]?.toBooleanStrictOrNull()} type=${response.type} all=${all.size}")
             job = io.launch {
                 val resolved = try {
                     val input = published?.input ?: ElevateEpisodeMapping.nativeInput(
@@ -235,12 +250,14 @@ internal class ElevateEnhancedRatings(
                             includeText = false, previous = previous)
                     } catch (e: CancellationException) { throw e }
                     catch (e: Exception) {
+                        android.util.Log.i("ElevateAnimeTrace", "stage=MAPPING_FAILED $trace exception=${e.javaClass.simpleName} reusePrevious=${previous != null}")
                         previous ?: throw e
                     }
                     val references = refs ?: resolution.references(all)
                     resolution to references
                 } catch (e: CancellationException) { throw e }
                 catch (e: Exception) {
+                    android.util.Log.i("ElevateAnimeTrace", "stage=ABORT $trace reason=MAPPING_FAILED exception=${e.javaClass.simpleName}")
                     return@launch
                 }
                 val (resolution, references) = resolved
@@ -266,6 +283,7 @@ internal class ElevateEnhancedRatings(
                     (model.page.value as? Resource.Success<ResultData>)?.value?.url == response.url &&
                     runCatching { responseField?.get(model) === response }.getOrDefault(false) &&
                     prefs.getBoolean(ElevateFeature.ENHANCED_RATINGS.name, false)
+                android.util.Log.i("ElevateAnimeTrace", "stage=INPUT $trace anime=${resolution.anime} imdb=${ElevateAnimeTrace.id(resolution.ids.imdb ?: resolution.resolvedImdb)} references=${references.size} inputs=${inputs.size} verifiedTargets=${inputs.count { it.target != null }} tmdbScores=${tmdbScores.size}")
                 // Publish both completed provider results together, including empty/failed results.
                 val scores = if (inputs.isEmpty()) emptyMap() else try {
                     run { ElevateEpisodeRatings.fetch(inputs,
@@ -274,10 +292,13 @@ internal class ElevateEnhancedRatings(
                         syncData["metadata_kitsu_imdb_episodes"]) }
                 } catch (e: CancellationException) { throw e }
                 catch (e: Exception) {
+                    android.util.Log.i("ElevateAnimeTrace", "stage=FETCH_FAILED $trace exception=${e.javaClass.simpleName}")
                     emptyMap()
                 }
                 withContext(Dispatchers.Main.immediate) {
-                    if (stillCurrent()) {
+                    val current = stillCurrent()
+                    android.util.Log.i("ElevateAnimeTrace", "stage=PUBLISH $trace current=$current imdbScores=${scores.values.count { it != null }} tmdbScores=${tmdbScores.size}")
+                    if (current) {
                         presentation.show(scores, tmdbScores)
                         lastScores = PlayerScores(response.url, response.apiName, scores, tmdbScores,
                             published?.originalToRebuilt.orEmpty())
@@ -389,6 +410,7 @@ internal class ElevateEnhancedRatings(
                 .addQueryParameter("filter", "tmdb_id=$id && media_type=\"$kind\" && label!~\"overall\"")
                 .build()
             val response = app.get(url.toString(), timeout = 10L)
+            android.util.Log.i("ElevateAnimeTrace", "feature=TITLE_RATINGS stage=PMDB_HTTP tmdb=$id media=$kind page=$page http=${response.code}")
             if (response.code == 429) {
                 val retry = (response.headers["Retry-After"] ?: response.headers["retry-after"])
                     ?.toLongOrNull()?.takeIf { it > 0 } ?: 30L
@@ -427,12 +449,15 @@ internal class ElevateEnhancedRatings(
     private suspend fun get(request: Key): List<String> {
         val key = if (request.provider == "tmdb") request else {
             val tmdb = ElevateIdResolver.tmdbForImdb(request.id, request.movie) ?: run {
+                android.util.Log.i("ElevateAnimeTrace", "feature=TITLE_RATINGS stage=SKIP reason=TMDB_ID_UNRESOLVED imdb=${ElevateAnimeTrace.id(request.id)} movie=${request.movie}")
                 return emptyList()
             }
             Key("tmdb", tmdb, request.movie)
         }
         val now = System.currentTimeMillis()
+        val safeId = ElevateAnimeTrace.id(key.id)
         synchronized(cache) { cache[key]?.takeIf { it.until > now }?.let {
+            android.util.Log.i("ElevateAnimeTrace", "feature=TITLE_RATINGS stage=PMDB_CACHE tmdb=$safeId count=${it.values.size}")
             return it.values
         } }
         val flight = synchronized(inflight) {
@@ -442,6 +467,7 @@ internal class ElevateEnhancedRatings(
                         ?: emptyList()
                 } catch (e: CancellationException) { throw e }
                   catch (e: Exception) { emptyList() }
+                android.util.Log.i("ElevateAnimeTrace", "feature=TITLE_RATINGS stage=PMDB_RESULT tmdb=$safeId count=${result.size}")
                 synchronized(cache) {
                     cache[key] = Cached(System.currentTimeMillis() +
                         if (result.isEmpty()) 120_000L else 12 * 60 * 60 * 1000L, result)
@@ -588,11 +614,16 @@ internal class ElevateEnhancedRatings(
             current = key
             values = null
             render()
+            val trace = "feature=TITLE_RATINGS ctx=${data.url.hashCode()}"
+            android.util.Log.i("ElevateAnimeTrace", "stage=IDENTITY $trace provider=${key?.provider} id=${ElevateAnimeTrace.id(key?.id)} candidateTypes=${candidates.map { it.first }} movie=$movie")
             if (key == null && candidates.isEmpty()) { return }
             val requested = generation
             io.launch {
                 val target = key ?: resolveOther(candidates, movie)
-                    ?: run { return@launch }
+                    ?: run {
+                        android.util.Log.i("ElevateAnimeTrace", "stage=SKIP $trace reason=NO_TRACKER_MAPPING")
+                        return@launch
+                    }
                 val found = try { get(target) }
                     catch (e: CancellationException) { return@launch }
                 main.post {
@@ -602,6 +633,7 @@ internal class ElevateEnhancedRatings(
                     }
                     current = target
                     values = found
+                    android.util.Log.i("ElevateAnimeTrace", "stage=PUBLISH $trace count=${found.size}")
                     render()
                 }
             }
@@ -1034,6 +1066,9 @@ internal class ElevateEnhancedRatings(
         if ((fragment is ResultFragmentPhone || fragment is ResultFragmentTv) &&
             !episodeBindings.containsKey(fragment)) {
             runCatching { EpisodeBinding(fragment, root).also { episodeBindings[fragment] = it; it.start() } }
+                .onFailure {
+                    android.util.Log.i("ElevateAnimeTrace", "feature=EPISODE_RATINGS stage=ATTACH_FAILED fragment=${fragment.javaClass.simpleName} exception=${it.javaClass.simpleName}")
+                }
         }
         if (bindings.containsKey(fragment) || fragment.javaClass.name !in setOf(
             "com.lagradost.cloudstream3.ui.result.ResultFragmentPhone",
@@ -1041,6 +1076,7 @@ internal class ElevateEnhancedRatings(
             "com.lagradost.cloudstream3.ui.result.ResultTrailerPlayer"
         )) return
         val view = root.findViewById<TextView>(com.lagradost.cloudstream3.R.id.result_description) ?: run {
+            android.util.Log.i("ElevateAnimeTrace", "feature=TITLE_RATINGS stage=SKIP reason=DESCRIPTION_VIEW_MISSING fragment=${fragment.javaClass.simpleName}")
             return
         }
         runCatching { Binding(fragment, root, view).also { bindings[fragment] = it; it.start() } }

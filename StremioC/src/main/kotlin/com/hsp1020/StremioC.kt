@@ -1024,13 +1024,24 @@ open class StremioC(
         }
 
         /** Expose only the catalog's metadata setting; Elevate owns its swap source and requests. */
-    private fun isMetadataSwapAllowed(catalogUrl: String?): Boolean {
+    private fun isMetadataSwapAllowed(catalogUrl: String?, traceImdbId: String? = null): Boolean {
         val catalog = catalogUrl?.takeIf { it.isNotBlank() }?.cleanBaseUrl()?.lowercase()
         if (catalog == null) {
+            if (traceImdbId != null) MetaTrace.log("METADATA_SWAP_SOURCE",
+                "imdb=$traceImdbId allowed=false reason=NO_CATALOG_URL")
             return false
         }
         val settings = getSyncSettings()
         val stored = settings.syncMap[catalog]
+        if (traceImdbId != null) {
+            val reason = when (stored) {
+                true -> "ENABLED"
+                false -> "CATALOG_SETTING_OFF"
+                null -> "CATALOG_KEY_UNMATCHED"
+            }
+            MetaTrace.log("METADATA_SWAP_SOURCE",
+                "imdb=$traceImdbId allowed=${stored == true} reason=$reason host=${catalog.toHttpUrlOrNull()?.host}")
+        }
         return stored == true
     }
 
@@ -2815,6 +2826,33 @@ open class StremioC(
     private fun originalImdbSeason(loadData: LoadData): Int? =
         loadData.imdbSeason?.takeIf { it == 0 } ?: loadData.season
 
+    private class StreamRequestTrace {
+        companion object {
+            private val sequence = java.util.concurrent.atomic.AtomicLong()
+            private val publicIds = Regex("(?:tt[0-9]+(?::[0-9]+:[0-9]+)?|(?:tmdb|tvdb|kitsu|mal|anilist|simkl|anidb):[0-9]+(?::[0-9]+){0,2}|[0-9]+)")
+            private val payloadKeys = listOf("type", "id", "tmdbId", "imdbId", "season", "episode",
+                "aniId", "malId", "kitsuId", "isAnime", "lastSeason", "isMovie")
+        }
+        private val call = sequence.incrementAndGet()
+        private val started = MetaTrace.now()
+        fun id(value: Any?): String = value?.toString()?.takeIf { it.length <= 64 && publicIds.matches(it) }
+            ?: if (value == null) "-" else "REDACTED"
+        fun type(value: Any?): String =
+            value?.toString()?.takeIf { it in setOf("movie", "series", "anime", "tv") } ?: "OTHER"
+        fun host(value: String): String = value.toHttpUrlOrNull()?.host ?: "-"
+        fun payload(values: Map<String, Any?>): String = payloadKeys.joinToString(" ") { key ->
+            val value = values[key]
+            "$key=${when (key) {
+                "type" -> type(value)
+                "isAnime", "isMovie" -> (value as? Boolean)?.toString() ?: "-"
+                else -> id(value)
+            }}"
+        }
+        fun log(event: String, detail: String) {
+            MetaTrace.log("STREAM_REQUEST", "trace=$call event=$event ms=${MetaTrace.now() - started} $detail")
+        }
+    }
+
     override suspend fun loadLinks(data: String, isCasting: Boolean, subtitleCallback: (SubtitleFile) -> Unit, callback: (ExtractorLink) -> Unit): Boolean {
         if (!isAddonEnabled()) {
             return false
@@ -2825,6 +2863,7 @@ open class StremioC(
             return false
         }
         if (loadData.type.equals("collection", true)) return false
+        val streamTrace = StreamRequestTrace()
 
         val legacyPrimaryId = if (loadData.id?.startsWith("tmdb:") == true && !loadData.imdbId.isNullOrBlank()) {
             loadData.imdbId
@@ -2855,6 +2894,14 @@ open class StremioC(
             else loadData.imdbSeason?.takeIf { it >= 0 } ?: loadData.season?.takeIf { it >= 0 } ?: 1
         val globalEpisode = if (actualIsMovie) null else if (originalImdbEpisode) loadData.episode
             else loadData.imdbEpisode?.takeIf { it > 0 } ?: loadData.episode?.takeIf { it > 0 } ?: 1
+
+        streamTrace.log("INPUT", "type=${streamTrace.type(targetType)} input=${streamTrace.id(loadData.id)} " +
+            "originalAnime=${streamTrace.id(loadData.originalAnimeId)} display=${loadData.season}:${loadData.episode} " +
+            "imdb=${streamTrace.id(integrationImdbId)}:$globalSeason:$globalEpisode " +
+            "imdbCoordinate=${streamTrace.id(loadData.streamImdbEpisodeId)} " +
+            "tmdb=${streamTrace.id(loadData.tmdbId)}:${loadData.streamTmdbSeason}:${loadData.streamTmdbEpisode} " +
+            "ani=${streamTrace.id(loadData.anilistId)} mal=${streamTrace.id(loadData.malId)} kitsu=${streamTrace.id(loadData.kitsuId)} " +
+            "inputAnime=${loadData.isAnime} cartoon=${loadData.isCartoon} asian=${loadData.isAsian} originalImdb=$originalImdbEpisode")
 
         val seenLinks = Collections.synchronizedSet(mutableSetOf<Triple<String, String, Map<String, String>>>())
 
@@ -3048,7 +3095,11 @@ open class StremioC(
 
         coroutineScope {
         val animeRouteDeferred = async(Dispatchers.IO, start = CoroutineStart.LAZY) {
-            if (!actualIsMovie) resolveAnimeEpisodeRoute(loadData) else null
+            (if (!actualIsMovie) resolveAnimeEpisodeRoute(loadData) else null).also { route ->
+                streamTrace.log("ANIME_RESULT", "via=${route?.via} animeMapping=${route?.mapping != null} " +
+                    "local=${route?.episode} absolute=${route?.absolute} kitsu=${streamTrace.id(route?.kitsuId)} " +
+                    "ani=${streamTrace.id(route?.mapping?.aniListId)} mal=${streamTrace.id(route?.mapping?.malId)}")
+            }
         }
         // A local anime type and the external provider's series type can differ.
         val mediaByType = mutableMapOf<String, IntegrationData>()
@@ -3117,6 +3168,17 @@ open class StremioC(
                 id.isBlank() -> null
                 else -> type to (buildStremioId(type, id, season, episode) ?: id)
             }
+            val reason = when {
+                originalFirst -> "ORIGINAL_TYPE"
+                mappedId != null -> "MAPPED_IMDB_EPISODE"
+                isLibraryAnimeId(id) && actualIsMovie -> "ANIME_MOVIE_IMDB"
+                isLibraryAnimeId(id) && result == null -> "PREFIX_UNSUPPORTED_OR_EPISODE_MISSING"
+                isLibraryAnimeId(id) -> "ADVERTISED_ANIME_PREFIX"
+                id.isBlank() -> "NO_ID"
+                else -> "SOURCE_EPISODE"
+            }
+            streamTrace.log("ADDON_ROUTE", "host=${streamTrace.host(addonUrl)} reason=$reason " +
+                "type=${streamTrace.type(result?.first)} id=${streamTrace.id(result?.second)}")
             return result
         }
         // Keep stream callbacks in each addon's response order, regardless of preparation time.
@@ -3216,15 +3278,20 @@ open class StremioC(
                     suspend fun fetchMainStreams(route: Pair<String, String>): Int =
                         runSuspendCatching {
                             val streamRequestUrl = "$cleanBaseUrl/stream/${route.first}/${route.second.urlEncodeLocal()}.json$querySuffix"
+                            val detail = "group=MAIN host=${streamTrace.host(cleanBaseUrl)} type=${streamTrace.type(route.first)} id=${streamTrace.id(route.second)}"
+                            streamTrace.log("ADDON_CALL", detail)
                             val response = customSession.get(streamRequestUrl, timeout = 30L)
+                            streamTrace.log("ADDON_HTTP", "$detail code=${response.code}")
                             val text = response.text
                             val res = parseStreams(text)
                             val emitted = emitOrderedAddonStreams(res?.streams, name,
                                 subtitleFrom(currentMainUrl),
                                 "main", addonUrl = currentMainUrl)
+                            streamTrace.log("ADDON_RESULT", "$detail entries=${res?.streams?.size ?: 0} emitted=$emitted")
                             emitted
                         }.onFailure { error ->
                             if (error is CancellationException) throw error
+                            streamTrace.log("ADDON_FAILURE", "group=MAIN host=${streamTrace.host(cleanBaseUrl)} id=${streamTrace.id(route.second)} error=${error.javaClass.simpleName}")
                         }.getOrDefault(0)
 
                     val originalLinks = fetchMainStreams(request)
@@ -3277,7 +3344,10 @@ open class StremioC(
                                     if (request != null && base.isNotBlank()) {
                                         suspend fun fetchExtraStreams(route: Pair<String, String>): Int = runSuspendCatching {
                                             val requestUrl = "$base/stream/${route.first}/${route.second.urlEncodeLocal()}.json$suffix"
+                                            val detail = "group=EXTRA host=${streamTrace.host(base)} type=${streamTrace.type(route.first)} id=${streamTrace.id(route.second)}"
+                                            streamTrace.log("ADDON_CALL", detail)
                                             val response = customSession.get(requestUrl, timeout = 30L)
+                                            streamTrace.log("ADDON_HTTP", "$detail code=${response.code}")
                                             val text = response.text
                                             val streams = parseStreams(text)
                                             val emitted = emitOrderedAddonStreams(streams?.streams, source,
@@ -3285,9 +3355,11 @@ open class StremioC(
                                                 "extra", addon.name, addonUrl, streamsAddonEnabled, subtitlesAddonEnabled)
                                             val resultCount = if (streamsAddonEnabled) emitted
                                                 else streams?.streams?.count { it.subtitles.isNotEmpty() } ?: 0
+                                            streamTrace.log("ADDON_RESULT", "$detail entries=${streams?.streams?.size ?: 0} emitted=$emitted")
                                             resultCount
                                         }.onFailure { error ->
                                             if (error is CancellationException) throw error
+                                            streamTrace.log("ADDON_FAILURE", "group=EXTRA host=${streamTrace.host(base)} id=${streamTrace.id(route.second)} error=${error.javaClass.simpleName}")
                                         }.getOrDefault(0)
                                         val originalLinks = fetchExtraStreams(request)
                                         if (extraType != "movie" && extraType != "series" && originalLinks == 0) {
@@ -3339,12 +3411,12 @@ open class StremioC(
             {
                 if (integrationAddons.isNotEmpty() && (targetType == "movie" || targetType == "series")) {
                     invokeTmdbStremioIntegrationFallback(
-                        targetType, mediaFor(targetType), integrationAddons, ::emitRanked, wrappedCallback
+                        targetType, mediaFor(targetType), integrationAddons, ::emitRanked, wrappedCallback, streamTrace
                     )
                 }
             },
             {
-                invokeStreamPlay(loadData, integrationTargetType, ::mediaFor, isCasting, subtitleFrom(null, 2), wrappedCallback)
+                invokeStreamPlay(loadData, integrationTargetType, ::mediaFor, isCasting, subtitleFrom(null, 2), wrappedCallback, streamTrace)
             },
             {
                 if (isCatalogIntegrationEnabled("vixsrc_integration_enabled", currentMainUrl)) {
@@ -4350,18 +4422,27 @@ open class StremioC(
         media: IntegrationData,
         addons: List<IntegrationStremioAddon>,
         emitRanked: (SubtitleFile, String?, Int) -> Unit,
-        callback: (ExtractorLink) -> Unit
+        callback: (ExtractorLink) -> Unit,
+        streamTrace: StreamRequestTrace
     ) {
         if (!media.imdbId.isNullOrBlank() && (media.isMovie || media.imdbSeason != null && media.imdbEpisode != null)) {
+            streamTrace.log("ADDON_GATE", "group=TMDB_FALLBACK reason=IMDB_COORDINATES_PRESENT")
             return
         }
 
         val tmdbId = media.tmdbId ?: run {
+            streamTrace.log("ADDON_GATE", "group=TMDB_FALLBACK reason=TMDB_ID_MISSING")
             return
         }
         val stremioId = if (targetType == "series") {
-            val season = media.tmdbSeason ?: return
-            val episode = media.tmdbEpisode ?: return
+            val season = media.tmdbSeason ?: run {
+                streamTrace.log("ADDON_GATE", "group=TMDB_FALLBACK reason=TMDB_SEASON_MISSING")
+                return
+            }
+            val episode = media.tmdbEpisode ?: run {
+                streamTrace.log("ADDON_GATE", "group=TMDB_FALLBACK reason=TMDB_EPISODE_MISSING")
+                return
+            }
             "tmdb:$tmdbId:$season:$episode"
         } else {
             "tmdb:$tmdbId"
@@ -4388,9 +4469,13 @@ open class StremioC(
                             }
                         } else {
                             val requestUrl = "$cleanBaseUrl/stream/$targetType/${encodedId}.json$querySuffix"
+                            val detail = "group=TMDB_FALLBACK host=${streamTrace.host(cleanBaseUrl)} type=${streamTrace.type(targetType)} id=${streamTrace.id(stremioId)}"
+                            streamTrace.log("ADDON_CALL", detail)
                             val response = customSession.get(requestUrl, timeout = 30L)
+                            streamTrace.log("ADDON_HTTP", "$detail code=${response.code}")
                             val text = response.text
                             val res = parseStreams(text)
+                            streamTrace.log("ADDON_RESULT", "$detail entries=${res?.streams?.size ?: 0}")
                             res?.streams?.forEach { stream ->
                                 stream.runCallback(
                                     this@StremioC,
@@ -4403,6 +4488,7 @@ open class StremioC(
                         }
                     }.onFailure { error ->
                         if (error is CancellationException) throw error
+                        streamTrace.log("ADDON_FAILURE", "group=TMDB_FALLBACK host=${streamTrace.host(addon.url)} id=${streamTrace.id(stremioId)} error=${error.javaClass.simpleName}")
                     }
                 }
             }.awaitAll()
@@ -4501,11 +4587,14 @@ open class StremioC(
         isCasting: Boolean,
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit,
+        streamTrace: StreamRequestTrace,
     ) {
         if (!isCatalogIntegrationEnabled("streamplay_integration_enabled", loadData.addonUrl)) {
+            streamTrace.log("PLUGIN_GATE", "plugin=StreamPlay+StreamPlay-Anime reason=CATALOG_DISABLED")
             return
         }
         if (targetType != "movie" && targetType != "series") {
+            streamTrace.log("PLUGIN_GATE", "plugin=StreamPlay+StreamPlay-Anime reason=UNSUPPORTED_TYPE")
             return
         }
 
@@ -4513,19 +4602,36 @@ open class StremioC(
             val media = mediaFor(targetType)
             val originalSpecial = media.originalImdbEpisode && media.imdbSeason == 0
             val streamPlayProvider = getStreamPlayProvider()
-            suspend fun callStreamPlay(route: String, payload: Map<String, Any?>) {
-                val provider = streamPlayProvider ?: return
+            val mediaDetail = "anime=${media.isAnime} local=${media.animeEpisode} via=${media.animeVia} mapping=${media.hasSeasonMapping} " +
+                "imdb=${streamTrace.id(media.imdbId)}:${media.imdbSeason}:${media.imdbEpisode} " +
+                "tmdb=${streamTrace.id(media.tmdbId)}:${media.tmdbSeason}:${media.tmdbEpisode} " +
+                "ani=${streamTrace.id(media.aniListId)} mal=${streamTrace.id(media.malId)} kitsu=${streamTrace.id(media.kitsuId)} " +
+                "originalSpecial=$originalSpecial standardAvailable=${streamPlayProvider != null}"
+            streamTrace.log("PLUGIN_INPUT", mediaDetail)
+            suspend fun tracedPluginCall(plugin: String, route: String, provider: MainAPI,
+                payload: Map<String, Any?>, source: String) {
+                val links = java.util.concurrent.atomic.AtomicInteger()
+                val subtitles = java.util.concurrent.atomic.AtomicInteger()
+                streamTrace.log("PLUGIN_CALL", "plugin=$plugin route=$route ${streamTrace.payload(payload)}")
                 try {
-                    withIntegratedSource("streamplay") {
-                        provider.loadLinks(payload.toJson(), isCasting, subtitleCallback, callback)
+                    val ok = withIntegratedSource(source) {
+                        provider.loadLinks(payload.toJson(), isCasting,
+                            { sub -> subtitles.incrementAndGet(); subtitleCallback(sub) },
+                            { link -> links.incrementAndGet(); callback(link) })
                     }
-                } catch (e: CancellationException) {
-                    throw e
+                    streamTrace.log("PLUGIN_RESULT", "plugin=$plugin route=$route ok=$ok links=${links.get()} subtitles=${subtitles.get()}")
                 } catch (e: Exception) {
+                    streamTrace.log("PLUGIN_RESULT", "plugin=$plugin route=$route error=${e.javaClass.simpleName} links=${links.get()} subtitles=${subtitles.get()}")
                     throw e
                 }
             }
+            suspend fun callStreamPlay(route: String, payload: Map<String, Any?>) {
+                val provider = streamPlayProvider ?: return
+                tracedPluginCall("StreamPlay", route, provider, payload, "streamplay")
+            }
             if (!media.isAnime) {
+                streamTrace.log("PLUGIN_GATE", "plugin=StreamPlay-Anime eligible=false reason=INPUT_NOT_ANIME")
+                streamTrace.log("PLUGIN_GATE", "plugin=StreamPlay route=STANDARD available=${streamPlayProvider != null} reason=INPUT_NOT_ANIME")
                 if (streamPlayProvider != null) {
                     withTimeoutOrNull(60000L) {
                         callStreamPlay("STANDARD", streamPlayPayload(loadData, targetType, media))
@@ -4536,9 +4642,10 @@ open class StremioC(
 
             supervisorScope {
 
-                val dedicatedAnime = getStreamPlayAnimeProvider()?.takeIf {
-                    media.hasSeasonMapping || (!originalSpecial && loadData.originalAnimeId == null && (media.season ?: 1) <= 1)
-                }?.let { animeProvider ->
+                val dedicatedProvider = getStreamPlayAnimeProvider()
+                val dedicatedEligible = media.hasSeasonMapping || (!originalSpecial && loadData.originalAnimeId == null && (media.season ?: 1) <= 1)
+                streamTrace.log("PLUGIN_GATE", "plugin=StreamPlay-Anime route=DEDICATED eligible=$dedicatedEligible available=${dedicatedProvider != null}")
+                val dedicatedAnime = dedicatedProvider?.takeIf { dedicatedEligible }?.let { animeProvider ->
                     async(Dispatchers.IO) {
                         try {
                             val animePayload = mapOf(
@@ -4565,8 +4672,7 @@ open class StremioC(
                                 "isCartoon" to loadData.isCartoon
                             )
                             withTimeoutOrNull(60000L) {
-                                withIntegratedSource("anime") { animeProvider.loadLinks(animePayload.toJson(), isCasting, subtitleCallback, callback
-                                ) }
+                                tracedPluginCall("StreamPlay-Anime", "DEDICATED", animeProvider, animePayload, "anime")
                             }
                         } catch (e: CancellationException) {
                             throw e
@@ -4575,10 +4681,12 @@ open class StremioC(
                     }
                 }
                 if (streamPlayProvider != null) {
+                    val animeEligible = media.animeEpisode != null ||
+                        (!originalSpecial && loadData.originalAnimeId == null && (media.season ?: 1) <= 1)
+                    streamTrace.log("PLUGIN_GATE", "plugin=StreamPlay route=ANIME eligible=$animeEligible")
                     val anime = async(Dispatchers.IO) {
                         try {
-                            if (media.animeEpisode != null ||
-                                (!originalSpecial && loadData.originalAnimeId == null && (media.season ?: 1) <= 1)) withTimeoutOrNull(60000L) {
+                            if (animeEligible) withTimeoutOrNull(60000L) {
                                 callStreamPlay("ANIME", streamPlayPayload(loadData, targetType, media))
                             }
                         } catch (e: CancellationException) {
@@ -4614,9 +4722,13 @@ open class StremioC(
                             }
                         }
                     } else null
+                    streamTrace.log("PLUGIN_GATE", "plugin=StreamPlay route=TMDB eligible=${general != null}")
+                    streamTrace.log("PLUGIN_GATE", "plugin=StreamPlay route=IMDB eligible=${imdbGeneral != null}")
                     anime.await()
                     general?.await()
                     imdbGeneral?.await()
+                } else {
+                    streamTrace.log("PLUGIN_GATE", "plugin=StreamPlay reason=NOT_LOADED_OR_DISABLED")
                 }
                 dedicatedAnime?.await()
             }
@@ -6486,7 +6598,8 @@ open class StremioC(
                         }).toString()
                 }
                 if (genreIds.isNotEmpty()) syncData["tmdb_animation"] = (16 in genreIds).toString()
-                val metadataSwapAllowed = StremioC.isMetadataSwapAllowed(provider.mainUrl)
+                syncData["metadata_swap_allowed"] = StremioC.isMetadataSwapAllowed(provider.mainUrl,
+                    finalImdbId?.takeIf { StremioC.IMDB_ID_REGEX.matches(it) } ?: "-")
                 syncData["metadata_swap_allowed"] = metadataSwapAllowed.toString()
                 syncData["watch_progress_allowed"] = StremioC.isWatchProgressAllowed(provider.mainUrl).toString()
                 syncData["watch_progress_prefer_kitsu"] = (isAnimeMedia && finalKitsuId != null).toString()

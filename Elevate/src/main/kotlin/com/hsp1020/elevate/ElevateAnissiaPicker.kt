@@ -157,7 +157,7 @@ internal fun anissiaRequest(vm: PlayerGeneratorViewModel,
     val ids = ElevateMediaIdentity.collect(metadata, episodeData = episode?.data, extraSync = shown?.sync)
     if (!ElevateMediaIdentity.anime(metadata, row, ids, sync, extraType = offline?.tvType,
             cachedAnime = context?.let { ElevateOfflineMedia.anime(it, offline?.parentId) },
-            extraTags = shown?.genres)) return null
+            extraTags = shown?.genres, traceFeature = "ANISSIA")) return null
     val season = if (movie) null else row?.season ?: offline?.season
     val number = if (movie) null else row?.episode ?: offline?.episode
     val sourceSeason = ids.imdbSeason ?: season

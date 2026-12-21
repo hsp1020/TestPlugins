@@ -1581,7 +1581,7 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
                     ids.singleOrNull()?.let { key to it }
                 }.toMap()
             }
-            animePage = ElevateMediaIdentity.anime(response, null, mediaIds) ||
+            animePage = ElevateMediaIdentity.anime(response, null, mediaIds, traceFeature = "HISTORY") ||
                 seasonEpisodeIds.values.any { ids ->
                     ids.keys.any { it in ElevateWatchHistoryRules.animePrefixes }
                 }

@@ -177,7 +177,7 @@ internal class ElevateWatchProgressReporter(private val application: Application
             ?.groupValues?.getOrNull(1)?.let(Uri::decode)
         return Item(episode.id, response.url, response.apiName, movie,
             if (movie) null else episode.season, if (movie) null else episode.episode,
-            ElevateMediaIdentity.anime(response, episode, collected),
+            ElevateMediaIdentity.anime(response, episode, collected, traceFeature = "PROGRESS_ONLINE"),
             policy.first, policy.second, originalAnimeId(episode.data, collected), ids, imdbNumbers, urlId,
             ElevateWatchProgressRules.expectedDurationMs(response, episode),
             providedMapping = ElevateMediaIdentity.seasonMapping(response.syncData, collected,
@@ -706,7 +706,7 @@ internal class ElevateWatchProgressReporter(private val application: Application
             detail?.type in setOf(TvType.Movie, TvType.AnimeMovie)
         val anime = ElevateMediaIdentity.anime(detail, null, ElevateMediaIdentity.fromMap(ids),
             extraType = if (header.type in setOf(TvType.Anime, TvType.AnimeMovie, TvType.OVA)) header.type else file.tvType,
-            extraEpisodeData = episodeData)
+            extraEpisodeData = episodeData, traceFeature = "PROGRESS_OFFLINE")
         val urlId = Regex("/meta/(?:movie|series)/([^/?]+)[.]json").find(header.url)
             ?.groupValues?.getOrNull(1)?.let(Uri::decode)
         val resolved = item.copy(

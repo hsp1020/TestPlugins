@@ -137,6 +137,7 @@ internal class ElevateEpisodeRatings(private val fragment: Fragment, private val
                             graphGate.withPermit {
                                 val response = app.get("https://seriesgraph.com/api/shows/$tmdb/season-ratings",
                                     timeout = 2L)
+                                android.util.Log.i("ElevateAnimeTrace", "feature=EPISODE_RATINGS stage=SERIESGRAPH_HTTP tmdb=${ElevateAnimeTrace.id(tmdb)} http=${response.code}")
                                 if (response.code != 200 || response.text.length > 2 * 1024 * 1024)
                                     return@withPermit null
                                 val seasons = JSONArray(response.text)
@@ -430,13 +431,17 @@ internal class ElevateEpisodeRatings(private val fragment: Fragment, private val
             mappings: List<ElevateAnimeIdResolver.Mapping>, anime: Boolean,
             sourceExactSeasons: Set<Int> = emptySet(),
             sourceKitsuData: String? = null): Map<String, Double?> {
+            val trace = "feature=EPISODE_RATINGS imdb=${ElevateAnimeTrace.id(ids.imdb)} tmdb=${ElevateAnimeTrace.id(ids.tmdb)} seasons=${inputs.map { it.season }.distinct()}"
             val primary = mutableMapOf<String, Double?>()
             try {
                 val completed = withTimeoutOrNull(2_000L) {
                     fetchGraph(inputs, ids, titleId, mappings, sourceKitsuData, primary)
                 }
+                android.util.Log.i("ElevateAnimeTrace", "stage=SERIESGRAPH_RESULT $trace completed=${completed != null} inputs=${inputs.size} scores=${primary.values.count(::validScore)}")
             } catch (e: CancellationException) { throw e }
-            catch (e: Exception) { Unit }
+            catch (e: Exception) {
+                android.util.Log.i("ElevateAnimeTrace", "stage=SERIESGRAPH_ERROR $trace exception=${e.javaClass.simpleName}")
+            }
             // A source date strictly beyond the next UTC day is unambiguously
             // future across time zones. Missing or contradictory dates retain the legacy lookup.
             val format = EpisodeDates()
@@ -451,10 +456,12 @@ internal class ElevateEpisodeRatings(private val fragment: Fragment, private val
                 }) {
                 return primary
             }
+            android.util.Log.i("ElevateAnimeTrace", "stage=SIMKL_FALLBACK $trace route=${if (anime) "ANIME" else "TV"} sourceKitsu=${sourceKitsuData != null} mappings=${mappings.size}")
             val fallback = try {
                 fetchSimkl(inputs, ids, titleId, mappings, anime, sourceExactSeasons, sourceKitsuData)
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) { emptyMap() }
+            android.util.Log.i("ElevateAnimeTrace", "stage=SIMKL_RESULT $trace scores=${fallback.values.count(::validScore)}")
             return fallback + primary
         }
 
@@ -913,6 +920,7 @@ internal class ElevateEpisodeRatings(private val fragment: Fragment, private val
         fragment.view?.invalidate()
     }
 
+    private var traceDraw = false
     private val preDraw = ViewTreeObserver.OnPreDrawListener {
         cancelDraw()
         val target = list
@@ -946,6 +954,10 @@ internal class ElevateEpisodeRatings(private val fragment: Fragment, private val
                 view.visibility = View.VISIBLE
             }
         } else owned.keys.toList().forEach(::restore)
+        if (traceDraw) {
+            traceDraw = false
+            android.util.Log.i("ElevateAnimeTrace", "feature=EPISODE_RATINGS stage=UI list=${target != null} adapter=${adapter != null} visible=${target?.childCount ?: 0} applied=${owned.size} imdb=${scores.values.count { it != null }} tmdb=${tmdbScores.size}")
+        }
         true
     }
 
@@ -960,12 +972,14 @@ internal class ElevateEpisodeRatings(private val fragment: Fragment, private val
         scores = values
         tmdbScores = verifiedTmdb
         aliases = originalToRebuilt
+        traceDraw = true
 
         syncList()
         schedule()
     }
 
     fun clear() {
+        traceDraw = false
 
         tree?.takeIf { it.isAlive }?.removeOnGlobalLayoutListener(globalLayout)
         tree = null

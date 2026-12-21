@@ -391,17 +391,33 @@ internal object ElevateAnimeIdResolver {
         val baseKey = listOf(imdb, season, episode, original).joinToString("|")
         val key = "$baseKey|${requiredIds.sorted().joinToString(",")}"
         val now = System.currentTimeMillis()
-        if (episode <= 0) return null
+        fun report(stage: String, result: VerifiedEpisode? = null, extra: String = "") {
+            ElevateAnimeTrace.emit(feature, stage) {
+                "imdb=${ElevateAnimeTrace.id(imdb)} origin=${ElevateAnimeTrace.id(original)} " +
+                    "s=$season e=$episode provided=${provided != null} " +
+                    "required=${requiredIds.intersect(ElevateMediaIdentity.animePrefixes)} " +
+                    "via=${result?.via} local=${result?.localEpisode} " +
+                    "kitsu=${ElevateAnimeTrace.id(result?.mapping?.kitsu)} mal=${ElevateAnimeTrace.id(result?.mapping?.mal)} " +
+                    "ani=${ElevateAnimeTrace.id(result?.mapping?.anilist)} simkl=${ElevateAnimeTrace.id(result?.mapping?.simkl)} $extra"
+            }
+        }
+        if (episode <= 0) {
+            report("VERIFY_SKIP", extra = "reason=INVALID_EPISODE")
+            return null
+        }
         val flight = synchronized(verifiedCache) {
             verifiedCache[baseKey]?.takeIf { now - it.first < 3_600_000L }
                 ?.second?.takeIf { it.mapping.hasIds(requiredIds) }?.let {
+                    report("VERIFY_CACHE", it, "scope=shared")
                     return it
                 }
             verifiedCache[key]?.takeIf { now - it.first < if (it.second == null) 120_000L else 3_600_000L }
                 ?.let {
+                    report("VERIFY_CACHE", it.second, "scope=exact negative=${it.second == null}")
                     return it.second
                 }
             verifiedFlights[key] ?: scope.async(start = CoroutineStart.LAZY) {
+                report("VERIFY_START")
                 val source = original?.let { Regex("^(${ElevateMediaIdentity.animePrefixPattern}):([0-9]+)$").matchEntire(it) }
                 // A supplied season mapping only replaces identity discovery. The
                 // original ID / Kitsu episode confirmation is still mandatory.
@@ -444,6 +460,7 @@ internal object ElevateAnimeIdResolver {
                             }.distinct().singleOrNull()
                         } catch (cancelled: CancellationException) { throw cancelled }
                           catch (_: Exception) { null }
+                        report("VERIFY_KITSU_COORD", extra = "exact=${exact != null} local=${exact?.second}")
                         if (exact != null) {
                             val candidate = supplied?.takeIf { it.kitsu == exact.first && it.episodeImdb == imdb }
                             val m = if (candidate == null) resolve("kitsu", exact.first, feature)
@@ -517,6 +534,7 @@ internal object ElevateAnimeIdResolver {
                     }
                     kitsuApiMissing && (season == 0 || knownMissingMapping("imdbId:$imdb:$season:episode-mapping"))
                 } else false
+                report("VERIFY_RESULT", resolved, "success=${resolved != null} confirmedMissing=$confirmedMissing")
                 if (resolved != null || confirmedMissing) synchronized(verifiedCache) {
                     val entry = System.currentTimeMillis() to resolved
                     verifiedCache[key] = entry
@@ -540,7 +558,7 @@ internal object ElevateAnimeIdResolver {
             }
         }
         flight.start()
-        return flight.await()
+        return flight.await().also { report("VERIFY_RETURN", it, "success=${it != null}") }
     }
 
     private fun knownMissingMapping(key: String): Boolean = synchronized(cache) {

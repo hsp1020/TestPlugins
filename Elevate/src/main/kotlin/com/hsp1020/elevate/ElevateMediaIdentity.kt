@@ -299,14 +299,24 @@ internal object ElevateMediaIdentity {
         sync: Map<String, String>? = null, extraType: TvType? = null,
         animation: Boolean? = null, originalLanguage: String? = null,
         cachedAnime: Boolean? = null, extraEpisodeData: String? = null,
-        extraTags: List<String>? = null): Boolean {
+        extraTags: List<String>? = null, traceFeature: String? = null): Boolean {
+        fun decision(anime: Boolean, reason: String, known: Boolean? = null): Boolean {
+            ElevateAnimeTrace.emit(traceFeature, "CLASSIFY") {
+                "imdb=${ElevateAnimeTrace.id(ids.imdb)} tmdb=${ElevateAnimeTrace.id(ids.tmdb)} " +
+                    "s=${episode?.season ?: ids.imdbSeason} e=${episode?.episode ?: ids.imdbEpisode} " +
+                    "native=${response?.type} row=${episode?.tvType ?: extraType} knownAnimation=$known " +
+                    "animeIds=${ids.animeIds} simklAnime=${ids.simklAnime} anime=$anime reason=$reason"
+            }
+            return anime
+        }
         val types = setOf(TvType.Anime, TvType.AnimeMovie, TvType.OVA)
-        if (response?.type in types || episode?.tvType in types || extraType in types) return true
+        if (response?.type in types || episode?.tvType in types || extraType in types)
+            return decision(true, "NATIVE_ANIME_TYPE")
         val known = animation ?: response?.syncData?.get("tmdb_animation")?.toBooleanStrictOrNull()
             ?: sync?.get("tmdb_animation")?.toBooleanStrictOrNull()
             ?: ids.tmdb?.let { ElevateTmdbMetadata.memoryAnimation(it, response?.type in setOf(TvType.Movie, TvType.AnimeMovie) ||
                 extraType in setOf(TvType.Movie, TvType.AnimeMovie)) }
-        if (known == false) return false
+        if (known == false) return decision(false, "EXPLICIT_NON_ANIMATION", false)
         val tags = (response?.tags.orEmpty() + extraTags.orEmpty()).map { it.lowercase() }
         val episodeFlag = (episode?.data ?: extraEpisodeData)?.let {
             runCatching { JSONObject(it).optBoolean("isAnime") }.getOrDefault(false)
@@ -315,9 +325,17 @@ internal object ElevateMediaIdentity {
             ?: response?.syncData?.get("original_language")
             ?: ids.tmdb?.let { ElevateTmdbMetadata.memoryOriginalLanguage(it,
                 response?.type in setOf(TvType.Movie, TvType.AnimeMovie) || extraType in setOf(TvType.Movie, TvType.AnimeMovie)) }
-        return cachedAnime == true || episodeFlag || tags.any { it == "anime" } ||
-            (tags.contains("animation") && (tags.contains("japanese") || language.equals("ja", true))) ||
-            ids.animeIds || ids.simklAnime || (known == true && language.equals("ja", true))
+        return when {
+            cachedAnime == true -> decision(true, "CACHED_ANIME", known)
+            episodeFlag -> decision(true, "EPISODE_FLAG", known)
+            tags.any { it == "anime" } -> decision(true, "ANIME_TAG", known)
+            tags.contains("animation") && (tags.contains("japanese") || language.equals("ja", true)) ->
+                decision(true, "JAPANESE_ANIMATION_TAGS", known)
+            ids.animeIds -> decision(true, "ANIME_TRACKER_ID", known)
+            ids.simklAnime -> decision(true, "SIMKL_ANIME", known)
+            known == true && language.equals("ja", true) -> decision(true, "TMDB_JAPANESE_ANIMATION", known)
+            else -> decision(false, "NO_ANIME_EVIDENCE", known)
+        }
     }
     // Provider metadata is an input, not a shared StremioC cache or API dependency.
     suspend fun confirmedNonAnimation(response: LoadResponse?, sync: Map<String, String>?,

@@ -1080,7 +1080,12 @@ internal class ElevateMetadataSwap(
             val provider = prefs.getString(ElevateFeaturePrefs.METADATA_SWAP_PROVIDER, "TMDB")
             val includeActors = !ElevateFeaturePrefs.enabled(
                 application, ElevateFeature.ACTOR_INFORMATION)
+            val trace = "ctx=${page.url.hashCode()} gen=$generation"
+            val safeProvider = provider?.takeIf { it == "TMDB" || it == "AIO" } ?: "OTHER"
+            val safePolicy = policy?.takeIf { it == "true" || it == "false" } ?: "unset"
+            Log.i("ElevateAnimeTrace", "feature=SWAP stage=POLICY $trace enabled=$featureOn policy=$safePolicy provider=$safeProvider nativeType=${nativeResponse?.type}")
             if (!featureOn || policy == "false") {
+                Log.i("ElevateAnimeTrace", "feature=SWAP stage=SKIP $trace reason=${if (!featureOn) "FEATURE_OFF" else "PROVIDER_POLICY_DENIED"}")
                 if (previous != null &&
                     (model.page.value as? Resource.Success<ResultData>)?.value === previous)
                     nativePage(model, page)
@@ -1089,6 +1094,7 @@ internal class ElevateMetadataSwap(
             }
             val manifest = prefs.getString(ElevateFeaturePrefs.METADATA_SWAP_ADDON_URL, "").orEmpty()
             if (provider == "AIO" && manifest.isBlank()) {
+                Log.i("ElevateAnimeTrace", "feature=SWAP stage=SKIP $trace reason=AIO_MANIFEST_MISSING")
                 if (previous != null &&
                     (model.page.value as? Resource.Success<ResultData>)?.value === previous)
                     nativePage(model, page)
@@ -1140,7 +1146,7 @@ internal class ElevateMetadataSwap(
                 if (seasonPrefetch == null && !movie && (provider == "TMDB" || policy != "true") &&
                     firstNativeSeason != null && ids.imdb != null &&
                     titleScopedAnimeId(ids.original) == null &&
-                    ElevateMediaIdentity.anime(response, originalEpisodes?.firstOrNull(), ids) &&
+                    ElevateMediaIdentity.anime(response, originalEpisodes?.firstOrNull(), ids, traceFeature = "SWAP") &&
                     !ElevateMediaIdentity.confirmedNonAnimation(response, page.syncData,
                         ids.tmdb, ids.imdb, movie, locale)) {
                     val imdb = ids.imdb
@@ -1171,6 +1177,7 @@ internal class ElevateMetadataSwap(
                                 page.syncData["metadata_tmdb_type"] == (if (movie) "movie" else "tv")
                         }
                         val id = aioIds.tmdb ?: hint ?: tmdbId(aioIds, movie)
+                        Log.i("ElevateAnimeTrace", "feature=SWAP stage=LOOKUP $trace imdb=${ElevateAnimeTrace.id(aioIds.imdb)} tmdb=$id nativeTmdb=${ElevateAnimeTrace.id(aioIds.tmdb)} hint=$hint movie=$movie responseMatch=${response != null} nativeAnimeIds=${ids.animeIds} suppliedSeasonMap=${page.syncData.containsKey("metadata_season_mappings")} suppliedKitsu=${page.syncData.containsKey("metadata_kitsu_imdb_episodes")}")
                         val tmdbTask = async {
                             run {
                                 id?.let { ElevateTmdbMetadata.details(it, movie, locale,
@@ -1193,6 +1200,7 @@ internal class ElevateMetadataSwap(
                                 }
                             }
                         }
+                        Log.i("ElevateAnimeTrace", "feature=SWAP stage=DETAIL_RESULT $trace tmdb=$id tmdbDetails=${tmdb != null} aioDetails=${aio != null}")
                         (if (provider == "AIO") aio?.withFallback(tmdb)?.let { merged ->
                             if (includeActors && !preserveCrew) representativeAddonActors(merged, tmdb, movie)
                             else merged
@@ -1203,10 +1211,12 @@ internal class ElevateMetadataSwap(
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (error: Exception) {
+                    Log.i("ElevateAnimeTrace", "feature=SWAP stage=ERROR $trace exception=${error.javaClass.simpleName}")
                     null to null
                 }
                 val current = resolved.first
                 if (current == null) {
+                    Log.i("ElevateAnimeTrace", "feature=SWAP stage=SKIP $trace reason=NO_METADATA tmdb=${resolved.second}")
                     if (generation == serial && original === page) resetMappingPrefetch()
                     if (generation != serial || original !== page || !fragment.isAdded) {
                         return@launch
@@ -1226,6 +1236,7 @@ internal class ElevateMetadataSwap(
                     ElevateFeaturePrefs.METADATA_SWAP_ADDON_URL, "") == manifest
                 if (!generationMatches || !originalMatches || !fragmentReady ||
                     !featureStillOn || !providerMatches || !manifestMatches) {
+                    Log.i("ElevateAnimeTrace", "feature=SWAP stage=SKIP $trace reason=STALE generation=$generationMatches page=$originalMatches fragment=$fragmentReady enabled=$featureStillOn provider=$providerMatches manifest=$manifestMatches")
                     if (generationMatches && originalMatches) resetMappingPrefetch()
                     return@launch
                 }
@@ -1234,6 +1245,7 @@ internal class ElevateMetadataSwap(
                 detailLocale = locale
                 swapped = current.toPage(page, movie, includeActors)
                 pendingPage = null
+                Log.i("ElevateAnimeTrace", "feature=SWAP stage=APPLY $trace provider=$safeProvider tmdb=$detailId")
                 swapped?.let(::publishSwap)
                 refreshTrailerPresentation()
                 updateEpisodes()
@@ -1366,10 +1378,12 @@ internal class ElevateMetadataSwap(
             val completeAio = source.source == "AIO" && source.videos.isNotEmpty() &&
                 original?.syncData?.get("metadata_swap_allowed") == "true"
             if (source.source == "AIO" && source.videos.isEmpty()) {
+                ElevateAnimeTrace.emit("SWAP", "EPISODE_SKIP") { "ctx=${original?.url?.hashCode()} reason=AIO_NO_VIDEO_ROWS" }
                 originalEpisodes?.let { nativeEpisodes(it) }
                 return
             }
             if (!completeAio && baseRef == null) {
+                ElevateAnimeTrace.emit("SWAP", "EPISODE_WAIT") { "ctx=${original?.url?.hashCode()} reason=NATIVE_EPISODES_PENDING" }
                 return
             }
             val base = if (completeAio) baseRef.orEmpty() else allHostEpisodes(baseRef.orEmpty())
@@ -1394,14 +1408,20 @@ internal class ElevateMetadataSwap(
                 base, nativeResponse, original?.syncData.orEmpty(), original?.url.orEmpty(),
                 detailId, detailLocale, fragment.context?.let(::tmdbAppLocale).orEmpty(), completeAio)
             episodeJob = scope.launch {
-                val resolution = run {
+                val resolution = try {
                     ElevateEpisodeMapping.resolve(input, directPrefetch = directPrefetch, seasonPrefetch = seasonPrefetch)
+                } catch (e: CancellationException) { throw e }
+                catch (e: Exception) {
+                    ElevateAnimeTrace.emit("SWAP", "EPISODE_ERROR") { "ctx=${input.url.hashCode()} gen=$generation exception=${e.javaClass.simpleName}" }
+                    throw e
                 }
                 val tmdbEpisodes = resolution.tmdbEpisodes
                 val verifiedAddon = resolution.verifiedAddon
+                Log.i("ElevateAnimeTrace", "feature=SWAP stage=EPISODE_RESULT ctx=${input.url.hashCode()} gen=$generation base=${base.size} tmdbRows=${tmdbEpisodes.size} addonRows=${verifiedAddon.size} completeAio=$completeAio anime=${resolution.anime}")
                 if (generation != serial || metadata !== source || !fragment.isAdded ||
                     (completeAio && originalEpisodes !== baseRef) ||
                     (!completeAio && pendingHostBase != base)) {
+                    ElevateAnimeTrace.emit("SWAP", "EPISODE_SKIP") { "ctx=${input.url.hashCode()} gen=$generation reason=STALE_MAPPING" }
                     return@launch
                 }
                 val preserveSourceRating = source.source == "TMDB" &&
@@ -1463,6 +1483,7 @@ internal class ElevateMetadataSwap(
                         }
                     }
                     // Do not publish a partial original/AIO episode merge.
+                    ElevateAnimeTrace.emit("SWAP", "EPISODE_SKIP") { "ctx=${input.url.hashCode()} gen=$generation reason=AIO_REBUILD_NOT_APPLIED" }
                     val fallback = originalEpisodes.orEmpty()
                     swappedEpisodes = fallback
                     nativeEpisodes(fallback)
@@ -1500,6 +1521,9 @@ internal class ElevateMetadataSwap(
                 nativeResponse?.let { response ->
                     ElevateEpisodeMapping.publish(model, ElevateEpisodeMapping.Published(
                         response, input, resolution, resolution.references(base)))
+                }
+                ElevateAnimeTrace.emit("SWAP", "EPISODE_APPLY") {
+                    "ctx=${input.url.hashCode()} gen=$generation indexed=${indexedResult.size} resolved=${resolution.matches.size} preserveSourceRating=$preserveSourceRating"
                 }
                 publishHostEpisodes(indexedResult)
             }

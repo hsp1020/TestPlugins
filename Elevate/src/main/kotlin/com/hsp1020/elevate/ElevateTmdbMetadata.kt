@@ -278,6 +278,7 @@ internal object ElevateTmdbMetadata {
             seasonCache[key]?.takeIf {
                  now - it.first in 0 until SEASON_TTL
             }?.let {
+                ElevateAnimeTrace.emit("TMDB", "SEASON_CACHE") { "tmdb=$number season=$season cache=RAM origin=$origin" }
                 return it.second
             }
             seasonFlights[key] ?: scope.async(start = CoroutineStart.LAZY) {
@@ -289,13 +290,18 @@ internal object ElevateTmdbMetadata {
                                 if (seasonCache.size > 128)
                                     seasonCache.remove(seasonCache.keys.first())
                             }
+                            ElevateAnimeTrace.emit("TMDB", "SEASON_CACHE") { "tmdb=$number season=$season cache=DISK origin=$origin" }
                             return@async json
                         }
                     }
-                    val apiKey = ElevateIdResolver.tmdbApiKey() ?: return@async null
+                    val apiKey = ElevateIdResolver.tmdbApiKey() ?: run {
+                        ElevateAnimeTrace.emit("TMDB", "SEASON_SKIP") { "tmdb=$number season=$season reason=NO_API_KEY" }
+                        return@async null
+                    }
                     val response = app.get("https://api.themoviedb.org/3/tv/$number/season/$season",
                             params = mapOf("api_key" to apiKey, "language" to locale),
                              timeout = 12L)
+                    ElevateAnimeTrace.emit("TMDB", "SEASON_HTTP") { "tmdb=$number season=$season http=${response.code} origin=$origin" }
                     if (response.code !in 200..299) {
                         return@async null
                     }
@@ -309,6 +315,7 @@ internal object ElevateTmdbMetadata {
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (error: Exception) {
+                    ElevateAnimeTrace.emit("TMDB", "SEASON_ERROR") { "tmdb=$number season=$season exception=${error.javaClass.simpleName}" }
                     null
                 }
             }.also { active ->
@@ -368,6 +375,7 @@ internal object ElevateTmdbMetadata {
                     (!requireCreators || previous.details.has("created_by"))
                 if (hasDetails && (!needsCredits || hasCredits) &&
                     (!needsDetails || hasFullDetails)) {
+                    if (needsDetails) ElevateAnimeTrace.emit("TMDB", "DETAIL_CACHE") { "tmdb=$number media=$kind" }
                     return previous
                 }
                 val active = flights[key]
@@ -377,7 +385,11 @@ internal object ElevateTmdbMetadata {
                     val fetchCredits = (needsCredits || prefetchCredits && fetchDetails) && !hasCredits
                     val task = scope.async(start = CoroutineStart.LAZY) {
                         try {
-                            val apiKey = ElevateIdResolver.tmdbApiKey() ?: return@async null
+                            val operation = if (aggregate) "AGGREGATE_CREDITS" else if (fetchDetails) "DETAIL" else "CREDITS"
+                            val apiKey = ElevateIdResolver.tmdbApiKey() ?: run {
+                                ElevateAnimeTrace.emit("TMDB", "SKIP") { "tmdb=$number media=$kind operation=$operation reason=NO_API_KEY" }
+                                return@async null
+                            }
                             val endpoint = "https://api.themoviedb.org/3/$kind/$number" +
                                 when {
                                     aggregate -> if (season == null) "/aggregate_credits"
@@ -402,6 +414,7 @@ internal object ElevateTmdbMetadata {
                             }
                             val response = app.get(endpoint, params = params,
                                  timeout = 12L)
+                            ElevateAnimeTrace.emit("TMDB", "HTTP") { "tmdb=$number media=$kind season=$season operation=$operation http=${response.code}" }
                             if (response.code !in 200..299) return@async null
                             val json = JSONObject(response.text)
                             if (fetchDetails) rememberAnimation(id, movie, animationFromGenres(json.optJSONArray("genres")))

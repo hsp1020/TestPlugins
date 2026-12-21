@@ -443,6 +443,10 @@ class ElevatePlugin : Plugin() {
             metadataSwap = null
             nativeEpisodeOverlay?.refreshEpisodes()
         }
+        ElevateAnimeTrace.emit("HOOKS", "FEATURE_STATE") {
+            "swap=${metadataSwap != null} ratings=${enhancedRatings != null} history=${watchHistoryHook != null} " +
+                "progress=$progressSyncEnabled skip=${enabled(ElevateFeature.SKIP)} autoMark=$autoMarkEnabled"
+        }
         syncPlotTranslation(application)
         syncActorTranslation(application)
         if (enabled(ElevateFeature.ACTOR_INFORMATION)) {

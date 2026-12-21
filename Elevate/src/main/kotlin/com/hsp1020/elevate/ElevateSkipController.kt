@@ -1240,7 +1240,7 @@ internal object ElevateSkipRepository {
             episode.tvType in setOf(TvType.Movie, TvType.AnimeMovie)
         return Identity(ids.imdb, ids.tmdb, ids.mal, ids.anilist, ids.kitsu,
             episode.season ?: ids.imdbSeason, episode.episode,
-            ElevateMediaIdentity.anime(response, episode, ids),
+            ElevateMediaIdentity.anime(response, episode, ids, traceFeature = "SKIP_ONLINE"),
             movie, duration, episode.totalEpisodeIndex, ids.simkl, ids.original,
             ids.imdbSeason, ids.imdbEpisode, episodeIds.mal, episodeIds.anilist,
             singleSeason, ElevateMediaIdentity.seasonMapping(response.syncData, ids,
@@ -1306,7 +1306,8 @@ internal object ElevateSkipRepository {
             ElevateMediaIdentity.enrichSimkl(common, movie) else common
         val episodeIds = ElevateMediaIdentity.collect(episodeData = data)
         val anime = ElevateMediaIdentity.anime(response, null, ids, extraType = type,
-            cachedAnime = ctx?.let { ElevateOfflineMedia.anime(it, header.id) }, extraEpisodeData = data)
+            cachedAnime = ctx?.let { ElevateOfflineMedia.anime(it, header.id) }, extraEpisodeData = data,
+            traceFeature = "SKIP_OFFLINE")
         val found = if (ids.asMap().isEmpty()) null else Identity(
             ids.imdb, ids.tmdb, ids.mal, ids.anilist, ids.kitsu,
             file.season ?: matched?.season ?: ids.imdbSeason, file.episode ?: 0,
