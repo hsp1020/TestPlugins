@@ -344,12 +344,12 @@ private object AnissiaFiles {
 
     private suspend fun unpack(
         bytes: ByteArray, ctx: Context, request: ElevateAnissiaSearch.Request, creator: String,
-        source: String, filename: String, hit: ElevateAnissiaSearch.Hit?, trace: AnissiaTrace
+        source: String, filename: String, trace: AnissiaTrace
     ): Bundle? {
         val archive = isArchive(bytes)
         fun entry(path: String, content: Pair<String, ByteArray>) = Entry(
             path.substringAfterLast('/').substringAfterLast('\\'), content,
-            AnissiaEpisodeEvidence.fileSpans(path, hit?.suffixContext))
+            AnissiaEpisodeEvidence.fileSpans(path))
         trace.event("SUBTITLE_EXTRACT_START", "bytes=${bytes.size} season=${request.season} episode=${request.episode} archive=$archive")
         if (!archive) return textSubtitle(bytes)?.let { content ->
             Bundle(listOf(entry(filename, content)), false, creator, source)
@@ -434,7 +434,7 @@ private object AnissiaFiles {
         val matches = bundle.entries.filter { entry ->
             episode == null || episodeMatches(entry, request) ||
                 (entry.evidence.isEmpty() && bundle.entries.size == 1 &&
-                    (!bundle.archive || hit.suffixContext?.episode == episode))
+                    (!bundle.archive || hit.verifiedPageEpisode == episode))
         }
         val selected = if (matches.size <= 1) matches.firstOrNull() else
             matches[AnissiaSubtitleVariant.preferredIndex(matches.map { it.name }, sourceNames)]
@@ -650,7 +650,7 @@ private object AnissiaFiles {
         trace.event("DOWNLOAD_RESULT", "mode=direct bytes=${payload.size}")
         val filename = uri.lastPathSegment?.takeIf { supportsSubtitleExtension(it.substringAfterLast('.', "")) }
             ?: hit.label
-        unpack(payload, ctx, request, hit.creator, sourceKey(hit, request), filename, hit, trace)
+        unpack(payload, ctx, request, hit.creator, sourceKey(hit, request), filename, trace)
     }
 
     suspend fun directManual(ctx: Context, hit: ElevateAnissiaSearch.Hit, request: ElevateAnissiaSearch.Request,
@@ -774,7 +774,7 @@ private object AnissiaFiles {
                         }
                         trace.event("DOWNLOAD_RESULT", "mode=browser bytes=${bytes.size}")
                         return@withContext unpack(bytes, ctx, request, creator,
-                            hit?.let { sourceKey(it, request) } ?: digest(url.toByteArray()), filename, hit, trace)
+                            hit?.let { sourceKey(it, request) } ?: digest(url.toByteArray()), filename, trace)
                     }
                 } finally { conn.disconnect() }
             }
@@ -809,7 +809,6 @@ internal class ElevateAnissiaPicker(
     private var serial = 0
     private var webSerial = 0
     private val webCreators = HashMap<String, String?>()
-    private val verifiedWebPages = HashMap<String, ElevateAnissiaSearch.Hit>()
 
     private fun rememberWebCreator(url: String, creator: String) {
         if (creator.isBlank() || creator.equals("Anissia", true) || creator.equals("Unknown", true)) return
@@ -832,7 +831,6 @@ internal class ElevateAnissiaPicker(
         serial++
         searchJob?.cancel(); applyJob?.cancel(); browserJob?.cancel()
         webCreators.clear()
-        verifiedWebPages.clear()
         browser?.dismiss(); browser = null
         dialog?.dismiss(); dialog = null
         owner.lifecycle.removeObserver(observer)
@@ -958,7 +956,6 @@ internal class ElevateAnissiaPicker(
             searchJob?.cancel()
             applyJob?.cancel()
             webCreators.clear()
-            verifiedWebPages.clear()
             selected = null
             list.clearChoices()
             adapter.clear()
@@ -984,12 +981,7 @@ internal class ElevateAnissiaPicker(
                     }
                     val rows = AnissiaFiles.resolveChoices(ctx, request, hits, local, trace)
                     if (id != serial || !active()) { trace.event("SEARCH_ABORT", "serial=$id reason=stale_or_inactive"); return@launch }
-                    hits.forEach {
-                        rememberWebCreator(it.page, it.creator)
-                        if (it.suffixContext != null) anissiaCreatorPageKey(it.page)?.let { key ->
-                            verifiedWebPages.putIfAbsent(key, if (it.browser) it else it.copy(url = null))
-                        }
-                    }
+                    hits.forEach { rememberWebCreator(it.page, it.creator) }
                     adapter.addAll(rows)
                     trace.event("SEARCH_COMPLETE", "serial=$id hits=${hits.size} browser=${hits.count { it.browser }}")
                 } catch (e: CancellationException) { trace.event("SEARCH_CANCEL", "serial=$id"); throw e }
@@ -1538,7 +1530,6 @@ internal class ElevateAnissiaPicker(
                 val agent = userAgent ?: web.settings.userAgentString
                 val pageKey = visibleCreatorPage.takeUnless { pageFailed }
                 val verifiedHit = hit?.takeIf { pageKey != null && anissiaCreatorPageKey(it.page) == pageKey }
-                    ?: pageKey?.let(verifiedWebPages::get)
                 val creator = if (pageKey != null && webCreators.containsKey(pageKey)) webCreators[pageKey]
                     else verifiedHit?.creator?.takeUnless { it.isBlank() || it.equals("Anissia", true) }
                 webEvent("WEB_CREATOR", "matched=${creator != null}")

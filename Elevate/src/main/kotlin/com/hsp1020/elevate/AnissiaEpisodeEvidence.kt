@@ -132,25 +132,17 @@ internal object AnissiaEpisodeEvidence {
 
     private val attachedRelease = Regex("""(?i)(?:^|[ ._-])(\d{1,3})(?!bit\b|fps\b|hz\b|mb\b|gb\b|p\b)(?=[a-z]+\.(?:smi|sami)$)""")
 
-    private val titleSeparators = Regex("""[^\p{L}\p{M}\p{N}]+""")
-    private fun titleKey(raw: String) =
-        titleSeparators.replace(normalized(raw).lowercase(java.util.Locale.ROOT), " ").trim()
-
-    class SuffixContext(titles: Collection<String>, val episode: Int, val season: Int?) {
-        internal val titleKeys = titles.map(::titleKey).filter(String::isNotEmpty).toSet()
-    }
-
-    private val suffixedEpisode = Regex("""(?i)[ ._-]+$NUMBER[_-](?=\p{L})""")
+    // A delimiter after the number introduces an opaque suffix, not a work/variant identity.
+    private val suffixEnd = Regex("""(?i)^[_-]+\s*(?:\p{L}[\p{L}\p{M}\p{N} ._+&-]*)?(?:$FILE_END)?$""")
+    private val suffixedEpisode = Regex("""(?i)(?:^|[ ._-]+)$NUMBER(?=[_-])""")
 
     /** Do not treat an archive's folder range as the identity of every file inside it. */
-    fun fileSpans(path: String): List<Span> = fileSpans(path, null)
-
-    fun fileSpans(path: String, suffixContext: SuffixContext?): List<Span> {
+    fun fileSpans(path: String): List<Span> {
         val normalized = Normalizer.normalize(path.replace('\\', '/'), Normalizer.Form.NFKC)
         val base = normalized.substringAfterLast('/')
         val folderSeason = seasonOf(normalized.substringBeforeLast('/', ""))
         // SAMI archives often append a release group or cut directly to the episode.
-        return spans(base, suffixContext).ifEmpty {
+        return spans(base).ifEmpty {
             val n = attachedRelease.find(base)?.groupValues?.get(1)?.toIntOrNull()
             if (n != null && bareNumber(n)) listOf(Span(seasonOf(base), n)) else emptyList()
         }.map { span ->
@@ -158,9 +150,7 @@ internal object AnissiaEpisodeEvidence {
         }
     }
 
-    fun spans(raw: String): List<Span> = spans(raw, null)
-
-    fun spans(raw: String, suffixContext: SuffixContext?): List<Span> {
+    fun spans(raw: String): List<Span> {
         val name = date.replace(normalized(raw), " ")
         val inheritedSeason = seasonOf(name)
         val result = mutableListOf<Span>()
@@ -230,11 +220,13 @@ internal object AnissiaEpisodeEvidence {
                 if (!marked) {
                     if (terms.isEmpty() || terms.size == 1 && terms[0].first == terms[0].second &&
                         !separator.containsMatchIn(m.value)) continue
-                    if ('_' in m.value && terms.any { (a, b) -> a > b || !bareNumber(a) || !bareNumber(b) }) {
+                    val tail = name.substring(m.range.last + 1)
+                    val decorated = suffixEnd.matches(tail)
+                    if (('_' in m.value || decorated) && terms.any { (a, b) -> a > b || !bareNumber(a) || !bareNumber(b) }) {
                         used += m.range // Do not reinterpret one endpoint of an invalid numeric pair.
                         continue
                     }
-                    if (!bareEnd.containsMatchIn(name.substring(m.range.last + 1)) ||
+                    if ((!bareEnd.containsMatchIn(tail) && !decorated) ||
                         terms.any { (a, b) -> a <= 0 || b <= 0 || a in 1800..2099 || b in 1800..2099 ||
                             (a == b && !bareNumber(a)) }) continue
                 }
@@ -247,19 +239,13 @@ internal object AnissiaEpisodeEvidence {
             bracketSingle.findAll(bareName).forEach { m ->
                 m.groupValues[1].toIntOrNull()?.takeIf(::bareNumber)?.let { add(inheritedSeason, it) }
             }
-            if (result.isEmpty() && suffixContext != null &&
-                (inheritedSeason == null || suffixContext.season == null || inheritedSeason == suffixContext.season)) {
-                // The tail is opaque; require the exact title and independently verified episode.
-                suffixedEpisode.findAll(name).forEach { m ->
-                    val ep = m.groupValues[1].toIntOrNull()
-                    if (ep != null && ep == suffixContext.episode && bareNumber(ep) &&
-                        titleKey(name.substring(0, m.range.first)) in suffixContext.titleKeys) {
-                        add(inheritedSeason, ep)
-                    }
-                }
-            }
             if (result.isEmpty()) releaseSingle.findAll(bareName).forEach { m ->
                 m.groupValues[1].toIntOrNull()?.takeIf(::bareNumber)?.let { add(inheritedSeason, it) }
+            }
+            if (result.isEmpty()) suffixedEpisode.findAll(bareName).forEach { m ->
+                if (suffixEnd.matches(bareName.substring(m.range.last + 1))) {
+                    m.groupValues[1].toIntOrNull()?.takeIf(::bareNumber)?.let { add(inheritedSeason, it) }
+                }
             }
         }
         return result.distinct()

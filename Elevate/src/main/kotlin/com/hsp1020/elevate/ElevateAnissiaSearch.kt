@@ -178,7 +178,7 @@ internal object ElevateAnissiaSearch {
         val sourceNames: List<String> = emptyList())
     data class Hit(val label: String, val creator: String, val page: String,
         val url: String?, val browser: Boolean, val previousWebsite: Hit? = null,
-        val suffixContext: AnissiaEpisodeEvidence.SuffixContext? = null)
+        val verifiedPageEpisode: Int? = null)
     private data class Work(val id: Long, val title: String, val original: String, val year: Int?)
     private data class Maker(val name: String, val site: String, val latest: Int?)
     private fun enc(value: String) = URLEncoder.encode(value, "UTF-8")
@@ -566,8 +566,7 @@ internal object ElevateAnissiaSearch {
         return links.toList().also { trace.event("MAKER_INDEX", "host=$host links=${it.size}") }
     }
 
-    private suspend fun discover(maker: Maker, work: Work, episode: Int?, season: Int?,
-        aliases: List<String>, trace: AnissiaTrace): List<Hit> {
+    private suspend fun discover(maker: Maker, work: Work, episode: Int?, season: Int?, trace: AnissiaTrace): List<Hit> {
         trace.event("MAKER_START", "host=${AnissiaTrace.host(maker.site)} creator=${maker.name.filter { it.isLetterOrDigit() || it in " _-." }.take(60)} episode=$episode latest=${maker.latest}")
         val titles = listOf(work.title, work.original).filter { it.isNotBlank() }
         fun titleOk(text: String): Boolean {
@@ -591,7 +590,7 @@ internal object ElevateAnissiaSearch {
         val seen = hashSetOf<String>()
         val result = linkedMapOf<String, Hit>()
         var matchingPage: String? = null
-        var matchingSuffixContext: AnissiaEpisodeEvidence.SuffixContext? = null
+        var matchingVerifiedEpisode: Int? = null
         var failedPages = 0
         val deadline = System.nanoTime() + 32_000_000_000L
         fun enqueue(url: String, label: String, forced: Int = 0) {
@@ -631,13 +630,13 @@ internal object ElevateAnissiaSearch {
             trace.event("PAGE_TITLE", "page=${seen.size} final=${SubtitleDiagnostics.key(page)} heading=${AnissiaTrace.titleKey(heading)} " +
                 "document=${AnissiaTrace.titleKey(doc.title())} matches=${postTitles.map { AnissiaTrace.titleKey(it) }} episode=$pageMatches")
             val pageEvidence = postTitles.map { AnissiaEpisodeEvidence.spans(it) }.filter { it.isNotEmpty() }
-            val suffixContext = episode?.takeIf {
+            val verifiedPageEpisode = episode?.takeIf {
                 pageMatches && pageEvidence.isNotEmpty() &&
                     pageEvidence.all { spans -> AnissiaEpisodeEvidence.single(spans, it, season) }
-            }?.let { AnissiaEpisodeEvidence.SuffixContext(titles + aliases, it, season) }
+            }
             if (pageMatches && matchingPage == null) {
                 matchingPage = page
-                matchingSuffixContext = suffixContext
+                matchingVerifiedEpisode = verifiedPageEpisode
             }
             // Accept split evidence only inside the body of the same, uniquely titled
             // article. A sidebar, comment or neighbouring post must never inherit it.
@@ -659,8 +658,7 @@ internal object ElevateAnissiaSearch {
                 if (browser) protectedOffered++
                 val file = filename(url)
                 val name = file.takeIf { linkExt.containsMatchIn(it) } ?: label.ifBlank { file.ifBlank { work.title } }
-                val evidence = AnissiaEpisodeEvidence.spans(file, suffixContext)
-                    .ifEmpty { AnissiaEpisodeEvidence.spans(label, suffixContext) }
+                val evidence = AnissiaEpisodeEvidence.spans(file).ifEmpty { AnissiaEpisodeEvidence.spans(label) }
                 val matches = AnissiaEpisodeEvidence.match(evidence, episode, season)
                 fun decision(reason: String) {
                     trace.event("PAGE_LINK", "page=${seen.size} index=$offered key=${SubtitleDiagnostics.key(url)} host=${AnissiaTrace.host(url)} " +
@@ -680,7 +678,7 @@ internal object ElevateAnissiaSearch {
                 if (!verified) { unverified++; decision("unverified"); return }
                 decision(if (url in result) "duplicate" else if (browser) "browser" else if (samePost) "article_episode" else "direct")
                 result.putIfAbsent(url, Hit(name, maker.name, page, if (browser) null else url, browser,
-                    suffixContext = suffixContext))
+                    verifiedPageEpisode = verifiedPageEpisode))
             }
             // This identifies a site-provided download control, not a downloadable URL.
             // For verification/token-based buttons the user completes the site's normal flow in WebView.
@@ -728,7 +726,7 @@ internal object ElevateAnissiaSearch {
         // Never pretend that a file was found: open the verified post or the registered blog.
         val label = work.title + (if (matchingPage != null) episode?.let { " · E$it" }.orEmpty() else "") + " · Website"
         val website = Hit(label, maker.name, matchingPage ?: maker.site, null, true,
-            suffixContext = matchingSuffixContext)
+            verifiedPageEpisode = matchingVerifiedEpisode)
         // Older versions cached a manual download under the website result. Reuse
         // that identity only when this creator has one unambiguous candidate.
         return when (result.size) {
@@ -805,8 +803,7 @@ internal object ElevateAnissiaSearch {
         val permits = Semaphore(3)
         return coroutineScope {
             makers.mapIndexed { makerIndex, maker -> async {
-                permits.withPermit { discover(maker, work, request.episode, request.season,
-                    listOf(request.title) + request.preferredTitles + request.aliases, trace.child("maker-$makerIndex")) }
+                permits.withPermit { discover(maker, work, request.episode, request.season, trace.child("maker-$makerIndex")) }
             } }.awaitAll().flatten().distinctBy { Triple(it.creator, it.url ?: it.page, it.label) }.also { rows ->
                 rows.forEachIndexed { i, hit ->
                     trace.event("SEARCH_ROW", "index=$i page=${SubtitleDiagnostics.key(hit.page)} link=${SubtitleDiagnostics.key(hit.url)} browser=${hit.browser}")
