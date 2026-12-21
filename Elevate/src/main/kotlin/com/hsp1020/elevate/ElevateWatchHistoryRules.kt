@@ -21,6 +21,23 @@ internal object ElevateWatchHistoryRules {
             else -> aioConfirmed
         }
 
+    data class SourceKitsuHint(val imdb: String, val season: Int, val episode: Int, val kitsu: String) {
+        // Match the independently resolved tracker mapping to the same IMDb axis and Kitsu title.
+        // A page hint is not a tracker target or proof of episode coverage on its own.
+        fun matches(mappedImdb: String?, mappedSeason: Int?, mappedStart: Int?, mappedKitsu: String?): Boolean =
+            imdb == mappedImdb && season == mappedSeason && kitsu == mappedKitsu &&
+                (mappedStart ?: 1) in 1..episode
+    }
+
+    fun sourceKitsuHint(imdb: String?, season: Int, episode: Int?,
+        snapshot: Pair<String, Map<Pair<Int, Int>, Pair<String, Int>>>?): SourceKitsuHint? {
+        if (snapshot == null || imdb == null || snapshot.first != imdb ||
+            season <= 0 || episode == null || episode <= 0) return null
+        val (kitsu, local) = snapshot.second[season to episode] ?: return null
+        return kitsu.takeIf { local > 0 && (it.toLongOrNull() ?: 0L) > 0L }
+            ?.let { SourceKitsuHint(imdb, season, episode, it) }
+    }
+
     /** A reverse anime-ID lookup needs a separate IMDb/TMDB anchor and the selected season. */
     fun matchingAnimeIdentity(imdb: String?, tmdb: String?, mappedImdb: String?,
         mappedTmdb: String?, season: Int, seasonClaims: Collection<Int?>): Boolean {

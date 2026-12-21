@@ -1344,7 +1344,8 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
             val episodeIds: Map<String, String>, val accounts: Map<String, String>,
             val sourceMapping: ElevateAnimeIdResolver.Mapping?,
             val partIds: Map<String, Map<Int, String>>, val displayKeys: Set<Int>,
-            val sourceKeys: Set<Int>
+            val sourceKeys: Set<Int>,
+            val kitsuHint: ElevateWatchHistoryRules.SourceKitsuHint?
         )
         private var resolvedSeasonInputs: SeasonInput? = null
         private var startedFor: String? = null
@@ -1693,12 +1694,22 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
             val accounts = AccountManager.syncApis.mapNotNull { repo ->
                 repo.authUser()?.let { repo.idPrefix to it.id.toString() }
             }.toMap()
+            val special = isSpecialSeason(chosen)
+            val displayKeys = displayEpisodeKeys[chosen].orEmpty()
+            // Read only the shipped snapshot, not the network or the resolver's API cache.
+            // Track the selected-season hint so a late metadata update re-runs classification.
+            val kitsuHint = if (accounts.isNotEmpty() && episodeBased && !special &&
+                !animePage && sourceMappings[chosen] == null &&
+                rawSyncs["tmdb_animation"]?.toBooleanStrictOrNull() != false) {
+                ElevateWatchHistoryRules.sourceKitsuHint(mediaIds.imdb, chosen, displayKeys.minOrNull(),
+                    ElevateAnimeIdResolver.sourceKitsuImdbIdentities(rawSyncs["metadata_kitsu_imdb_episodes"]))
+            } else null
             val inputs = SeasonInput(chosen, maxOf(seasonNumbers.size, responseSeasons.size) > 1,
-                episodeBased, animePage, speculativeAnimeIds, isSpecialSeason(chosen),
+                episodeBased, animePage, speculativeAnimeIds, special,
                 rawSyncs.filterKeys { it in allowed }, mediaIds,
                 seasonEpisodeIds[chosen].orEmpty(), accounts, sourceMappings[chosen],
-                seasonPartIds[chosen].orEmpty(), displayEpisodeKeys[chosen].orEmpty(),
-                sourceEpisodeKeys[chosen].orEmpty())
+                seasonPartIds[chosen].orEmpty(), displayKeys,
+                sourceEpisodeKeys[chosen].orEmpty(), kitsuHint)
             if (inputs == resolvedSeasonInputs) {
                 return
             }
@@ -1722,6 +1733,7 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
             val sn = season ?: return
             val initialIds = mediaIds
             val initialSync = rawSyncs
+            val kitsuHint = resolvedSeasonInputs?.kitsuHint
             val initialAnime = animePage
             val speculative = speculativeAnimeIds
             val nativeStandalone = ElevateWatchHistoryRules.originalSeasonId(initialIds.original, true).isNotEmpty() &&
@@ -1866,9 +1878,30 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
                     } } catch (e: CancellationException) { throw e }
                       catch (_: Exception) { null } else null
                 if (!valid(gen, sn)) return@launch
-                val isAnime = ElevateWatchHistoryRules.verifiedAnime(
+                val classifiedAnime = ElevateWatchHistoryRules.verifiedAnime(
                     initialAnime || provided != null, speculative, simkl?.segment, seasonMapping != null)
-                trace.log("HISTORY_IDS", "step=CLASSIFICATION isAnime=$isAnime simkl=${simkl?.segment} coords={${seasonMapping.historyCoordinates()}}")
+                // A failed SIMKL lookup is not evidence of live action. Use a known page
+                // coordinate only as a gate, then require the existing exact IMDb season resolver.
+                // Do not put the snapshot's Kitsu ID into syncs or let it override explicit SIMKL.
+                val kitsuFallback = if (!classifiedAnime && simkl == null && kitsuHint != null) {
+                    val candidate = try { withContext(Dispatchers.IO) {
+                        ElevateAnimeIdResolver.resolveTrackingImdbSeason(kitsuHint.imdb, kitsuHint.season)
+                    } } catch (e: CancellationException) { throw e }
+                      catch (e: Exception) {
+                          trace.log("HISTORY_IDS", "step=KITSU_SOURCE_FALLBACK exception=${e.javaClass.simpleName}")
+                          null
+                      }
+                    if (!valid(gen, sn)) return@launch
+                    val accepted = candidate?.takeIf {
+                        kitsuHint.matches(it.episodeImdb, it.imdbSeason, it.imdbFromEpisode, it.kitsu)
+                    }
+                    trace.log("HISTORY_IDS", "step=KITSU_SOURCE_FALLBACK episode=${kitsuHint.episode} " +
+                        "candidate=${candidate != null} accepted=${accepted != null} coords={${candidate.historyCoordinates()}}")
+                    accepted
+                } else null
+                val isAnime = classifiedAnime || kitsuFallback != null
+                trace.log("HISTORY_IDS", "step=CLASSIFICATION isAnime=$isAnime simkl=${simkl?.segment} " +
+                    "coords={${(seasonMapping ?: kitsuFallback).historyCoordinates()}}")
                 val aioIds = buildMap<String, String> {
                     seasonMapping?.mal?.let { put("mal", it) }
                     seasonMapping?.anilist?.let { put("anilist", it) }
@@ -1892,9 +1925,11 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
                     simklAnime = simkl.segment == "anime"
                 )) else initialIds
                 // Prevent episode-level IDs from re-entering the wrong title or season.
-                val localIds = if (speculative)
-                    if (isAnime && seasonMapping != null) aioIds else emptyMap()
-                    else originalLocalIds
+                val localIds = when {
+                    kitsuFallback != null -> emptyMap()
+                    speculative -> if (isAnime && seasonMapping != null) aioIds else emptyMap()
+                    else -> originalLocalIds
+                }
                 val seasonAwareAnime = isAnime && multi
                 val syncs = LinkedHashMap(ElevateWatchHistoryRules.verifiedSyncIds(
                     initialSync, trustedIds, speculative)).apply {
@@ -1937,10 +1972,10 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
                     return@launch
                 }
                 var mappedSeason: SeasonTrackerIds? = null
-                var selectedMapping = provided ?: seasonMapping
+                var selectedMapping = provided ?: seasonMapping ?: kitsuFallback
                 val initialTrackerIds = if (mode == ElevateWatchHistoryRules.MediaMode.MOVIE ||
                     (mode == ElevateWatchHistoryRules.MediaMode.SINGLE_ANIME &&
-                     localIds.isEmpty() && provided == null)) {
+                     localIds.isEmpty() && provided == null && kitsuFallback == null)) {
                     syncs.filterKeys { it in allowed }
                 } else if (mode == ElevateWatchHistoryRules.MediaMode.SINGLE_ANIME) {
                     // A lone S02+ episode is not proof that page/episode tracker IDs
@@ -1949,6 +1984,7 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
                         ElevateWatchHistoryRules.originalSeasonId(initialIds.original, true).isEmpty()
                     val mapped = try { withContext(Dispatchers.IO) {
                         if (provided != null) fillProvided(provided)
+                        else if (kitsuFallback != null) kitsuFallback
                         else if (!verifySeason && seasonMapping != null && !needsMapping(seasonMapping)) seasonMapping
                         else if (reuseLocal && !verifySeason) null
                         else if (verifySeason) probeEpisode?.let { episode ->
@@ -2001,7 +2037,7 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
                         val imdb = effectiveIds.imdb ?: IMDb.find(url)?.value
                         val mapping = if (reuseLocal) null else try { withContext(Dispatchers.IO) {
                             if (provided != null) return@withContext fillProvided(provided)
-                            val byImdb = seasonMapping ?: imdb?.let {
+                            val byImdb = seasonMapping ?: kitsuFallback ?: imdb?.let {
                                 ElevateAnimeIdResolver.resolveTrackingImdbSeason(it, sn)
                                     ?.takeIf { item -> ElevateWatchHistoryRules.verifiedSeason(
                                         sn, listOf(item.imdbSeason, item.tvdbSeason,
