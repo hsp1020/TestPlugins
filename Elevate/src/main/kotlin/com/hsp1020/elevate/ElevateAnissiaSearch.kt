@@ -498,6 +498,19 @@ internal object ElevateAnissiaSearch {
         return "https://m.blog.naver.com/${enc(blog)}/${enc(log)}"
     }
 
+    // A Tistory result card can link to the same post from both its thumbnail and title.
+    internal fun tistorySearchPosts(doc: Document): Map<String, String> = buildMap {
+        val titleSelector = ".post-title, .entry-title, [itemprop=headline]"
+        for (link in doc.select("a[href]")) {
+            val heading = link.selectFirst(if (link.hasClass("link-article")) ".title, $titleSelector" else titleSelector)
+                ?: link.takeIf { it.`is`(titleSelector) || it.parent()?.`is`(titleSelector) == true }
+                ?: continue
+            val text = heading.text().trim()
+            val url = link.absUrl("href")
+            if (url.isNotBlank() && text.isNotBlank()) putIfAbsent(url, text)
+        }
+    }
+
     // Index links are ranked before fetching full posts. The initial registered URL is always tried.
     private fun index(maker: Maker, title: String, trace: AnissiaTrace): List<Pair<String, String>> {
         val uri = Uri.parse(maker.site)
@@ -538,8 +551,9 @@ internal object ElevateAnissiaSearch {
             val search = if (tistory) "$origin/search/${enc(title).replace("+", "%20")}"
                 else "$origin/search?q=${enc(title)}"
             bestEffort {
-                document(search, maker.site, trace = trace, userAgent = if (tistory) TISTORY_SEARCH_UA else UA)
-                    .select("a[href]").forEach { add(it.absUrl("href"), it.text()) }
+                val doc = document(search, maker.site, trace = trace, userAgent = if (tistory) TISTORY_SEARCH_UA else UA)
+                if (tistory) tistorySearchPosts(doc).forEach { (url, heading) -> add(url, heading) }
+                if (links.isEmpty()) doc.select("a[href]").forEach { add(it.absUrl("href"), it.text()) }
             }
             if (links.isEmpty() && tistory) bestEffort {
                 document("$origin/rss", maker.site, true, trace).select("item").forEach {
