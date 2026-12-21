@@ -96,46 +96,8 @@ internal class AnissiaTrace private constructor(private val id: String, private 
     }
 }
 
-/** Localized menu label; the provider name remains unchanged. */
 internal fun anissiaImportLabel(context: Context): String =
-    when (getCurrentLocale(context).replace('_', '-').substringBefore('-').lowercase(Locale.ROOT)) {
-        "ko" -> "Anissia에서 불러오기"
-        "ja" -> "Anissiaから読み込む"
-        "zh" -> "从 Anissia 加载"
-        "es" -> "Cargar desde Anissia"
-        "pt" -> "Carregar do Anissia"
-        "fr" -> "Charger depuis Anissia"
-        "de" -> "Von Anissia laden"
-        "it" -> "Carica da Anissia"
-        "ru" -> "Загрузить из Anissia"
-        "uk" -> "Завантажити з Anissia"
-        "tr" -> "Anissia'dan yükle"
-        "ar" -> "التحميل من Anissia"
-        "fa" -> "بارگیری از Anissia"
-        "hi" -> "Anissia से लोड करें"
-        "bn" -> "Anissia থেকে লোড করুন"
-        "ur" -> "Anissia سے لوڈ کریں"
-        "id", "ms" -> "Muat dari Anissia"
-        "vi" -> "Tải từ Anissia"
-        "th" -> "โหลดจาก Anissia"
-        "fil", "tl" -> "Mag-load mula sa Anissia"
-        "nl" -> "Laden vanuit Anissia"
-        "pl" -> "Wczytaj z Anissia"
-        "cs" -> "Načíst z Anissia"
-        "sk" -> "Načítať z Anissia"
-        "ro" -> "Încarcă din Anissia"
-        "hu" -> "Betöltés az Anissia oldalról"
-        "sv" -> "Läs in från Anissia"
-        "da" -> "Indlæs fra Anissia"
-        "no", "nb" -> "Last inn fra Anissia"
-        "fi" -> "Lataa Anissiasta"
-        "el" -> "Φόρτωση από Anissia"
-        "he", "iw" -> "טעינה מ-Anissia"
-        "ta" -> "Anissia இலிருந்து ஏற்று"
-        "te" -> "Anissia నుండి లోడ్ చేయండి"
-        "ml" -> "Anissia-യിൽ നിന്ന് ലോഡ് ചെയ്യുക"
-        else -> "Load from Anissia"
-    }
+    "${context.getString(R.string.player_load_subtitles_online)} (Anissia)"
 
 /** Use exactly the work-title component of the player's metadata presentation. */
 internal fun anissiaRequest(vm: PlayerGeneratorViewModel,
