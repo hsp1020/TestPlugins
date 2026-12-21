@@ -16,7 +16,7 @@ internal object AnissiaEpisodeEvidence {
     private const val EP = """(?:episodes?|에피소드|ep|e)[ ._-]*"""
     private const val UNIT = """(?:화|회|부(?!작)|편|話|话|集)"""
     private const val PREFIX = """(?:제|第)\s*"""
-    private const val FILE_END = """\.(?:ass|ssa|srt|vtt|smi|zip|rar|7z)$"""
+    private const val FILE_END = """\.(?:ass|ssa|srt|vtt|smi|sami|zip|rar|7z)$"""
     private val englishFirst = Regex(
         """(?i)(?<![A-Za-z0-9])(?:s(\d{1,2})[ ._-]*)?$EP$EN_NUMBER""" +
             """(?:\s*$DASH\s*(?:s(\d{1,2})[ ._-]*)?(?:$EP)?$EN_NUMBER)?"""
@@ -129,12 +129,18 @@ internal object AnissiaEpisodeEvidence {
     private fun bareNumber(n: Int) = n > 0 && n !in 1800..2099 && n !in technicalNumbers
     private fun seasonOf(name: String): Int? = seasons(name).singleOrNull()
 
+    private val attachedRelease = Regex("""(?i)(?:^|[ ._-])(\d{1,3})(?!bit\b|fps\b|hz\b|mb\b|gb\b|p\b)(?=[a-z]+\.(?:smi|sami)$)""")
+
     /** Do not treat an archive's folder range as the identity of every file inside it. */
     fun fileSpans(path: String): List<Span> {
         val normalized = Normalizer.normalize(path.replace('\\', '/'), Normalizer.Form.NFKC)
         val base = normalized.substringAfterLast('/')
         val folderSeason = seasonOf(normalized.substringBeforeLast('/', ""))
-        return spans(base).map { span ->
+        // SAMI archives often append a release group or cut directly to the episode.
+        return spans(base).ifEmpty {
+            val n = attachedRelease.find(base)?.groupValues?.get(1)?.toIntOrNull()
+            if (n != null && bareNumber(n)) listOf(Span(seasonOf(base), n)) else emptyList()
+        }.map { span ->
             if (span.season == null && folderSeason != null) span.copy(season = folderSeason) else span
         }
     }

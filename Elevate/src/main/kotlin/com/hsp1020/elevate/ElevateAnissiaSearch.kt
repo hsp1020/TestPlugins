@@ -159,9 +159,9 @@ internal object ElevateAnissiaSearch {
     private const val API = "https://api.anissia.net"
     private const val UA = "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
     private const val MAX_HTML = 2 * 1024 * 1024
-    private val linkExt = Regex("""(?i)\.(ass|ssa|srt|vtt|zip)(?:[?#]|$)""")
+    private val linkExt = Regex("""(?i)\.(ass|ssa|srt|vtt|smi|sami|zip)(?:[?#]|$)""")
     private val attachment = Regex("""(?i)(?:encodedAttachFileUrl|attachFileUrl)["']?\s*[:=]\s*["']([^"']+)["']""")
-    private val directLink = Regex("""(?i)https?://[^\s"'<>\\]+?\.(?:ass|ssa|srt|vtt|zip)(?![\w.])(?:\?[^\s"'<>\\]*)?""")
+    private val directLink = Regex("""(?i)https?://[^\s"'<>\\]+?\.(?:ass|ssa|srt|vtt|smi|sami|zip)(?![\w.])(?:\?[^\s"'<>\\]*)?""")
     private val drive = Regex("""(?i)https?://(?:drive\.google\.com|drive\.usercontent\.google\.com)/[^\s"'<>\\]+""")
     data class Request(val title: String, val season: Int?, val episode: Int?, val year: Int?,
         val tmdb: String?, val movie: Boolean, val explicitYear: Boolean = false,

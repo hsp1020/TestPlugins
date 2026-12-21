@@ -39,8 +39,9 @@ import com.lagradost.cloudstream3.ui.result.ResultEpisode
 import com.lagradost.cloudstream3.ui.player.GeneratorPlayer
 import com.lagradost.cloudstream3.ui.player.SubtitleData
 import com.lagradost.cloudstream3.ui.player.SubtitleOrigin
-import com.lagradost.cloudstream3.ui.settings.getCurrentLocale
-import com.lagradost.cloudstream3.utils.SubtitleHelper.fromTagToLanguageName
+import com.lagradost.cloudstream3.CommonActivity.showToast
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.withTimeoutOrNull
 import com.lagradost.cloudstream3.utils.UIHelper.fixSystemBarsPadding
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -96,46 +97,7 @@ internal class AnissiaTrace private constructor(private val id: String, private 
     }
 }
 
-/** Localized menu label; the provider name remains unchanged. */
-internal fun anissiaImportLabel(context: Context): String =
-    when (getCurrentLocale(context).replace('_', '-').substringBefore('-').lowercase(Locale.ROOT)) {
-        "ko" -> "Anissia에서 불러오기"
-        "ja" -> "Anissiaから読み込む"
-        "zh" -> "从 Anissia 加载"
-        "es" -> "Cargar desde Anissia"
-        "pt" -> "Carregar do Anissia"
-        "fr" -> "Charger depuis Anissia"
-        "de" -> "Von Anissia laden"
-        "it" -> "Carica da Anissia"
-        "ru" -> "Загрузить из Anissia"
-        "uk" -> "Завантажити з Anissia"
-        "tr" -> "Anissia'dan yükle"
-        "ar" -> "التحميل من Anissia"
-        "fa" -> "بارگیری از Anissia"
-        "hi" -> "Anissia से लोड करें"
-        "bn" -> "Anissia থেকে লোড করুন"
-        "ur" -> "Anissia سے لوڈ کریں"
-        "id", "ms" -> "Muat dari Anissia"
-        "vi" -> "Tải từ Anissia"
-        "th" -> "โหลดจาก Anissia"
-        "fil", "tl" -> "Mag-load mula sa Anissia"
-        "nl" -> "Laden vanuit Anissia"
-        "pl" -> "Wczytaj z Anissia"
-        "cs" -> "Načíst z Anissia"
-        "sk" -> "Načítať z Anissia"
-        "ro" -> "Încarcă din Anissia"
-        "hu" -> "Betöltés az Anissia oldalról"
-        "sv" -> "Läs in från Anissia"
-        "da" -> "Indlæs fra Anissia"
-        "no", "nb" -> "Last inn fra Anissia"
-        "fi" -> "Lataa Anissiasta"
-        "el" -> "Φόρτωση από Anissia"
-        "he", "iw" -> "טעינה מ-Anissia"
-        "ta" -> "Anissia இலிருந்து ஏற்று"
-        "te" -> "Anissia నుండి లోడ్ చేయండి"
-        "ml" -> "Anissia-യിൽ നിന്ന് ലോഡ് ചെയ്യുക"
-        else -> "Load from Anissia"
-    }
+internal const val ANISSIA_IMPORT_LABEL = "Load from Anissia"
 
 /** Use exactly the work-title component of the player's metadata presentation. */
 internal fun anissiaRequest(vm: PlayerGeneratorViewModel,
@@ -199,9 +161,7 @@ internal fun tryImportAnissiaWithoutReload(fragment: GeneratorPlayer, subtitle: 
         false
     }
     Log.i("ElevateAnissia", "IMPORT_SELECTION mode=${if (result) "no_reload" else "native_fallback"}")
-    if (result) fragment.context?.let { ctx ->
-        Toast.makeText(ctx, ctx.getString(R.string.player_loaded_subtitles, subtitle.name), Toast.LENGTH_LONG).show()
-    }
+    if (result) showToast("Loaded subtitles: ${subtitle.name}", Toast.LENGTH_SHORT)
     return result
 }
 
@@ -246,6 +206,9 @@ private object AnissiaFiles {
     }
     private fun textSubtitle(bytes: ByteArray): Pair<String, ByteArray>? {
         val text = decodeText(bytes) ?: return null
+        if (text.trimStart().startsWith("<SAMI", true)) {
+            return AnissiaSami.toSrt(text)?.let { "srt" to it }
+        }
         val mime = ElevateSubtitleTranslation.subtitleMime(text.toByteArray(Charsets.UTF_8))
         val ext = when {
             mime == "text/x-ssa" && text.contains("[Events]", true) &&
@@ -258,12 +221,15 @@ private object AnissiaFiles {
         return ext to text.toByteArray(Charsets.UTF_8)
     }
 
-    class RejectedArchive : Exception()
+    class RejectedArchive(val notice: String = "No valid subtitles in this ZIP") : Exception()
 
     private fun isArchive(bytes: ByteArray) = bytes.size >= 4 &&
         bytes[0] == 'P'.code.toByte() && bytes[1] == 'K'.code.toByte()
 
-    private suspend fun unpack(bytes: ByteArray, episode: Int?, season: Int?, strict: Boolean = true, trace: AnissiaTrace): Pair<String, ByteArray>? {
+    private suspend fun unpack(
+        bytes: ByteArray, episode: Int?, season: Int?, strict: Boolean = true,
+        trace: AnissiaTrace, choose: suspend (List<String>) -> Int
+    ): Pair<String, ByteArray>? {
         trace.event("SUBTITLE_EXTRACT_START", "bytes=${bytes.size} season=$season episode=$episode strict=$strict")
         if (!isArchive(bytes))
             return textSubtitle(bytes).also { trace.event("SUBTITLE_EXTRACT_RESULT", "archive=false valid=${it != null} format=${it?.first}") }
@@ -279,10 +245,12 @@ private object AnissiaFiles {
                 val payload = bounded(zip, MAX_EXPANDED - expanded)
                 expanded += payload.size
                 val ext = entry.name.substringAfterLast('.', "").lowercase(Locale.ROOT)
-                if (!entry.isDirectory && ext in setOf("ass", "ssa", "srt", "vtt")) {
+                if (!entry.isDirectory && ext in setOf("ass", "ssa", "srt", "vtt", "smi", "sami")) {
                     val subtitle = textSubtitle(payload)
-                    if (subtitle != null) candidates += entry.name to subtitle
-                    else trace.event("ZIP_ENTRY_SKIP", "index=$count reason=invalid_subtitle format=$ext")
+                    if (subtitle != null) {
+                        if (count <= 12) trace.event("ZIP_ENTRY_VALID", "index=$count input=$ext output=${subtitle.first}")
+                        candidates += entry.name to subtitle
+                    } else trace.event("ZIP_ENTRY_SKIP", "index=$count reason=invalid_subtitle format=$ext")
                 } else if (!entry.isDirectory && count <= 12) {
                     val kind = when (ext) {
                         "exe", "msi", "apk" -> "installer"
@@ -306,9 +274,18 @@ private object AnissiaFiles {
         val matched = candidates.filter {
             episode == null || AnissiaEpisodeEvidence.single(AnissiaEpisodeEvidence.fileSpans(it.first), episode, season)
         }
-        // Multiple different files may represent different episodes or cuts; don't guess.
-        return (matched.singleOrNull()?.second
-            ?: matched.distinctBy { digest(it.second.second) }.singleOrNull()?.second).also {
+        if (matched.isEmpty() && episode != null && candidates.isNotEmpty() &&
+            candidates.all { AnissiaEpisodeEvidence.fileSpans(it.first).isNotEmpty() }) {
+            trace.event("ZIP_EPISODE_MISMATCH", "episode=$episode candidates=${candidates.size}")
+            throw RejectedArchive("No subtitles for episode $episode in this ZIP")
+        }
+        // Keep different cuts of the same episode selectable. Do not guess from ZIP order.
+        val distinct = if (matched.size < 2) matched else matched.distinctBy { digest(it.second.second) }
+        val selected = if (distinct.size > 1) {
+            val index = choose(distinct.map { it.first.substringAfterLast('/').substringAfterLast('\\') })
+            distinct[index]
+        } else distinct.singleOrNull()
+        return selected?.second.also {
             trace.event("SUBTITLE_EXTRACT_RESULT", "archive=true valid=${it != null} candidates=${candidates.size} matched=${matched.size} format=${it?.first}")
         }
     }
@@ -349,7 +326,8 @@ private object AnissiaFiles {
     suspend fun cachedTrack(ctx: Context, hit: ElevateAnissiaSearch.Hit, request: ElevateAnissiaSearch.Request, trace: AnissiaTrace): SubtitleData? =
         withContext(Dispatchers.IO) { cached(ctx, cacheKey(hit, request))?.let { track(it, hit.creator) }.also { trace.event("CACHE_LOOKUP", "hit=${it != null} browser=true") } }
 
-    suspend fun direct(ctx: Context, hit: ElevateAnissiaSearch.Hit, request: ElevateAnissiaSearch.Request, trace: AnissiaTrace): SubtitleData? =
+    suspend fun direct(ctx: Context, hit: ElevateAnissiaSearch.Hit, request: ElevateAnissiaSearch.Request,
+        trace: AnissiaTrace, choose: suspend (List<String>) -> Int): SubtitleData? =
         withContext(Dispatchers.IO) {
             val key = cacheKey(hit, request)
             cached(ctx, key)?.let { trace.event("CACHE_LOOKUP", "hit=true browser=false"); return@withContext track(it, hit.creator) }
@@ -366,11 +344,12 @@ private object AnissiaFiles {
             val payload = ElevateSubtitleLoader.readBytes(resolved, mapOf("Referer" to hit.page),
                 MAX_BYTES, hit.page)
             trace.event("DOWNLOAD_RESULT", "mode=direct bytes=${payload.size}")
-            // A downloaded ZIP has already passed the site's download flow. Invalid,
-            // ambiguous or oversized archives must never trigger browser navigation.
+            // Invalid or oversized archives must never trigger browser navigation.
             val material = try {
-                unpack(payload, request.episode, request.season, trace = trace)
+                unpack(payload, request.episode, request.season, trace = trace, choose = choose)
             } catch (e: CancellationException) {
+                throw e
+            } catch (e: RejectedArchive) {
                 throw e
             } catch (e: Exception) {
                 if (!isArchive(payload)) throw e
@@ -383,7 +362,7 @@ private object AnissiaFiles {
     /** Download initiated by the user's normal interaction with a loaded website.
      * Cookies are read separately per redirect origin, never copied across hosts. */
     suspend fun browser(ctx: Context, url: String, agent: String, creator: String,
-        request: ElevateAnissiaSearch.Request, hit: ElevateAnissiaSearch.Hit?, trace: AnissiaTrace): SubtitleData? =
+        request: ElevateAnissiaSearch.Request, hit: ElevateAnissiaSearch.Hit?, trace: AnissiaTrace, choose: suspend (List<String>) -> Int): SubtitleData? =
         withContext(Dispatchers.IO) {
             var next = ElevateAnissiaSearch.webUrl(url) ?: run { trace.event("DOWNLOAD_RESULT", "mode=browser reason=invalid_url"); return@withContext null }
             val cookieManager = CookieManager.getInstance()
@@ -412,7 +391,7 @@ private object AnissiaFiles {
                         if (conn.contentLength > MAX_BYTES) { trace.event("DOWNLOAD_RESULT", "reason=size_limit"); return@withContext null }
                         val bytes = conn.inputStream.use { bounded(it, MAX_BYTES) }
                         trace.event("DOWNLOAD_RESULT", "mode=browser bytes=${bytes.size}")
-                        val material = unpack(bytes, request.episode, request.season, strict = hit != null, trace = trace) ?: return@withContext null
+                        val material = unpack(bytes, request.episode, request.season, strict = hit != null, trace = trace, choose = choose) ?: return@withContext null
                         val key = hit?.let { cacheKey(it, request) } ?: digest(material.second)
                         return@withContext store(ctx, material, key, creator).also { trace.event("CACHE_STORE", "format=${material.first} bytes=${material.second.size}") }
                     }
@@ -458,8 +437,20 @@ internal class ElevateAnissiaPicker(
         dialog?.dismiss(); dialog = null
         owner.lifecycle.removeObserver(observer)
     }
-    private fun toast() {
-        if (active()) Toast.makeText(ctx, R.string.no_subtitles, Toast.LENGTH_SHORT).show()
+    private suspend fun chooseSubtitle(names: List<String>): Int = withContext(Dispatchers.Main.immediate) {
+        if (!active()) throw CancellationException()
+        val result = CompletableDeferred<Int>()
+        val chooser = androidx.appcompat.app.AlertDialog.Builder(fragment.requireActivity())
+            .setTitle("Select subtitles")
+            .setItems(names.toTypedArray()) { _, index -> result.complete(index) }
+            .setNegativeButton("Cancel") { _, _ -> result.cancel() }
+            .setOnCancelListener { result.cancel() }
+            .show()
+        try { result.await() } finally { chooser.dismiss() }
+    }
+
+    private fun toast(message: String = "No subtitles found") {
+        if (active()) showToast(message, Toast.LENGTH_SHORT)
     }
     private fun finish(subtitle: SubtitleData) {
         if (!active()) { trace.event("SUBTITLE_APPLY_ABORT", "reason=inactive"); close(); return }
@@ -516,7 +507,10 @@ internal class ElevateAnissiaPicker(
         manual.text = "Manual Search"
         footer.addView(manual, 0, manualParams)
         manualTarget = manual
-        val korean = fromTagToLanguageName("ko", getCurrentLocale(ctx).replace('_', '-')) ?: "Korean"
+        val korean = "Korean"
+        search.queryHint = "Search"
+        apply.text = "Apply"
+        cancel.text = "Cancel"
         var selected: ElevateAnissiaSearch.Hit? = null
         // Metadata year remains a soft matching hint, never a default user filter.
         var year: Int? = null
@@ -576,14 +570,14 @@ internal class ElevateAnissiaPicker(
                 return true
             }
         })
-        fun updateYear() { yearButton.text = year?.toString() ?: ctx.getString(R.string.none) }
+        fun updateYear() { yearButton.text = year?.toString() ?: "None" }
         updateYear()
         yearButton.setOnClickListener {
             val thisYear = java.util.Calendar.getInstance().get(java.util.Calendar.YEAR)
             val years = (thisYear downTo 1900).toList()
-            val labels = (listOf(ctx.getString(R.string.none)) + years.map(Int::toString)).toTypedArray()
+            val labels = (listOf("None") + years.map(Int::toString)).toTypedArray()
             androidx.appcompat.app.AlertDialog.Builder(picker.context)
-                .setTitle(R.string.year)
+                .setTitle("Year")
                 .setSingleChoiceItems(labels, year?.let { years.indexOf(it) + 1 } ?: 0) { d, which ->
                     year = years.getOrNull(which - 1)
                     explicitYear = true
@@ -592,7 +586,7 @@ internal class ElevateAnissiaPicker(
         }
         filter.setOnClickListener {
             androidx.appcompat.app.AlertDialog.Builder(picker.context)
-                .setTitle(R.string.subs_subtitle_languages).setSingleChoiceItems(arrayOf(korean), 0) { d, _ -> d.dismiss() }
+                .setTitle("Subtitle languages").setSingleChoiceItems(arrayOf(korean), 0) { d, _ -> d.dismiss() }
                 .show()
         }
         cancel.setOnClickListener { close() }
@@ -621,13 +615,13 @@ internal class ElevateAnissiaPicker(
             applyJob = scope.launch {
                 try {
                     val subtitle = if (hit.browser) AnissiaFiles.cachedTrack(ctx, hit, request, trace)
-                        else AnissiaFiles.direct(ctx, hit, request, trace)
+                        else AnissiaFiles.direct(ctx, hit, request, trace, ::chooseSubtitle)
                     if (!active() || id != serial) { trace.event("APPLY_ABORT", "reason=stale_or_inactive"); return@launch }
                     if (subtitle != null) finish(subtitle) else { trace.event("APPLY_WEB_FALLBACK", "browserHit=${hit.browser}"); openWeb(hit.page, hit) }
                 } catch (e: CancellationException) { trace.event("APPLY_CANCEL", "serial=$id"); throw e }
-                catch (_: AnissiaFiles.RejectedArchive) {
+                catch (e: AnissiaFiles.RejectedArchive) {
                     trace.event("APPLY_ARCHIVE_REJECTED", "reason=no_unique_valid_subtitle")
-                    if (active() && id == serial) toast()
+                    if (active() && id == serial) toast(e.notice)
                 }
                 catch (e: Exception) {
                     trace.failure("APPLY_FAILED", e)
@@ -662,7 +656,8 @@ internal class ElevateAnissiaPicker(
         var createdWeb: WebView? = null
         var cleaned = false
         var diagnosticJob: Job? = null
-        var dispatchWatch: Job? = null
+        var readinessJob: Job? = null
+        val rendererReady = CompletableDeferred<String>()
         var mainWatch: Job? = null
         val loadPhase = AtomicInteger(0) // 0 posted, 1 entered, 2 returned, 3 aborted
         val resourceCount = AtomicInteger()
@@ -678,8 +673,9 @@ internal class ElevateAnissiaPicker(
         fun cleanup() {
             if (cleaned) return
             cleaned = true
+            rendererReady.cancel()
             diagnosticJob?.cancel()
-            dispatchWatch?.cancel()
+            readinessJob?.cancel()
             mainWatch?.cancel()
             webEvent("WEB_CLEANUP", "requests=${resourceCount.get()} documents=${documentRequests.get()} errors=${resourceErrors.get()} starts=$pageStarts visible=$pageVisible finishes=$pageFinishes progress=$lastProgress consoleErrors=$consoleErrors")
             browserJob?.cancel(); browserJob = null
@@ -718,7 +714,7 @@ internal class ElevateAnissiaPicker(
                 max = 100
             }
             val status = TextView(window.context).apply {
-                text = ctx.getString(R.string.loading)
+                text = "Loading…"
                 gravity = android.view.Gravity.CENTER
                 setTextColor(android.graphics.Color.WHITE)
             }
@@ -728,7 +724,7 @@ internal class ElevateAnissiaPicker(
                 addView(status, LinearLayout.LayoutParams(-1, -2))
                 addView(web, LinearLayout.LayoutParams(-1, 0, 1f))
                 addView(MaterialButton(ContextThemeWrapper(window.context, R.style.BlackButton)).apply {
-                    text = ctx.getString(R.string.sort_cancel)
+                    text = "Cancel"
                     setOnClickListener { window.dismiss() }
                 }, LinearLayout.LayoutParams(-1, -2))
             }
@@ -774,8 +770,8 @@ internal class ElevateAnissiaPicker(
             // Only the initial, uncommitted load is safe to offer again. Never replay
             // later form submissions, redirects or downloads on a timer.
             fun stalled() = !cleaned && window.isShowing && browser === window &&
-                loadPhase.get() == 2 && pageStarts == 0 && pageVisible == 0 && pageFinishes == 0 &&
-                !pageFailed && lastProgress in 0..10 && browserJob?.isActive != true
+                loadPhase.get() == 2 && pageVisible == 0 && pageFinishes == 0 &&
+                !pageFailed && browserJob?.isActive != true && web.contentHeight == 0
 
             fun clearRetry() {
                 status.setOnClickListener(null)
@@ -786,7 +782,7 @@ internal class ElevateAnissiaPicker(
             fun offerRetry(reason: String) {
                 if (!stalled()) return
                 webEvent("WEB_INITIAL_STALL", "reason=$reason documents=${documentRequests.get()} visualAck=$visualAck lifecycle=${owner.lifecycle.currentState}")
-                status.setText(R.string.reload_error)
+                status.text = "Retry"
                 status.isFocusable = true
                 status.setOnClickListener {
                     if (stalled() && active() && owner.lifecycle.currentState == Lifecycle.State.RESUMED) {
@@ -877,9 +873,9 @@ internal class ElevateAnissiaPicker(
             val chrome = object : WebChromeClient() {
                 override fun onProgressChanged(view: WebView, newProgress: Int) {
                     if (newProgress != lastProgress) { lastProgress = newProgress; webEvent("WEB_PROGRESS", "progress=$newProgress host=${AnissiaTrace.host(view.url)}") }
-                    if (newProgress > 10 && status.isClickable) {
+                    if (!pageFailed && newProgress > 10 && status.isClickable && view.contentHeight > 0) {
                         clearRetry()
-                        status.setText(R.string.loading)
+                        status.text = "Loading…"
                     }
                     progress.progress = newProgress
                     progress.visibility = if (!pageFailed && newProgress < 100) View.VISIBLE else View.GONE
@@ -936,7 +932,7 @@ internal class ElevateAnissiaPicker(
                     watchNavigation()
                     pageFailed = false
                     clearRetry()
-                    status.text = ctx.getString(R.string.loading)
+                    status.text = "Loading…"
                     status.visibility = View.VISIBLE
                     progress.visibility = View.VISIBLE
                     webEvent("WEB_START", "host=${AnissiaTrace.host(url)} starts=$pageStarts")
@@ -990,6 +986,7 @@ internal class ElevateAnissiaPicker(
                     }
                     override fun onRenderProcessResponsive(view: WebView, renderer: WebViewRenderProcess?) {
                         if (cleaned) return
+                        rendererReady.complete("responsive")
                         webEvent("WEB_RENDER_RESPONSIVE", "host=${AnissiaTrace.host(view.url)} renderer=${renderer?.let { System.identityHashCode(it) }} visualAck=$visualAck")
                     }
                 })
@@ -1004,7 +1001,7 @@ internal class ElevateAnissiaPicker(
                 val fileName = URLUtil.guessFileName(downloadUrl, disposition, mime)
                 val ext = fileName.substringAfterLast('.').lowercase(Locale.ROOT)
                 // A downloaded item must be a subtitle or ZIP. Never install or open other files.
-                if (ext !in setOf("ass", "ssa", "srt", "vtt", "zip") &&
+                if (ext !in setOf("ass", "ssa", "srt", "vtt", "smi", "sami", "zip") &&
                     mime?.substringBefore(';') !in setOf("application/zip", "application/octet-stream", "text/plain")) {
                     webEvent("DOWNLOAD_ABORT", "reason=unsupported_type"); toast(); return@setDownloadListener
                 }
@@ -1012,10 +1009,11 @@ internal class ElevateAnissiaPicker(
                 browserJob = scope.launch {
                     try {
                         val subtitle = AnissiaFiles.browser(ctx, downloadUrl, agent,
-                            hit?.creator ?: "Anissia", request, hit, trace.child("web-$session-download"))
+                            hit?.creator ?: "Anissia", request, hit, trace.child("web-$session-download"), ::chooseSubtitle)
                         if (!active() || !window.isShowing) { webEvent("DOWNLOAD_ABORT", "reason=inactive_or_closed"); return@launch }
                         if (subtitle != null) finish(subtitle) else { webEvent("DOWNLOAD_RESULT", "subtitle=false"); toast() }
                     } catch (e: CancellationException) { webEvent("DOWNLOAD_CANCEL"); throw e }
+                    catch (e: AnissiaFiles.RejectedArchive) { if (window.isShowing) toast(e.notice) }
                     catch (e: Exception) { trace.failure("DOWNLOAD_FAILED", e, "web=$session"); toast() }
                 }
             }
@@ -1050,44 +1048,61 @@ internal class ElevateAnissiaPicker(
             webEvent("WEB_OPEN", "host=${AnissiaTrace.host(url)}")
             stage = "POST_LOAD"
             webEvent("WEB_STAGE", "stage=$stage")
-            dispatchWatch = scope.launch(Dispatchers.Default) {
-                delay(5000)
-                if (loadPhase.get() < 2) webEvent("WEB_DISPATCH_STALL", "phase=${loadPhase.get()} afterMs=5000")
-                delay(15000)
-                if (loadPhase.get() < 2) webEvent("WEB_DISPATCH_STALL", "phase=${loadPhase.get()} afterMs=20000")
-            }
-            // Non-blocking baseline. A missing reply alone is inconclusive if navigation replaced the document.
+            // Await the initial document only. Either signal can release this one navigation.
+            val sent = SystemClock.elapsedRealtime()
             runCatching {
-                val sent = SystemClock.elapsedRealtime()
                 webEvent("WEB_BLANK_PROBE", "renderer=${rendererId()}")
                 web.evaluateJavascript("1") { value ->
                     if (cleaned) return@evaluateJavascript
                     blankAck = value == "1"
                     webEvent("WEB_BLANK_ACK", "ok=$blankAck ms=${SystemClock.elapsedRealtime()-sent} phase=${loadPhase.get()} starts=$pageStarts")
+                    rendererReady.complete(if (blankAck) "blank" else "probe_returned")
                 }
-            }.onFailure { trace.failure("WEB_BLANK_FAILED", it, "web=$session") }
-            val posted = web.post {
-                loadPhase.set(1)
-                webEvent("WEB_LOAD_CALLBACK", "showing=${window.isShowing} active=${active()}")
-                if (!cleaned && window.isShowing && active()) {
-                    try {
-                        webEvent("WEB_LOAD", "host=${AnissiaTrace.host(url)}")
-                        watchNavigation()
-                        web.loadUrl(url)
-                        loadPhase.set(2)
-                        dispatchWatch?.cancel()
-                        webEvent("WEB_LOAD_RETURN", "progress=${web.progress} host=${AnissiaTrace.host(web.url)}")
-                        val focused = web.requestFocus()
-                        webEvent("WEB_FOCUS", "requested=$focused hasFocus=${web.hasFocus()}")
-                    } catch (e: Exception) {
-                        loadPhase.set(3)
-                        trace.failure("WEB_OPEN_FAILED", e, "web=$session stage=LOAD_URL")
-                        window.dismiss(); toast()
-                    }
-                } else { loadPhase.set(3); dispatchWatch?.cancel(); webEvent("WEB_ABORT", "reason=load_callback_inactive") }
+            }.onFailure {
+                trace.failure("WEB_BLANK_FAILED", it, "web=$session")
+                // A provider without a working probe can still navigate normally.
+                rendererReady.complete("probe_unavailable")
             }
-            webEvent("WEB_POST", "accepted=$posted")
-            if (!posted) { window.dismiss(); toast() }
+            readinessJob = scope.launch {
+                val signal = withTimeoutOrNull(3000L) { rendererReady.await() } ?: run {
+                    if (cleaned || !window.isShowing || !active()) return@launch
+                    webEvent("WEB_RENDER_WAIT", "ms=${SystemClock.elapsedRealtime()-sent}")
+                    status.text = "Waiting for WebView… Tap to retry"
+                    status.isFocusable = true
+                    status.setOnClickListener {
+                        if (!cleaned && window.isShowing && active() && !rendererReady.isCompleted) {
+                            retryRequested = true
+                            window.dismiss()
+                        }
+                    }
+                    rendererReady.await()
+                }
+                if (cleaned || !window.isShowing || browser !== window || !active()) return@launch
+                clearRetry()
+                status.text = "Loading…"
+                webEvent("WEB_RENDER_READY", "signal=$signal ms=${SystemClock.elapsedRealtime()-sent}")
+                val posted = web.post {
+                    loadPhase.set(1)
+                    webEvent("WEB_LOAD_CALLBACK", "showing=${window.isShowing} active=${active()}")
+                    if (!cleaned && window.isShowing && active()) {
+                        try {
+                            webEvent("WEB_LOAD", "host=${AnissiaTrace.host(url)}")
+                            watchNavigation()
+                            web.loadUrl(url)
+                            loadPhase.set(2)
+                            webEvent("WEB_LOAD_RETURN", "progress=${web.progress} host=${AnissiaTrace.host(web.url)}")
+                            val focused = web.requestFocus()
+                            webEvent("WEB_FOCUS", "requested=$focused hasFocus=${web.hasFocus()}")
+                        } catch (e: Exception) {
+                            loadPhase.set(3)
+                            trace.failure("WEB_OPEN_FAILED", e, "web=$session stage=LOAD_URL")
+                            window.dismiss(); toast()
+                        }
+                    } else { loadPhase.set(3); webEvent("WEB_ABORT", "reason=load_callback_inactive") }
+                }
+                webEvent("WEB_POST", "accepted=$posted")
+                if (!posted) { window.dismiss(); toast() }
+            }
         } catch (e: Exception) {
             trace.failure("WEB_OPEN_FAILED", e, "web=$session stage=$stage")
             runCatching { createdWindow?.dismiss() }
