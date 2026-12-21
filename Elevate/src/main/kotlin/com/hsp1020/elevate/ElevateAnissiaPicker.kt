@@ -67,6 +67,7 @@ import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.InputStream
+import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URI
 import java.net.URL
@@ -74,7 +75,8 @@ import java.security.MessageDigest
 import java.util.Locale
 import com.lagradost.cloudstream3.ui.settings.getCurrentLocale
 import com.lagradost.cloudstream3.utils.SubtitleHelper.fromTagToLanguageName
-import java.util.zip.ZipInputStream
+import java.util.zip.CRC32
+import java.util.zip.ZipFile
 
 /** One picker trace, shared by concurrent search and download jobs. Never log URL paths,
  * query strings, cookies, subtitle bodies, exception messages or raw JS console messages. */
@@ -210,6 +212,15 @@ private object AnissiaFiles {
     private const val MAX_BYTES = 20 * 1024 * 1024
     private const val MAX_EXPANDED = 40 * 1024 * 1024
     private const val TTL = ElevateSubtitleTranslation.CACHE_TTL_MS
+    private const val MAX_ZIP_ENTRIES = 256
+
+    fun supportsSubtitleExtension(ext: String): Boolean = when (ext) {
+        "ass", "ssa", "srt", "vtt", "smi", "sami" -> true
+        else -> false
+    }
+
+    private class SizeLimit : IOException("Subtitle too large")
+
     private fun digest(bytes: ByteArray) = MessageDigest.getInstance("SHA-256").digest(bytes)
         .joinToString("") { "%02x".format(it.toInt() and 0xff) }
 
@@ -220,7 +231,7 @@ private object AnissiaFiles {
             currentCoroutineContext().ensureActive()
             val n = input.read(buffer)
             if (n < 0) break
-            check(out.size() + n <= limit) { "Subtitle too large" }
+            if (n > limit - out.size()) throw SizeLimit()
             out.write(buffer, 0, n)
         }
         return out.toByteArray()
@@ -243,7 +254,10 @@ private object AnissiaFiles {
         return ext to text.toByteArray(Charsets.UTF_8)
     }
 
-    class RejectedArchive(val notice: String = "No valid subtitles in this ZIP") : Exception()
+    class RejectedArchive(
+        val notice: String = "No valid subtitles in this ZIP",
+        val reason: String = "no_unique_valid_subtitle"
+    ) : Exception()
 
     private fun isArchive(bytes: ByteArray) = bytes.size >= 4 &&
         bytes[0] == 'P'.code.toByte() && bytes[1] == 'K'.code.toByte()
@@ -260,32 +274,58 @@ private object AnissiaFiles {
         val candidates = mutableListOf<Pair<String, Pair<String, ByteArray>>>()
         var expanded = 0
         var count = 0
-        ZipInputStream(bytes.inputStream()).use { zip ->
-            while (true) {
-                currentCoroutineContext().ensureActive()
-                val entry = zip.nextEntry ?: break
-                trace.event("ZIP_ENTRY", "index=${count+1} key=${AnissiaTrace.titleKey(entry.name)} directory=${entry.isDirectory} size=${entry.size} compressed=${entry.compressedSize}")
-                check(++count <= 256) { "Too many ZIP entries" }
-                // Count every entry, including fonts; never extract archive paths onto disk.
-                val payload = bounded(zip, MAX_EXPANDED - expanded)
-                expanded += payload.size
-                val ext = entry.name.substringAfterLast('.', "").lowercase(Locale.ROOT)
-                if (!entry.isDirectory && ext in setOf("ass", "ssa", "srt", "vtt", "smi", "sami")) {
+        var temp: File? = null
+        try {
+            val archive = File.createTempFile("elevate-anissia-", ".zip", ctx.cacheDir)
+            temp = archive
+            archive.writeBytes(bytes)
+            ZipFile(archive).use { zip ->
+                if (zip.size() > MAX_ZIP_ENTRIES)
+                    throw RejectedArchive("Too many entries in this ZIP", "entry_limit")
+                val entries = zip.entries()
+                val names = HashSet<String>()
+                while (entries.hasMoreElements()) {
+                    currentCoroutineContext().ensureActive()
+                    val entry = entries.nextElement()
+                    trace.event("ZIP_ENTRY", "index=${++count} key=${AnissiaTrace.titleKey(entry.name)} directory=${entry.isDirectory} size=${entry.size} compressed=${entry.compressedSize}")
+                    if (entry.isDirectory) continue
+                    val ext = entry.name.substringAfterLast('.', "").lowercase(Locale.ROOT)
+                    if (!supportsSubtitleExtension(ext)) {
+                        val kind = when (ext) {
+                            "exe", "msi", "apk" -> "installer"
+                            "otf", "ttf", "woff", "woff2" -> "font"
+                            else -> "unsupported"
+                        }
+                        trace.event("ZIP_ENTRY_SKIP", "index=$count reason=$kind opened=false")
+                        continue
+                    }
+                    if (!names.add(entry.name))
+                        throw RejectedArchive("Duplicate subtitle filename in this ZIP", "duplicate_entry")
+                    // Use metadata only for early rejection; still cap bytes actually read.
+                    val remaining = MAX_EXPANDED - expanded
+                    if (entry.size > remaining.toLong()) throw SizeLimit()
+                    val payload = zip.getInputStream(entry).use { bounded(it, remaining) }
+                    if (entry.size != payload.size.toLong() ||
+                        CRC32().apply { update(payload) }.value != entry.crc)
+                        throw RejectedArchive("A subtitle entry in this ZIP is damaged", "entry_integrity")
+                    expanded += payload.size
                     val subtitle = textSubtitle(payload)
                     if (subtitle != null) {
                         trace.event("ZIP_ENTRY_VALID", "index=$count evidence=${AnissiaEpisodeEvidence.fileSpans(entry.name).take(6)} bytes=${payload.size} input=$ext output=${subtitle.first}")
                         candidates += entry.name to subtitle
                     } else trace.event("ZIP_ENTRY_SKIP", "index=$count reason=invalid_subtitle format=$ext")
-                } else if (!entry.isDirectory) {
-                    val kind = when (ext) {
-                        "exe", "msi", "apk" -> "installer"
-                        "otf", "ttf", "woff", "woff2" -> "font"
-                        else -> "unsupported"
-                    }
-                    trace.event("ZIP_ENTRY_SKIP", "index=$count reason=$kind bytes=${payload.size}")
                 }
-                zip.closeEntry()
             }
+        } catch (_: SizeLimit) {
+            throw RejectedArchive("Subtitle entries in this ZIP exceed 40 MiB", "expanded_limit")
+        } catch (e: IOException) {
+            trace.failure("ZIP_READ_FAILED", e)
+            throw RejectedArchive("Could not read the subtitle ZIP", "unreadable_archive")
+        } catch (e: IllegalArgumentException) {
+            trace.failure("ZIP_READ_FAILED", e)
+            throw RejectedArchive("Could not read the subtitle ZIP", "unreadable_archive")
+        } finally {
+            temp?.let { if (!it.delete()) trace.event("ZIP_TEMP_CLEANUP_FAILED") }
         }
         trace.event("SUBTITLE_ARCHIVE", "entries=$count expanded=$expanded candidates=${candidates.size}")
         if (candidates.size == 1) {
@@ -302,7 +342,7 @@ private object AnissiaFiles {
         if (matched.isEmpty() && episode != null && candidates.isNotEmpty() &&
             candidates.all { AnissiaEpisodeEvidence.fileSpans(it.first).isNotEmpty() }) {
             trace.event("ZIP_EPISODE_MISMATCH", "episode=$episode candidates=${candidates.size}")
-            throw RejectedArchive("No subtitles for episode $episode in this ZIP")
+            throw RejectedArchive("No subtitles for episode $episode in this ZIP", "episode_mismatch")
         }
         // Keep different cuts of the same episode selectable. Do not guess from ZIP order.
         val distinct = if (matched.size < 2) matched else matched.distinctBy { digest(it.second.second) }
@@ -492,7 +532,7 @@ private object AnissiaFiles {
             } catch (e: Exception) {
                 if (!isArchive(payload)) throw e
                 trace.failure("ZIP_READ_FAILED", e)
-                throw RejectedArchive()
+                throw RejectedArchive("Could not read the subtitle ZIP", "unreadable_archive")
             } ?: if (isArchive(payload)) throw RejectedArchive() else return@withContext null
             store(ctx, material, key, hit.creator, request, hit, trace).also { trace.event("CACHE_STORE", "format=${material.first} bytes=${material.second.size}") }
         }
@@ -549,7 +589,7 @@ private object AnissiaFiles {
                 }
                 if (seen.add(hash)) publish(listOf(sub)) else trace.event("AUTO_SKIP", "reason=duplicate_content")
             } catch (e: CancellationException) { throw e }
-            catch (_: RejectedArchive) { trace.event("AUTO_SKIP", "reason=archive_requires_review") }
+            catch (e: RejectedArchive) { trace.event("AUTO_SKIP", "reason=archive_requires_review detail=${e.reason}") }
             catch (e: Exception) { trace.failure("AUTO_DOWNLOAD_FAILED", e) }
         }
     }
@@ -583,8 +623,13 @@ private object AnissiaFiles {
                         next = ElevateAnissiaSearch.webUrl(target) ?: run { trace.event("DOWNLOAD_RESULT", "reason=invalid_redirect"); return@withContext null }
                     } else {
                         if (code !in 200..299) { trace.event("DOWNLOAD_RESULT", "reason=http status=$code"); return@withContext null }
-                        if (conn.contentLength > MAX_BYTES) { trace.event("DOWNLOAD_RESULT", "reason=size_limit"); return@withContext null }
-                        val bytes = conn.inputStream.use { bounded(it, MAX_BYTES) }
+                        val bytes = try {
+                            if (conn.contentLength > MAX_BYTES) throw SizeLimit()
+                            conn.inputStream.use { bounded(it, MAX_BYTES) }
+                        } catch (_: SizeLimit) {
+                            trace.event("DOWNLOAD_RESULT", "reason=size_limit")
+                            throw RejectedArchive("Subtitle download exceeds 20 MiB", "download_limit")
+                        }
                         trace.event("DOWNLOAD_RESULT", "mode=browser bytes=${bytes.size}")
                         val material = unpack(bytes, ctx, request, creator, strict = hit != null, trace = trace, choose = choose) ?: return@withContext null
                         val key = hit?.let { cacheKey(it, request) } ?: digest(material.second)
@@ -837,7 +882,7 @@ internal class ElevateAnissiaPicker(
                     if (subtitle != null) finish(subtitle) else { trace.event("APPLY_WEB_FALLBACK", "browserHit=${hit.browser}"); openWeb(hit.page, hit) }
                 } catch (e: CancellationException) { trace.event("APPLY_CANCEL", "serial=$id"); throw e }
                 catch (e: AnissiaFiles.RejectedArchive) {
-                    trace.event("APPLY_ARCHIVE_REJECTED", "reason=no_unique_valid_subtitle")
+                    trace.event("APPLY_ARCHIVE_REJECTED", "reason=${e.reason}")
                     if (active() && id == serial) toast(e.notice)
                 }
                 catch (e: Exception) {
@@ -1291,7 +1336,7 @@ internal class ElevateAnissiaPicker(
                 val fileName = URLUtil.guessFileName(downloadUrl, disposition, mime)
                 val ext = fileName.substringAfterLast('.').lowercase(Locale.ROOT)
                 // A downloaded item must be a subtitle or ZIP. Never install or open other files.
-                if (ext !in setOf("ass", "ssa", "srt", "vtt", "smi", "sami", "zip") &&
+                if (ext != "zip" && !AnissiaFiles.supportsSubtitleExtension(ext) &&
                     mime?.substringBefore(';') !in setOf("application/zip", "application/octet-stream", "text/plain")) {
                     webEvent("DOWNLOAD_ABORT", "reason=unsupported_type"); toast(); return@setDownloadListener
                 }
@@ -1304,7 +1349,10 @@ internal class ElevateAnissiaPicker(
                         if (!active() || !window.isShowing) { webEvent("DOWNLOAD_ABORT", "reason=inactive_or_closed"); return@launch }
                         if (subtitle != null) finish(subtitle) else { webEvent("DOWNLOAD_RESULT", "subtitle=false"); toast() }
                     } catch (e: CancellationException) { webEvent("DOWNLOAD_CANCEL"); throw e }
-                    catch (e: AnissiaFiles.RejectedArchive) { if (window.isShowing) toast(e.notice) }
+                    catch (e: AnissiaFiles.RejectedArchive) {
+                        webEvent("DOWNLOAD_REJECTED", "reason=${e.reason}")
+                        if (window.isShowing) toast(e.notice)
+                    }
                     catch (e: Exception) { trace.failure("DOWNLOAD_FAILED", e, "web=$session"); toast() }
                 }
             }
@@ -1322,11 +1370,8 @@ internal class ElevateAnissiaPicker(
                 if (!cleaned && web.viewTreeObserver.isAlive) web.viewTreeObserver.removeOnDrawListener(drawObserver)
                 webEvent("WEB_DISMISS", "active=${active()}")
                 cleanup()
-                if (active() && browser == null) {
-                    if (retryRequested && owner.lifecycle.currentState == Lifecycle.State.RESUMED) {
-                        openWeb(url, hit)
-                    } else dialog?.show()
-                }
+                if (retryRequested && active() && browser == null &&
+                    owner.lifecycle.currentState == Lifecycle.State.RESUMED) openWeb(url, hit)
             }
             // Post once the view is attached. Renderer probes must never gate navigation.
             val load = Runnable {
@@ -1356,10 +1401,7 @@ internal class ElevateAnissiaPicker(
                 }
             }
             initialLoad = load
-            stage = "HIDE_SEARCH"
-            webEvent("WEB_STAGE", "stage=$stage")
-            // Avoid two competing fullscreen dialog windows and restore the search on Back.
-            dialog?.hide()
+            // Keep the existing picker under the modal so neither handoff reveals playback.
             stage = "SHOW_DIALOG"
             webEvent("WEB_STAGE", "stage=$stage")
             window.show()
@@ -1376,10 +1418,7 @@ internal class ElevateAnissiaPicker(
             trace.failure("WEB_OPEN_FAILED", e, "web=$session stage=$stage")
             runCatching { createdWindow?.dismiss() }
             cleanup()
-            if (active()) {
-                dialog?.show()
-                toast()
-            }
+            if (active()) toast()
         }
     }
 }
