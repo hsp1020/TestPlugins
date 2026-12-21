@@ -359,11 +359,11 @@ private object AnissiaFiles {
     }
 
     data class Choice(val label: String, val creator: String,
-        val hit: ElevateAnissiaSearch.Hit? = null, val file: File? = null, val source: String = "")
+        val hit: ElevateAnissiaSearch.Hit? = null, val file: File? = null, val source: String = "", val hash: String = "")
 
     private fun fresh(file: File) = file.isFile && System.currentTimeMillis() - file.lastModified() in 0 until TTL
 
-    suspend fun bundleChoices(ctx: Context, request: ElevateAnissiaSearch.Request): List<Choice> =
+    suspend fun episodeChoices(ctx: Context, request: ElevateAnissiaSearch.Request): List<Choice> =
         withContext(Dispatchers.IO) {
             val episode = request.episode ?: return@withContext emptyList<Choice>()
             val prefix = episodePrefix(request, episode)
@@ -371,16 +371,23 @@ private object AnissiaFiles {
             folder.listFiles().orEmpty().mapNotNull { marker ->
                 if (!marker.name.startsWith(prefix) || !marker.name.endsWith(".json") || !fresh(marker))
                     return@mapNotNull null
-                val file = File(folder, marker.name.removeSuffix(".json"))
-                if (!fresh(file)) return@mapNotNull null
                 runCatching {
                     val info = org.json.JSONObject(marker.readText())
-                    Choice(info.getString("label"), info.getString("creator"), file = file, source = info.optString("source"))
+                    // Original ZIP markers point at a sibling with the same basename.
+                    val name = info.optString("file", marker.name.removeSuffix(".json"))
+                    if (File(name).name != name) return@mapNotNull null
+                    val file = File(folder, name)
+                    if (!fresh(file)) return@mapNotNull null
+                    val hash = marker.name.removePrefix(prefix).substringBefore('.')
+                    if (info.has("file") && (file.length() > MAX_EXPANDED || digest(file.readBytes()) != hash))
+                        return@mapNotNull null
+                    Choice(info.getString("label"), info.getString("creator"), file = file,
+                        source = info.optString("source"), hash = hash)
                 }.getOrNull()
-            }.sortedBy { it.label }
+            }.distinctBy { it.hash }.sortedBy { it.label }
         }
 
-    suspend fun bundleTrack(choice: Choice): SubtitleData? = withContext(Dispatchers.IO) {
+    suspend fun cachedChoiceTrack(choice: Choice): SubtitleData? = withContext(Dispatchers.IO) {
         choice.file?.takeIf(::fresh)?.let { track(it, choice.creator) }
     }
 
@@ -395,7 +402,8 @@ private object AnissiaFiles {
         file.setLastModified(System.currentTimeMillis())
     }
 
-    private fun store(ctx: Context, content: Pair<String, ByteArray>, key: String, creator: String): SubtitleData {
+    private fun store(ctx: Context, content: Pair<String, ByteArray>, key: String, creator: String,
+        request: ElevateAnissiaSearch.Request, hit: ElevateAnissiaSearch.Hit?, trace: AnissiaTrace): SubtitleData {
         val folder = dir(ctx)
         val file = File(folder, "$key.${content.first}")
         synchronized(this) {
@@ -403,11 +411,51 @@ private object AnissiaFiles {
             val cutoff = System.currentTimeMillis() - TTL
             folder.listFiles()?.filter { it != file && it.lastModified() < cutoff }?.forEach { it.delete() }
         }
+        indexFile(file, digest(content.second), request, creator, hit, trace)
         return track(file, creator)
     }
 
-    suspend fun cachedTrack(ctx: Context, hit: ElevateAnissiaSearch.Hit, request: ElevateAnissiaSearch.Request, trace: AnissiaTrace): SubtitleData? =
-        withContext(Dispatchers.IO) { cached(ctx, cacheKey(hit, request))?.let { track(it, hit.creator) }.also { trace.event("CACHE_LOOKUP", "hit=${it != null} browser=true") } }
+    private fun sourceKey(hit: ElevateAnissiaSearch.Hit, request: ElevateAnissiaSearch.Request) =
+        hit.url?.let { digest(it.toByteArray()) } ?: cacheKey(hit, request)
+
+    private fun indexFile(file: File, hash: String, request: ElevateAnissiaSearch.Request,
+        creator: String, hit: ElevateAnissiaSearch.Hit?, trace: AnissiaTrace): Choice {
+        val label = hit?.label?.removeSuffix(" · Website") ?: request.title
+        val source = hit?.let { sourceKey(it, request) }.orEmpty()
+        val choice = Choice(label, creator, file = file, source = source, hash = hash)
+        val episode = request.episode ?: return choice
+        if (request.movie) return choice
+        // Link the validated payload without copying it or extending its seven-day TTL.
+        val marker = File(file.parentFile, episodePrefix(request, episode) + hash + ".json")
+        runCatching {
+            val info = org.json.JSONObject().put("file", file.name).put("creator", creator)
+                .put("source", source).put("label", label)
+            synchronized(this) {
+                write(marker, info.toString().toByteArray())
+                marker.setLastModified(file.lastModified())
+            }
+        }.onFailure { trace.failure("EPISODE_INDEX_FAILED", it) }
+        return choice
+    }
+
+    suspend fun resolveChoices(ctx: Context, request: ElevateAnissiaSearch.Request,
+        hits: List<ElevateAnissiaSearch.Hit>, local: List<Choice>, trace: AnissiaTrace): List<Choice> =
+        withContext(Dispatchers.IO) {
+            val known = local.mapTo(hashSetOf()) { it.hash }
+            val sources = local.mapTo(hashSetOf()) { it.source }
+            hits.mapNotNull { hit ->
+                currentCoroutineContext().ensureActive()
+                if (sourceKey(hit, request) in sources) return@mapNotNull null
+                val file = cached(ctx, cacheKey(hit, request))
+                    ?: hit.previousWebsite?.let { cached(ctx, cacheKey(it, request)) }
+                trace.event("CACHE_LOOKUP", "hit=${file != null} browser=${hit.browser} link=${SubtitleDiagnostics.key(hit.url)}")
+                if (file == null) return@mapNotNull Choice(hit.label, hit.creator, hit = hit)
+                val hash = runCatching { digest(file.readBytes()) }.getOrNull()
+                    ?: return@mapNotNull Choice(hit.label, hit.creator, hit = hit)
+                if (!known.add(hash)) return@mapNotNull null
+                indexFile(file, hash, request, hit.creator, hit, trace)
+            }.sortedBy { it.file == null }
+        }
 
     suspend fun direct(ctx: Context, hit: ElevateAnissiaSearch.Hit, request: ElevateAnissiaSearch.Request,
         trace: AnissiaTrace, choose: suspend (List<String>) -> Int): SubtitleData? =
@@ -440,18 +488,18 @@ private object AnissiaFiles {
                 trace.failure("ZIP_READ_FAILED", e)
                 throw RejectedArchive()
             } ?: if (isArchive(payload)) throw RejectedArchive() else return@withContext null
-            store(ctx, material, key, hit.creator).also { trace.event("CACHE_STORE", "format=${material.first} bytes=${material.second.size}") }
+            store(ctx, material, key, hit.creator, request, hit, trace).also { trace.event("CACHE_STORE", "format=${material.first} bytes=${material.second.size}") }
         }
 
     suspend fun automatic(ctx: Context, request: ElevateAnissiaSearch.Request, online: Boolean,
         trace: AnissiaTrace, publish: suspend (List<SubtitleData>) -> Unit) = withContext(Dispatchers.IO) {
         val seen = hashSetOf<String>()
         val sources = hashSetOf<String>()
-        val local = bundleChoices(ctx, request).mapNotNull { choice ->
-            val file = choice.file ?: return@mapNotNull null
-            val sub = bundleTrack(choice) ?: return@mapNotNull null
+        val indexed = episodeChoices(ctx, request)
+        val local = indexed.mapNotNull { choice ->
+            val sub = cachedChoiceTrack(choice) ?: return@mapNotNull null
             sources.add(choice.source)
-            seen.add(file.nameWithoutExtension.substringAfterLast('-'))
+            seen.add(choice.hash)
             sub
         }
         trace.event("AUTO_CACHE", "hits=${local.size} online=$online")
@@ -459,9 +507,15 @@ private object AnissiaFiles {
         if (!online) return@withContext
 
         val hits = ElevateAnissiaSearch.search(request, request.title, trace)
-        for (hit in hits) {
+        for (choice in resolveChoices(ctx, request, hits, indexed, trace)) {
             currentCoroutineContext().ensureActive()
             if (!ElevateFeaturePrefs.enabled(ctx, ElevateFeature.ANISSIA_SUBTITLES)) break
+            val hit = choice.hit
+            if (hit == null) {
+                val sub = cachedChoiceTrack(choice) ?: continue
+                if (seen.add(choice.hash)) publish(listOf(sub))
+                continue
+            }
             val url = hit.url
             val reason = when {
                 hit.browser -> "browser"
@@ -527,7 +581,7 @@ private object AnissiaFiles {
                         trace.event("DOWNLOAD_RESULT", "mode=browser bytes=${bytes.size}")
                         val material = unpack(bytes, ctx, request, creator, strict = hit != null, trace = trace, choose = choose) ?: return@withContext null
                         val key = hit?.let { cacheKey(it, request) } ?: digest(material.second)
-                        return@withContext store(ctx, material, key, creator).also { trace.event("CACHE_STORE", "format=${material.first} bytes=${material.second.size}") }
+                        return@withContext store(ctx, material, key, creator, request, hit, trace).also { trace.event("CACHE_STORE", "format=${material.first} bytes=${material.second.size}") }
                     }
                 } finally { conn.disconnect() }
             }
@@ -687,18 +741,19 @@ internal class ElevateAnissiaPicker(
             setBusy(true)
             searchJob = scope.launch {
                 try {
+                    val local = if (!explicitYear && value == request.title) AnissiaFiles.episodeChoices(ctx, request) else emptyList()
                     if (!explicitYear && value == request.title) {
-                        val local = AnissiaFiles.bundleChoices(ctx, request)
                         if (id != serial || !active()) return@launch
-                        trace.event("ZIP_CACHE_LOOKUP", "episode=${request.episode} hits=${local.size}")
+                        trace.event("EPISODE_CACHE_LOOKUP", "episode=${request.episode} hits=${local.size}")
                         if (local.isNotEmpty()) {
                             adapter.addAll(local)
                             setBusy(false)
                         }
                     }
                     val hits = ElevateAnissiaSearch.search(request.copy(year = if (explicitYear) year else request.year, explicitYear = explicitYear), value, trace.child("search-$id"))
+                    val rows = AnissiaFiles.resolveChoices(ctx, request, hits, local, trace)
                     if (id != serial || !active()) { trace.event("SEARCH_ABORT", "serial=$id reason=stale_or_inactive"); return@launch }
-                    adapter.addAll(hits.map { AnissiaFiles.Choice(it.label, it.creator, hit = it) })
+                    adapter.addAll(rows)
                     trace.event("SEARCH_COMPLETE", "serial=$id hits=${hits.size} browser=${hits.count { it.browser }}")
                 } catch (e: CancellationException) { trace.event("SEARCH_CANCEL", "serial=$id"); throw e }
                 catch (e: Exception) {
@@ -762,13 +817,13 @@ internal class ElevateAnissiaPicker(
             applyJob = scope.launch {
                 try {
                     if (hit == null) {
-                        val local = AnissiaFiles.bundleTrack(choice)
+                        val local = AnissiaFiles.cachedChoiceTrack(choice)
                         if (active() && id == serial) {
                             if (local != null) finish(local) else toast()
                         }
                         return@launch
                     }
-                    val subtitle = if (hit.browser) AnissiaFiles.cachedTrack(ctx, hit, request, trace)
+                    val subtitle = if (hit.browser) null
                         else AnissiaFiles.direct(ctx, hit, request, trace, ::chooseSubtitle)
                     if (!active() || id != serial) { trace.event("APPLY_ABORT", "reason=stale_or_inactive"); return@launch }
                     if (subtitle != null) finish(subtitle) else { trace.event("APPLY_WEB_FALLBACK", "browserHit=${hit.browser}"); openWeb(hit.page, hit) }

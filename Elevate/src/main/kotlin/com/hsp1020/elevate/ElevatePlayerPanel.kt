@@ -836,15 +836,55 @@ internal class ElevatePlayerPanel(
     private fun configureNativeSync() {
         val cueContainer = nativeSync.getChildAt(0)
         val controls = nativeSync.getChildAt(1) as LinearLayout
+        val delay = controls.getChildAt(0) as LinearLayout
+        val actions = controls.getChildAt(1) as LinearLayout
+        val heading = delay.getChildAt(0) as TextView
+        val stepper = offsetInput.parent as LinearLayout
+        controls.removeAllViews()
         nativeSync.removeAllViews()
         nativeSync.orientation = LinearLayout.VERTICAL
-        nativeSync.addView(cueContainer, LinearLayout.LayoutParams(-1, 0, 1f))
-        nativeSync.addView(controls, LinearLayout.LayoutParams(-1, -2))
-        controls.layoutParams = LinearLayout.LayoutParams(-1, -2)
-        // Native controls were weighted to fill the whole fullscreen dialog height.
-        // In the narrow panel they must wrap content; only the cue list grows.
-        controls.getChildAt(0).layoutParams = LinearLayout.LayoutParams(-1, -2).apply {
-            weight = 0f
+        // Divide only the usable panel height, after the seek bar inset.
+        nativeSync.addView(cueContainer, LinearLayout.LayoutParams(-1, 0, .60f))
+        nativeSync.addView(delay, LinearLayout.LayoutParams(-1, 0, .25f))
+        nativeSync.addView(actions, LinearLayout.LayoutParams(-1, 0, .15f))
+        syncList.setPadding(syncList.paddingLeft, 0, syncList.paddingRight, 0)
+
+        // Keep both native labels on one line to leave space for the stepper.
+        delay.removeView(heading)
+        delay.removeView(offsetHint)
+        val caption = LinearLayout(ctx).apply {
+            gravity = Gravity.CENTER
+            orientation = LinearLayout.HORIZONTAL
+            listOf(heading, offsetHint).forEach { label ->
+                label.setPadding(dp(3), 0, dp(3), 0)
+                label.gravity = Gravity.CENTER
+                label.includeFontPadding = false
+                label.maxLines = 1
+                label.ellipsize = android.text.TextUtils.TruncateAt.END
+                addView(label, LinearLayout.LayoutParams(-2, -1, 1f))
+            }
+        }
+        delay.addView(caption, 0, LinearLayout.LayoutParams(-1, 0, .4f))
+        stepper.layoutParams = LinearLayout.LayoutParams(-1, 0, .6f)
+        for (i in 0 until stepper.childCount) {
+            val child = stepper.getChildAt(i)
+            child.minimumHeight = 0
+            child.setPadding(0, 0, 0, 0)
+            child.layoutParams = LinearLayout.LayoutParams(0, -1, if (child === offsetInput) 2f else 1f)
+        }
+        offsetInput.minHeight = 0
+        offsetInput.includeFontPadding = false
+        for (i in 0 until actions.childCount) {
+            val button = actions.getChildAt(i) as? MaterialButton ?: continue
+            button.minHeight = 0
+            button.minimumHeight = 0
+            button.insetTop = 0
+            button.insetBottom = 0
+            button.setPadding(dp(4), 0, dp(4), 0)
+            button.includeFontPadding = false
+            button.layoutParams = LinearLayout.LayoutParams(0, -1, 1f).apply {
+                setMargins(dp(4), 0, dp(4), 0)
+            }
         }
         fun matchTabTextSize(view: View) {
             if (view is TextView) view.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
@@ -852,7 +892,8 @@ internal class ElevatePlayerPanel(
                 for (i in 0 until view.childCount) matchTabTextSize(view.getChildAt(i))
             }
         }
-        matchTabTextSize(controls)
+        matchTabTextSize(delay)
+        matchTabTextSize(actions)
         syncList.addOnChildAttachStateChangeListener(object : RecyclerView.OnChildAttachStateChangeListener {
             override fun onChildViewAttachedToWindow(view: View) {
                 view.findViewById<TextView>(R.id.subtitle_text)

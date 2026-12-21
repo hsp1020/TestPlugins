@@ -268,6 +268,12 @@ internal object AnissiaEpisodeEvidence {
 
     fun bundled(spans: List<Span>): Boolean = spans.any { it.multiple } || spans.distinct().size > 1
 
+    // Only a standalone episode label can inherit the title of its enclosing article.
+    fun episodeOnly(label: String, episode: Int, season: Int?): Boolean {
+        val text = normalized(label).trim()
+        return (term.matches(text) || coordinate.matches(text)) && single(spans(text), episode, season)
+    }
+
     fun single(spans: List<Span>, episode: Int?, season: Int? = null): Boolean =
         spans.singleOrNull()?.let { !it.multiple && (episode == null || it.contains(episode, season)) } == true
 }

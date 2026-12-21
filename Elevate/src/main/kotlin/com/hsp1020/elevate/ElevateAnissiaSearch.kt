@@ -173,7 +173,7 @@ internal object ElevateAnissiaSearch {
         val mapping: ElevateAnimeIdResolver.Mapping? = null,
         val sourceSeason: Int? = season, val fallbackYear: Int? = null, val yearSource: String? = null)
     data class Hit(val label: String, val creator: String, val page: String,
-        val url: String?, val browser: Boolean)
+        val url: String?, val browser: Boolean, val previousWebsite: Hit? = null)
     private data class Work(val id: Long, val title: String, val original: String, val year: Int?)
     private data class Maker(val name: String, val site: String, val latest: Int?)
     private fun enc(value: String) = URLEncoder.encode(value, "UTF-8")
@@ -492,6 +492,14 @@ internal object ElevateAnissiaSearch {
             trace.event("PAGE_TITLE", "page=${seen.size} final=${SubtitleDiagnostics.key(page)} heading=${AnissiaTrace.titleKey(heading)} " +
                 "document=${AnissiaTrace.titleKey(doc.title())} matches=${postTitles.map { AnissiaTrace.titleKey(it) }} episode=$pageMatches")
             if (pageMatches && matchingPage == null) matchingPage = page
+            // Accept split evidence only inside the body of the same, uniquely titled
+            // article. A sidebar, comment or neighbouring post must never inherit it.
+            val article = doc.select("article").singleOrNull()
+            val articleTitle = article?.select(".post-title, .entry-title, [itemprop=headline], h1")?.singleOrNull()?.text()
+            val verifiedBody = if (episode != null && !articleTitle.isNullOrBlank() &&
+                titleOk(articleTitle) && AnissiaEpisodeEvidence.spans(articleTitle).isEmpty()) {
+                article?.select(".post-body, .entry-content, [itemprop=articleBody]")?.singleOrNull()
+            } else null
             var offered = 0
             var protectedOffered = 0
             var wrongEpisode = 0
@@ -499,7 +507,7 @@ internal object ElevateAnissiaSearch {
             var ambiguousBundle = 0
             var unverified = 0
             val before = result.size
-            fun offer(url: String, label: String, browser: Boolean = false) {
+            fun offer(url: String, label: String, browser: Boolean = false, inPost: Boolean = false) {
                 offered++
                 if (browser) protectedOffered++
                 val file = filename(url)
@@ -517,9 +525,12 @@ internal object ElevateAnissiaSearch {
                     (archive && evidence.isNotEmpty() && matches)
                 if (episode != null && AnissiaEpisodeEvidence.bundled(evidence) && !archive) { combined++; decision("combined"); return }
                 if (bundled && episode != null && !fileMatches) { ambiguousBundle++; decision("ambiguousBundle"); return }
-                val verified = pageMatches || (titleOk("$name $file") && (episode == null || fileMatches))
+                val samePost = inPost && episode != null && fileMatches &&
+                    AnissiaEpisodeEvidence.episodeOnly(label, episode, season) &&
+                    AnissiaEpisodeEvidence.matchesSeason(label, season)
+                val verified = pageMatches || samePost || (titleOk("$name $file") && (episode == null || fileMatches))
                 if (!verified) { unverified++; decision("unverified"); return }
-                decision(if (url in result) "duplicate" else if (browser) "browser" else "direct")
+                decision(if (url in result) "duplicate" else if (browser) "browser" else if (samePost) "article_episode" else "direct")
                 result.putIfAbsent(url, Hit(name, maker.name, page, if (browser) null else url, browser))
             }
             // This identifies a site-provided download control, not a downloadable URL.
@@ -533,7 +544,8 @@ internal object ElevateAnissiaSearch {
             doc.select("a[href]").forEach { a ->
                 val url = absolute(page, a.absUrl("href").ifBlank { a.attr("href") }) ?: return@forEach
                 val text = a.text().ifBlank { a.selectFirst("img[alt]")?.attr("alt").orEmpty() }
-                if (isFile(url)) offer(url, text)
+                if (isFile(url)) offer(url, text, inPost = verifiedBody != null &&
+                    a.parents().contains(verifiedBody) && a.closest("aside, nav, footer, .comments, .comment") == null)
                 else if (sameSite(maker.site, url)) {
                     // A category/search link can lead to the episode even when the caption points to the newest one.
                     val category = Uri.parse(url).path.orEmpty().contains("search", true) &&
@@ -565,9 +577,14 @@ internal object ElevateAnissiaSearch {
         trace.event("MAKER_RESULT", "host=${AnissiaTrace.host(maker.site)} episode=$episode pages=${seen.size} failed=$failedPages rows=${result.size} fallback=${result.isEmpty()} verifiedPost=${matchingPage != null} deadline=${System.nanoTime() >= deadline} queued=${queue.size}")
         // A registered creator is still a valid user-selectable source when attachment extraction fails.
         // Never pretend that a file was found: open the verified post or the registered blog.
-        return result.values.take(12).ifEmpty {
-            val label = work.title + (if (matchingPage != null) episode?.let { " · E$it" }.orEmpty() else "") + " · Website"
-            listOf(Hit(label, maker.name, matchingPage ?: maker.site, null, true))
+        val label = work.title + (if (matchingPage != null) episode?.let { " · E$it" }.orEmpty() else "") + " · Website"
+        val website = Hit(label, maker.name, matchingPage ?: maker.site, null, true)
+        // Older versions cached a manual download under the website result. Reuse
+        // that identity only when this creator has one unambiguous candidate.
+        return when (result.size) {
+            0 -> listOf(website)
+            1 -> listOf(result.values.first().copy(previousWebsite = website))
+            else -> result.values.take(12)
         }
     }
 
