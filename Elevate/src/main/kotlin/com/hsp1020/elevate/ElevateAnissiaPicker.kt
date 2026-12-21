@@ -258,9 +258,14 @@ private object AnissiaFiles {
         return ext to text.toByteArray(Charsets.UTF_8)
     }
 
+    class RejectedArchive : Exception()
+
+    private fun isArchive(bytes: ByteArray) = bytes.size >= 4 &&
+        bytes[0] == 'P'.code.toByte() && bytes[1] == 'K'.code.toByte()
+
     private suspend fun unpack(bytes: ByteArray, episode: Int?, season: Int?, strict: Boolean = true, trace: AnissiaTrace): Pair<String, ByteArray>? {
         trace.event("SUBTITLE_EXTRACT_START", "bytes=${bytes.size} season=$season episode=$episode strict=$strict")
-        if (bytes.size < 4 || bytes[0] != 'P'.code.toByte() || bytes[1] != 'K'.code.toByte())
+        if (!isArchive(bytes))
             return textSubtitle(bytes).also { trace.event("SUBTITLE_EXTRACT_RESULT", "archive=false valid=${it != null} format=${it?.first}") }
         val candidates = mutableListOf<Pair<String, Pair<String, ByteArray>>>()
         var expanded = 0
@@ -273,9 +278,18 @@ private object AnissiaFiles {
                 // Count every entry, including fonts; never extract archive paths onto disk.
                 val payload = bounded(zip, MAX_EXPANDED - expanded)
                 expanded += payload.size
-                if (!entry.isDirectory && entry.name.substringAfterLast('.').lowercase(Locale.ROOT) in
-                    setOf("ass", "ssa", "srt", "vtt")) {
-                    textSubtitle(payload)?.let { candidates += entry.name to it }
+                val ext = entry.name.substringAfterLast('.', "").lowercase(Locale.ROOT)
+                if (!entry.isDirectory && ext in setOf("ass", "ssa", "srt", "vtt")) {
+                    val subtitle = textSubtitle(payload)
+                    if (subtitle != null) candidates += entry.name to subtitle
+                    else trace.event("ZIP_ENTRY_SKIP", "index=$count reason=invalid_subtitle format=$ext")
+                } else if (!entry.isDirectory && count <= 12) {
+                    val kind = when (ext) {
+                        "exe", "msi", "apk" -> "installer"
+                        "otf", "ttf", "woff", "woff2" -> "font"
+                        else -> "unsupported"
+                    }
+                    trace.event("ZIP_ENTRY_SKIP", "index=$count reason=$kind bytes=${payload.size}")
                 }
                 zip.closeEntry()
             }
@@ -352,7 +366,17 @@ private object AnissiaFiles {
             val payload = ElevateSubtitleLoader.readBytes(resolved, mapOf("Referer" to hit.page),
                 MAX_BYTES, hit.page)
             trace.event("DOWNLOAD_RESULT", "mode=direct bytes=${payload.size}")
-            val material = unpack(payload, request.episode, request.season, trace = trace) ?: return@withContext null
+            // A downloaded ZIP has already passed the site's download flow. Invalid,
+            // ambiguous or oversized archives must never trigger browser navigation.
+            val material = try {
+                unpack(payload, request.episode, request.season, trace = trace)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (!isArchive(payload)) throw e
+                trace.failure("ZIP_READ_FAILED", e)
+                throw RejectedArchive()
+            } ?: if (isArchive(payload)) throw RejectedArchive() else return@withContext null
             store(ctx, material, key, hit.creator).also { trace.event("CACHE_STORE", "format=${material.first} bytes=${material.second.size}") }
         }
 
@@ -601,6 +625,10 @@ internal class ElevateAnissiaPicker(
                     if (!active() || id != serial) { trace.event("APPLY_ABORT", "reason=stale_or_inactive"); return@launch }
                     if (subtitle != null) finish(subtitle) else { trace.event("APPLY_WEB_FALLBACK", "browserHit=${hit.browser}"); openWeb(hit.page, hit) }
                 } catch (e: CancellationException) { trace.event("APPLY_CANCEL", "serial=$id"); throw e }
+                catch (_: AnissiaFiles.RejectedArchive) {
+                    trace.event("APPLY_ARCHIVE_REJECTED", "reason=no_unique_valid_subtitle")
+                    if (active() && id == serial) toast()
+                }
                 catch (e: Exception) {
                     trace.failure("APPLY_FAILED", e)
                     // A direct link may need the site's ordinary download flow.
@@ -732,6 +760,14 @@ internal class ElevateAnissiaPicker(
             var expectedClient: WebViewClient? = null
             var expectedChrome: WebChromeClient? = null
             var visualAck = false
+            var navigation = 0
+            var blankAck = false
+            var scriptAck = false
+            var lastDraw = 0L
+            val drawObserver = android.view.ViewTreeObserver.OnDrawListener {
+                lastDraw = SystemClock.elapsedRealtime()
+            }
+            web.viewTreeObserver.addOnDrawListener(drawObserver)
             fun rendererId() = if (Build.VERSION.SDK_INT >= 29)
                 web.webViewRenderProcess?.let { System.identityHashCode(it) } else null
 
@@ -765,6 +801,9 @@ internal class ElevateAnissiaPicker(
                 if (cleaned) return
                 diagnosticJob?.cancel()
                 mainWatch?.cancel()
+                val nav = ++navigation
+                visualAck = false
+                scriptAck = false
                 val startedAt = SystemClock.elapsedRealtime()
                 val lastTick = java.util.concurrent.atomic.AtomicLong(startedAt)
                 mainWatch = scope.launch(Dispatchers.Default) {
@@ -772,6 +811,11 @@ internal class ElevateAnissiaPicker(
                     for (wait in listOf(7000L, 8000L, 15000L, 20000L, 15000L)) {
                         delay(wait)
                         val gap = SystemClock.elapsedRealtime() - lastTick.get()
+                        if (gap > 6000L && lastTick.get() == startedAt) {
+                            val stack = android.os.Looper.getMainLooper().thread.stackTrace.take(8)
+                                .joinToString("/") { "${it.className}.${it.methodName}" }
+                            webEvent("WEB_UI_STACK", "nav=$nav gapMs=$gap stack=$stack")
+                        }
                         if (gap > 25000L || (gap > 6000L && lastTick.get() == startedAt))
                             webEvent("WEB_MAIN_STALL", "lastStateGapMs=$gap")
                     }
@@ -784,18 +828,31 @@ internal class ElevateAnissiaPicker(
                         if (cleaned || !window.isShowing) break
                         lastTick.set(SystemClock.elapsedRealtime())
                         runCatching {
+                            val now = SystemClock.elapsedRealtime()
+                            webEvent("WEB_PIPELINE", "nav=$nav elapsed=${now-startedAt} lateMs=${now-startedAt-at} renderer=${rendererId()} blankAck=$blankAck scriptAck=$scriptAck visualAck=$visualAck drawAgeMs=${if (lastDraw == 0L) -1L else now-lastDraw} hardware=${web.isHardwareAccelerated} lifecycle=${owner.lifecycle.currentState}")
                             webEvent("WEB_STATE", "afterMs=$at host=${AnissiaTrace.host(web.url)} originalHost=${AnissiaTrace.host(web.originalUrl)} progress=${web.progress} attached=${web.isAttachedToWindow} shown=${web.isShown} focused=${web.hasWindowFocus()} size=${web.width}x${web.height} contentHeight=${web.contentHeight} requests=${resourceCount.get()} documents=${documentRequests.get()} errors=${resourceErrors.get()} starts=$pageStarts visible=$pageVisible finishes=$pageFinishes clientSame=${if (Build.VERSION.SDK_INT >= 26) web.webViewClient === expectedClient else null} chromeSame=${if (Build.VERSION.SDK_INT >= 26) web.webChromeClient === expectedChrome else null}")
                         }.onFailure { trace.failure("WEB_STATE_FAILED", it, "web=$session") }
                         // A visual fence tests the current frame (possibly still blank),
                         // independently of whether the network delivered the document.
-                        if (at == 5000L && stalled() && Build.VERSION.SDK_INT >= 23) runCatching {
+                        if (at == 5000L && pageVisible == 0 && pageFinishes == 0 && !pageFailed) runCatching {
                             val sent = SystemClock.elapsedRealtime()
-                            webEvent("WEB_VISUAL_PROBE", "renderer=${rendererId()}")
+                            webEvent("WEB_SCRIPT_PROBE", "nav=$nav progress=$lastProgress")
+                            // Report only document milestones, never page content or addresses.
+                            web.evaluateJavascript("[(document.URL==='about:blank'),document.readyState,!!document.body,performance.timing.responseStart>0,performance.timing.responseEnd>0]") { raw ->
+                                if (cleaned) return@evaluateJavascript
+                                val safe = raw?.takeIf { it.matches(Regex("""\[(true|false),"(loading|interactive|complete)",(true|false),(true|false),(true|false)\]""")) }
+                                if (navigation == nav) scriptAck = safe != null
+                                webEvent("WEB_SCRIPT_ACK", "nav=$nav ms=${SystemClock.elapsedRealtime()-sent} blankReadyBodyResponseStartEnd=${safe ?: "unknown"}")
+                            }
+                        }.onFailure { trace.failure("WEB_SCRIPT_FAILED", it, "web=$session nav=$nav") }
+                        if (at == 5000L && pageVisible == 0 && pageFinishes == 0 && !pageFailed && Build.VERSION.SDK_INT >= 23) runCatching {
+                            val sent = SystemClock.elapsedRealtime()
+                            webEvent("WEB_VISUAL_PROBE", "nav=$nav renderer=${rendererId()}")
                             web.postVisualStateCallback(sent, object : WebView.VisualStateCallback() {
                                 override fun onComplete(requestId: Long) {
                                     if (cleaned) return
-                                    visualAck = true
-                                    webEvent("WEB_VISUAL_ACK", "ms=${SystemClock.elapsedRealtime() - requestId} starts=$pageStarts")
+                                    if (nav == navigation) visualAck = true
+                                    webEvent("WEB_VISUAL_ACK", "nav=$nav ms=${SystemClock.elapsedRealtime() - requestId} starts=$pageStarts")
                                 }
                             })
                         }.onFailure { trace.failure("WEB_VISUAL_PROBE_FAILED", it, "web=$session") }
@@ -869,7 +926,10 @@ internal class ElevateAnissiaPicker(
                     val count = resourceCount.incrementAndGet()
                     if (request.isForMainFrame) documentRequests.incrementAndGet()
                     if (request.isForMainFrame || count <= 12) webEvent("WEB_RESOURCE_REQUEST", "count=$count main=${request.isForMainFrame} host=${AnissiaTrace.host(request.url.toString())}")
-                    return super.shouldInterceptRequest(view, request)
+                    val before = SystemClock.elapsedRealtime()
+                    return super.shouldInterceptRequest(view, request).also {
+                        if (request.isForMainFrame) webEvent("WEB_INTERCEPT_RETURN", "defaultNetwork=${it == null} ms=${SystemClock.elapsedRealtime()-before} tid=${android.os.Process.myTid()}")
+                    }
                 }
                 override fun onPageStarted(view: WebView, url: String?, favicon: android.graphics.Bitmap?) {
                     pageStarts++
@@ -966,6 +1026,7 @@ internal class ElevateAnissiaPicker(
             }
             browser = window
             window.setOnDismissListener {
+                if (!cleaned && web.viewTreeObserver.isAlive) web.viewTreeObserver.removeOnDrawListener(drawObserver)
                 webEvent("WEB_DISMISS", "active=${active()}")
                 cleanup()
                 if (active() && browser == null) {
@@ -995,6 +1056,16 @@ internal class ElevateAnissiaPicker(
                 delay(15000)
                 if (loadPhase.get() < 2) webEvent("WEB_DISPATCH_STALL", "phase=${loadPhase.get()} afterMs=20000")
             }
+            // Non-blocking baseline. A missing reply alone is inconclusive if navigation replaced the document.
+            runCatching {
+                val sent = SystemClock.elapsedRealtime()
+                webEvent("WEB_BLANK_PROBE", "renderer=${rendererId()}")
+                web.evaluateJavascript("1") { value ->
+                    if (cleaned) return@evaluateJavascript
+                    blankAck = value == "1"
+                    webEvent("WEB_BLANK_ACK", "ok=$blankAck ms=${SystemClock.elapsedRealtime()-sent} phase=${loadPhase.get()} starts=$pageStarts")
+                }
+            }.onFailure { trace.failure("WEB_BLANK_FAILED", it, "web=$session") }
             val posted = web.post {
                 loadPhase.set(1)
                 webEvent("WEB_LOAD_CALLBACK", "showing=${window.isShowing} active=${active()}")
