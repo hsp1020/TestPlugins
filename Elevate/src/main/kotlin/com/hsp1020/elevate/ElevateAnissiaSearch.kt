@@ -159,8 +159,6 @@ internal object ElevateAnissiaSearch {
     private const val API = "https://api.anissia.net"
     private const val UA = "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
     private const val MAX_HTML = 2 * 1024 * 1024
-    // Tistory exposes font installers next to subtitle files, also in the raw HTML scan.
-    private val fontArchive = Regex("""(?i)^(?:폰트통|폰트|글꼴|fonts?|font[ _-]?pack)(?:[ _-]*v?[0-9.]+)?\.zip$""")
     private val linkExt = Regex("""(?i)\.(ass|ssa|srt|vtt|zip)(?:[?#]|$)""")
     private val attachment = Regex("""(?i)(?:encodedAttachFileUrl|attachFileUrl)["']?\s*[:=]\s*["']([^"']+)["']""")
     private val directLink = Regex("""(?i)https?://[^\s"'<>\\]+?\.(?:ass|ssa|srt|vtt|zip)(?![\w.])(?:\?[^\s"'<>\\]*)?""")
@@ -468,10 +466,6 @@ internal object ElevateAnissiaSearch {
                 offered++
                 if (browser) protectedOffered++
                 val file = filename(url)
-                if (fontArchive.matches(file.trim()) || fontArchive.matches(label.trim())) {
-                    trace.event("ATTACHMENT_SKIP", "reason=font_archive")
-                    return
-                }
                 val name = file.takeIf { linkExt.containsMatchIn(it) } ?: label.ifBlank { file.ifBlank { work.title } }
                 val evidence = AnissiaEpisodeEvidence.spans(file).ifEmpty { AnissiaEpisodeEvidence.spans(label) }
                 val matches = AnissiaEpisodeEvidence.match(evidence, episode, season)
