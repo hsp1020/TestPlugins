@@ -905,7 +905,15 @@ internal class ElevateAnissiaPicker(
         }
         try {
             webEvent("WEB_STAGE", "stage=$stage")
-            val window = Dialog(fragment.requireActivity(), R.style.DialogFullscreenPlayer)
+            val window = object : Dialog(fragment.requireActivity(), R.style.DialogFullscreenPlayer) {
+                var navigateBack: (() -> Boolean)? = null
+
+                // The platform Dialog routes both its system callback and legacy Back here.
+                @Suppress("DEPRECATION", "OVERRIDE_DEPRECATION")
+                override fun onBackPressed() {
+                    if (navigateBack?.invoke() != true) super.onBackPressed()
+                }
+            }
             createdWindow = window
             stage = "WEBVIEW_CREATE"
             webEvent("WEB_STAGE", "stage=$stage")
@@ -1296,10 +1304,14 @@ internal class ElevateAnissiaPicker(
                     catch (e: Exception) { trace.failure("DOWNLOAD_FAILED", e, "web=$session"); toast() }
                 }
             }
-            window.setOnKeyListener { _, keyCode, event ->
-                if (keyCode == KeyEvent.KEYCODE_BACK && event.action == KeyEvent.ACTION_UP && web.canGoBack()) {
+            window.navigateBack = {
+                if (cleaned || rendererGone) {
+                    false
+                } else if (web.canGoBack()) {
                     webEvent("WEB_BACK"); watchNavigation(); web.goBack(); true
-                } else false
+                } else {
+                    webEvent("WEB_BACK_CLOSE", "reason=no_history"); false
+                }
             }
             browser = window
             window.setOnDismissListener {
