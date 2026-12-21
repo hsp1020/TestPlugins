@@ -309,7 +309,8 @@ internal object ElevateSubtitleLoader {
         else constructor.newInstance(format, null)
     }
 
-    private suspend fun decode(bytes: ByteArray): Prepared = try {
+    private suspend fun decode(input: ByteArray): Prepared = try {
+        val bytes = if (ElevateSami.enabled) withContext(Dispatchers.Default) { ElevateSami.convert(input) ?: input } else input
         val preview = bytes.copyOfRange(0, minOf(bytes.size, 256)).toString(Charsets.UTF_8)
         check(!preview.contains("<html", true)) { "Unexpected HTML" }
         val type = ElevateSubtitleTranslation.subtitleMime(bytes)

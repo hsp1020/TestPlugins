@@ -73,7 +73,7 @@ internal class AssDrawingFix(private val application: Application) : Application
             } ?: 0
 
         private fun warn(path: String, failure: Throwable? = null) {
-            Log.w("ElevateAssDrawing", "Native ASS filter unavailable: " + path, failure)
+            Log.w("ElevateAssDrawing", "Native subtitle filter unavailable: " + path, failure)
         }
     }
 
@@ -92,8 +92,9 @@ internal class AssDrawingFix(private val application: Application) : Application
         override fun getCueReplacementBehavior(): Int = original.getCueReplacementBehavior()
 
         private fun filtered(data: ByteArray, offset: Int, length: Int): ByteArray? =
-            if (!gate.allows()) null else try {
-                AssDrawingFilter.filter(data, offset, length, sampleColumns)
+            if (!gate.active) null else try {
+                (if (original is CustomDecoder) ElevateSami.convert(data, offset, length) else null)
+                    ?: if (enabled) AssDrawingFilter.filter(data, offset, length, sampleColumns) else null
             } catch (_: Exception) { null }
 
         override fun parse(data: ByteArray, outputOptions: SubtitleParser.OutputOptions,
@@ -134,7 +135,7 @@ internal class AssDrawingFix(private val application: Application) : Application
 
         override fun createDecoder(format: Format): SubtitleDecoder {
             val decoder = original.createDecoder(format)
-            if (gate.allows() && decoder is DelegatingSubtitleDecoder) {
+            if (gate.active && (enabled || ElevateSami.enabled) && decoder is DelegatingSubtitleDecoder) {
                 try {
                     val member = parserField
                     val parser = member?.get(decoder)
@@ -177,6 +178,7 @@ internal class AssDrawingFix(private val application: Application) : Application
                 if (textRendererPresent && !installed) warn("external factory")
             } catch (failure: Exception) { warn("external factory", failure) }
             catch (failure: LinkageError) { warn("external factory", failure) }
+            if (!enabled) return
             try {
                 val seen = Collections.newSetFromMap(IdentityHashMap<MediaSource, Boolean>())
                 val factories = Collections.newSetFromMap(IdentityHashMap<UpdatedDefaultExtractorsFactory, Boolean>())
@@ -248,7 +250,7 @@ internal class AssDrawingFix(private val application: Application) : Application
     }
 
     private fun bind(f: Fragment) {
-        if (!enabled || f !is AbstractPlayerFragment<*>) return
+        if ((!enabled && !ElevateSami.enabled) || f !is AbstractPlayerFragment<*>) return
         val host = ElevatePlayerCallbacks.hostOf(f) ?: return
         if (host.callbacks == null) return
         val session = sessions.getOrPut(f) { Session() }
@@ -268,14 +270,18 @@ internal class AssDrawingFix(private val application: Application) : Application
         activity.supportFragmentManager.visitElevateViews { _, f, _ -> bind(f) }
     }
 
-    fun start() {
-        enabled = true
+    fun configure(drawing: Boolean, sami: Boolean) {
+        val running = enabled || ElevateSami.enabled
+        enabled = drawing
+        ElevateSami.enabled = sami
+        if (running) return
         application.registerActivityLifecycleCallbacks(this)
         PipLibraryNavigation.currentPlayerHost()?.let(::use)
     }
 
     fun stop() {
         enabled = false
+        ElevateSami.enabled = false
         application.unregisterActivityLifecycleCallbacks(this)
         owners.forEach { it.supportFragmentManager.unregisterFragmentLifecycleCallbacks(lifecycle) }
         owners.clear()

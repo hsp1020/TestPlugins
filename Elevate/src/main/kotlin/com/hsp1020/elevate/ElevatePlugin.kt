@@ -151,6 +151,11 @@ class ElevatePlugin : Plugin() {
             app = application
             try {
                 val preferences = application.getSharedPreferences(ElevateFeaturePrefs.FILE, Context.MODE_PRIVATE)
+                // Keep SAMI working for users who already enabled Anissia before this switch existed.
+                if (!preferences.contains(ElevateFeature.SMI_SUBTITLES.name)) {
+                    preferences.edit().putBoolean(ElevateFeature.SMI_SUBTITLES.name,
+                        preferences.getBoolean(ElevateFeature.ANISSIA_SUBTITLES.name, false)).apply()
+                }
                 featurePrefs = preferences
                 featureListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
                     val credentialEngine = when (key) {
@@ -406,8 +411,11 @@ class ElevatePlugin : Plugin() {
             nativeRecyclerGuard = null
         }
         val drawingWasEnabled = AssDrawingFix.enabled
-        if (enabled(ElevateFeature.ASS_DRAWING_FIX)) {
-            if (assDrawingFix == null) assDrawingFix = AssDrawingFix(application).also { it.start() }
+        val drawing = enabled(ElevateFeature.ASS_DRAWING_FIX)
+        val sami = enabled(ElevateFeature.SMI_SUBTITLES)
+        if (drawing || sami) {
+            val filters = assDrawingFix ?: AssDrawingFix(application).also { assDrawingFix = it }
+            filters.configure(drawing, sami)
         } else {
             assDrawingFix?.stop()
             assDrawingFix = null
@@ -569,7 +577,7 @@ class ElevatePlugin : Plugin() {
             skipController?.stop()
             skipController = null
         }
-        if (enabled(ElevateFeature.SUBTITLE_LANGUAGE_NAMES) || panelEnabled ||
+        if (enabled(ElevateFeature.SUBTITLE_LANGUAGE_NAMES) || panelEnabled || sami ||
             enabled(ElevateFeature.EXTERNAL_DOWNLOADS) || enabled(ElevateFeature.ANISSIA_SUBTITLES)) {
             if (subtitleLanguageNormalizer == null) {
                 subtitleLanguageNormalizer = SubtitleLanguageNormalizer(application, ::playerPresentation).also { it.start() }

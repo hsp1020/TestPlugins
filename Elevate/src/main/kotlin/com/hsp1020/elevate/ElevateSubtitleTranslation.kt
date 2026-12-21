@@ -208,6 +208,7 @@ internal object ElevateSubtitleTranslation {
     private fun readSourceText(context: Context, bytes: ByteArray, embeddedSource: Boolean): String {
         // Matroska text is UTF-8; do not apply the user's external-file encoding override.
         if (embeddedSource) return checkedText(bytes)
+        ElevateSami.convert(bytes)?.let { return it.toString(Charsets.UTF_8) }
         val forced = androidx.preference.PreferenceManager.getDefaultSharedPreferences(context)
             .getString(context.getString(com.lagradost.cloudstream3.R.string.subtitles_encoding_key), null)
             ?.takeIf { it.isNotBlank() }

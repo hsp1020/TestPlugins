@@ -1059,20 +1059,23 @@ internal class SubtitleLanguageNormalizer(private val application: Application,
         }
     }
 
-    /** Discover external-download [CS-ID] subtitles for offline playback. */
+    /** The host's offline extension list omits SAMI. Never modify its shared deletion rules. */
     private fun scanExternalOfflineSubtitles(vm: PlayerGeneratorViewModel) {
-        if (!ElevateFeaturePrefs.enabled(application, ElevateFeature.EXTERNAL_DOWNLOADS) ||
-            vm.generator !is DownloadFileGenerator) return
+        if (vm.generator !is DownloadFileGenerator) return
+        val sami = ElevateSami.enabled
+        val external = ElevateFeaturePrefs.enabled(application, ElevateFeature.EXTERNAL_DOWNLOADS)
         val meta = vm.state.generatorState?.meta as? ExtractorUri ?: return
-        val id = meta.id ?: return
         val display = meta.displayName ?: return
-        if ("[CS-$id]" !in display) return
         val relative = meta.relativePath ?: return
-        val titlePrefix = display.substringBefore("[CS-$id").trimEnd()
-        val shortPrefix = "$titlePrefix [CS-$id] "
+        val id = meta.id
+        val shortPrefix = if (id != null && "[CS-$id]" in display)
+            display.substringBefore("[CS-$id").trimEnd() + " [CS-$id] " else null
+        if (!sami && (!external || shortPrefix == null)) return
+        val stem = display.substringBeforeLast('.').trim()
+        if (stem.isEmpty()) return
         val numberedSubtitle = Regex("""^(.+?)\s+(\d+)(?:\s*\(.*)?$""")
         val instance = vm.state.instance
-        val key = "$instance:$id:$display"
+        val key = "$instance:$id:$display:$sami:$external"
         if (key == scannedOfflineKey) return
         scannedOfflineKey = key
         val playerFragment = fragment ?: return
@@ -1088,11 +1091,18 @@ internal class SubtitleLanguageNormalizer(private val application: Application,
                 root?.gotoDirectory(relative, createMissingDirectories = false)
                     ?.listFiles().orEmpty().mapNotNull { file ->
                         val name = file.name() ?: return@mapNotNull null
-                        if (!name.startsWith(shortPrefix) ||
-                            listOf(".srt", ".vtt", ".ass", ".ttml").none { name.endsWith(it, true) })
-                            return@mapNotNull null
-                        val label = name.removePrefix(shortPrefix)
-                            .substringBeforeLast('.').trim()
+                        val isSami = sami && (name.endsWith(".smi", true) || name.endsWith(".sami", true))
+                        val base = name.substringBeforeLast('.')
+                        val prefix = when {
+                            isSami && (base.equals(stem, true) || base.startsWith("$stem ", true) ||
+                                base.startsWith("$stem.", true)) -> stem
+                            shortPrefix != null && name.startsWith(shortPrefix) && (isSami ||
+                                (external && listOf(".srt", ".vtt", ".ass", ".ttml").any { name.endsWith(it, true) })) ->
+                                shortPrefix
+                            else -> return@mapNotNull null
+                        }
+                        val label = base.drop(prefix.length).trimStart(' ', '.').trimEnd()
+                            .ifBlank { if (isSami) "SAMI" else "" }
                         val match = numberedSubtitle.matchEntire(label)
                         val language = match?.groupValues?.get(1)?.trim() ?: label
                         if (!isSelectableLabel(language)) return@mapNotNull null
@@ -1104,7 +1114,8 @@ internal class SubtitleLanguageNormalizer(private val application: Application,
                     }
             }
             if (found.isNotEmpty() && fragment === playerFragment && vm.state.instance == instance &&
-                ElevateFeaturePrefs.enabled(application, ElevateFeature.EXTERNAL_DOWNLOADS)) {
+                sami == ElevateSami.enabled &&
+                external == ElevateFeaturePrefs.enabled(application, ElevateFeature.EXTERNAL_DOWNLOADS)) {
                 val existing = vm.state.subtitles.map { it.url }.toSet()
                 val fresh = found.filter { it.url !in existing }
                 if (fresh.isNotEmpty()) {

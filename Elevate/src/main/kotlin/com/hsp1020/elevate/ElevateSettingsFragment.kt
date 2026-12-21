@@ -123,6 +123,8 @@ internal enum class ElevateFeature(
         "Show a native-style PiP player button when PiP is enabled in CloudStream."),
     PIP_SUBTITLES("Playback & Subtitles", "PiP Subtitle Styling",
         "Adjust subtitle scale and placement while in Picture-in-Picture."),
+    SMI_SUBTITLES("Playback & Subtitles", "SMI/SAMI Subtitles",
+        "Convert SAMI subtitles to UTF-8 SRT for playback, Anissia and translation. Reopen the video after changing this setting."),
     SUBTITLE_RETRY("Playback & Subtitles", "Subtitle Referer Retry",
         "Retry selected subtitle downloads after HTTP 403 using the source page or subtitle origin."),
     DOWNLOADED_PLAYER_STABILITY("Stability & Repairs", "Downloaded Player Stability Fix",

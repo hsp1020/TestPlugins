@@ -69,9 +69,6 @@ import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.URI
 import java.net.URL
-import java.nio.ByteBuffer
-import java.nio.charset.Charset
-import java.nio.charset.CodingErrorAction
 import java.security.MessageDigest
 import java.util.Locale
 import java.util.zip.ZipInputStream
@@ -191,23 +188,10 @@ private object AnissiaFiles {
         return out.toByteArray()
     }
 
-    private fun decodeText(bytes: ByteArray): String? {
-        if (bytes.isEmpty()) return null
-        if (bytes.size >= 2 && ((bytes[0] == 0xff.toByte() && bytes[1] == 0xfe.toByte()) ||
-                (bytes[0] == 0xfe.toByte() && bytes[1] == 0xff.toByte())))
-            return bytes.toString(Charsets.UTF_16).removePrefix("\uFEFF")
-        val decoded = runCatching { Charsets.UTF_8.newDecoder()
-            .onMalformedInput(CodingErrorAction.REPORT).onUnmappableCharacter(CodingErrorAction.REPORT)
-            .decode(ByteBuffer.wrap(bytes)).toString() }.getOrNull()
-            ?: runCatching { Charset.forName("MS949").newDecoder()
-                .onMalformedInput(CodingErrorAction.REPORT).onUnmappableCharacter(CodingErrorAction.REPORT)
-                .decode(ByteBuffer.wrap(bytes)).toString() }.getOrNull()
-        return decoded?.removePrefix("\uFEFF")?.takeUnless { '\u0000' in it }
-    }
     private fun textSubtitle(bytes: ByteArray): Pair<String, ByteArray>? {
-        val text = decodeText(bytes) ?: return null
+        val text = ElevateSami.decodeText(bytes) ?: return null
         if (text.trimStart().startsWith("<SAMI", true)) {
-            return AnissiaSami.toSrt(text)?.let { "srt" to it }
+            return ElevateSami.toSrt(text)?.let { "srt" to it }
         }
         val mime = ElevateSubtitleTranslation.subtitleMime(text.toByteArray(Charsets.UTF_8))
         val ext = when {
