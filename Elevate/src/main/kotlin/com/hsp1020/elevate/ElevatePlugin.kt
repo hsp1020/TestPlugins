@@ -1426,6 +1426,9 @@ internal class NativeEpisodeOverlayHook(
                 ?.second?.id ?: selector?.id ?: View.NO_ID
         }
 
+        private fun seasonHeaderHeight(context: Context) =
+            context.dp(if (playerPanelEnabled) ELEVATE_PLAYER_HEADER_DP else 44)
+
         // Reuse CloudStream's native TV season button style instead of a phone Spinner.
         private fun makeTvSeasonSelector(context: Context): View {
             val row = LinearLayout(context).apply {
@@ -1442,6 +1445,15 @@ internal class NativeEpisodeOverlayHook(
                 button.isFocusable = true
                 button.isFocusableInTouchMode = true
                 button.isSelected = season == selectedSeason
+                if (playerPanelEnabled) {
+                    button.layoutParams = button.layoutParams.apply { height = ViewGroup.LayoutParams.MATCH_PARENT }
+                    button.minHeight = 0
+                    button.minimumHeight = 0
+                    button.insetTop = 0
+                    button.insetBottom = 0
+                    button.setPaddingRelative(button.paddingStart, 0, button.paddingEnd, 0)
+                    button.gravity = (button.gravity and Gravity.VERTICAL_GRAVITY_MASK.inv()) or Gravity.CENTER_VERTICAL
+                }
                 button.setOnClickListener {
                     if (selectedSeason != season) {
                         selectedSeason = season
@@ -1472,7 +1484,7 @@ internal class NativeEpisodeOverlayHook(
             )
             spinner.id = View.generateViewId()
             spinner.isFocusable = true
-            spinner.minimumHeight = context.dp(44)
+            spinner.minimumHeight = seasonHeaderHeight(context)
             spinner.background = ColorDrawable(Color.TRANSPARENT)
             val rippleValue = TypedValue()
             if (context.theme.resolveAttribute(
@@ -1505,7 +1517,7 @@ internal class NativeEpisodeOverlayHook(
                     position: Int, convertView: View?, parent: ViewGroup
                 ): View = seasonText(position).apply {
                     setPadding(context.dp(10), 0, context.dp(10), 0)
-                    minimumHeight = context.dp(44)
+                    minimumHeight = seasonHeaderHeight(context)
                     val arrow = AppCompatResources.getDrawable(
                         context, R.drawable.ic_baseline_keyboard_arrow_down_24
                     )?.mutate()
@@ -1587,7 +1599,7 @@ internal class NativeEpisodeOverlayHook(
                 selectorSeasons = seasons
                 title?.let { overlay.removeView(it) }
                 overlay.addView(selector, if (playerPanelEnabled) 1 else titlePosition,
-                    LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, context.dp(44)))
+                    LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, seasonHeaderHeight(context)))
             } else {
                 val position = distinct.indexOfFirst { seasonOf(it) == selectedSeason }
                 if (position >= 0) (selector as? AppCompatSpinner)?.setSelection(position, false)

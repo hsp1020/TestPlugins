@@ -78,6 +78,8 @@ import com.lagradost.cloudstream3.ui.player.SubtitleOffsetItemAdapter
 import com.lagradost.cloudstream3.ui.player.source_priority.QualityDataHelper
 import java.text.Normalizer
 
+internal const val ELEVATE_PLAYER_HEADER_DP = 36
+
 /** Context-aware tabs in the existing native right-side episode overlay. */
 internal class ElevatePlayerPanel(
     private val fragment: GeneratorPlayer,
@@ -185,20 +187,21 @@ internal class ElevatePlayerPanel(
         addView(filters)
     }
     // Keep the native profile selector while centering its label independently of the settings icon.
+    private val panelHeaderHeight = dp(ELEVATE_PLAYER_HEADER_DP)
     private val sourceProfileButton = TextView(ctx).apply {
         setTextColor(textColor)
         setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
         applyElevateNativeFont()
         gravity = Gravity.CENTER
         setPadding(dp(10), 0, dp(10), 0)
-        minimumHeight = dp(44)
+        minimumHeight = panelHeaderHeight
         setOnClickListener { showQualityProfiles() }
         enableTvFocus()
     }
     private val sourceSettingsButton = ImageView(ctx).apply {
         setImageResource(R.drawable.ic_outline_settings_24)
         scaleType = ImageView.ScaleType.CENTER_INSIDE
-        setPadding(dp(10), dp(10), dp(10), dp(10))
+        setPadding(dp(10), dp(6), dp(10), dp(6))
         foreground = androidx.appcompat.content.res.AppCompatResources.getDrawable(
             ctx, R.drawable.outline_drawable_forced
         )
@@ -208,9 +211,9 @@ internal class ElevatePlayerPanel(
     }
     private val sourceActions = FrameLayout(ctx).apply {
         visibility = View.GONE
-        addView(sourceProfileButton, FrameLayout.LayoutParams(-2, dp(44), Gravity.CENTER))
+        addView(sourceProfileButton, FrameLayout.LayoutParams(-2, panelHeaderHeight, Gravity.CENTER))
         addView(sourceSettingsButton, FrameLayout.LayoutParams(
-            dp(44), dp(44), Gravity.END or Gravity.CENTER_VERTICAL
+            dp(44), panelHeaderHeight, Gravity.END or Gravity.CENTER_VERTICAL
         ))
     }
     private val rows = ArrayList<Row>()
@@ -372,7 +375,7 @@ internal class ElevatePlayerPanel(
                     ) as TextView)
                 text.text = value.label
                 styleRow(text, false, true)
-                text.minHeight = dp(if (value.label.isEmpty()) 48 else 36)
+                text.minHeight = if (value.label.isEmpty()) dp(48) else panelHeaderHeight
                 return text
             }
             return bindRow(convertView, parent, position,
@@ -640,11 +643,10 @@ internal class ElevatePlayerPanel(
         gravity = Gravity.CENTER
         applyElevateNativeFont(bold = true)
     }
-    private val subtitleHeaderHeight = dp(36)
     private val syncButton = LinearLayout(ctx).apply {
         gravity = Gravity.CENTER
         orientation = LinearLayout.HORIZONTAL
-        minimumHeight = subtitleHeaderHeight
+        minimumHeight = panelHeaderHeight
         addView(syncBack, LinearLayout.LayoutParams(dp(14), dp(14)))
         addView(syncLabel, LinearLayout.LayoutParams(-2, -1).apply {
             marginStart = dp(4)
@@ -662,7 +664,7 @@ internal class ElevatePlayerPanel(
         setPadding(dp(8), 0, dp(8), 0)
         maxLines = 1
         ellipsize = TextUtils.TruncateAt.END
-        minimumHeight = subtitleHeaderHeight
+        minimumHeight = panelHeaderHeight
         setOnClickListener { showEncodingDialog() }
         enableTvFocus()
     }
@@ -692,16 +694,16 @@ internal class ElevatePlayerPanel(
     private val subtitleTools = LinearLayout(ctx).apply {
         orientation = LinearLayout.HORIZONTAL
         gravity = Gravity.CENTER_VERTICAL
-        addView(encodingButton, LinearLayout.LayoutParams(-2, subtitleHeaderHeight).apply {
+        addView(encodingButton, LinearLayout.LayoutParams(-2, panelHeaderHeight).apply {
             marginEnd = dp(4)
         })
-        addView(subtitleSettingsButton, LinearLayout.LayoutParams(dp(44), subtitleHeaderHeight))
+        addView(subtitleSettingsButton, LinearLayout.LayoutParams(dp(44), panelHeaderHeight))
     }
     private val subtitleActions = FrameLayout(ctx).apply {
         visibility = View.GONE
-        addView(syncButton, FrameLayout.LayoutParams(-2, subtitleHeaderHeight, Gravity.CENTER))
+        addView(syncButton, FrameLayout.LayoutParams(-2, panelHeaderHeight, Gravity.CENTER))
         addView(subtitleTools, FrameLayout.LayoutParams(
-            -2, subtitleHeaderHeight, Gravity.END or Gravity.CENTER_VERTICAL
+            -2, panelHeaderHeight, Gravity.END or Gravity.CENTER_VERTICAL
         ))
     }
     private fun updateSyncHeader(back: Boolean) {
@@ -713,9 +715,9 @@ internal class ElevatePlayerPanel(
     private val body = LinearLayout(ctx).apply {
         orientation = LinearLayout.VERTICAL
         visibility = View.GONE
-        addView(sourceActions, LinearLayout.LayoutParams(-1, dp(44)))
+        addView(sourceActions, LinearLayout.LayoutParams(-1, panelHeaderHeight))
         addView(groupScroll, LinearLayout.LayoutParams(-1, dp(84)))
-        addView(subtitleActions, LinearLayout.LayoutParams(-1, subtitleHeaderHeight))
+        addView(subtitleActions, LinearLayout.LayoutParams(-1, panelHeaderHeight))
         addView(list, LinearLayout.LayoutParams(-1, 0, 1f))
     }
     private var tab = Tab.EPISODES
@@ -1088,7 +1090,35 @@ internal class ElevatePlayerPanel(
         button.gravity = Gravity.CENTER
     }
 
+    private var restoreEpisodeHeader: (() -> Unit)? = null
+
+    private fun compactEpisodeHeader() {
+        val title = episodeTitle ?: return
+        val params = title.layoutParams ?: return
+        if (restoreEpisodeHeader != null) return
+        val originalHeight = params.height
+        val gravity = title.gravity
+        val relative = title.isPaddingRelative
+        val start = title.paddingStart
+        val end = title.paddingEnd
+        val left = title.paddingLeft
+        val right = title.paddingRight
+        val top = title.paddingTop
+        val bottom = title.paddingBottom
+        restoreEpisodeHeader = {
+            title.layoutParams?.let { title.layoutParams = it.apply { height = originalHeight } }
+            title.gravity = gravity
+            if (relative) title.setPaddingRelative(start, top, end, bottom)
+            else title.setPadding(left, top, right, bottom)
+        }
+        title.layoutParams = params.apply { this.height = panelHeaderHeight }
+        title.gravity = (gravity and Gravity.VERTICAL_GRAVITY_MASK.inv()) or Gravity.CENTER_VERTICAL
+        if (relative) title.setPaddingRelative(start, 0, end, 0)
+        else title.setPadding(left, 0, right, 0)
+    }
+
     fun attach() {
+        compactEpisodeHeader()
         styleNativeSpeedup()
         updateAvailableTabs()
         nativeWidth = overlay.layoutParams.width
@@ -1154,6 +1184,8 @@ internal class ElevatePlayerPanel(
         overlay.removeView(tabs)
         overlay.removeView(body)
         overlay.removeView(offlineEpisodeList)
+        restoreEpisodeHeader?.invoke()
+        restoreEpisodeHeader = null
         episodeTitle?.visibility = View.VISIBLE
         episodeList?.visibility = View.VISIBLE
         seasonSelector()?.visibility = View.VISIBLE
