@@ -119,6 +119,7 @@ internal class ElevateAudioTrackSelector(
         if (next != null) main.removeCallbacks(attachRetry)
         val old = player
         if (old != null) {
+            ElevateAudioSelectionTrace.boundary(old, "PLAYER_CHANGE")
             old.removeListener(audioListener)
             ElevateJavaAllocationProfile.traceHook("AudioTrackSelector", "LISTENER_REMOVE", activity, fragment)
         }
@@ -228,6 +229,7 @@ internal class ElevateAudioTrackSelector(
         val episodeId = episode?.id ?: offline?.id
         if (lastInstance == state.instance && lastProvider == name &&
             lastEpisodeId == episodeId) return
+        ElevateAudioSelectionTrace.boundary(player, "EPISODE_CHANGE")
         originJob?.cancel()
         originJob = null
         sourceVersion++
@@ -363,6 +365,7 @@ internal class ElevateAudioTrackSelector(
                 if (activePlayer === sourcePlayer &&
                     audioSelectionChanged(initialParameters, activePlayer.trackSelectionParameters)) {
                     // Never override an audio track manually chosen while metadata was loading.
+                    ElevateAudioSelectionTrace.note(activePlayer, "AUTO_SUPPRESSED", "reason=selection_changed")
                     selected = true
                     activePlayer.removeListener(audioListener)
                     return@launch
@@ -401,6 +404,7 @@ internal class ElevateAudioTrackSelector(
         selected = true
         current.removeListener(audioListener)
         val (group, index) = match
+        ElevateAudioSelectionTrace.automatic(current, group, index)
         current.trackSelectionParameters = current.trackSelectionParameters.buildUpon()
             .setOverrideForType(TrackSelectionOverride(group.mediaTrackGroup, index)).build()
     }
@@ -451,3 +455,148 @@ internal class ElevateAudioTrackSelector(
     override fun onActivityStopped(activity: Activity) = Unit
     override fun onActivitySaveInstanceState(activity: Activity, outState: Bundle) = Unit
 }
+/** Correlates one recent manual action using callbacks already installed by the panel/player. */
+@OptIn(UnstableApi::class)
+internal object ElevateAudioSelectionTrace {
+    private const val TAG = "ElevateAudioSelection"
+    private const val WINDOW_MS = 15_000L
+    private var sequence = 0L
+    private var current: Attempt? = null
+
+    private class Attempt(
+        val id: Long,
+        val player: java.lang.ref.WeakReference<Media3Player>,
+        val instance: Int,
+        val source: Int,
+        val requestedId: String?,
+        val requestedIndex: Int,
+        val before: String,
+        val started: Long,
+        var lastObserved: String? = null
+    )
+
+    private data class FormatRow(
+        val id: String,
+        val group: Int,
+        val index: Int,
+        val language: String,
+        val supported: Boolean,
+        val groupSupported: Boolean,
+        val selected: Boolean
+    ) {
+        fun label() = "g$group/$index:${key(id)}:$language:ok=$supported:selected=$selected"
+    }
+
+    private fun time() = android.os.SystemClock.elapsedRealtime()
+    private fun source(player: Media3Player?) = player?.currentMediaItem?.let(System::identityHashCode) ?: 0
+    private fun key(value: String?) = value?.hashCode()?.toUInt()?.toString(16) ?: "-"
+    private fun language(value: String?) =
+        value?.takeIf { it.length in 1..24 && it.all { c -> c.isLetterOrDigit() || c == '-' || c == '_' } } ?: "-"
+
+    private fun emit(a: Attempt, stage: String, payload: String) {
+        android.util.Log.i(TAG, "attempt=${a.id} stage=$stage ms=${time() - a.started} $payload")
+    }
+
+    private fun formats(player: Media3Player?) = player?.currentTracks?.groups.orEmpty()
+        .filter { it.type == C.TRACK_TYPE_AUDIO }.flatMapIndexed { groupIndex, group ->
+            (0 until group.length).map { i ->
+                val format = group.getTrackFormat(i)
+                FormatRow(format.id?.takeIf { it.isNotBlank() } ?: "cs3:$groupIndex:$i",
+                    groupIndex, i, language(format.language), group.isTrackSupported(i),
+                    group.isSupported, group.isTrackSelected(i))
+            }
+        }
+
+    private fun selected(rows: List<FormatRow>) =
+        rows.filter { it.selected }.joinToString(",") { it.label() }.ifEmpty { "-" }
+
+    private fun overrides(player: Media3Player?): String =
+        player?.trackSelectionParameters?.overrides.orEmpty().entries
+            .filter { it.key.type == C.TRACK_TYPE_AUDIO }
+            .joinToString(",") { "${key(it.key.id)}:${it.value.trackIndices}" }.ifEmpty { "-" }
+
+    private fun preferred(player: Media3Player?) = player?.trackSelectionParameters?.preferredAudioLanguages
+        .orEmpty().joinToString(",") { language(it) }.ifEmpty { "-" }
+
+    fun request(player: Media3Player?, instance: Int, row: Int, id: String?, index: Int?, lang: String?): Long? =
+        runCatching {
+            val rows = formats(player)
+            val before = overrides(player)
+            val a = Attempt(++sequence, java.lang.ref.WeakReference(player), instance, source(player),
+                id, index ?: 0, before, time())
+            current?.takeIf { time() - it.started <= WINDOW_MS }?.let { emit(it, "SUPERSEDED", "next=${a.id}") }
+            current = a
+            emit(a, "REQUEST", "row=$row posMs=${player?.currentPosition ?: -1} source=${a.source} " +
+                "wanted=${key(id)}:${a.requestedIndex}:${language(lang)} selected=${selected(rows)} " +
+                "overrides=$before preferred=${preferred(player)} tracks=${rows.size}")
+            rows.chunked(8).forEachIndexed { part, group ->
+                emit(a, "CANDIDATES", "part=${part + 1} ${group.joinToString(",") { it.label() }}")
+            }
+            a.id
+        }.getOrNull()
+
+    private fun active(): Attempt? {
+        val a = current ?: return null
+        if (time() - a.started <= WINDOW_MS) return a
+        current = null
+        return null
+    }
+
+    fun after(id: Long?, player: Media3Player?, returned: Boolean) {
+        if (id == null) return
+        runCatching {
+            val a = active()?.takeIf { it.id == id } ?: return@runCatching
+            val rows = formats(player)
+            val matches = rows.filter { a.requestedId != null && a.requestedId == it.id && it.index == a.requestedIndex }
+            val now = overrides(player)
+            emit(a, "DISPATCH_RETURN", "returned=$returned idMatches=${matches.size} eligible=${matches.count { it.groupSupported }} " +
+                "supported=${matches.count { it.supported }} overrideChanged=${a.before != now} " +
+                "overrides=$now preferred=${preferred(player)} selected=${selected(rows)}")
+        }
+    }
+
+    fun tracks(player: Media3Player?, instance: Int) {
+        if (current == null) return
+        runCatching {
+            val a = active() ?: return@runCatching
+            if (a.player.get() !== player || a.instance != instance || a.source != source(player)) {
+                emit(a, "SOURCE_CHANGED", "source=${source(player)} instance=$instance")
+                current = null
+                return@runCatching
+            }
+            val rows = formats(player)
+            val applied = a.requestedId != null &&
+                rows.any { it.selected && it.id == a.requestedId && it.index == a.requestedIndex }
+            val payload = "selected=${selected(rows)} match=$applied overrides=${overrides(player)}"
+            if (payload != a.lastObserved) {
+                a.lastObserved = payload
+                emit(a, "TRACKS_CHANGED", payload)
+            }
+        }
+    }
+
+    fun automatic(player: Media3Player, group: Tracks.Group, index: Int) {
+        if (current == null) return
+        runCatching {
+            val format = group.getTrackFormat(index)
+            note(player, "AUTO_OVERRIDE", "id=${key(format.id)} index=$index lang=${language(format.language)}")
+        }
+    }
+
+    fun note(player: Media3Player?, stage: String, payload: String) {
+        if (player == null || current == null) return
+        runCatching {
+            active()?.takeIf { it.player.get() === player }?.let { emit(it, stage, payload) }
+        }
+    }
+
+    fun boundary(player: Media3Player?, stage: String) {
+        if (player == null || current == null) return
+        runCatching {
+            val a = active()?.takeIf { it.player.get() === player } ?: return@runCatching
+            emit(a, stage, "source=${a.source}")
+            if (stage != "SOURCE_REQUEST") current = null
+        }
+    }
+}
+

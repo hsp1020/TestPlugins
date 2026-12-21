@@ -1043,6 +1043,7 @@ internal class ElevatePlayerPanel(
     }
 
     fun onTracksChanged() {
+        ElevateAudioSelectionTrace.tracks(fragment.playerView?.player, vm.state.instance)
         updateAvailableTabs()
         fallbackFromHiddenTab()
         if (tab == Tab.AUDIO && overlay.isShown) renderTracks()
@@ -1164,6 +1165,7 @@ internal class ElevatePlayerPanel(
     }
 
     fun detach() {
+        ElevateAudioSelectionTrace.boundary(fragment.playerView?.player, "PANEL_DETACH")
         restoreNativeSpeedup?.invoke()
         restoreNativeSpeedup = null
         ElevateJavaAllocationProfile.traceHook("ElevatePlayerPanel", "DETACH", fragment.activity, fragment)
@@ -1459,6 +1461,7 @@ internal class ElevatePlayerPanel(
                     val loadLink = ElevateHostAccess.loadLink
                     if (link != currentLink()) EmbeddedSubtitleController.beforeSourceChange(fragment, link)
                     try {
+                        ElevateAudioSelectionTrace.boundary(fragment.playerView?.player, "SOURCE_REQUEST")
                         loadLink.invoke(fragment, link, true)
                     } finally {
                         EmbeddedSubtitleController.afterSourceChange(fragment)
@@ -1530,7 +1533,17 @@ internal class ElevatePlayerPanel(
                     codec.takeIf { it.isNotBlank() }?.uppercase()
                 ).joinToString(" • ")
                 items += Row(label, {
-                    fragment.player.setPreferredAudioTrack(item.language, item.id, item.formatIndex)
+                    val media = fragment.playerView?.player
+                    val attempt = ElevateAudioSelectionTrace.request(
+                        media, vm.state.instance, index + 1, item.id, item.formatIndex, item.language
+                    )
+                    var returned = false
+                    try {
+                        fragment.player.setPreferredAudioTrack(item.language, item.id, item.formatIndex)
+                        returned = true
+                    } finally {
+                        ElevateAudioSelectionTrace.after(attempt, media, returned)
+                    }
                     chosenAudio = item
                     renderTracks()
                 }, selected = index == selectedAudio)
@@ -1547,6 +1560,8 @@ internal class ElevatePlayerPanel(
                     else index.toString()
                 items += Row(title, {
                     if (width > 0 && height > 0) {
+                        ElevateAudioSelectionTrace.note(fragment.playerView?.player,
+                            "VIDEO_REQUEST", "height=$height width=$width")
                         fragment.player.setMaxVideoSize(width, height, item.id)
                         chosenVideo = item
                         renderTracks()
