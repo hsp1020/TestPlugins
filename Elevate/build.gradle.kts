@@ -1,3 +1,6 @@
+import com.lagradost.cloudstream3.gradle.tasks.CompileDexTask
+import org.gradle.api.tasks.bundling.Zip
+
 version = 3
 
 cloudstream {
@@ -9,7 +12,40 @@ cloudstream {
     requiresResources = true
 }
 
+// The pinned CloudStream packager dexes module output only. Give its D8 task
+// just the official WebKit classes, without copying host libraries or AAR resources.
+val webkitVersion = "1.9.0"
+val embeddedAnissiaWebKit by configurations.creating {
+    isCanBeConsumed = false
+    isTransitive = false
+}
+val webkitClassesDir = layout.buildDirectory.dir("intermediates/embeddedAnissiaWebKit")
+val extractAnissiaWebKit by tasks.registering(Sync::class) {
+    from(embeddedAnissiaWebKit.elements.map { files ->
+        zipTree(files.single().asFile).matching { include("classes.jar") }
+    })
+    into(webkitClassesDir)
+}
+// CompileDexTask closes archive inputs before consuming their class entries;
+// provide a class directory just like its own Kotlin compiler output.
+val webkitDexInput = layout.buildDirectory.dir("intermediates/anissiaWebKitDexInput")
+val prepareAnissiaWebKitDex by tasks.registering(Sync::class) {
+    dependsOn(extractAnissiaWebKit)
+    from(webkitClassesDir.map { zipTree(it.file("classes.jar")).matching { include("**/*.class") } })
+    into(webkitDexInput)
+}
+tasks.named<CompileDexTask>("compileDex") {
+    dependsOn(prepareAnissiaWebKitDex)
+    input.from(webkitDexInput)
+}
+
+tasks.named<Zip>("make") {
+    from(layout.projectDirectory.file("third-party/AndroidX-WebKit-LICENSE.txt")) { into("META-INF") }
+}
+
 dependencies {
+    compileOnly("androidx.webkit:webkit:$webkitVersion")
+    add(embeddedAnissiaWebKit.name, "androidx.webkit:webkit:$webkitVersion@aar")
     compileOnly("io.coil-kt.coil3:coil:3.3.0")
     compileOnly("io.coil-kt.coil3:coil-network-okhttp:3.3.0")
     compileOnly("com.github.LagradOst:SafeFile:0.0.8")

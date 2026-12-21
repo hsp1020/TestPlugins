@@ -681,12 +681,12 @@ open class StremioC(
 
     private fun getCineStreamProvider(): MainAPI? {
         if (getKey<Boolean>("ProviderCineStream") == false) return null
-        if (cachedCineStreamProvider != null) return cachedCineStreamProvider
+        cachedCineStreamProvider?.let { return it }
 
         synchronized(StremioC::class.java) {
-            if (cachedCineStreamProvider != null) return cachedCineStreamProvider
+            cachedCineStreamProvider?.let { return it }
 
-            val provider = getSafeAllProviders().find { it.name.equals("CineStream", true) }
+            val provider = getSafeAllProviders().find { it !is StremioC && it.name.equals("CineStream", true) }
                 ?: loadProviderDynamically("megix", "com.megix.CineStreamProvider")
 
             if (provider != null) cachedCineStreamProvider = provider

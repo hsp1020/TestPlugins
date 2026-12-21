@@ -13,7 +13,6 @@ import com.lagradost.cloudstream3.MainActivity
 import com.lagradost.cloudstream3.CommonActivity
 import com.lagradost.cloudstream3.plugins.CloudstreamPlugin
 import com.lagradost.cloudstream3.plugins.Plugin
-import com.lagradost.cloudstream3.plugins.PluginData
 import com.lagradost.cloudstream3.plugins.PluginManager
 import com.lagradost.cloudstream3.CloudStreamApp
 import com.lagradost.cloudstream3.CloudStreamApp.Companion.getActivity
@@ -31,7 +30,6 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import android.content.SharedPreferences
 import com.lagradost.cloudstream3.utils.AppUtils.parseJson
@@ -260,8 +258,11 @@ class StremioCPlugin : Plugin() {
                 }
                 registeredProviders.clear()
                 val manifestPrefs = appContext.getSharedPreferences("StremioC_Manifest", Context.MODE_PRIVATE)
-                val pluginsOnline: Array<PluginData> = PluginManager.getPluginsOnline()
-                val unloadedPluginPaths = mutableSetOf<String>()
+                // Installed CineStream can register after us during a cold start.
+                // Reserve its known display name without loading/unloading external plugins.
+                val reserveCineStream = links.any { it.name.equals("CineStream", ignoreCase = true) } &&
+                    (PluginManager.getPluginsOnline().any { it.internalName.equals("CineStream", ignoreCase = true) } ||
+                        PluginManager.getPluginsLocal().any { it.internalName.equals("CineStream", ignoreCase = true) })
                 // Fetch distinct manifests in parallel, but register providers in the saved order.
                 val limit = Semaphore(4)
                 val manifests = links.distinctBy { stremioManifestUrl(it.link) }.associate { item ->
@@ -273,17 +274,6 @@ class StremioCPlugin : Plugin() {
                     }
                 }
                 for (item in links) {
-                    val found = pluginsOnline.firstOrNull {
-                        item.name.isNotBlank() && it.internalName.contains(item.name, ignoreCase = true)
-                    }
-                    if (found != null && unloadedPluginPaths.add(found.filePath)) {
-                        try {
-                            PluginManager.unloadPlugin(found.filePath)
-                            delay(250) 
-                        } catch (e: Throwable) {
-                        }
-                    } 
-
                     try {
                         val manifest = manifests.getValue(stremioManifestUrl(item.link)).await()
                         currentCoroutineContext().ensureActive()
@@ -291,7 +281,18 @@ class StremioCPlugin : Plugin() {
                             .filter { it.supportsSearch() && !it.id.isNullOrBlank() && !it.type.isNullOrBlank() }
                             .distinctBy { it.id to it.type }
 
-                        val homeProvider = StremioC(item.link, item.name, item.id, disableSearch = true)
+                        val providers = APIHolder.allProviders
+                        val collision = (reserveCineStream && item.name.equals("CineStream", ignoreCase = true)) ||
+                            providers.any { it !is StremioC && it.name.equals(item.name, ignoreCase = true) }
+                        val homeLabel = if (!collision) item.name else {
+                            val occupied = providers.mapTo(HashSet()) { it.name.lowercase(java.util.Locale.ROOT) }
+                            val base = "${item.name} (Stremio)"
+                            var label = base
+                            var suffix = 2
+                            while (!occupied.add(label.lowercase(java.util.Locale.ROOT))) label = "$base (${suffix++})"
+                            label
+                        }
+                        val homeProvider = StremioC(item.link, homeLabel, item.id, disableSearch = true)
                         val key = stremioCatalogKey(item.link)
                         val ttl = if (manifestPrefs.getBoolean("manifest_no_store_$key", false)) 0L else {
                             val now = System.currentTimeMillis()

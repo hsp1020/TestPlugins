@@ -15,6 +15,8 @@ import android.webkit.WebResourceError
 import android.webkit.WebResourceResponse
 import android.widget.ProgressBar
 import android.webkit.CookieManager
+import androidx.webkit.WebViewCompat
+import androidx.webkit.WebViewFeature
 import android.webkit.URLUtil
 import android.webkit.WebResourceRequest
 import android.webkit.WebView
@@ -551,10 +553,10 @@ private object AnissiaFiles {
     /** Download initiated by the user's normal interaction with a loaded website.
      * Cookies are read separately per redirect origin, never copied across hosts. */
     suspend fun browser(ctx: Context, url: String, agent: String, creator: String,
-        request: ElevateAnissiaSearch.Request, hit: ElevateAnissiaSearch.Hit?, trace: AnissiaTrace, choose: suspend (List<String>) -> Int): SubtitleData? =
+        request: ElevateAnissiaSearch.Request, hit: ElevateAnissiaSearch.Hit?, trace: AnissiaTrace,
+        cookieManager: CookieManager, choose: suspend (List<String>) -> Int): SubtitleData? =
         withContext(Dispatchers.IO) {
             var next = ElevateAnissiaSearch.webUrl(url) ?: run { trace.event("DOWNLOAD_RESULT", "mode=browser reason=invalid_url"); return@withContext null }
-            val cookieManager = CookieManager.getInstance()
             repeat(6) { hop ->
                 trace.event("DOWNLOAD_REQUEST", "hop=$hop host=${AnissiaTrace.host(next)}")
                 currentCoroutineContext().ensureActive()
@@ -907,8 +909,36 @@ internal class ElevateAnissiaPicker(
             createdWindow = window
             stage = "WEBVIEW_CREATE"
             webEvent("WEB_STAGE", "stage=$stage")
-            val web = WebView(fragment.requireActivity())
-            createdWeb = web
+            val activity = fragment.requireActivity()
+            val initialWeb = WebView(activity)
+            createdWeb = initialWeb
+            var profileCookies: CookieManager? = null
+            fun useDefaultAfterProfileFailure(error: Throwable): WebView {
+                webEvent("WEB_PROFILE", "mode=default reason=${error.javaClass.simpleName}")
+                profileCookies = null
+                // Never keep a partly configured profile with the default cookie jar.
+                // This replacement is only on the exceptional path and before attachment.
+                initialWeb.destroy()
+                createdWeb = null
+                return WebView(activity).also { createdWeb = it }
+            }
+            val web = try {
+                if (WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)) {
+                    val name = "ElevateAnissia"
+                    WebViewCompat.setProfile(initialWeb, name)
+                    val profile = WebViewCompat.getProfile(initialWeb)
+                    check(profile.name == name)
+                    profileCookies = profile.cookieManager
+                    webEvent("WEB_PROFILE", "mode=isolated")
+                } else webEvent("WEB_PROFILE", "mode=default reason=unsupported")
+                initialWeb
+            } catch (e: RuntimeException) {
+                if (e is CancellationException) throw e
+                useDefaultAfterProfileFailure(e)
+            } catch (e: LinkageError) {
+                useDefaultAfterProfileFailure(e)
+            }
+            val browserCookies = profileCookies ?: CookieManager.getInstance()
             webEvent("WEB_INIT", "webview_created sdk=${Build.VERSION.SDK_INT} mainThread=${android.os.Looper.myLooper() == android.os.Looper.getMainLooper()}")
             if (Build.VERSION.SDK_INT >= 26) runCatching {
                 WebView.getCurrentWebViewPackage()?.let { webEvent("WEB_PROVIDER", "package=${it.packageName} version=${it.versionName}") }
@@ -961,8 +991,8 @@ internal class ElevateAnissiaPicker(
                 useWideViewPort = true
                 loadWithOverviewMode = true
             }
-            CookieManager.getInstance().setAcceptThirdPartyCookies(web, true)
-            runCatching { webEvent("WEB_CONFIG", "js=${web.settings.javaScriptEnabled} dom=${web.settings.domStorageEnabled} blockNetwork=${web.settings.blockNetworkLoads} cacheMode=${web.settings.cacheMode} images=${web.settings.loadsImagesAutomatically} cookies=${CookieManager.getInstance().acceptCookie()} thirdParty=${CookieManager.getInstance().acceptThirdPartyCookies(web)}") }.onFailure { trace.failure("WEB_CONFIG_DIAG_FAILED", it, "web=$session") }
+            browserCookies.setAcceptThirdPartyCookies(web, true)
+            runCatching { webEvent("WEB_CONFIG", "js=${web.settings.javaScriptEnabled} dom=${web.settings.domStorageEnabled} blockNetwork=${web.settings.blockNetworkLoads} cacheMode=${web.settings.cacheMode} images=${web.settings.loadsImagesAutomatically} cookies=${browserCookies.acceptCookie()} thirdParty=${browserCookies.acceptThirdPartyCookies(web)}") }.onFailure { trace.failure("WEB_CONFIG_DIAG_FAILED", it, "web=$session") }
             fun networkState() {
                 runCatching {
                     val manager = ctx.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
@@ -1257,7 +1287,8 @@ internal class ElevateAnissiaPicker(
                 browserJob = scope.launch {
                     try {
                         val subtitle = AnissiaFiles.browser(ctx, downloadUrl, agent,
-                            hit?.creator ?: "Anissia", request, hit, trace.child("web-$session-download"), ::chooseSubtitle)
+                            hit?.creator ?: "Anissia", request, hit, trace.child("web-$session-download"),
+                            browserCookies, ::chooseSubtitle)
                         if (!active() || !window.isShowing) { webEvent("DOWNLOAD_ABORT", "reason=inactive_or_closed"); return@launch }
                         if (subtitle != null) finish(subtitle) else { webEvent("DOWNLOAD_RESULT", "subtitle=false"); toast() }
                     } catch (e: CancellationException) { webEvent("DOWNLOAD_CANCEL"); throw e }
