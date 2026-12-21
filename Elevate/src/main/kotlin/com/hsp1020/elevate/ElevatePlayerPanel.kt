@@ -704,6 +704,8 @@ internal class ElevatePlayerPanel(
         ))
     }
     private fun updateSyncHeader(back: Boolean) {
+        // Bring the visible title closer to the list without shrinking the 44dp touch row.
+        syncButton.setPadding(0, if (back) dp(12) else 0, 0, 0)
         syncBack.visibility = if (back) View.VISIBLE else View.GONE
         syncForward.visibility = if (back) View.GONE else View.VISIBLE
         syncLabel.text = ctx.getString(if (back) R.string.pick_subtitle
@@ -838,7 +840,6 @@ internal class ElevatePlayerPanel(
         val controls = nativeSync.getChildAt(1) as LinearLayout
         val delay = controls.getChildAt(0) as LinearLayout
         val actions = controls.getChildAt(1) as LinearLayout
-        val heading = delay.getChildAt(0) as TextView
         val stepper = offsetInput.parent as LinearLayout
         controls.removeAllViews()
         nativeSync.removeAllViews()
@@ -849,22 +850,13 @@ internal class ElevatePlayerPanel(
         nativeSync.addView(actions, LinearLayout.LayoutParams(-1, -2))
         syncList.setPadding(syncList.paddingLeft, 0, syncList.paddingRight, 0)
 
-        // Keep both native labels on one line to leave space for the stepper.
-        delay.removeView(heading)
-        delay.removeView(offsetHint)
-        val caption = LinearLayout(ctx).apply {
-            gravity = Gravity.CENTER
-            orientation = LinearLayout.HORIZONTAL
-            listOf(heading, offsetHint).forEach { label ->
-                label.setPadding(dp(3), 0, dp(3), 0)
-                label.gravity = Gravity.CENTER
-                label.includeFontPadding = false
-                label.maxLines = 1
-                label.ellipsize = android.text.TextUtils.TruncateAt.END
-                addView(label, LinearLayout.LayoutParams(-2, -2, 1f))
-            }
-        }
-        delay.addView(caption, 0, LinearLayout.LayoutParams(-1, -2))
+        // Drop the duplicate heading; the native, localized delay hint owns the row.
+        delay.removeViewAt(0)
+        offsetHint.layoutParams = LinearLayout.LayoutParams(-1, -2)
+        offsetHint.gravity = Gravity.CENTER
+        offsetHint.includeFontPadding = false
+        offsetHint.maxLines = 1
+        offsetHint.ellipsize = android.text.TextUtils.TruncateAt.END
         stepper.layoutParams = LinearLayout.LayoutParams(-1, -2)
         for (i in 0 until stepper.childCount) {
             val child = stepper.getChildAt(i)

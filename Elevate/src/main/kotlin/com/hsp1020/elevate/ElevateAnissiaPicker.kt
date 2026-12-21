@@ -41,7 +41,6 @@ import com.lagradost.cloudstream3.ui.player.SubtitleData
 import com.lagradost.cloudstream3.ui.player.SubtitleOrigin
 import com.lagradost.cloudstream3.CommonActivity.showToast
 import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.withTimeoutOrNull
 import com.lagradost.cloudstream3.utils.UIHelper.fixSystemBarsPadding
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -870,8 +869,8 @@ internal class ElevateAnissiaPicker(
         var createdWeb: WebView? = null
         var cleaned = false
         var diagnosticJob: Job? = null
-        var readinessJob: Job? = null
-        val rendererReady = CompletableDeferred<String>()
+        var initialTimeoutJob: Job? = null
+        var initialLoad: Runnable? = null
         var mainWatch: Job? = null
         val loadPhase = AtomicInteger(0) // 0 posted, 1 entered, 2 returned, 3 aborted
         val resourceCount = AtomicInteger()
@@ -887,14 +886,14 @@ internal class ElevateAnissiaPicker(
         fun cleanup() {
             if (cleaned) return
             cleaned = true
-            rendererReady.cancel()
             diagnosticJob?.cancel()
-            readinessJob?.cancel()
+            initialTimeoutJob?.cancel()
             mainWatch?.cancel()
             webEvent("WEB_CLEANUP", "requests=${resourceCount.get()} documents=${documentRequests.get()} errors=${resourceErrors.get()} starts=$pageStarts visible=$pageVisible finishes=$pageFinishes progress=$lastProgress consoleErrors=$consoleErrors")
             browserJob?.cancel(); browserJob = null
             if (browser === createdWindow) browser = null
             createdWeb?.let { web ->
+                initialLoad?.let(web::removeCallbacks)
                 if (!rendererGone) {
                     runCatching { web.stopLoading() }.onFailure { trace.failure("WEB_CLEANUP_FAILED", it, "web=$session step=stop") }
                 }
@@ -915,8 +914,14 @@ internal class ElevateAnissiaPicker(
                 WebView.getCurrentWebViewPackage()?.let { webEvent("WEB_PROVIDER", "package=${it.packageName} version=${it.versionName}") }
             }.onFailure { trace.failure("WEB_PROVIDER_FAILED", it, "web=$session") }
             web.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
-                override fun onViewAttachedToWindow(v: View) { webEvent("WEB_ATTACH", "attached=true") }
-                override fun onViewDetachedFromWindow(v: View) { webEvent("WEB_ATTACH", "attached=false") }
+                override fun onViewAttachedToWindow(v: View) {
+                    webEvent("WEB_ATTACH", "attached=true")
+                    initialLoad?.let(web::post)
+                }
+                override fun onViewDetachedFromWindow(v: View) {
+                    webEvent("WEB_ATTACH", "attached=false")
+                    initialLoad?.let(web::removeCallbacks)
+                }
             })
             web.addOnLayoutChangeListener { _, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom ->
                 if (right-left != oldRight-oldLeft || bottom-top != oldBottom-oldTop)
@@ -971,7 +976,8 @@ internal class ElevateAnissiaPicker(
             var expectedChrome: WebChromeClient? = null
             var visualAck = false
             var navigation = 0
-            var blankAck = false
+            var initialCommitted = false
+            fun actualPage(address: String?) = address?.let { ElevateAnissiaSearch.webUrl(it) } != null
             var scriptAck = false
             var lastDraw = 0L
             val drawObserver = android.view.ViewTreeObserver.OnDrawListener {
@@ -983,9 +989,8 @@ internal class ElevateAnissiaPicker(
 
             // Only the initial, uncommitted load is safe to offer again. Never replay
             // later form submissions, redirects or downloads on a timer.
-            fun stalled() = !cleaned && window.isShowing && browser === window &&
-                loadPhase.get() == 2 && pageVisible == 0 && pageFinishes == 0 &&
-                !pageFailed && browserJob?.isActive != true && web.contentHeight == 0
+            fun stalled() = !cleaned && window.isShowing && browser === window && active() &&
+                loadPhase.get() == 2 && !initialCommitted && !pageFailed && browserJob?.isActive != true
 
             fun clearRetry() {
                 status.setOnClickListener(null)
@@ -997,6 +1002,8 @@ internal class ElevateAnissiaPicker(
                 if (!stalled()) return
                 webEvent("WEB_INITIAL_STALL", "reason=$reason documents=${documentRequests.get()} visualAck=$visualAck lifecycle=${owner.lifecycle.currentState}")
                 status.setText(R.string.reload_error)
+                status.visibility = View.VISIBLE
+                progress.visibility = View.GONE
                 status.isFocusable = true
                 status.setOnClickListener {
                     if (stalled() && active() && owner.lifecycle.currentState == Lifecycle.State.RESUMED) {
@@ -1036,10 +1043,11 @@ internal class ElevateAnissiaPicker(
                     for (at in listOf(2000L, 5000L, 10000L, 20000L, 40000L, 60000L)) {
                         delay(at - previous); previous = at
                         if (cleaned || !window.isShowing) break
+                        if (!active()) { window.dismiss(); break }
                         lastTick.set(SystemClock.elapsedRealtime())
                         runCatching {
                             val now = SystemClock.elapsedRealtime()
-                            webEvent("WEB_PIPELINE", "nav=$nav elapsed=${now-startedAt} lateMs=${now-startedAt-at} renderer=${rendererId()} blankAck=$blankAck scriptAck=$scriptAck visualAck=$visualAck drawAgeMs=${if (lastDraw == 0L) -1L else now-lastDraw} hardware=${web.isHardwareAccelerated} lifecycle=${owner.lifecycle.currentState}")
+                            webEvent("WEB_PIPELINE", "nav=$nav elapsed=${now-startedAt} lateMs=${now-startedAt-at} renderer=${rendererId()} scriptAck=$scriptAck visualAck=$visualAck drawAgeMs=${if (lastDraw == 0L) -1L else now-lastDraw} hardware=${web.isHardwareAccelerated} lifecycle=${owner.lifecycle.currentState}")
                             webEvent("WEB_STATE", "afterMs=$at host=${AnissiaTrace.host(web.url)} originalHost=${AnissiaTrace.host(web.originalUrl)} progress=${web.progress} attached=${web.isAttachedToWindow} shown=${web.isShown} focused=${web.hasWindowFocus()} size=${web.width}x${web.height} contentHeight=${web.contentHeight} requests=${resourceCount.get()} documents=${documentRequests.get()} errors=${resourceErrors.get()} starts=$pageStarts visible=$pageVisible finishes=$pageFinishes clientSame=${if (Build.VERSION.SDK_INT >= 26) web.webViewClient === expectedClient else null} chromeSame=${if (Build.VERSION.SDK_INT >= 26) web.webChromeClient === expectedChrome else null}")
                         }.onFailure { trace.failure("WEB_STATE_FAILED", it, "web=$session") }
                         // A visual fence tests the current frame (possibly still blank),
@@ -1066,22 +1074,33 @@ internal class ElevateAnissiaPicker(
                                 }
                             })
                         }.onFailure { trace.failure("WEB_VISUAL_PROBE_FAILED", it, "web=$session") }
-                        if (at == 20000L && pageFinishes == finishedBefore) {
-                            networkState()
-                            offerRetry("timeout")
-                        }
                         if (pageFinishes > finishedBefore && web.progress == 100) { mainWatch?.cancel(); break }
                     }
                     mainWatch?.cancel()
                 }
             }
             fun pageError(reason: String) {
+                if (cleaned || !active() || !window.isShowing) return
+                initialTimeoutJob?.cancel()
                 clearRetry()
                 pageFailed = true
                 progress.visibility = View.GONE
                 status.visibility = View.VISIBLE
                 status.text = reason
-                status.setOnClickListener { webEvent("WEB_RELOAD"); watchNavigation(); web.reload() }
+                status.isFocusable = true
+                status.setOnClickListener {
+                    if (!cleaned && active() && browser === window && window.isShowing) {
+                        webEvent("WEB_RELOAD")
+                        if (!initialCommitted) {
+                            retryRequested = true
+                            window.dismiss()
+                        } else {
+                            clearRetry()
+                            watchNavigation()
+                            web.reload()
+                        }
+                    }
+                }
                 webEvent("WEB_ERROR", reason)
             }
             val chrome = object : WebChromeClient() {
@@ -1142,6 +1161,7 @@ internal class ElevateAnissiaPicker(
                     }
                 }
                 override fun onPageStarted(view: WebView, url: String?, favicon: android.graphics.Bitmap?) {
+                    if (cleaned || !active() || !actualPage(url)) return
                     pageStarts++
                     watchNavigation()
                     pageFailed = false
@@ -1152,18 +1172,33 @@ internal class ElevateAnissiaPicker(
                     webEvent("WEB_START", "host=${AnissiaTrace.host(url)} starts=$pageStarts")
                 }
                 override fun onPageCommitVisible(view: WebView, url: String?) {
-                    if (!pageFailed) status.visibility = View.GONE
+                    if (cleaned || !active() || !actualPage(url)) return
+                    if (!pageFailed) {
+                        initialCommitted = true
+                        initialTimeoutJob?.cancel()
+                        clearRetry()
+                        status.visibility = View.GONE
+                    }
                     pageVisible++
                     webEvent("WEB_VISIBLE", "host=${AnissiaTrace.host(url)}")
                 }
                 override fun onPageFinished(view: WebView, url: String?) {
-                    if (!pageFailed) status.visibility = View.GONE
+                    if (cleaned || !active() || !actualPage(url)) return
+                    if (!pageFailed) {
+                        initialCommitted = true
+                        initialTimeoutJob?.cancel()
+                        clearRetry()
+                        status.visibility = View.GONE
+                    }
                     pageFinishes++
                     webEvent("WEB_FINISH", "host=${AnissiaTrace.host(url)} progress=${view.progress} contentHeight=${view.contentHeight}")
                 }
                 @Suppress("DEPRECATION")
                 override fun onReceivedError(view: WebView, errorCode: Int, description: String?, failingUrl: String?) {
-                    if (Build.VERSION.SDK_INT < 23) webEvent("WEB_RESOURCE_ERROR", "legacy=true host=${AnissiaTrace.host(failingUrl)} code=$errorCode")
+                    if (Build.VERSION.SDK_INT < 23) {
+                        webEvent("WEB_RESOURCE_ERROR", "legacy=true host=${AnissiaTrace.host(failingUrl)} code=$errorCode")
+                        pageError("WebView error $errorCode")
+                    }
                     super.onReceivedError(view, errorCode, description, failingUrl)
                 }
                 override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError) {
@@ -1200,7 +1235,6 @@ internal class ElevateAnissiaPicker(
                     }
                     override fun onRenderProcessResponsive(view: WebView, renderer: WebViewRenderProcess?) {
                         if (cleaned) return
-                        rendererReady.complete("responsive")
                         webEvent("WEB_RENDER_RESPONSIVE", "host=${AnissiaTrace.host(view.url)} renderer=${renderer?.let { System.identityHashCode(it) }} visualAck=$visualAck")
                     }
                 })
@@ -1247,6 +1281,34 @@ internal class ElevateAnissiaPicker(
                     } else dialog?.show()
                 }
             }
+            // Post once the view is attached. Renderer probes must never gate navigation.
+            val load = Runnable {
+                if (cleaned || browser !== window || !window.isShowing || !web.isAttachedToWindow || !active())
+                    return@Runnable
+                if (!loadPhase.compareAndSet(0, 1)) return@Runnable
+                try {
+                    webEvent("WEB_LOAD", "host=${AnissiaTrace.host(url)}")
+                    watchNavigation()
+                    initialTimeoutJob = scope.launch {
+                        delay(8_000L)
+                        if (!active()) { if (window.isShowing) window.dismiss(); return@launch }
+                        if (pageStarts == 0 && documentRequests.get() == 0) offerRetry("no_request")
+                        delay(12_000L)
+                        if (!active()) { if (window.isShowing) window.dismiss(); return@launch }
+                        if (stalled()) { networkState(); offerRetry("timeout") }
+                    }
+                    web.loadUrl(url)
+                    loadPhase.set(2)
+                    webEvent("WEB_LOAD_RETURN", "progress=${web.progress} host=${AnissiaTrace.host(web.url)}")
+                    val focused = web.requestFocus()
+                    webEvent("WEB_FOCUS", "requested=$focused hasFocus=${web.hasFocus()}")
+                } catch (e: Exception) {
+                    loadPhase.set(3)
+                    trace.failure("WEB_OPEN_FAILED", e, "web=$session stage=LOAD_URL")
+                    pageError(ctx.getString(R.string.reload_error))
+                }
+            }
+            initialLoad = load
             stage = "HIDE_SEARCH"
             webEvent("WEB_STAGE", "stage=$stage")
             // Avoid two competing fullscreen dialog windows and restore the search on Back.
@@ -1262,61 +1324,7 @@ internal class ElevateAnissiaPicker(
             webEvent("WEB_OPEN", "host=${AnissiaTrace.host(url)}")
             stage = "POST_LOAD"
             webEvent("WEB_STAGE", "stage=$stage")
-            // Await the initial document only. Either signal can release this one navigation.
-            val sent = SystemClock.elapsedRealtime()
-            runCatching {
-                webEvent("WEB_BLANK_PROBE", "renderer=${rendererId()}")
-                web.evaluateJavascript("1") { value ->
-                    if (cleaned) return@evaluateJavascript
-                    blankAck = value == "1"
-                    webEvent("WEB_BLANK_ACK", "ok=$blankAck ms=${SystemClock.elapsedRealtime()-sent} phase=${loadPhase.get()} starts=$pageStarts")
-                    rendererReady.complete(if (blankAck) "blank" else "probe_returned")
-                }
-            }.onFailure {
-                trace.failure("WEB_BLANK_FAILED", it, "web=$session")
-                // A provider without a working probe can still navigate normally.
-                rendererReady.complete("probe_unavailable")
-            }
-            readinessJob = scope.launch {
-                val signal = withTimeoutOrNull(3000L) { rendererReady.await() } ?: run {
-                    if (cleaned || !window.isShowing || !active()) return@launch
-                    webEvent("WEB_RENDER_WAIT", "ms=${SystemClock.elapsedRealtime()-sent}")
-                    status.text = "Waiting for WebView… Tap to retry"
-                    status.isFocusable = true
-                    status.setOnClickListener {
-                        if (!cleaned && window.isShowing && active() && !rendererReady.isCompleted) {
-                            retryRequested = true
-                            window.dismiss()
-                        }
-                    }
-                    rendererReady.await()
-                }
-                if (cleaned || !window.isShowing || browser !== window || !active()) return@launch
-                clearRetry()
-                status.setText(R.string.loading)
-                webEvent("WEB_RENDER_READY", "signal=$signal ms=${SystemClock.elapsedRealtime()-sent}")
-                val posted = web.post {
-                    loadPhase.set(1)
-                    webEvent("WEB_LOAD_CALLBACK", "showing=${window.isShowing} active=${active()}")
-                    if (!cleaned && window.isShowing && active()) {
-                        try {
-                            webEvent("WEB_LOAD", "host=${AnissiaTrace.host(url)}")
-                            watchNavigation()
-                            web.loadUrl(url)
-                            loadPhase.set(2)
-                            webEvent("WEB_LOAD_RETURN", "progress=${web.progress} host=${AnissiaTrace.host(web.url)}")
-                            val focused = web.requestFocus()
-                            webEvent("WEB_FOCUS", "requested=$focused hasFocus=${web.hasFocus()}")
-                        } catch (e: Exception) {
-                            loadPhase.set(3)
-                            trace.failure("WEB_OPEN_FAILED", e, "web=$session stage=LOAD_URL")
-                            window.dismiss(); toast()
-                        }
-                    } else { loadPhase.set(3); webEvent("WEB_ABORT", "reason=load_callback_inactive") }
-                }
-                webEvent("WEB_POST", "accepted=$posted")
-                if (!posted) { window.dismiss(); toast() }
-            }
+            if (web.isAttachedToWindow) web.post(load)
         } catch (e: Exception) {
             trace.failure("WEB_OPEN_FAILED", e, "web=$session stage=$stage")
             runCatching { createdWindow?.dismiss() }
