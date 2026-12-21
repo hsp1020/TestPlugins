@@ -171,7 +171,8 @@ internal object ElevateAnissiaSearch {
         val aliases: List<String> = emptyList(),
         val ids: ElevateMediaIdentity.Ids = ElevateMediaIdentity.Ids(),
         val mapping: ElevateAnimeIdResolver.Mapping? = null,
-        val sourceSeason: Int? = season, val fallbackYear: Int? = null, val yearSource: String? = null)
+        val sourceSeason: Int? = season, val fallbackYear: Int? = null, val yearSource: String? = null,
+        val preferredTitles: List<String> = emptyList())
     data class Hit(val label: String, val creator: String, val page: String,
         val url: String?, val browser: Boolean, val previousWebsite: Hit? = null)
     private data class Work(val id: Long, val title: String, val original: String, val year: Int?)
@@ -272,11 +273,38 @@ internal object ElevateAnissiaSearch {
         }
     }
 
-    private suspend fun resolve(request: Request, query: String, trace: AnissiaTrace): Work? {
+    private data class EnglishCandidate(val work: Work, val names: MutableSet<String> = linkedSetOf())
+    private fun latin(c: Char) = c.isLetter() &&
+        (c in 'A'..'z' || c in '\u00c0'..'\u024f' || c in '\u1e00'..'\u1eff')
+    private fun english(value: String) = Normalizer.normalize(value, Normalizer.Form.NFKC).let {
+        it.any(::latin) && it.none { c -> c.isLetter() && !latin(c) }
+    }
+    private fun nativeTitle(value: String) = Normalizer.normalize(value, Normalizer.Form.NFKC).let {
+        it.any { c ->
+            c in '\uac00'..'\ud7a3' || c in '\u3040'..'\u30ff' ||
+                c in '\u3400'..'\u4dbf' || c in '\u4e00'..'\u9fff'
+        }
+    }
+
+    private suspend fun resolve(request: Request, query: String, trace: AnissiaTrace,
+        englishCandidates: MutableMap<Long, EnglishCandidate>? = null): Work? {
         suspend fun find(names: List<String>, year: Int?): Work? {
             val seen = hashSetOf<String>()
             val candidates = linkedMapOf<Long, Pair<Work, Int>>()
-            val distinct = names.filter { it.isNotBlank() }.distinct()
+            val distinct = names.filter { it.isNotBlank() }.let { supplied ->
+                if (englishCandidates == null) supplied.distinct()
+                else {
+                    val preferred = request.preferredTitles.filter(::nativeTitle).map(AnissiaTitle::norm).toSet()
+                    supplied.distinctBy(AnissiaTitle::norm).sortedBy {
+                        when {
+                            AnissiaTitle.norm(it) in preferred -> 0
+                            nativeTitle(it) && it.none(::latin) -> 1
+                            nativeTitle(it) -> 2
+                            else -> 3
+                        }
+                    }
+                }
+            }
             val sources = distinct.take(12)
             distinct.forEachIndexed { i, name ->
                 trace.event("TITLE_ALIAS", "index=$i used=${i < sources.size} key=${AnissiaTrace.titleKey(name)}")
@@ -308,9 +336,24 @@ internal object ElevateAnissiaSearch {
                             trace.event("CATALOGUE_DROP", "id=${w.id} reason=season")
                             continue
                         }
+                        val sourceTitle = sources[source]
+                        if (englishCandidates != null && english(sourceTitle) && year != null && w.year == year &&
+                            nativeTitle(w.original)) {
+                            var structurallyEligible = false
+                            AnissiaTitle.rankWork(sourceTitle, w.title, w.original,
+                                requested.season ?: request.season, year, w.year) { reason ->
+                                if (reason.startsWith("similarity_") || reason.startsWith("accepted_exact="))
+                                    structurallyEligible = true
+                            }
+                            if (structurallyEligible)
+                                englishCandidates.getOrPut(w.id) { EnglishCandidate(w) }.names += sourceTitle
+                        }
                         val scores = sources.mapIndexed { i, name ->
                             val reasons = mutableListOf<String>()
-                            val score = AnissiaTitle.rankWork(name, w.title, w.original,
+                            val score = if (englishCandidates != null && english(name)) {
+                                reasons.add("defer_english")
+                                0
+                            } else AnissiaTitle.rankWork(name, w.title, w.original,
                                 requested.season ?: request.season, year, w.year) { reasons.add(it) }
                             "$i=$score(${reasons.joinToString("/")})" to score
                         }
@@ -336,7 +379,78 @@ internal object ElevateAnissiaSearch {
         // Only already available metadata is used. Never request TMDB or another
         // metadata service merely to find an Anissia year or title.
         trace.event("TITLE_QUERY", "initial=${query == request.title} key=${AnissiaTrace.titleKey(query)} aliases=${request.aliases.size}")
-        return find(if (query == request.title) listOf(query) + request.aliases else listOf(query), request.year)
+        val names = if (query != request.title) listOf(query)
+            else if (englishCandidates == null) listOf(query) + request.aliases
+            else request.preferredTitles.filter(::nativeTitle) + query + request.aliases
+        return find(names, request.year)
+    }
+
+    private fun databaseTitles(record: JSONObject): List<String> = buildList {
+        val title = record.optJSONObject("title")
+        for (key in listOf("native", "english", "romaji")) title?.optString(key)?.let { add(it) }
+        val synonyms = record.optJSONArray("synonyms")
+        if (synonyms != null) for (i in 0 until synonyms.length()) add(synonyms.optString(i))
+    }
+
+    private suspend fun verifyEnglish(request: Request, candidates: Collection<EnglishCandidate>,
+        trace: AnissiaTrace): Work? {
+        val year = request.year ?: return null
+        val mapping = request.mapping
+        val mappedId = mapping?.anilist?.toIntOrNull() ?: request.ids.anilist?.toIntOrNull()
+            ?.takeIf { request.movie || request.sourceSeason == 1 }
+        if (!request.movie && (request.sourceSeason ?: request.season ?: 1) > 1 && mappedId == null) {
+            return null // No authoritative season-scoped record.
+        }
+        val eligible = candidates.filter { it.work.year == year && it.names.isNotEmpty() }
+        if (eligible.isEmpty()) return null
+        fun matches(work: Work, names: Set<String>, titles: List<String>): Boolean {
+            val native = AnissiaTitle.norm(work.original)
+            return titles.any { nativeTitle(it) && AnissiaTitle.norm(it) == native } &&
+                names.any { name -> titles.any { english(it) && AnissiaTitle.norm(it) == AnissiaTitle.norm(name) } }
+        }
+
+        // Don't add a network round trip when the season mapping already ties
+        // both spellings to the same independently identified anime.
+        val mappedTitles = (listOfNotNull(mapping?.title) + mapping?.synonyms.orEmpty())
+            .takeIf { mapping != null && mapping.animeYear == year &&
+                (mapping.anilist != null || mapping.mal != null || mapping.kitsu != null) }.orEmpty()
+        val cached = eligible.filter { matches(it.work, it.names, mappedTitles) }
+        if (cached.isNotEmpty()) return cached.singleOrNull()?.work?.also {
+            trace.event("ENGLISH_VERIFIED", "id=${it.id} catalogue=season_mapping")
+        }
+        if (eligible.size > 3) return null
+
+        val fields = "seasonYear startDate { year } format title { native english romaji } synonyms"
+        fun records(native: String): List<JSONObject> {
+            val (query, variables) = if (mappedId != null) {
+                "query (\$id:Int!) { Media(id:\$id,type:ANIME) { $fields } }" to JSONObject().put("id", mappedId)
+            } else {
+                "query (\$native:String!,\$year:Int!) { Page(perPage:5) { media(search:\$native,type:ANIME,seasonYear:\$year) { $fields } } }" to
+                    JSONObject().put("native", native).put("year", year)
+            }
+            val data = bestEffort {
+                val response = Jsoup.connect("https://graphql.anilist.co").userAgent(UA)
+                    .header("Accept", "application/json").header("Content-Type", "application/json")
+                    .requestBody(JSONObject().put("query", query).put("variables", variables).toString())
+                    .method(org.jsoup.Connection.Method.POST).followRedirects(false)
+                    .timeout(2500).maxBodySize(64 * 1024).ignoreContentType(true).execute()
+                JSONObject(response.body()).optJSONObject("data")
+            } ?: return emptyList()
+            return if (mappedId != null) listOfNotNull(data.optJSONObject("Media"))
+                else array(data.optJSONObject("Page")?.opt("media"))
+        }
+        val known = if (mappedId != null) records(eligible.first().work.original) else null
+        return eligible.mapNotNull { (work, names) ->
+            currentCoroutineContext().ensureActive()
+            val rows = known ?: records(work.original)
+            val record = rows.singleOrNull { row ->
+                val rowYear = row.optInt("seasonYear").takeIf { it > 0 } ?: row.optJSONObject("startDate")?.optInt("year")
+                val format = row.optString("format")
+                rowYear == year && format.isNotBlank() && (format == "MOVIE") == request.movie &&
+                    databaseTitles(row).any { nativeTitle(it) && AnissiaTitle.norm(it) == AnissiaTitle.norm(work.original) }
+            }
+            work.takeIf { record != null && matches(work, names, databaseTitles(record)) }
+        }.singleOrNull()?.also { trace.event("ENGLISH_VERIFIED", "id=${it.id} catalogue=anilist") }
     }
 
     private fun makers(work: Work, episode: Int?, trace: AnissiaTrace): List<Maker> {
@@ -595,34 +709,62 @@ internal object ElevateAnissiaSearch {
                 request.ids, request.sourceSeason, request.episode))
         } ?: ElevateAnimeIdResolver.cachedAnissiaMapping(request.ids, request.sourceSeason, request.episode)
         val aliases = (request.aliases + listOfNotNull(mapping?.title) + mapping?.synonyms.orEmpty()).distinct()
-        if (request.explicitYear || request.year != null) return request.copy(aliases = aliases)
+        if (request.explicitYear || request.year != null) return request.copy(aliases = aliases, mapping = mapping)
         val local = request.movie || request.sourceSeason == 1 ||
             request.ids.original?.substringBefore(':') in setOf("kitsu", "mal", "anilist")
         val kitsu = mapping?.kitsu ?: request.ids.kitsu.takeIf { local }
         val simkl = mapping?.simkl ?: request.ids.simkl.takeIf { local && request.ids.simklAnime }
         val aioYear = mapping?.animeYear
-        if (aioYear != null) return request.copy(year = aioYear, aliases = aliases, yearSource = "AIO_CACHE")
+        if (aioYear != null) return request.copy(year = aioYear, aliases = aliases, mapping = mapping, yearSource = "AIO_CACHE")
         val kitsuYear = ElevateAnimeIdResolver.cachedKitsuYear(kitsu, request.ids.imdb, request.sourceSeason)
-        if (kitsuYear != null) return request.copy(year = kitsuYear, aliases = aliases, yearSource = "KITSU_CACHE")
+        if (kitsuYear != null) return request.copy(year = kitsuYear, aliases = aliases, mapping = mapping, yearSource = "KITSU_CACHE")
         val simklYear = simkl?.let { SimklCatalog.cachedAnimeYear(it, request.sourceSeason)
             ?: ElevateIdResolver.cachedSimklAnimeYear(it, request.movie) }
-        if (simklYear != null) return request.copy(year = simklYear, aliases = aliases, yearSource = "SIMKL_CACHE")
-        return request.copy(year = request.fallbackYear, aliases = aliases,
+        if (simklYear != null) return request.copy(year = simklYear, aliases = aliases, mapping = mapping, yearSource = "SIMKL_CACHE")
+        return request.copy(year = request.fallbackYear, aliases = aliases, mapping = mapping,
             yearSource = request.fallbackYear?.let { "WORK_METADATA" })
     }
 
     suspend fun search(input: Request, query: String, trace: AnissiaTrace = AnissiaTrace()): List<Hit> = withContext(Dispatchers.IO) {
         if (query.isBlank()) { trace.event("SEARCH_NO_WORK", "reason=blank_query"); return@withContext emptyList() }
         val request = cachedHints(input)
-        trace.event("SEARCH_REQUEST", "season=${request.season} episode=${request.episode} year=${request.year} source=${if (request.explicitYear) "USER" else request.yearSource} aliases=${request.aliases.size}")
-        val work = resolve(request, query, trace) ?: run {
-            trace.event("SEARCH_NO_WORK", "season=${request.season} episode=${request.episode} year=${request.year}")
-            return@withContext emptyList()
+        val work = searchWork(request, query, trace) ?: return@withContext emptyList()
+        discoverWork(request, work, trace)
+    }
+
+    suspend fun searchAutomatic(input: Request, trace: AnissiaTrace,
+        updatedRequest: suspend () -> Request?): List<Hit> = withContext(Dispatchers.IO) {
+        val candidates = linkedMapOf<Long, EnglishCandidate>()
+        var request = cachedHints(input)
+        var work = searchWork(request, request.title, trace, candidates)
+        if (work == null) {
+            val refreshed = updatedRequest()
+            if (refreshed != null) {
+                request = cachedHints(refreshed)
+                trace.event("AUTO_TITLE_RETRY", "season=${request.season} episode=${request.episode}")
+                work = searchWork(request, request.title, trace.child("title-refresh"), candidates)
+            }
+            if (work == null) {
+                trace.event("AUTO_ENGLISH_FALLBACK", "candidates=${candidates.size} retried=${refreshed != null}")
+                work = verifyEnglish(request, candidates.values, trace.child("english-fallback"))
+            }
         }
+        work?.let { discoverWork(request, it, trace) }.orEmpty()
+    }
+
+    private suspend fun searchWork(request: Request, query: String, trace: AnissiaTrace,
+        candidates: MutableMap<Long, EnglishCandidate>? = null): Work? {
+        trace.event("SEARCH_REQUEST", "season=${request.season} episode=${request.episode} year=${request.year} source=${if (request.explicitYear) "USER" else request.yearSource} aliases=${request.aliases.size}")
+        return resolve(request, query, trace, candidates).also {
+            if (it == null) trace.event("SEARCH_NO_WORK", "season=${request.season} episode=${request.episode} year=${request.year}")
+        }
+    }
+
+    private suspend fun discoverWork(request: Request, work: Work, trace: AnissiaTrace): List<Hit> {
         val makers = makers(work, request.episode, trace)
         trace.event("SEARCH_WORK", "id=${work.id} year=${work.year} episode=${request.episode} makers=${makers.size}")
         val permits = Semaphore(3)
-        coroutineScope {
+        return coroutineScope {
             makers.mapIndexed { makerIndex, maker -> async {
                 permits.withPermit { discover(maker, work, request.episode, request.season, trace.child("maker-$makerIndex")) }
             } }.awaitAll().flatten().distinctBy { Triple(it.creator, it.url ?: it.page, it.label) }.also { rows ->

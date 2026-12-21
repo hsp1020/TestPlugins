@@ -431,7 +431,9 @@ class ElevatePlugin : Plugin() {
         }
         if (enabled(ElevateFeature.METADATA_SWAP)) {
             if (metadataSwap == null) {
-                metadataSwap = ElevateMetadataSwap(application) { fragment ->
+                metadataSwap = ElevateMetadataSwap(application, onPlayerTitlesChanged = {
+                    subtitleLanguageNormalizer?.onAnissiaTitlesChanged()
+                }) { fragment ->
                     nativeEpisodeOverlay?.refreshEpisodes()
                     plotTranslation?.refresh(fragment)
                 }.also { it.start() }

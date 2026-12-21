@@ -18,6 +18,8 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import com.lagradost.cloudstream3.ui.player.RepoLinkGenerator
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.channels.Channel
 import com.lagradost.cloudstream3.ui.player.DownloadFileGenerator
 import com.lagradost.cloudstream3.ui.player.ExtractorUri
 import com.lagradost.cloudstream3.ui.player.PlayerSubtitleHelper.Companion.toSubtitleMimeType
@@ -974,10 +976,16 @@ internal class SubtitleLanguageNormalizer(private val application: Application,
     private var autoTrace: AnissiaTrace? = null
     private var anissiaInstance: Int? = null
     private var anissiaJob: Job? = null
+    private var anissiaTitleUpdates: Channel<Unit>? = null
+
+    fun onAnissiaTitlesChanged() {
+        anissiaTitleUpdates?.trySend(Unit)
+    }
 
     private fun cancelAnissia() {
         anissiaJob?.cancel()
         anissiaJob = null
+        anissiaTitleUpdates = null
         autoTrace = null
         anissiaInstance = null
     }
@@ -1006,6 +1014,9 @@ internal class SubtitleLanguageNormalizer(private val application: Application,
         cancelAnissia()
         if (vm.state.generatorState?.meta == null) return
         val online = vm.generator !is DownloadFileGenerator
+        val episodeId = vm.state.generatorState?.id
+        val titleUpdates = Channel<Unit>(Channel.CONFLATED)
+        anissiaTitleUpdates = titleUpdates
         anissiaInstance = instance
         anissiaJob = f.viewLifecycleOwner.lifecycleScope.launch {
             val trace = AnissiaTrace().child("auto-$instance")
@@ -1015,10 +1026,33 @@ internal class SubtitleLanguageNormalizer(private val application: Application,
                 val request = anissiaRequest(vm, presentation, context = application, trace = trace) ?: return@launch
                 if (!request.movie && request.episode == null) return@launch
                 trace.event("AUTO_START", "season=${request.season} episode=${request.episode} online=$online")
-                loadAutomaticAnissia(application, request, online, trace) { tracks ->
+                fun current() = fragment === f && model === vm && vm.state.instance == instance &&
+                    vm.state.generatorState?.id == episodeId &&
+                    ElevateFeaturePrefs.enabled(application, ElevateFeature.ANISSIA_SUBTITLES)
+                val originalTitles = (listOf(request.title) + request.preferredTitles)
+                    .map(AnissiaTitle::norm).filter(String::isNotBlank).toSet()
+                suspend fun awaitUpdatedRequest(): ElevateAnissiaSearch.Request? =
                     withContext(Dispatchers.Main.immediate) {
-                        if (fragment !== f || model !== vm || vm.state.instance != instance ||
-                            !ElevateFeaturePrefs.enabled(application, ElevateFeature.ANISSIA_SUBTITLES))
+                        fun refreshed(): ElevateAnissiaSearch.Request? {
+                            if (!current()) throw CancellationException("Anissia playback changed")
+                            return anissiaRequest(vm, presentation, context = application)?.takeIf { next ->
+                                next.episode == request.episode && next.season == request.season &&
+                                    (listOf(next.title) + next.preferredTitles)
+                                        .map(AnissiaTitle::norm).any { it.isNotBlank() && it !in originalTitles }
+                            }
+                        }
+                        refreshed() ?: withTimeoutOrNull(1_500L) {
+                            var next: ElevateAnissiaSearch.Request? = null
+                            while (next == null) {
+                                titleUpdates.receive()
+                                next = refreshed()
+                            }
+                            next
+                        }
+                    }
+                loadAutomaticAnissia(application, request, online, trace, ::awaitUpdatedRequest) { tracks ->
+                    withContext(Dispatchers.Main.immediate) {
+                        if (!current())
                             throw CancellationException("Anissia playback changed")
                         tracks.forEach { AnissiaTrace.bind(it.url, trace) }
                         var added = 0

@@ -70,6 +70,7 @@ import java.lang.reflect.InvocationTargetException
 /** Metadata presentation only: playback, episode identity and sync data remain provider-owned. */
 internal class ElevateMetadataSwap(
     private val application: Application,
+    private val onPlayerTitlesChanged: () -> Unit = {},
     private val onPlotReady: (Fragment) -> Unit = {}
 ) :
     Application.ActivityLifecycleCallbacks {
@@ -520,13 +521,17 @@ internal class ElevateMetadataSwap(
     }
     private var lastPlayerPresentation: PlayerPresentation? = null
         set(value) {
-            if ((field?.title != value?.title || field?.url != value?.url) &&
-                ElevateFeaturePrefs.enabled(application, ElevateFeature.ANISSIA_SUBTITLES)) {
+            val titleChanged = field?.title != value?.title || field?.url != value?.url ||
+                field?.sync?.get("metadata_swap_original_title") != value?.sync?.get("metadata_swap_original_title")
+            val notifyAnissia = titleChanged &&
+                ElevateFeaturePrefs.enabled(application, ElevateFeature.ANISSIA_SUBTITLES)
+            if (notifyAnissia) {
                 android.util.Log.i("ElevateAnissia", "TITLE_SNAPSHOT old=${AnissiaTrace.titleKey(field?.title)} " +
                     "new=${AnissiaTrace.titleKey(value?.title)} page=${SubtitleDiagnostics.key(value?.url ?: field?.url)} " +
                     "locale=${value?.locale} provider=${value?.provider}")
             }
             field = value
+            if (notifyAnissia && value != null) onPlayerTitlesChanged()
         }
 
     private fun PlayerPresentation.matchesSettings() =

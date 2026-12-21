@@ -843,10 +843,10 @@ internal class ElevatePlayerPanel(
         controls.removeAllViews()
         nativeSync.removeAllViews()
         nativeSync.orientation = LinearLayout.VERTICAL
-        // Divide only the usable panel height, after the seek bar inset.
-        nativeSync.addView(cueContainer, LinearLayout.LayoutParams(-1, 0, .60f))
-        nativeSync.addView(delay, LinearLayout.LayoutParams(-1, 0, .25f))
-        nativeSync.addView(actions, LinearLayout.LayoutParams(-1, 0, .15f))
+        // Controls wrap at the panel bottom; only the cue list grows.
+        nativeSync.addView(cueContainer, LinearLayout.LayoutParams(-1, 0, 1f))
+        nativeSync.addView(delay, LinearLayout.LayoutParams(-1, -2))
+        nativeSync.addView(actions, LinearLayout.LayoutParams(-1, -2))
         syncList.setPadding(syncList.paddingLeft, 0, syncList.paddingRight, 0)
 
         // Keep both native labels on one line to leave space for the stepper.
@@ -861,28 +861,25 @@ internal class ElevatePlayerPanel(
                 label.includeFontPadding = false
                 label.maxLines = 1
                 label.ellipsize = android.text.TextUtils.TruncateAt.END
-                addView(label, LinearLayout.LayoutParams(-2, -1, 1f))
+                addView(label, LinearLayout.LayoutParams(-2, -2, 1f))
             }
         }
-        delay.addView(caption, 0, LinearLayout.LayoutParams(-1, 0, .4f))
-        stepper.layoutParams = LinearLayout.LayoutParams(-1, 0, .6f)
+        delay.addView(caption, 0, LinearLayout.LayoutParams(-1, -2))
+        stepper.layoutParams = LinearLayout.LayoutParams(-1, -2)
         for (i in 0 until stepper.childCount) {
             val child = stepper.getChildAt(i)
-            child.minimumHeight = 0
-            child.setPadding(0, 0, 0, 0)
-            child.layoutParams = LinearLayout.LayoutParams(0, -1, if (child === offsetInput) 2f else 1f)
+            val height = child.layoutParams.height
+            child.layoutParams = LinearLayout.LayoutParams(0, height, if (child === offsetInput) 2f else 1f).apply {
+                gravity = Gravity.CENTER_VERTICAL
+            }
         }
-        offsetInput.minHeight = 0
         offsetInput.includeFontPadding = false
         for (i in 0 until actions.childCount) {
             val button = actions.getChildAt(i) as? MaterialButton ?: continue
-            button.minHeight = 0
-            button.minimumHeight = 0
             button.insetTop = 0
             button.insetBottom = 0
-            button.setPadding(dp(4), 0, dp(4), 0)
             button.includeFontPadding = false
-            button.layoutParams = LinearLayout.LayoutParams(0, -1, 1f).apply {
+            button.layoutParams = LinearLayout.LayoutParams(0, -2, 1f).apply {
                 setMargins(dp(4), 0, dp(4), 0)
             }
         }
@@ -1225,7 +1222,6 @@ internal class ElevatePlayerPanel(
         stopSyncPosition()
         inSync = false
         observeCuePlayer(tab == Tab.SUBTITLES)
-        if (body.paddingBottom != 0) body.setPadding(0, 0, 0, 0)
         buttons.forEach { (key, button) -> button.alpha = if (key == tab) 1f else .55f }
         val episode = tab == Tab.EPISODES
         body.visibility = if (episode) View.GONE else View.VISIBLE
@@ -1723,21 +1719,6 @@ internal class ElevatePlayerPanel(
         offsetBeforeSync = fragment.player.getSubtitleOffset()
         ElevateSubtitleHook.active()?.prepareSync()
         panelContent(nativeSync)
-        // The bottom_player_bar includes a large (invisible) preview area.
-        // Anchor the buttons to the actual seek line instead of that container's top.
-        body.post {
-            val progress = root.findViewById<View>(R.id.exo_progress)
-            if (inSync && progress != null && progress.isShown && body.height > 0) {
-                val panelPos = IntArray(2)
-                val progressPos = IntArray(2)
-                body.getLocationOnScreen(panelPos)
-                progress.getLocationOnScreen(progressPos)
-                val bottom = panelPos[1] + body.height
-                val seekLine = progressPos[1] + progress.height / 2
-                val inset = (bottom - seekLine + dp(4)).coerceIn(0, body.height / 2)
-                if (body.paddingBottom != inset) body.setPadding(0, 0, 0, inset)
-            }
-        }
         updateDisplayedOffset(force = true)
         updateSyncCues()
     }

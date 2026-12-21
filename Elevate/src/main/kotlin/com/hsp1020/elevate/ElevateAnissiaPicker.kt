@@ -179,6 +179,7 @@ internal fun anissiaRequest(vm: PlayerGeneratorViewModel,
     val mapping = ElevateMediaIdentity.seasonMapping(sync, ids, sourceSeason)
     return ElevateAnissiaSearch.Request(title, season, number, seasonYear ?: firstYear, ids.tmdb, movie,
         ids = ids, mapping = mapping, sourceSeason = sourceSeason,
+        preferredTitles = listOfNotNull(display, shown?.sync?.get("metadata_swap_original_title")),
         fallbackYear = metadata?.year?.takeIf { movie || sourceSeason == 1 },
         yearSource = if (seasonYear != null) "SEASON_METADATA" else if (firstYear != null) "SEASON_E1" else null)
 
@@ -492,7 +493,8 @@ private object AnissiaFiles {
         }
 
     suspend fun automatic(ctx: Context, request: ElevateAnissiaSearch.Request, online: Boolean,
-        trace: AnissiaTrace, publish: suspend (List<SubtitleData>) -> Unit) = withContext(Dispatchers.IO) {
+        trace: AnissiaTrace, updatedRequest: suspend () -> ElevateAnissiaSearch.Request?,
+        publish: suspend (List<SubtitleData>) -> Unit) = withContext(Dispatchers.IO) {
         val seen = hashSetOf<String>()
         val sources = hashSetOf<String>()
         val indexed = episodeChoices(ctx, request)
@@ -506,7 +508,7 @@ private object AnissiaFiles {
         if (local.isNotEmpty()) publish(local)
         if (!online) return@withContext
 
-        val hits = ElevateAnissiaSearch.search(request, request.title, trace)
+        val hits = ElevateAnissiaSearch.searchAutomatic(request, trace, updatedRequest)
         for (choice in resolveChoices(ctx, request, hits, indexed, trace)) {
             currentCoroutineContext().ensureActive()
             if (!ElevateFeaturePrefs.enabled(ctx, ElevateFeature.ANISSIA_SUBTITLES)) break
@@ -591,8 +593,9 @@ private object AnissiaFiles {
 }
 
 internal suspend fun loadAutomaticAnissia(ctx: Context, request: ElevateAnissiaSearch.Request,
-    online: Boolean, trace: AnissiaTrace, publish: suspend (List<SubtitleData>) -> Unit) {
-    AnissiaFiles.automatic(ctx, request, online, trace, publish)
+    online: Boolean, trace: AnissiaTrace, updatedRequest: suspend () -> ElevateAnissiaSearch.Request?,
+    publish: suspend (List<SubtitleData>) -> Unit) {
+    AnissiaFiles.automatic(ctx, request, online, trace, updatedRequest, publish)
 }
 
 internal class ElevateAnissiaPicker(
