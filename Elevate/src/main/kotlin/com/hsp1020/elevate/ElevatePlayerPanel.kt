@@ -577,6 +577,7 @@ internal class ElevatePlayerPanel(
     private val anissiaImport = importAction(anissiaImportLabel(ctx)) {
         // The same presentation snapshot as the player title, not a provider-specific title.
         beforeImport = null
+        resumeAfterFileImport = null
         val instance = vm.state.instance
         withSubtitleMetadata { response ->
             val request = anissiaRequest(vm, presentation, response, ctx)
@@ -586,6 +587,12 @@ internal class ElevatePlayerPanel(
                 anissiaPicker = ElevateAnissiaPicker(fragment, request,
                     { fragment.isAdded && vm.state.instance == instance }) { subtitle ->
                     val previous = ElevateHostAccess.captureSubtitlePlayback(fragment)
+                    if (tryImportAnissiaWithoutReload(fragment, subtitle)) {
+                        browsingSubtitleGroup = false
+                        pendingSubtitleUrl = null
+                        if (tab == Tab.SUBTITLES && !inSync) renderSubtitles()
+                        return@ElevateAnissiaPicker
+                    }
                     beforeImport = vm.state.subtitles.map { it.url }.toSet()
                     resumeAfterFileImport = previous
                     val alreadyAdded = subtitle.url in beforeImport.orEmpty()

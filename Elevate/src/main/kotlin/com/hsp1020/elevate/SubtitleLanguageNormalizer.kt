@@ -100,6 +100,13 @@ internal class SubtitleLanguageNormalizer(private val application: Application,
             anissiaPicker = ElevateAnissiaPicker(f, request,
                 { fragment === f && vm.state.instance == instance }) { subtitle ->
                 val before = ElevateHostAccess.captureSubtitlePlayback(f)
+                if (tryImportAnissiaWithoutReload(f, subtitle)) {
+                    dialog.dismiss()
+                    runCatching {
+                        if (ElevateHostAccess.sourceDialog?.get(f) === dialog) ElevateHostAccess.sourceDialog?.set(f, null)
+                    }
+                    return@ElevateAnissiaPicker
+                }
                 runCatching { importAnissiaSubtitle(f, subtitle) }.onSuccess {
                     markManualSubtitle(f, instance, subtitle)
                     ElevateHostAccess.restoreSubtitlePlayback(f, before)
@@ -184,6 +191,11 @@ internal class SubtitleLanguageNormalizer(private val application: Application,
         internal fun markManualSubtitle(player: GeneratorPlayer, instance: Int, subtitle: SubtitleData?) {
             restoreAutomatic(player, instance)
             val previous = manualChoices[player]
+            // Closing the native picker can report the already projected import again.
+            // Do not reset the active overlay or its pending decode on this duplicate notification.
+            if (previous != null && previous.instance == instance && previous.subtitle?.url == subtitle?.url &&
+                subtitle != null && player.context?.let { isAnissiaDownloadedSubtitle(it, subtitle) } == true &&
+                ElevateSubtitleHook.active()?.isOverlaySelection(player) == true) return
             val field = ElevateHostAccess.autoLanguage
             val language = runCatching { field?.get(player) as? String }.getOrNull()
             val saved = if (previous != null && language == "") previous.saved else language

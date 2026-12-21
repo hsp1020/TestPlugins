@@ -837,6 +837,7 @@ internal class ElevateSubtitleController(
         val ctx = target.context ?: return false
         if (!externalText(sub)) return false
         if (ElevateSubtitleCacheHook.isEmbedded(sub.url)) return ElevateSubtitleCacheHook.embeddedEnabled(ctx)
+        if (ElevateFeaturePrefs.enabled(ctx, ElevateFeature.ANISSIA_SUBTITLES) && isAnissiaDownloadedSubtitle(ctx, sub)) return true
         return autoEnabled || ElevateSubtitleTranslation.translationEnabled(ctx)
     }
 
@@ -1374,6 +1375,7 @@ internal class ElevateSubtitleController(
     }
 
     private fun reloadExternal(target: GeneratorPlayer) {
+        SubtitleDiagnostics.log("EXTERNAL_RELOAD_FALLBACK", "id=${SubtitleDiagnostics.key(selected(target))}")
         val before = ElevateHostAccess.captureSubtitlePlayback(target)
         val link = ElevateHostAccess.currentLink(target)
         if (link != null) ElevateHostAccess.loadLink.invoke(target, link, true)
@@ -1399,6 +1401,24 @@ internal class ElevateSubtitleController(
                 ElevateSubtitleLoader.fromTranslation(sub.url)
             else -> ElevateSubtitleLoader.refresh(entry, sourcePageReferer(target))
         }
+    }
+
+    // Register new imported files in the same native list as translations, then
+    // use the existing late-external projection instead of addAndSelectSubtitles().
+    // Do not change the host's native fallback for an unready player/failed renderer.
+    fun importLateExternal(target: GeneratorPlayer, sub: SubtitleData): Boolean {
+        val vm = model ?: return false
+        val media = target.playerView?.player ?: return false
+        if (fragment !== target || !externalEnabled(target, sub) ||
+            media.playbackState != Player.STATE_READY) return false
+        if (isOverlaySelection(target) && overlaySelection?.track?.url == sub.url) return true
+        onManualSubtitle(target, vm.state.instance, sub)
+        vm.addSubtitles(setOf(sub))
+        if (vm.state.subtitles.none { it.url == sub.url }) return false
+        target.player.setActiveSubtitles(vm.state.subtitles)
+        val requiresReload = ElevateHostAccess.select(target, sub, "externalImport") ?: return false
+        if (!requiresReload) return true
+        return selectLateExternal(target, sub)
     }
 
     fun selectLateExternal(target: GeneratorPlayer, sub: SubtitleData): Boolean {
@@ -2274,6 +2294,7 @@ internal class ElevateSubtitleHook(
     fun prepareMirrorChange(player: GeneratorPlayer) = controller.prepareMirrorChange(player)
     fun finishMirrorChange(player: GeneratorPlayer) = controller.finishMirrorChange(player)
     fun isOverlaySelection(player: GeneratorPlayer) = controller.isOverlaySelection(player)
+    fun importLateExternal(player: GeneratorPlayer, sub: SubtitleData) = controller.importLateExternal(player, sub)
     fun selectLateExternal(player: GeneratorPlayer, sub: SubtitleData) = controller.selectLateExternal(player, sub)
     fun releaseTranslationOverlay() = controller.releaseTranslationOverlay()
     fun refreshedCues(candidate: GeneratorPlayer? = null): List<SubtitleCue>? = controller.refreshedCues(candidate)

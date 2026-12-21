@@ -278,7 +278,8 @@ class ElevatePlugin : Plugin() {
         val manageEmbedded = enabled(ElevateFeature.EMBEDDED_SUBTITLES)
         if (!manageEmbedded && subtitleHook != null) ElevateSubtitleCacheHook.pruneEmbedded(application, include = false)
         if (manageEmbedded || enabled(ElevateFeature.AUTOMATIC_SUBTITLE_SYNC) ||
-            enabled(ElevateFeature.SUBTITLE_RETRY) || ElevateSubtitleTranslation.translationEnabled(application)) {
+            enabled(ElevateFeature.SUBTITLE_RETRY) || enabled(ElevateFeature.ANISSIA_SUBTITLES) ||
+            ElevateSubtitleTranslation.translationEnabled(application)) {
             if (!ElevateSubtitleTranslation.translationEnabled(application)) subtitleHook?.releaseTranslationOverlay()
             if (subtitleHook == null) {
                 subtitleHook = ElevateSubtitleHook(application,

@@ -181,6 +181,30 @@ internal fun anissiaRequest(vm: PlayerGeneratorViewModel,
 
 }
 
+private const val ANISSIA_CACHE_DIRECTORY = "elevate-anissia"
+
+internal fun isAnissiaDownloadedSubtitle(context: Context, subtitle: SubtitleData): Boolean {
+    if (subtitle.origin != SubtitleOrigin.DOWNLOADED_FILE) return false
+    val uri = Uri.parse(subtitle.url)
+    val path = uri.path ?: return false
+    return uri.scheme == "file" && File(path).parentFile == File(context.cacheDir, ANISSIA_CACHE_DIRECTORY)
+}
+
+/** Use the shared external-subtitle selection path before any native reload. */
+internal fun tryImportAnissiaWithoutReload(fragment: GeneratorPlayer, subtitle: SubtitleData): Boolean {
+    val result = runCatching {
+        ElevateSubtitleHook.active()?.importLateExternal(fragment, subtitle) == true
+    }.getOrElse {
+        Log.w("ElevateAnissia", "IMPORT_SELECTION_FAILED type=${it.javaClass.simpleName}")
+        false
+    }
+    Log.i("ElevateAnissia", "IMPORT_SELECTION mode=${if (result) "no_reload" else "native_fallback"}")
+    if (result) fragment.context?.let { ctx ->
+        Toast.makeText(ctx, ctx.getString(R.string.player_loaded_subtitles, subtitle.name), Toast.LENGTH_LONG).show()
+    }
+    return result
+}
+
 internal fun importAnissiaSubtitle(fragment: GeneratorPlayer, subtitle: SubtitleData) {
     GeneratorPlayer::class.java.getDeclaredMethod("addAndSelectSubtitles", Array<SubtitleData>::class.java)
         .apply { isAccessible = true }.invoke(fragment, arrayOf(subtitle) as Any)
@@ -275,7 +299,7 @@ private object AnissiaFiles {
         }
     }
 
-    private fun dir(ctx: Context) = File(ctx.cacheDir, "elevate-anissia").apply { mkdirs() }
+    private fun dir(ctx: Context) = File(ctx.cacheDir, ANISSIA_CACHE_DIRECTORY).apply { mkdirs() }
     private fun cacheKey(hit: ElevateAnissiaSearch.Hit, request: ElevateAnissiaSearch.Request): String =
         digest(listOf(request.title, request.season, request.episode, hit.creator, hit.page, hit.label)
             .joinToString("|").toByteArray(Charsets.UTF_8))
@@ -419,7 +443,7 @@ internal class ElevateAnissiaPicker(
         close()
         try {
             applySubtitle(subtitle)
-            trace.event("SUBTITLE_APPLIED", "nativeCallbackReturned=true")
+            trace.event("SUBTITLE_APPLIED", "selectionCallbackReturned=true")
         } catch (e: Exception) {
             trace.failure("SUBTITLE_APPLY_FAILED", e)
             throw e
