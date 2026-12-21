@@ -61,6 +61,14 @@ import com.lagradost.cloudstream3.ui.subtitles.SubtitlesFragment.Companion.getAu
 import java.text.Collator
 import java.util.Locale
 
+/** Use metadata of the selected source only; never inspect its playback URL. */
+internal fun anissiaVideoSourceNames(player: GeneratorPlayer): List<String> {
+    val link = ElevateHostAccess.currentLink(player) ?: return emptyList()
+    val extractor = link.first
+    return listOfNotNull(extractor?.let(ExternalDownloads::stremioFilename),
+        extractor?.name ?: link.second?.name).filter(String::isNotBlank).distinct()
+}
+
 /**
  * Localize plugin subtitle groups before the native picker builds its originalName groups.
  * Keep each URL, headers and language code; the native picker still owns selection/options.
@@ -97,7 +105,8 @@ internal class SubtitleLanguageNormalizer(private val application: Application,
         row.text = anissiaImportLabel(dialog.context)
         row.setOnClickListener {
             val trace = AnissiaTrace().child("footer-${vm.state.instance}")
-            val request = anissiaRequest(vm, presentation, context = application, trace = trace) ?: return@setOnClickListener
+            val request = anissiaRequest(vm, presentation, context = application, trace = trace)
+                ?.copy(sourceNames = anissiaVideoSourceNames(f)) ?: return@setOnClickListener
             val instance = vm.state.instance
             if (!ElevateFeaturePrefs.enabled(application, ElevateFeature.ANISSIA_SUBTITLES)) return@setOnClickListener
             anissiaPicker?.close()
@@ -107,7 +116,7 @@ internal class SubtitleLanguageNormalizer(private val application: Application,
                 runCatching { importNativeSubtitles(f, listOf(subtitle)) }.onSuccess {
                     markManualSubtitle(f, instance, subtitle)
                     ElevateHostAccess.restoreSubtitlePlayback(f, before)
-                }.onFailure { android.util.Log.w("ElevateAnissia", "Native subtitle import failed", it) }
+                }.onFailure { android.util.Log.w("ElevateAnissia", "Native subtitle import failed", it) }.isSuccess
             }.also { it.open() }
         }
         list.addFooterView(row, null, false)
@@ -1021,7 +1030,8 @@ internal class SubtitleLanguageNormalizer(private val application: Application,
             autoTrace = trace
             trace.event("AUTO_TRIGGER", "loading=${vm.state.loading.javaClass.simpleName} instance=$instance")
             try {
-                val request = anissiaRequest(vm, presentation, context = application, trace = trace) ?: return@launch
+                val request = anissiaRequest(vm, presentation, context = application, trace = trace)
+                    ?.copy(sourceNames = anissiaVideoSourceNames(f)) ?: return@launch
                 if (!request.movie && request.episode == null) return@launch
                 trace.event("AUTO_START", "season=${request.season} episode=${request.episode} online=$online")
                 fun current() = fragment === f && model === vm && vm.state.instance == instance &&
@@ -1048,7 +1058,13 @@ internal class SubtitleLanguageNormalizer(private val application: Application,
                             next
                         }
                     }
-                loadAutomaticAnissia(application, request, online, trace, ::awaitUpdatedRequest) { tracks ->
+                loadAutomaticAnissia(application, request, online, trace, ::awaitUpdatedRequest,
+                    currentSourceNames = {
+                        withContext(Dispatchers.Main.immediate) {
+                            if (!current()) throw CancellationException("Anissia playback changed")
+                            anissiaVideoSourceNames(f)
+                        }
+                    }) { tracks ->
                     withContext(Dispatchers.Main.immediate) {
                         if (!current())
                             throw CancellationException("Anissia playback changed")

@@ -257,7 +257,7 @@ internal object ExternalDownloads {
     )
 
     /** Look up exact selected link metadata without modifying its visible name. */
-    private fun stremioFilename(link: ExtractorLink): String? = runCatching {
+    internal fun stremioFilename(link: ExtractorLink): String? = runCatching {
         val cache = ElevateHostAccess.stremioMap("streamFilenameByLink")
         cache?.get(link.url + "\u0000" + link.name) as? String
     }.getOrNull()?.takeIf { it.isNotBlank() }

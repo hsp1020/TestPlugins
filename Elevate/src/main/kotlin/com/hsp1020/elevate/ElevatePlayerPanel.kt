@@ -70,7 +70,6 @@ import com.lagradost.cloudstream3.ui.player.PlayerEventSource
 import com.lagradost.cloudstream3.ui.player.PlayerGeneratorViewModel
 import com.lagradost.cloudstream3.ui.player.VideoLink
 import com.lagradost.cloudstream3.ui.player.VideoLive
-import com.lagradost.cloudstream3.ui.player.AudioTrack
 import com.lagradost.cloudstream3.ui.player.VideoTrack
 import com.lagradost.cloudstream3.ui.player.SubtitleData
 import com.lagradost.cloudstream3.ui.player.SubtitleOrigin
@@ -115,7 +114,6 @@ internal class ElevatePlayerPanel(
         (LayoutInflater.from(ctx).inflate(R.layout.sort_bottom_single_choice, null, false) as TextView).textColors
     }
     private var chosenLink: VideoLink? = null
-    private var chosenAudio: AudioTrack? = null
     private var chosenVideo: VideoTrack? = null
     private var nativeWidth = overlay.layoutParams?.width ?: ViewGroup.LayoutParams.WRAP_CONTENT
     private val vm = ViewModelProvider(fragment)[PlayerGeneratorViewModel::class.java]
@@ -490,26 +488,27 @@ internal class ElevatePlayerPanel(
         anissiaPicker = null
     }
 
-    private fun importRows(rows: List<SubtitleData>) {
-        val sub = rows.firstOrNull() ?: return
-        if (!fragment.isAdded || vm.state.instance != importInstance) return
+    private fun importRows(rows: List<SubtitleData>): Boolean {
+        val sub = rows.firstOrNull() ?: return false
+        if (!fragment.isAdded || vm.state.instance != importInstance) return false
         val before = ElevateHostAccess.captureSubtitlePlayback(fragment)
         val projected = ElevateSubtitleHook.tryImport(fragment, rows)
         SubtitleDiagnostics.log("PANEL_IMPORT", "instance=$importInstance id=${SubtitleDiagnostics.key(sub.url)} count=${rows.size} handled=$projected")
-        if (!projected) {
+        val imported = projected || run {
             // Guard the host observer before the native fallback publishes its list.
             onManualSubtitle(importInstance, sub)
             runCatching {
                 importNativeSubtitles(fragment, rows)
                 ElevateHostAccess.restoreSubtitlePlayback(fragment, before)
-            }.onFailure { android.util.Log.w("ElevatePanel", "Native subtitle import failed", it) }
+            }.onFailure { android.util.Log.w("ElevatePanel", "Native subtitle import failed", it) }.isSuccess
         }
         browsingSubtitleGroup = false
         pendingSubtitleUrl = null
         if (tab == Tab.SUBTITLES && !inSync) renderSubtitles()
+        return imported
     }
 
-    private fun newImports() = ElevatePanelImports(fragment, vm, ::importRows).also { imports = it }
+    private fun newImports() = ElevatePanelImports(fragment, vm) { importRows(it) }.also { imports = it }
     private var importInstance = -1
 
     private fun syncImportInstance() {
@@ -616,6 +615,7 @@ internal class ElevatePlayerPanel(
         withSubtitleMetadata { response ->
             val trace = AnissiaTrace().child("panel-$instance")
             val request = anissiaRequest(vm, presentation, response, ctx, trace)
+                ?.copy(sourceNames = anissiaVideoSourceNames(fragment))
             if (request != null && fragment.isAdded && vm.state.instance == instance &&
                 ElevateFeaturePrefs.enabled(ctx, ElevateFeature.ANISSIA_SUBTITLES)) {
                 anissiaPicker?.close()
@@ -1201,7 +1201,6 @@ internal class ElevatePlayerPanel(
         if (destination != tab) {
             if (destination == Tab.SOURCES) chosenLink = null
             if (destination == Tab.AUDIO) {
-                chosenAudio = null
                 chosenVideo = null
             }
         }
@@ -1481,16 +1480,14 @@ internal class ElevatePlayerPanel(
 
     private fun renderTracks() {
         val tracks = fragment.player.getVideoTracks()
-        val activeAudio = chosenAudio ?: tracks.currentAudioTrack
+        val snapshot = ElevateManualAudioTracks.capture(fragment.playerView?.player)
+        val trackInstance = vm.state.instance
         val activeVideo = chosenVideo ?: tracks.currentVideoTrack
-        val audio = tracks.allAudioTracks
+        val audio = snapshot?.rows.orEmpty()
         val video = tracks.allVideoTracks.sortedBy { it.height?.times(-1) }
         val items = ArrayList<Row>()
-        if (audio.size > 1) {
+        if (snapshot != null && audio.size > 1) {
             items += Row(ctx.getString(R.string.audio_tracks), {}, header = true)
-            val selectedAudio = audio.indexOfFirst {
-                it.id == activeAudio?.id && it.formatIndex == activeAudio?.formatIndex
-            }.coerceAtLeast(0)
             audio.forEachIndexed { index, item ->
                 val language = (
                     item.language?.trim()?.let { raw ->
@@ -1501,7 +1498,7 @@ internal class ElevatePlayerPanel(
                 ).replaceFirstChar { it.uppercaseChar() }
                 val count = item.channelCount
                 val channels = when {
-                    count == null || count <= 0 -> ""
+                    count <= 0 -> ""
                     count == 1 -> "Mono"
                     count == 2 -> "Stereo"
                     count == 6 -> "5.1"
@@ -1534,19 +1531,18 @@ internal class ElevatePlayerPanel(
                 ).joinToString(" • ")
                 items += Row(label, {
                     val media = fragment.playerView?.player
-                    val attempt = ElevateAudioSelectionTrace.request(
-                        media, vm.state.instance, index + 1, item.id, item.formatIndex, item.language
-                    )
-                    var returned = false
+                    val attempt = ElevateAudioSelectionTrace.request(media, vm.state.instance, index + 1, item)
+                    var applied = false
                     try {
-                        fragment.player.setPreferredAudioTrack(item.language, item.id, item.formatIndex)
-                        returned = true
+                        if (trackInstance == vm.state.instance)
+                            applied = ElevateManualAudioTracks.select(snapshot, media, item)
+                    } catch (e: Exception) {
+                        android.util.Log.w("ElevateAudioSelection", "Could not apply audio track", e)
                     } finally {
-                        ElevateAudioSelectionTrace.after(attempt, media, returned)
+                        ElevateAudioSelectionTrace.after(attempt, media, applied)
                     }
-                    chosenAudio = item
                     renderTracks()
-                }, selected = index == selectedAudio)
+                }, selected = item.selected)
             }
         }
         if (video.size > 1) {

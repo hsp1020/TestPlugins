@@ -11,6 +11,7 @@ internal object AnissiaEpisodeEvidence {
     }
 
     private const val DASH = """(?:[-~–—−〜～]|至|到|\bto\b|\bthrough\b)"""
+    private const val BARE_DASH = """(?:$DASH|(?<=\d)_(?=\d))"""
     private const val NUMBER = """(\d{1,4})(?:v\d+)?(?![A-Za-z0-9])"""
     private const val EN_NUMBER = """(\d{1,4})(?:v\d+)?(?:(?![A-Za-z0-9])|(?=e\d))"""
     private const val EP = """(?:episodes?|에피소드|ep|e)[ ._-]*"""
@@ -116,7 +117,7 @@ internal object AnissiaEpisodeEvidence {
     private val ofTotal = Regex("""(?i)(?<![A-Za-z0-9])(?:$EP)?(\d{1,4})[ ._-]*(?:of|из|iz)[ ._-]*(\d{1,4})(?![A-Za-z0-9])""")
     private val full = Regex("""(?i)(?:(?:총|전체)\s*$NUMBER\s*(?:부작|화|회)|全\s*$NUMBER\s*(?:集|話|话)|$NUMBER\s*부작)""")
     // One term can carry an episode unit on either endpoint. A list can mix singles and ranges.
-    private const val TERM = """(?:$PREFIX)?$NUMBER(?:\s*$UNIT)?(?:\s*$DASH\s*(?:$PREFIX)?$NUMBER(?:\s*$UNIT)?)?"""
+    private const val TERM = """(?:$PREFIX)?$NUMBER(?:\s*$UNIT)?(?:\s*$BARE_DASH\s*(?:$PREFIX)?$NUMBER(?:\s*$UNIT)?)?"""
     private val expression = Regex("""(?i)(?<![A-Za-z0-9])$TERM(?:\s*[,、+]\s*$TERM)*""")
     private val term = Regex(TERM, RegexOption.IGNORE_CASE)
     private val markedUnit = Regex(UNIT)
@@ -124,20 +125,32 @@ internal object AnissiaEpisodeEvidence {
     private val bareEnd = Regex("""(?i)^\s*(?:[)\],+:;.(\[]|완결|完|end\b|$FILE_END|$)""")
     private val bracketSingle = Regex("""(?i)[(\[]\s*$NUMBER\s*[)\]]""")
     private val releaseSingle = Regex("""(?i)(?:^|\s[-–—]\s|[._-]|\s)$NUMBER(?=\s*(?:\(|\[|$FILE_END|$))""")
-    private val date = Regex("""(?<!\d)(?:(?:18|19|20)\d{2}[-./ ]?\d{2}[-./ ]?\d{2}|\d{2}[-./ ]?(?:0[1-9]|1[0-2])[-./ ]?(?:0[1-9]|[12]\d|3[01]))(?!\d)""")
+    private val date = Regex("""(?<!\d)(?:(?:18|19|20)\d{2}[-._/ ]?\d{2}[-._/ ]?\d{2}|\d{2}[-._/ ]?(?:0[1-9]|1[0-2])[-._/ ]?(?:0[1-9]|[12]\d|3[01]))(?!\d)""")
     private val technicalNumbers = setOf(360, 480, 540, 576, 720, 1080, 1440, 2160, 4320)
     private fun bareNumber(n: Int) = n > 0 && n !in 1800..2099 && n !in technicalNumbers
     private fun seasonOf(name: String): Int? = seasons(name).singleOrNull()
 
     private val attachedRelease = Regex("""(?i)(?:^|[ ._-])(\d{1,3})(?!bit\b|fps\b|hz\b|mb\b|gb\b|p\b)(?=[a-z]+\.(?:smi|sami)$)""")
 
+    private val titleSeparators = Regex("""[^\p{L}\p{M}\p{N}]+""")
+    private fun titleKey(raw: String) =
+        titleSeparators.replace(normalized(raw).lowercase(java.util.Locale.ROOT), " ").trim()
+
+    class SuffixContext(titles: Collection<String>, val episode: Int, val season: Int?) {
+        internal val titleKeys = titles.map(::titleKey).filter(String::isNotEmpty).toSet()
+    }
+
+    private val suffixedEpisode = Regex("""(?i)[ ._-]+$NUMBER[_-](?=\p{L})""")
+
     /** Do not treat an archive's folder range as the identity of every file inside it. */
-    fun fileSpans(path: String): List<Span> {
+    fun fileSpans(path: String): List<Span> = fileSpans(path, null)
+
+    fun fileSpans(path: String, suffixContext: SuffixContext?): List<Span> {
         val normalized = Normalizer.normalize(path.replace('\\', '/'), Normalizer.Form.NFKC)
         val base = normalized.substringAfterLast('/')
         val folderSeason = seasonOf(normalized.substringBeforeLast('/', ""))
         // SAMI archives often append a release group or cut directly to the episode.
-        return spans(base).ifEmpty {
+        return spans(base, suffixContext).ifEmpty {
             val n = attachedRelease.find(base)?.groupValues?.get(1)?.toIntOrNull()
             if (n != null && bareNumber(n)) listOf(Span(seasonOf(base), n)) else emptyList()
         }.map { span ->
@@ -145,7 +158,9 @@ internal object AnissiaEpisodeEvidence {
         }
     }
 
-    fun spans(raw: String): List<Span> {
+    fun spans(raw: String): List<Span> = spans(raw, null)
+
+    fun spans(raw: String, suffixContext: SuffixContext?): List<Span> {
         val name = date.replace(normalized(raw), " ")
         val inheritedSeason = seasonOf(name)
         val result = mutableListOf<Span>()
@@ -215,6 +230,10 @@ internal object AnissiaEpisodeEvidence {
                 if (!marked) {
                     if (terms.isEmpty() || terms.size == 1 && terms[0].first == terms[0].second &&
                         !separator.containsMatchIn(m.value)) continue
+                    if ('_' in m.value && terms.any { (a, b) -> a > b || !bareNumber(a) || !bareNumber(b) }) {
+                        used += m.range // Do not reinterpret one endpoint of an invalid numeric pair.
+                        continue
+                    }
                     if (!bareEnd.containsMatchIn(name.substring(m.range.last + 1)) ||
                         terms.any { (a, b) -> a <= 0 || b <= 0 || a in 1800..2099 || b in 1800..2099 ||
                             (a == b && !bareNumber(a)) }) continue
@@ -227,6 +246,17 @@ internal object AnissiaEpisodeEvidence {
             val bareName = name.mapIndexed { i, c -> if (scoped.any { i in it }) ' ' else c }.joinToString("")
             bracketSingle.findAll(bareName).forEach { m ->
                 m.groupValues[1].toIntOrNull()?.takeIf(::bareNumber)?.let { add(inheritedSeason, it) }
+            }
+            if (result.isEmpty() && suffixContext != null &&
+                (inheritedSeason == null || suffixContext.season == null || inheritedSeason == suffixContext.season)) {
+                // The tail is opaque; require the exact title and independently verified episode.
+                suffixedEpisode.findAll(name).forEach { m ->
+                    val ep = m.groupValues[1].toIntOrNull()
+                    if (ep != null && ep == suffixContext.episode && bareNumber(ep) &&
+                        titleKey(name.substring(0, m.range.first)) in suffixContext.titleKeys) {
+                        add(inheritedSeason, ep)
+                    }
+                }
             }
             if (result.isEmpty()) releaseSingle.findAll(bareName).forEach { m ->
                 m.groupValues[1].toIntOrNull()?.takeIf(::bareNumber)?.let { add(inheritedSeason, it) }

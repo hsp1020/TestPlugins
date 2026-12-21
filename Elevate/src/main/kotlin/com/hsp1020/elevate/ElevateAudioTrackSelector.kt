@@ -17,6 +17,8 @@ import androidx.media3.common.C
 import androidx.media3.common.Player as Media3Player
 import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.Tracks
+import androidx.media3.common.TrackGroup
+import androidx.media3.common.MediaItem
 import androidx.media3.common.util.UnstableApi
 import com.lagradost.cloudstream3.CommonActivity
 import com.lagradost.cloudstream3.LoadResponse
@@ -24,6 +26,7 @@ import com.lagradost.cloudstream3.MainActivity
 import com.lagradost.cloudstream3.TvType
 import com.lagradost.cloudstream3.mvvm.Resource
 import com.lagradost.cloudstream3.ui.player.ExtractorUri
+import com.lagradost.cloudstream3.ui.player.CS3IPlayer
 import com.lagradost.cloudstream3.ui.player.GeneratorPlayer
 import com.lagradost.cloudstream3.ui.player.PlayerGeneratorViewModel
 import com.lagradost.cloudstream3.ui.player.VideoLink
@@ -455,6 +458,50 @@ internal class ElevateAudioTrackSelector(
     override fun onActivityStopped(activity: Activity) = Unit
     override fun onActivitySaveInstanceState(activity: Activity, outState: Bundle) = Unit
 }
+/** CloudStream format IDs can repeat across Media3 audio groups. Keep the exact clicked target. */
+@OptIn(UnstableApi::class)
+internal object ElevateManualAudioTracks {
+    data class Row(val group: Tracks.Group, val audioGroupIndex: Int, val formatIndex: Int) {
+        private val format = group.getTrackFormat(formatIndex)
+        val id = format.id?.takeIf(String::isNotBlank) ?: "cs3:$audioGroupIndex:$formatIndex"
+        val label = format.label
+        val language = format.language
+        val sampleMimeType = format.sampleMimeType
+        val channelCount = format.channelCount
+        val selected = group.isTrackSelected(formatIndex)
+    }
+
+    data class Snapshot(val player: Media3Player, val source: MediaItem?, val rows: List<Row>)
+
+    fun capture(player: Media3Player?): Snapshot? {
+        player ?: return null
+        val rows = player.currentTracks.groups.filter { it.type == C.TRACK_TYPE_AUDIO }
+            .flatMapIndexed { groupIndex, group ->
+                if (!group.isSupported) emptyList()
+                else (0 until group.length).map { Row(group, groupIndex, it) }
+            }
+        return Snapshot(player, player.currentMediaItem, rows)
+    }
+
+    fun select(snapshot: Snapshot, player: Media3Player?, row: Row): Boolean {
+        if (player == null || player !== snapshot.player || player.currentMediaItem !== snapshot.source) return false
+        val audio = player.currentTracks.groups.filter { it.type == C.TRACK_TYPE_AUDIO }
+        val group = audio.getOrNull(row.audioGroupIndex) ?: return false
+        if (group.mediaTrackGroup != row.group.mediaTrackGroup ||
+            row.formatIndex !in 0 until group.length || !group.isTrackSupported(row.formatIndex)) return false
+        // Media3 keys overrides by TrackGroup, not by Format.id or list position.
+        if (audio.count { it.mediaTrackGroup == group.mediaTrackGroup } != 1) return false
+        player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
+            .setOverrideForType(TrackSelectionOverride(group.mediaTrackGroup, row.formatIndex)).build()
+        // Save the same language preference as the host's manual path, without dispatching
+        // a second selection (which would resolve duplicate IDs to the first audio group).
+        runCatching { CS3IPlayer.preferredAudioTrackLanguage = row.language }.onFailure {
+            android.util.Log.w("ElevateAudioSelection", "Could not save preferred audio language", it)
+        }
+        return true
+    }
+}
+
 /** Correlates one recent manual action using callbacks already installed by the panel/player. */
 @OptIn(UnstableApi::class)
 internal object ElevateAudioSelectionTrace {
@@ -470,6 +517,7 @@ internal object ElevateAudioSelectionTrace {
         val source: Int,
         val requestedId: String?,
         val requestedIndex: Int,
+        val requestedGroup: TrackGroup,
         val before: String,
         val started: Long,
         var lastObserved: String? = null
@@ -478,6 +526,7 @@ internal object ElevateAudioSelectionTrace {
     private data class FormatRow(
         val id: String,
         val group: Int,
+        val mediaGroup: TrackGroup,
         val index: Int,
         val language: String,
         val supported: Boolean,
@@ -502,7 +551,7 @@ internal object ElevateAudioSelectionTrace {
             (0 until group.length).map { i ->
                 val format = group.getTrackFormat(i)
                 FormatRow(format.id?.takeIf { it.isNotBlank() } ?: "cs3:$groupIndex:$i",
-                    groupIndex, i, language(format.language), group.isTrackSupported(i),
+                    groupIndex, group.mediaTrackGroup, i, language(format.language), group.isTrackSupported(i),
                     group.isSupported, group.isTrackSelected(i))
             }
         }
@@ -513,21 +562,21 @@ internal object ElevateAudioSelectionTrace {
     private fun overrides(player: Media3Player?): String =
         player?.trackSelectionParameters?.overrides.orEmpty().entries
             .filter { it.key.type == C.TRACK_TYPE_AUDIO }
-            .joinToString(",") { "${key(it.key.id)}:${it.value.trackIndices}" }.ifEmpty { "-" }
+            .joinToString(",") { "${key(it.key.id)}/${System.identityHashCode(it.key)}:${it.value.trackIndices}" }.ifEmpty { "-" }
 
     private fun preferred(player: Media3Player?) = player?.trackSelectionParameters?.preferredAudioLanguages
         .orEmpty().joinToString(",") { language(it) }.ifEmpty { "-" }
 
-    fun request(player: Media3Player?, instance: Int, row: Int, id: String?, index: Int?, lang: String?): Long? =
+    fun request(player: Media3Player?, instance: Int, row: Int, target: ElevateManualAudioTracks.Row): Long? =
         runCatching {
             val rows = formats(player)
             val before = overrides(player)
             val a = Attempt(++sequence, java.lang.ref.WeakReference(player), instance, source(player),
-                id, index ?: 0, before, time())
+                target.id, target.formatIndex, target.group.mediaTrackGroup, before, time())
             current?.takeIf { time() - it.started <= WINDOW_MS }?.let { emit(it, "SUPERSEDED", "next=${a.id}") }
             current = a
             emit(a, "REQUEST", "row=$row posMs=${player?.currentPosition ?: -1} source=${a.source} " +
-                "wanted=${key(id)}:${a.requestedIndex}:${language(lang)} selected=${selected(rows)} " +
+                "wanted=g${target.audioGroupIndex}/${a.requestedIndex}:${key(target.id)}:${language(target.language)} selected=${selected(rows)} " +
                 "overrides=$before preferred=${preferred(player)} tracks=${rows.size}")
             rows.chunked(8).forEachIndexed { part, group ->
                 emit(a, "CANDIDATES", "part=${part + 1} ${group.joinToString(",") { it.label() }}")
@@ -548,9 +597,10 @@ internal object ElevateAudioSelectionTrace {
             val a = active()?.takeIf { it.id == id } ?: return@runCatching
             val rows = formats(player)
             val matches = rows.filter { a.requestedId != null && a.requestedId == it.id && it.index == a.requestedIndex }
+            val groupMatch = rows.any { it.mediaGroup == a.requestedGroup && it.index == a.requestedIndex && it.supported }
             val now = overrides(player)
             emit(a, "DISPATCH_RETURN", "returned=$returned idMatches=${matches.size} eligible=${matches.count { it.groupSupported }} " +
-                "supported=${matches.count { it.supported }} overrideChanged=${a.before != now} " +
+                "supported=${matches.count { it.supported }} exactSupported=$groupMatch overrideChanged=${a.before != now} " +
                 "overrides=$now preferred=${preferred(player)} selected=${selected(rows)}")
         }
     }
@@ -565,8 +615,7 @@ internal object ElevateAudioSelectionTrace {
                 return@runCatching
             }
             val rows = formats(player)
-            val applied = a.requestedId != null &&
-                rows.any { it.selected && it.id == a.requestedId && it.index == a.requestedIndex }
+            val applied = rows.any { it.selected && it.mediaGroup == a.requestedGroup && it.index == a.requestedIndex }
             val payload = "selected=${selected(rows)} match=$applied overrides=${overrides(player)}"
             if (payload != a.lastObserved) {
                 a.lastObserved = payload
