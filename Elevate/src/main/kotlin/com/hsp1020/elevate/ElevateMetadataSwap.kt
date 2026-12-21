@@ -91,7 +91,8 @@ internal class ElevateMetadataSwap(
         val tmdbSeasons: Map<Int, Int> = emptyMap(),
         val aioTmdbId: String? = null,
         val aioLocale: String? = null,
-        val aioId: String? = null
+        val aioId: String? = null,
+        val episodeOnly: Boolean = false
     ) {
         fun withFallback(other: Metadata?): Metadata {
             if (other == null) return this
@@ -1176,19 +1177,39 @@ internal class ElevateMetadataSwap(
                             it.toLongOrNull()?.let { number -> number > 0 } == true &&
                                 page.syncData["metadata_tmdb_type"] == (if (movie) "movie" else "tv")
                         }
-                        val id = aioIds.tmdb ?: hint ?: tmdbId(aioIds, movie)
-                        Log.i("ElevateAnimeTrace", "feature=SWAP stage=LOOKUP $trace imdb=${ElevateAnimeTrace.id(aioIds.imdb)} tmdb=$id nativeTmdb=${ElevateAnimeTrace.id(aioIds.tmdb)} hint=$hint movie=$movie responseMatch=${response != null} nativeAnimeIds=${ids.animeIds} suppliedSeasonMap=${page.syncData.containsKey("metadata_season_mappings")} suppliedKitsu=${page.syncData.containsKey("metadata_kitsu_imdb_episodes")}")
+                        val directId = aioIds.tmdb ?: hint ?: tmdbId(aioIds, movie)
+                        Log.i("ElevateAnimeTrace", "feature=SWAP stage=LOOKUP $trace imdb=${ElevateAnimeTrace.id(aioIds.imdb)} tmdb=$directId nativeTmdb=${ElevateAnimeTrace.id(aioIds.tmdb)} hint=$hint movie=$movie responseMatch=${response != null} nativeAnimeIds=${ids.animeIds} suppliedSeasonMap=${page.syncData.containsKey("metadata_season_mappings")} suppliedKitsu=${page.syncData.containsKey("metadata_kitsu_imdb_episodes")}")
                         val tmdbTask = async {
-                            run {
-                                id?.let { ElevateTmdbMetadata.details(it, movie, locale,
-                                    includeCredits = includeActors,
-                                    requireCreators = includeActors && !movie && !preserveCrew) }
-                            }
+                            directId?.let { ElevateTmdbMetadata.details(it, movie, locale,
+                                includeCredits = includeActors,
+                                requireCreators = includeActors && !movie && !preserveCrew) }
                         }
                         val aioResult = aioTask?.await()
                         val aio = aioResult?.second
+                        val directDetails = tmdbTask.await()
+                        // A franchise-level season bridge is not an exact work-level swap.
+                        // Keep the native page (including title rating), but map its episodes.
+                        if (provider == "TMDB" && !movie && directDetails == null &&
+                            firstNativeSeason != null) {
+                            val verified = ElevateMediaIdentity.verifiedSourceAnimeSeason(response,
+                                page.syncData, ids, firstNativeSeason,
+                                nativeNumbers[firstNativeSeason].orEmpty(), locale)
+                            val scopedId = verified?.tmdb
+                            val scoped = scopedId?.takeUnless { it == directId }?.let {
+                                ElevateTmdbMetadata.details(it, false, locale)
+                            }
+                            if (scoped != null && scopedId != null &&
+                                ElevateTmdbMetadata.animationFromGenres(scoped.optJSONArray("genres")) != false) {
+                                val context = metadataFromTmdb(scoped, scopedId, false, locale, addonLogoPreferred = false)
+                                if (context != null) {
+                                    Log.i("ElevateAnimeTrace", "feature=SWAP stage=EPISODE_ONLY $trace tmdb=$scopedId")
+                                    return@withContext context.copy(episodeOnly = true) to scopedId
+                                }
+                            }
+                        }
+                        val id = directId
                         val tmdb = id?.let { key ->
-                            tmdbTask.await()?.let { json ->
+                            directDetails?.let { json ->
                                 metadataFromTmdb(json, key, movie, locale,
                                     addonLogoPreferred = provider == "AIO" &&
                                         !aio?.logo.isNullOrBlank()).let { details ->
@@ -1243,11 +1264,15 @@ internal class ElevateMetadataSwap(
                 metadata = current
                 detailId = resolved.second
                 detailLocale = locale
-                swapped = current.toPage(page, movie, includeActors)
+                swapped = if (current.episodeOnly) null else current.toPage(page, movie, includeActors)
                 pendingPage = null
-                Log.i("ElevateAnimeTrace", "feature=SWAP stage=APPLY $trace provider=$safeProvider tmdb=$detailId")
-                swapped?.let(::publishSwap)
-                refreshTrailerPresentation()
+                Log.i("ElevateAnimeTrace", "feature=SWAP stage=APPLY $trace provider=$safeProvider tmdb=$detailId episodeOnly=${current.episodeOnly}")
+                if (current.episodeOnly) {
+                    nativePage(model, page)
+                } else {
+                    swapped?.let(::publishSwap)
+                    refreshTrailerPresentation()
+                }
                 updateEpisodes()
             }
         }
@@ -1406,7 +1431,8 @@ internal class ElevateMetadataSwap(
                     source.tmdbNonAnimation, source.tmdbSeasons, source.aioTmdbId, source.aioLocale,
                     source.aioId, source.videos, source.episodes),
                 base, nativeResponse, original?.syncData.orEmpty(), original?.url.orEmpty(),
-                detailId, detailLocale, fragment.context?.let(::tmdbAppLocale).orEmpty(), completeAio)
+                detailId, detailLocale, fragment.context?.let(::tmdbAppLocale).orEmpty(), completeAio,
+                episodeOnlyDetail = source.episodeOnly)
             episodeJob = scope.launch {
                 val resolution = try {
                     ElevateEpisodeMapping.resolve(input, directPrefetch = directPrefetch, seasonPrefetch = seasonPrefetch)

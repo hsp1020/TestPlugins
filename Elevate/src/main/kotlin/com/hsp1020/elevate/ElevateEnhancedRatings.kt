@@ -271,7 +271,8 @@ internal class ElevateEnhancedRatings(
                         return@mapNotNull null
                     val match = resolution.matches[ref.season to ref.number]
                     ElevateEpisodeRatings.Input(ref.data, ref.season, ref.number, match?.target, match?.date,
-                        sourceStatuses[ref.season to ref.number]?.date ?: sourceDates[ref.data])
+                        sourceStatuses[ref.season to ref.number]?.date ?: sourceDates[ref.data],
+                        exactEpisodeImdbId = match?.exactEpisodeImdbId)
                 }
                 val tmdbScores = references.mapNotNull { ref ->
                     val score = resolution.matches[ref.season to ref.number]?.score
@@ -286,10 +287,15 @@ internal class ElevateEnhancedRatings(
                 android.util.Log.i("ElevateAnimeTrace", "stage=INPUT $trace anime=${resolution.anime} imdb=${ElevateAnimeTrace.id(resolution.ids.imdb ?: resolution.resolvedImdb)} references=${references.size} inputs=${inputs.size} verifiedTargets=${inputs.count { it.target != null }} tmdbScores=${tmdbScores.size}")
                 // Publish both completed provider results together, including empty/failed results.
                 val scores = if (inputs.isEmpty()) emptyMap() else try {
-                    run { ElevateEpisodeRatings.fetch(inputs,
-                        resolution.ids.copy(imdb = resolution.ids.imdb ?: resolution.resolvedImdb), resolution.localTitle,
-                        resolution.mappings, resolution.anime, resolution.sourceExactSeasons,
-                        syncData["metadata_kitsu_imdb_episodes"]) }
+                    val exactScope = resolution.sourceVerifiedAnimeSeasons
+                    val groups = if (exactScope.isEmpty()) mapOf(resolution.anime to inputs)
+                        else inputs.groupBy { it.season in exactScope }
+                    buildMap<String, Double?> {
+                        for ((anime, group) in groups) putAll(ElevateEpisodeRatings.fetch(group,
+                            resolution.ids.copy(imdb = resolution.ids.imdb ?: resolution.resolvedImdb),
+                            resolution.localTitle, resolution.mappings, anime, resolution.sourceExactSeasons,
+                            syncData["metadata_kitsu_imdb_episodes"]))
+                    }
                 } catch (e: CancellationException) { throw e }
                 catch (e: Exception) {
                     android.util.Log.i("ElevateAnimeTrace", "stage=FETCH_FAILED $trace exception=${e.javaClass.simpleName}")
@@ -326,7 +332,8 @@ internal class ElevateEnhancedRatings(
             .forEach { players.remove(it)?.stop() }
     }
     private var homeBinding: HomeBinding? = null
-    private data class Key(val provider: String, val id: String, val movie: Boolean)
+    private data class Key(val provider: String, val id: String, val movie: Boolean,
+        val exactWorkImdb: String? = null)
     private data class Cached(val until: Long, val values: List<String>)
     private val cache = object : LinkedHashMap<Key, Cached>(64, .75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Key, Cached>) = size > 300
@@ -447,15 +454,21 @@ internal class ElevateEnhancedRatings(
         }
     }
     private suspend fun get(request: Key): List<String> {
-        val key = if (request.provider == "tmdb") request else {
+        val key = if (request.provider == "tmdb") request.copy(exactWorkImdb = null) else {
             val tmdb = ElevateIdResolver.tmdbForImdb(request.id, request.movie) ?: run {
                 android.util.Log.i("ElevateAnimeTrace", "feature=TITLE_RATINGS stage=SKIP reason=TMDB_ID_UNRESOLVED imdb=${ElevateAnimeTrace.id(request.id)} movie=${request.movie}")
                 return emptyList()
             }
             Key("tmdb", tmdb, request.movie)
         }
-        val now = System.currentTimeMillis()
         val safeId = ElevateAnimeTrace.id(key.id)
+        val cachedWorkImdb = if (request.exactWorkImdb != null)
+            ElevateIdResolver.cachedImdbForTmdb(key.id, request.movie) else null
+        if (cachedWorkImdb != null && cachedWorkImdb != request.exactWorkImdb) {
+            android.util.Log.i("ElevateAnimeTrace", "feature=TITLE_RATINGS stage=SKIP reason=WORK_ID_MISMATCH tmdb=$safeId")
+            return emptyList()
+        }
+        val now = System.currentTimeMillis()
         synchronized(cache) { cache[key]?.takeIf { it.until > now }?.let {
             android.util.Log.i("ElevateAnimeTrace", "feature=TITLE_RATINGS stage=PMDB_CACHE tmdb=$safeId count=${it.values.size}")
             return it.values
@@ -507,7 +520,8 @@ internal class ElevateEnhancedRatings(
     }
 
     /** Keep all native anime ID candidates; never guess by title. */
-    private data class RatingIds(val key: Key?, val candidates: List<Pair<String, String>>, val movie: Boolean)
+    private data class RatingIds(val key: Key?, val candidates: List<Pair<String, String>>,
+        val movie: Boolean, val sourceImdbRating: Double?)
 
     private fun candidates(found: ElevateMediaIdentity.Ids) = listOfNotNull(
         found.mal?.let { "mal" to it }, found.kitsu?.let { "kitsu" to it },
@@ -534,15 +548,21 @@ internal class ElevateEnhancedRatings(
         )
         val movie = response?.type in setOf(TvType.Movie, TvType.AnimeMovie) ||
             (response == null && page.url.contains("/meta/movie/"))
-        val providedTmdb = ElevateMediaIdentity.seasonMappings(page.syncData, found)
-            .values.mapNotNull { it.tmdb }.distinct().singleOrNull()
+        val sourceImdbRating = found.imdb?.let { imdb ->
+            page.syncData["metadata_imdb_title_rating"]?.let { raw ->
+                runCatching { JSONObject(raw) }.getOrNull()
+            }?.takeIf { it.optString("imdb") == imdb }?.optDouble("rating", Double.NaN)
+                ?.takeIf { it.isFinite() && it > 0.0 && it <= 10.0 }
+        }
+        // Season TMDB mappings may point to the parent franchise, not this IMDb title.
         val key = when {
-            found.tmdb != null -> Key("tmdb", found.tmdb, movie)
-            providedTmdb != null -> Key("tmdb", providedTmdb, movie)
-            found.imdb != null -> Key("imdb", found.imdb, movie)
+            found.tmdb != null -> Key("tmdb", found.tmdb, movie,
+                exactWorkImdb = found.imdb?.takeUnless { movie })
+            found.imdb != null -> Key("imdb", found.imdb, movie,
+                exactWorkImdb = found.imdb.takeUnless { movie })
             else -> null
         }
-        return RatingIds(key, if (key == null) candidates(found) else emptyList(), movie)
+        return RatingIds(key, if (key == null) candidates(found) else emptyList(), movie, sourceImdbRating)
     }
 
     private fun showPlot(context: android.content.Context, data: ResultData,
@@ -605,14 +625,15 @@ internal class ElevateEnhancedRatings(
         }
         fun update(data: ResultData) {
             if (!active || fragment.view !== root) return
-            val (key, candidates, movie) = ids(data, model)
-            val selected = key?.toString() ?: if (candidates.isNotEmpty())
-                listOf(candidates.joinToString("|"), movie).joinToString(":") else ""
+            val (key, candidates, movie, sourceImdbRating) = ids(data, model)
+            val selected = (key?.toString() ?: if (candidates.isNotEmpty())
+                listOf(candidates.joinToString("|"), movie).joinToString(":") else "") + ":${sourceImdbRating ?: ""}"
+            val sourceImdb = sourceImdbRating?.let { "⭐ " + String.format(Locale.US, "%.1f", it) }
             if (selected == identity) { render(); return }
             identity = selected
             generation++
             current = key
-            values = null
+            values = sourceImdb?.let { listOf(it) }
             render()
             val trace = "feature=TITLE_RATINGS ctx=${data.url.hashCode()}"
             android.util.Log.i("ElevateAnimeTrace", "stage=IDENTITY $trace provider=${key?.provider} id=${ElevateAnimeTrace.id(key?.id)} candidateTypes=${candidates.map { it.first }} movie=$movie")
@@ -632,8 +653,9 @@ internal class ElevateEnhancedRatings(
                         return@post
                     }
                     current = target
-                    values = found
-                    android.util.Log.i("ElevateAnimeTrace", "stage=PUBLISH $trace count=${found.size}")
+                    values = if (sourceImdb != null && found.none { it.startsWith("⭐ ") })
+                        listOf(sourceImdb) + found else found
+                    android.util.Log.i("ElevateAnimeTrace", "stage=PUBLISH $trace count=${values.orEmpty().size}")
                     render()
                 }
             }

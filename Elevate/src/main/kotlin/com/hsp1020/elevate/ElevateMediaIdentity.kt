@@ -14,6 +14,7 @@ import com.lagradost.cloudstream3.LoadResponse.Companion.readIdFromString
 import com.lagradost.cloudstream3.SimklSyncServices
 import com.lagradost.cloudstream3.TvType
 import com.lagradost.cloudstream3.ui.result.ResultEpisode
+import kotlinx.coroutines.CancellationException
 import org.json.JSONObject
 
 /** Common, validated identity input; each feature retains its own output-ID priority. */
@@ -347,6 +348,36 @@ internal object ElevateMediaIdentity {
         val id = tmdb ?: imdb?.let { ElevateIdResolver.cachedTmdbForImdb(it, movie) }
         val known = id?.let { ElevateTmdbMetadata.cachedAnimation(it, movie, locale) }
         return known == false
+    }
+
+    /**
+     * Presentation-only fallback for an IMDb season. A portable Kitsu snapshot gates the
+     * lookup, but the independently resolved season must agree at its exact anchor.
+     * Do not promote a whole series or mutate its tracker/stream identity.
+     */
+    suspend fun verifiedSourceAnimeSeason(response: LoadResponse?, sync: Map<String, String>?,
+        ids: Ids, nativeSeason: Int, episodeNumbers: Collection<Int>, locale: String
+    ): ElevateAnimeIdResolver.Mapping? {
+        val imdb = ids.imdb ?: return null
+        if (nativeSeason <= 0 || episodeNumbers.isEmpty() ||
+            response?.type !in setOf(TvType.TvSeries, TvType.Anime, TvType.OVA)) return null
+        val source = ElevateAnimeIdResolver.sourceKitsuImdbIdentities(sync?.get("metadata_kitsu_imdb_episodes"))
+            ?.takeIf { it.first == imdb }?.second ?: return null
+        val available = episodeNumbers.filterTo(HashSet()) { it > 0 }
+        if (available.none { source[nativeSeason to it]?.second == 1 } ||
+            confirmedNonAnimation(response, sync, ids.tmdb, imdb, false, locale)) return null
+        val mapped = try {
+            ElevateAnimeIdResolver.resolveImdbSeason(imdb, nativeSeason, "VERIFIED_SOURCE_SEASON")
+        } catch (e: CancellationException) { throw e } catch (_: Exception) { null }
+        return mapped?.takeIf {
+            val anchor = it.imdbFromEpisode
+            val kitsu = it.kitsu
+            it.episodeImdb == imdb && it.imdbSeason == nativeSeason &&
+                anchor != null && anchor in available && kitsu != null &&
+                source[nativeSeason to anchor] == (kitsu to 1) &&
+                it.tmdb?.toLongOrNull()?.let { id -> id > 0 } == true &&
+                (it.tmdbSeason?.let { season -> season > 0 } == true || it.tmdbRanges.isNotEmpty())
+        }
     }
 
     /** Reuse Elevate's exact Simkl mapping, even when only IMDb or TMDB is available. */

@@ -26,7 +26,7 @@ internal class ElevateEpisodeRatings(private val fragment: Fragment, private val
     private val listId: Int = R.id.result_episodes) {
     data class Input(val data: String, val season: Int, val number: Int,
         val target: Triple<String, Int, Int>? = null, val date: String? = null,
-        val sourceDate: String? = null)
+        val sourceDate: String? = null, val exactEpisodeImdbId: String? = null)
 
     companion object {
         private val localId = Regex("^(${ElevateMediaIdentity.animePrefixPattern}):([1-9][0-9]*)(?::([0-9]+))?(?::([1-9][0-9]*))?$")
@@ -115,7 +115,7 @@ internal class ElevateEpisodeRatings(private val fragment: Fragment, private val
             val mal: Pair<String, Int>?)
         private data class GraphIndex(val imdb: Map<Pair<Int, Int>, GraphRow>,
             val tmdb: Map<Pair<Int, Int>, GraphRow>, val mal: Map<Pair<String, Int>, GraphRow>,
-            val size: Int)
+            val exactImdb: Map<String, GraphRow>, val size: Int)
         private data class GraphCache(val at: Long, val rows: GraphIndex)
         private val graphScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         private val graphGate = Semaphore(3)
@@ -142,18 +142,22 @@ internal class ElevateEpisodeRatings(private val fragment: Fragment, private val
                                     return@withPermit null
                                 val seasons = JSONArray(response.text)
                                 val rows = mutableListOf<Triple<Pair<Int, Int>, String, GraphRow>>()
+                                val idClaims = mutableMapOf<String, Int>()
+                                val targetClaims = mutableMapOf<Pair<Int, Int>, Int>()
                                 for (i in 0 until seasons.length()) {
                                     val episodes = seasons.optJSONObject(i)?.optJSONArray("episodes") ?: continue
                                     for (j in 0 until episodes.length()) {
                                         val ep = episodes.optJSONObject(j) ?: continue
                                         val season = ep.optInt("season_number", -1)
                                         val number = ep.optInt("episode_number", -1)
-                                        if (season <= 0 || number <= 0) continue
                                         val imdb = ep.optString("tconst")
                                         val tmdbSeason = ep.optInt("tmdb_season_number", -1)
                                         val tmdbEpisode = ep.optInt("tmdb_episode_number", -1)
                                         val target = (tmdbSeason to tmdbEpisode)
                                             .takeIf { tmdbSeason >= 0 && tmdbEpisode > 0 }
+                                        if (imdbId.matches(imdb)) idClaims[imdb] = (idClaims[imdb] ?: 0) + 1
+                                        if (target != null) targetClaims[target] = (targetClaims[target] ?: 0) + 1
+                                        if (season <= 0 || number <= 0) continue
                                         // An explicit null IMDb rating is unrated, not a community score.
                                         val score = if (ep.has("imdb_rating")) ep.optDouble("imdb_rating", Double.NaN)
                                             else ep.optDouble("vote_average", Double.NaN)
@@ -174,20 +178,23 @@ internal class ElevateEpisodeRatings(private val fragment: Fragment, private val
                                 val byTmdb = mutableMapOf<Pair<Int, Int>, GraphRow>()
                                 val malCounts = rows.mapNotNull { it.third.mal }.groupingBy { it }.eachCount()
                                 val byMal = mutableMapOf<Pair<String, Int>, GraphRow>()
+                                val exactImdb = mutableMapOf<String, GraphRow>()
                                 for ((key, imdb, row) in rows) {
                                     if (!imdbId.matches(imdb) || identities[imdb] != 1) continue
                                     if (imdbCounts[key] == 1) byImdb[key] = row
                                     val target = row.tmdb
                                     if (target != null && tmdbCounts[target] == 1) byTmdb[target] = row
+                                    if (idClaims[imdb] == 1 && target != null && target.first > 0 &&
+                                        targetClaims[target] == 1) exactImdb[imdb] = row
                                     val mal = row.mal
                                     if (mal != null && malCounts[mal] == 1) byMal[mal] = row
                                 }
-                                GraphIndex(byImdb, byTmdb, byMal, rows.size)
+                                GraphIndex(byImdb, byTmdb, byMal, exactImdb, rows.size)
                             }
                         }
                     } catch (e: CancellationException) { throw e }
                     catch (e: Exception) { null }
-                    if (rows != null && (rows.imdb.values.any { validScore(it.rating) } ||
+                    if (rows != null && (rows.exactImdb.isNotEmpty() || rows.imdb.values.any { validScore(it.rating) } ||
                             rows.tmdb.values.any { validScore(it.rating) } ||
                             rows.mal.values.any { validScore(it.rating) })) synchronized(graphCache) {
                         graphCache[tmdb] = GraphCache(System.currentTimeMillis(), rows)
@@ -208,6 +215,14 @@ internal class ElevateEpisodeRatings(private val fragment: Fragment, private val
             return task.await()
         }
 
+        /** Independently verified, one-to-one IMDb tconst -> TMDB episode coordinates. */
+        suspend fun exactGraphTmdbTargets(tmdb: String): Map<String, Pair<Int, Int>> {
+            if (tmdb.toLongOrNull()?.let { it > 0 } != true) return emptyMap()
+            return graphRows(tmdb)?.exactImdb.orEmpty().mapNotNull { (imdb, row) ->
+                row.tmdb?.let { imdb to it }
+            }.toMap()
+        }
+
         // Prefer the API's explicit TMDB coordinates. Its season_number can be
         // a synthetic ordering when several IMDb titles share one TMDB series.
         private suspend fun fetchGraph(inputs: List<Input>, ids: ElevateMediaIdentity.Ids,
@@ -224,16 +239,14 @@ internal class ElevateEpisodeRatings(private val fragment: Fragment, private val
             }
             fun validTmdb(id: String) = id.toLongOrNull()?.let { it > 0 } == true
             val format = EpisodeDates()
-            fun accept(input: Input, row: GraphRow, route: String) {
+            fun accept(input: Input, row: GraphRow, route: String, exactId: Boolean = false) {
                 val score = row.rating ?: run {
                     return
                 }
                 val expected = input.date?.take(10)
                 val actual = row.date?.take(10)
                 val days = format.mismatch(expected, actual)
-                if (days != null) {
-                    return
-                }
+                if (days != null && !exactId) return
                 result[input.data] = score
             }
 
@@ -295,6 +308,13 @@ internal class ElevateEpisodeRatings(private val fragment: Fragment, private val
                         indexes[tmdb] = index
                         for (input in items) {
                             val target = input.target!!
+                            val exactId = input.exactEpisodeImdbId
+                            if (exactId != null) {
+                                index?.exactImdb?.get(exactId)
+                                    ?.takeIf { it.tmdb == (target.second to target.third) }
+                                    ?.let { accept(input, it, "IMDB_TCONST", exactId = true) }
+                                continue
+                            }
                             val row = index?.tmdb?.get(target.second to target.third)
                             val mal = malByData[input.data]
                             val local = mal?.takeIf { malBelongsToTitle(it, tmdb) }
@@ -315,7 +335,7 @@ internal class ElevateEpisodeRatings(private val fragment: Fragment, private val
             val lookups = allLookups.filter { item ->
                 val input = item.input
                 val target = input.target
-                input.data !in result && (target == null ||
+                input.exactEpisodeImdbId == null && input.data !in result && (target == null ||
                     malCoordinates[item]?.let { malBelongsToTitle(it, target.first) &&
                         indexes[target.first]?.mal?.containsKey(it) == true } == true ||
                     unmapped[target.first]?.let { index ->
