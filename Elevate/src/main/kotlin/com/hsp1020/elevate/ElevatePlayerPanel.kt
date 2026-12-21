@@ -381,16 +381,23 @@ internal class ElevatePlayerPanel(
                 value.refreshUrl)
         }
     }
-    private val languageAdapter = object : ArrayAdapter<CharSequence>(
+    private data class LanguageRow(val label: CharSequence, val action: (() -> Unit)? = null)
+    private var visibleImports = emptyList<LanguageRow>()
+    private val languageAdapter = object : ArrayAdapter<LanguageRow>(
         ctx, R.layout.sort_bottom_single_choice, ArrayList()
     ) {
+        override fun getViewTypeCount(): Int = 2
+        override fun getItemViewType(position: Int): Int = if (getItem(position)?.action != null) 1 else 0
+
         override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
+            val item = getItem(position) ?: return View(ctx)
+            if (item.action != null) return bindImportRow(convertView, item.label)
             val selectedUrl = visibleSubtitleUrl()
             val checked = if (position == 0) selectedUrl == null
                 else subtitleGroups.getOrNull(position - 1)?.second?.any {
                     it.url == selectedUrl
                 } == true
-            return bindRow(convertView, parent, position, getItem(position) ?: "",
+            return bindRow(convertView, parent, position, item.label,
                 checked, compact = true, highlighted = position == selectedGroup)
         }
     }
@@ -403,6 +410,11 @@ internal class ElevatePlayerPanel(
         divider = null
         adapter = languageAdapter
         setOnItemClickListener { _, _, position, _ ->
+            val item = languageAdapter.getItem(position) ?: return@setOnItemClickListener
+            item.action?.let {
+                it()
+                return@setOnItemClickListener
+            }
             selectedGroup = position
             languageAdapter.notifyDataSetChanged()
             if (position == 0) setSubtitle(null)
@@ -458,7 +470,7 @@ internal class ElevatePlayerPanel(
         adapter = subtitleOptionsAdapter
         itemAnimator = null
     }
-    private val subtitlePane = LinearLayout(ctx).apply {
+    private val subtitleContent = LinearLayout(ctx).apply {
         orientation = LinearLayout.HORIZONTAL
         addView(languageList, LinearLayout.LayoutParams(0, -1, .35f))
         addView(subtitleOptions, LinearLayout.LayoutParams(0, -1, .65f))
@@ -479,27 +491,31 @@ internal class ElevatePlayerPanel(
         resumeAfterFileImport = null
     }
     private fun importAction(label: Int, action: () -> Unit) = importAction(ctx.getString(label), action)
-    private fun importAction(label: String, action: () -> Unit) = LinearLayout(ctx).apply {
-        orientation = LinearLayout.HORIZONTAL
-        gravity = Gravity.CENTER_VERTICAL
-        minimumHeight = dp(48)
-        addView(TextView(ctx).apply {
-            text = "+"
-            styleRow(this, false)
-            gravity = Gravity.CENTER
-        }, LinearLayout.LayoutParams(dp(24), dp(48)))
-        addView(TextView(ctx).apply {
-            text = label
-            styleRow(this, false)
-        }, LinearLayout.LayoutParams(0, -2, 1f))
-        setOnClickListener {
-            if (fragment.isAdded) {
-                syncImportInstance()
-                beforeImport = vm.state.subtitles.map { sub -> sub.url }.toSet()
-                action()
-            }
+    private fun importAction(label: String, action: () -> Unit) = LanguageRow(label) {
+        if (fragment.isAdded) {
+            syncImportInstance()
+            beforeImport = vm.state.subtitles.map { sub -> sub.url }.toSet()
+            action()
         }
-        enableTvFocus()
+    }
+
+    private fun bindImportRow(reuse: View?, label: CharSequence): View {
+        val row = reuse as? LinearLayout ?: LinearLayout(ctx).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = AbsListView.LayoutParams(-1, -2)
+            minimumHeight = dp(48)
+            addView(TextView(ctx).apply {
+                text = "+"
+                styleRow(this, false)
+                gravity = Gravity.CENTER
+            }, LinearLayout.LayoutParams(dp(24), dp(48)))
+            addView(TextView(ctx).apply {
+                styleRow(this, false)
+            }, LinearLayout.LayoutParams(0, -2, 1f))
+        }
+        (row.getChildAt(1) as TextView).text = label
+        return row
     }
     private val fileImport = importAction(R.string.player_load_subtitles) {
         resumeAfterFileImport = ElevateHostAccess.captureSubtitlePlayback(fragment)
@@ -613,19 +629,6 @@ internal class ElevatePlayerPanel(
                 }.also { it.open() }
             }
         }
-    }
-    private val importActions = LinearLayout(ctx).apply {
-        orientation = LinearLayout.VERTICAL
-        addView(fileImport, LinearLayout.LayoutParams(-1, dp(48)))
-        addView(onlineImport, LinearLayout.LayoutParams(-1, dp(48)))
-        addView(anissiaImport, LinearLayout.LayoutParams(-1, dp(48)))
-        addView(firstImport, LinearLayout.LayoutParams(-1, dp(48)))
-    }
-    private val subtitleContent = LinearLayout(ctx).apply {
-        orientation = LinearLayout.VERTICAL
-        // The two lists fill the available viewport and scroll independently.
-        addView(subtitlePane, LinearLayout.LayoutParams(-1, 0, 1f))
-        addView(importActions, LinearLayout.LayoutParams(-1, -2))
     }
     private var inSync = false
     private var offsetBeforeSync = 0L
@@ -1242,14 +1245,18 @@ internal class ElevatePlayerPanel(
                 updateEncodingLabel()
                 panelContent(subtitleContent)
                 val providers = GeneratorPlayer.subsProvidersIsActive
-                onlineImport.visibility = if (providers) View.VISIBLE else View.GONE
                 val state = vm.state.generatorState
                 val query = (state?.meta as? ResultEpisode)?.headerName
                     ?: (state?.meta as? ExtractorUri)?.headerName ?: state?.response?.name
-                anissiaImport.visibility = if (ElevateFeaturePrefs.enabled(ctx, ElevateFeature.ANISSIA_SUBTITLES) && anissiaRequest(vm, presentation, context = ctx) != null)
-                    View.VISIBLE else View.GONE
-                firstImport.visibility = if (providers && !query.isNullOrBlank())
-                    View.VISIBLE else View.GONE
+                visibleImports = listOfNotNull(
+                    fileImport,
+                    onlineImport.takeIf { providers },
+                    anissiaImport.takeIf {
+                        ElevateFeaturePrefs.enabled(ctx, ElevateFeature.ANISSIA_SUBTITLES) &&
+                            anissiaRequest(vm, presentation, context = ctx) != null
+                    },
+                    firstImport.takeIf { providers && !query.isNullOrBlank() }
+                )
                 renderSubtitles()
             }
             Tab.EPISODES -> Unit
@@ -1590,9 +1597,11 @@ internal class ElevatePlayerPanel(
                 subtitles.any { it.url == chosen }
             }.let { if (it < 0) 0 else it + 1 }
         }
+        languageAdapter.setNotifyOnChange(false)
         languageAdapter.clear()
-        languageAdapter.add(ctx.getString(R.string.no_subtitles).html())
-        subtitleGroups.forEach { (language, _) -> languageAdapter.add(language.html()) }
+        languageAdapter.add(LanguageRow(ctx.getString(R.string.no_subtitles).html()))
+        subtitleGroups.forEach { (language, _) -> languageAdapter.add(LanguageRow(language.html())) }
+        languageAdapter.addAll(visibleImports)
         languageAdapter.notifyDataSetChanged()
         renderSubtitleOptions()
     }
