@@ -723,10 +723,8 @@ internal class SubtitleLanguageNormalizer(private val application: Application,
         if (sub.origin != SubtitleOrigin.URL) return sub
 
         val sourceName = sub.originalName.trim()
-        val stremio = sourceName.endsWith(" (Stremio)", ignoreCase = true)
         val tag = languageTag(sub) ?: return sub
-        val displayLanguage = SubtitleHelper.fromTagToLanguageName(tag) ?: return sub
-        val displayed = displayLanguage + if (stremio) " (Stremio)" else ""
+        val displayed = SubtitleHelper.fromTagToLanguageName(tag) ?: return sub
         if (displayed == sub.originalName && code == sub.languageCode) return sub
 
         // Native right-hand options keep the original track label when it held detail.
