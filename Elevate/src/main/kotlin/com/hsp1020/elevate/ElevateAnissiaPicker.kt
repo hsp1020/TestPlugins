@@ -157,12 +157,16 @@ internal fun anissiaRequest(vm: PlayerGeneratorViewModel,
     val movie = type?.isMovieType() == true
     val sync = metadata?.syncData.orEmpty() + shown?.sync.orEmpty()
     val ids = ElevateMediaIdentity.collect(metadata, episodeData = episode?.data, extraSync = shown?.sync)
-    if (!ElevateMediaIdentity.anime(metadata, row, ids, sync, extraType = offline?.tvType,
-            cachedAnime = context?.let { ElevateOfflineMedia.anime(it, offline?.parentId) },
-            extraTags = shown?.genres, traceFeature = "ANISSIA")) return null
     val season = if (movie) null else row?.season ?: offline?.season
     val number = if (movie) null else row?.episode ?: offline?.episode
     val sourceSeason = ids.imdbSeason ?: season
+    if (!ElevateMediaIdentity.anime(metadata, row, ids, sync, extraType = offline?.tvType,
+            cachedAnime = context?.let { ElevateOfflineMedia.anime(it, offline?.parentId) },
+            extraTags = shown?.genres, traceFeature = "ANISSIA",
+            cachedSourceAnime = {
+                !movie && ElevateAnimeIdResolver.cachedSourceKitsuEpisode(ids.imdb, sourceSeason,
+                    ids.imdbEpisode ?: number, sync["metadata_kitsu_imdb_episodes"])
+            })) return null
     fun year(value: String?) = value?.take(4)?.toIntOrNull()?.takeIf { it in 1800..2100 }
     val seasonYear = sourceSeason?.let { sn ->
         runCatching { org.json.JSONObject(sync["metadata_season_years"].orEmpty()).optInt(sn.toString()) }

@@ -300,7 +300,8 @@ internal object ElevateMediaIdentity {
         sync: Map<String, String>? = null, extraType: TvType? = null,
         animation: Boolean? = null, originalLanguage: String? = null,
         cachedAnime: Boolean? = null, extraEpisodeData: String? = null,
-        extraTags: List<String>? = null, traceFeature: String? = null): Boolean {
+        extraTags: List<String>? = null, traceFeature: String? = null,
+        cachedSourceAnime: (() -> Boolean)? = null): Boolean {
         fun decision(anime: Boolean, reason: String, known: Boolean? = null): Boolean {
             ElevateAnimeTrace.emit(traceFeature, "CLASSIFY") {
                 "imdb=${ElevateAnimeTrace.id(ids.imdb)} tmdb=${ElevateAnimeTrace.id(ids.tmdb)} " +
@@ -335,6 +336,7 @@ internal object ElevateMediaIdentity {
             ids.animeIds -> decision(true, "ANIME_TRACKER_ID", known)
             ids.simklAnime -> decision(true, "SIMKL_ANIME", known)
             known == true && language.equals("ja", true) -> decision(true, "TMDB_JAPANESE_ANIMATION", known)
+            cachedSourceAnime?.invoke() == true -> decision(true, "VERIFIED_SOURCE_KITSU_EPISODE", known)
             else -> decision(false, "NO_ANIME_EVIDENCE", known)
         }
     }

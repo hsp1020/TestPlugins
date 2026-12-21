@@ -622,6 +622,34 @@ internal object ElevateAnimeIdResolver {
                 ?.second
         }
 
+    /** Match the supplied episode to an independent mapping already in memory. */
+    fun cachedSourceKitsuEpisode(imdb: String?, season: Int?, episode: Int?, raw: String?): Boolean {
+        if (imdb == null || season == null || season <= 0 || episode == null || episode <= 0 ||
+            raw == null) return false
+        val exact = cachedVerifiedEpisode(imdb, season, episode)
+        val now = System.currentTimeMillis()
+        val tracker = synchronized(cache) {
+            cache["imdbId:$imdb:$season:watch-history"]?.takeIf {
+                now - it.first in 0 until POSITIVE_TTL
+            }?.second
+        }
+        val mapped = cachedImdbSeason(imdb, season)
+        if (exact == null && tracker == null && mapped == null) return false
+        val source = sourceKitsuImdbIdentities(raw)?.takeIf { it.first == imdb }?.second ?: return false
+        val (kitsu, local) = source[season to episode] ?: return false
+        if (exact?.mapping?.kitsu != null)
+            return exact.mapping.kitsu == kitsu && exact.localEpisode == local
+
+        fun matches(candidate: Mapping?): Boolean {
+            if (candidate == null || candidate.episodeImdb != imdb ||
+                candidate.imdbSeason != season || candidate.kitsu != kitsu) return false
+            val start = candidate.imdbFromEpisode ?: 1
+            return episode >= start && source[season to start] == (kitsu to 1) &&
+                episode - start + 1 == local
+        }
+        return matches(tracker) || matches(mapped)
+    }
+
     /** Cache-only subtitle hints; do not trigger mapping or metadata lookups. */
     suspend fun cachedAnissiaMapping(ids: ElevateMediaIdentity.Ids, season: Int?, episode: Int?): Mapping? {
         val imdb = ids.imdb
