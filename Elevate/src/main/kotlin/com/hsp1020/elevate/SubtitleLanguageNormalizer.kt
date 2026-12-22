@@ -306,11 +306,9 @@ internal class SubtitleLanguageNormalizer(private val application: Application,
             sub: SubtitleData, stremioRanks: Map<*, *>?,
             tracks: Map<String, Pair<Tracks.Group, Int>> = emptyMap()
         ): Long {
+            if (CloudStreamApp.context?.let { isAnissiaDownloadedSubtitle(it, sub) } == true ||
+                ElevateSubtitleCacheHook.isAnissia(sub.url)) return ANISSIA_PRIORITY
             if (sub.origin != SubtitleOrigin.EMBEDDED_IN_VIDEO) {
-                // Elevate owns these files regardless of which provider supplied the video.
-                if (sub.origin == SubtitleOrigin.DOWNLOADED_FILE &&
-                    CloudStreamApp.context?.let { isAnissiaDownloadedSubtitle(it, sub) } == true)
-                    return ANISSIA_PRIORITY
                 return ADDON_BASE + ((stremioRanks?.get(sub.url) as? Number)?.toInt() ?: Int.MAX_VALUE)
             }
             val format = tracks[sub.url]?.let { (group, index) -> group.getTrackFormat(index) }
@@ -639,66 +637,49 @@ internal class SubtitleLanguageNormalizer(private val application: Application,
         ): List<SubtitleChoice> {
             val ranks = stremioRanks()
             val details = stremioDetailCache()
-            val localize = ElevateFeaturePrefs.enabled(context, ElevateFeature.SUBTITLE_LANGUAGE_NAMES)
-            val appLanguage = appLanguage(context)
-            data class Row(val index: Int, val language: String, val suffix: String, val priority: Long, val rank: Long, val embedded: Boolean)
-
+            val picker = PickerLanguages(context)
             val unclassified = mutableListOf<SubtitleChoice>()
-            val rows = subs.mapIndexedNotNull { index, sub ->
-                if (!isSelectable(sub)) {
+            val indices = subs.indices.filter { index ->
+                val sub = subs[index]
+                if (isSelectable(sub)) true else {
                     if (includeUnclassified) {
                         unclassified.add(SubtitleChoice(sub, displayName(sub.name), index))
                         SubtitleDiagnostics.log("DL_SORT_UNCLASSIFIED", "index=$index ${SubtitleDiagnostics.dlRow(sub)}")
-                    } else {
-                        SubtitleDiagnostics.log("DL_SORT_SKIP", "index=$index reason=NOT_SELECTABLE ${SubtitleDiagnostics.dlRow(sub)}")
+                    } else SubtitleDiagnostics.log("DL_SORT_SKIP", "index=$index reason=NOT_SELECTABLE ${SubtitleDiagnostics.dlRow(sub)}")
+                    false
+                }
+            }
+            // Flatten the very same language groups and per-language source ordering
+            // as the player. Keep the original native indices for download callbacks.
+            val native = sortSubs(indices.map { subs[it] }.toSet())
+            val order = native.withIndex().associate { (i, sub) -> sub to i }
+            val groups = indices.sortedBy { order[subs[it]] ?: Int.MAX_VALUE }
+                .groupBy { picker.label(subs[it]).name }.values.toList()
+            val labels = groups.map { picker.label(subs[it.first()]) }
+            val choices = buildList {
+                for (groupIndex in picker.order(labels)) {
+                    val language = labels[groupIndex].name
+                    val group = groups[groupIndex].sortedBy { subs[it].nameSuffix.toIntOrNull() ?: 0 }
+                    val rows = group.map { subs[it] }
+                    // The download URL for an extracted track represents the native
+                    // embedded source. Rank its logical source without changing the
+                    // real player track/alias selection priorities.
+                    val rankRows = rows.map { sub ->
+                        if (ElevateSubtitleCacheHook.isEmbedded(sub.url))
+                            sub.copy(origin = SubtitleOrigin.EMBEDDED_IN_VIDEO) else sub
                     }
-                    return@mapIndexedNotNull null
+                    for ((number, index) in subtitleOptionOrder(rankRows, emptyMap(), ranks).withIndex()) {
+                        val originalIndex = group[index]
+                        val sub = subs[originalIndex]
+                        val rank = subtitlePriority(rankRows[index], ranks)
+                        SubtitleDiagnostics.log("DL_SORT_INPUT", "index=$originalIndex rank=$rank localized=${picker.enabled} label=[${SubtitleDiagnostics.dlText(language)}] ${SubtitleDiagnostics.dlRow(sub)}")
+                        val detail = details?.get(sub.url)?.takeIf { it.isNotBlank() }
+                            ?: displayName(sub.nameSuffix).takeIf { it.isNotBlank() && it.toIntOrNull() == null }
+                        val title = "$language ${number + 1}" +
+                            (detail?.takeIf { it.isNotBlank() }?.let { "(${displayName(it)})" } ?: "")
+                        add(SubtitleChoice(sub, title, originalIndex))
+                    }
                 }
-                val label = if (localize) localized(sub) else sub
-                val rank = subtitlePriority(sub, ranks)
-                val priority = when {
-                    matchesPreference(sub, appLanguage) -> 0L
-                    // Use the provider's complete ordering without interpreting its rank ranges.
-                    else -> rank
-                }
-                SubtitleDiagnostics.log("DL_SORT_INPUT", "index=$index priority=$priority rank=$rank localized=$localize label=[${SubtitleDiagnostics.dlText(label.originalName)}] ${SubtitleDiagnostics.dlRow(sub)}")
-                Row(index, displayName(label.originalName), label.nameSuffix, priority, rank,
-                    ElevateSubtitleCacheHook.isEmbedded(sub.url))
-            }
-            // A language may span several priority groups. Keep its numbering continuous.
-            val counts = java.util.TreeMap<String, Int>(String.CASE_INSENSITIVE_ORDER)
-            val ordered = rows.sortedWith(compareBy<Row> { it.priority }
-                .thenBy(String.CASE_INSENSITIVE_ORDER) { it.language }
-                .thenBy { it.rank }.thenBy { it.index })
-            // Prefer an exact external language tag; otherwise use its base language.
-            // Keep the provider ordering and the original indices of all other rows.
-            val tags = ordered.associate { it.index to languageTag(subs[it.index])?.lowercase() }
-            fun languageKey(row: Row) = tags[row.index] ?: row.language.lowercase()
-            val external = ordered.filterNot { it.embedded }
-            val embeddedByAnchor = ordered.filter { it.embedded }.groupBy { row ->
-                val key = languageKey(row)
-                val tag = tags[row.index]
-                val anchor = external.firstOrNull { languageKey(it) == key }
-                    ?: tag?.let { t -> external.firstOrNull { other ->
-                        tags[other.index]?.let { baseLanguage(it) == baseLanguage(t) } == true
-                    } }
-                    ?: ordered.first { languageKey(it) == key }
-                anchor.index
-            }
-            val downloadOrder = if (embeddedByAnchor.isEmpty()) ordered else buildList<Row> {
-                for (row in ordered) {
-                    embeddedByAnchor[row.index]?.let { addAll(it) }
-                    if (!row.embedded) add(row)
-                }
-            }
-            val choices = downloadOrder.map { row ->
-                val sub = subs[row.index]
-                val number = (counts[row.language] ?: 0) + 1
-                counts[row.language] = number
-                val detail = details?.get(sub.url)?.takeIf { it.isNotBlank() }
-                    ?: displayName(row.suffix).takeIf { it.isNotBlank() && it.toIntOrNull() == null }
-                val title = "${row.language} $number" + (detail?.takeIf { it.isNotBlank() }?.let { "(${displayName(it)})" } ?: "")
-                SubtitleChoice(sub, title, row.index)
             }
             return if (unclassified.isEmpty()) choices else choices + unclassified
         }
@@ -1020,7 +1001,7 @@ internal class SubtitleLanguageNormalizer(private val application: Application,
         }
         cancelAnissia()
         if (vm.state.generatorState?.meta == null) return
-        val online = vm.generator !is DownloadFileGenerator
+        val online = anissiaOnline(application)
         val episodeId = vm.state.generatorState?.id
         val titleUpdates = Channel<Unit>(Channel.CONFLATED)
         anissiaTitleUpdates = titleUpdates
@@ -1031,8 +1012,15 @@ internal class SubtitleLanguageNormalizer(private val application: Application,
             trace.event("AUTO_TRIGGER", "loading=${vm.state.loading.javaClass.simpleName} instance=$instance")
             try {
                 val request = anissiaRequest(vm, presentation, context = application, trace = trace)
-                    ?.copy(sourceNames = anissiaVideoSourceNames(f)) ?: return@launch
-                if (!request.movie && request.episode == null) return@launch
+                    ?.copy(sourceNames = anissiaVideoSourceNames(f)) ?: run {
+                    // A later native links event may provide the missing metadata.
+                    anissiaInstance = null
+                    return@launch
+                }
+                if (!request.movie && request.episode == null) {
+                    anissiaInstance = null
+                    return@launch
+                }
                 trace.event("AUTO_START", "season=${request.season} episode=${request.episode} online=$online")
                 fun current() = fragment === f && model === vm && vm.state.instance == instance &&
                     vm.state.generatorState?.id == episodeId &&
@@ -1064,7 +1052,7 @@ internal class SubtitleLanguageNormalizer(private val application: Application,
                             if (!current()) throw CancellationException("Anissia playback changed")
                             anissiaVideoSourceNames(f)
                         }
-                    }) { tracks ->
+                    }, mediaKey = ElevateSubtitleCacheHook.mediaKey(application, vm)) { tracks ->
                     withContext(Dispatchers.Main.immediate) {
                         if (!current())
                             throw CancellationException("Anissia playback changed")
@@ -1090,10 +1078,11 @@ internal class SubtitleLanguageNormalizer(private val application: Application,
     // language match. Only upgrade an automatic choice, never a tie or an import.
     private fun scheduleOnlineSelection(vm: PlayerGeneratorViewModel, f: GeneratorPlayer) {
         onlineSelection?.cancel()
-        if (vm.generator !is RepoLinkGenerator || vm.state.loading !is Resource.Success) return
+        if (vm.state.loading !is Resource.Success) return
         val panel = ElevateFeaturePrefs.enabled(application, ElevateFeature.PLAYER_PANEL)
         val anissia = ElevateFeaturePrefs.enabled(application, ElevateFeature.ANISSIA_SUBTITLES) &&
             vm.state.subtitles.any { isAnissiaDownloadedSubtitle(application, it) }
+        if (vm.generator !is RepoLinkGenerator && !(vm.generator is DownloadFileGenerator && anissia)) return
         if (!anissia && !panel) return
         val instance = vm.state.instance
         onlineSelection = f.viewLifecycleOwner.lifecycleScope.launch {
@@ -1125,8 +1114,9 @@ internal class SubtitleLanguageNormalizer(private val application: Application,
                 val ranks = activeStremioRanks(vm)
                 val tracks = textTracks(media.currentTracks)
                 val candidates = vm.state.subtitles.asSequence().filter { sub ->
-                    sub.origin == SubtitleOrigin.URL || supportedEmbedded(sub, tracks) ||
-                        (anissia && isAnissiaDownloadedSubtitle(application, sub))
+                    if (isAnissiaDownloadedSubtitle(application, sub)) anissia
+                    else sub.origin == SubtitleOrigin.URL || supportedEmbedded(sub, tracks) ||
+                        (vm.generator is DownloadFileGenerator && sub.origin == SubtitleOrigin.DOWNLOADED_FILE)
                 }
                 val best = automaticSubtitle(candidates, preferred, ranks, tracks)
                 trace?.event("AUTO_RANK", "winner=${SubtitleDiagnostics.key(best?.url)} priority=${best?.let { subtitlePriority(it, ranks, tracks) }} currentPriority=${current?.let { subtitlePriority(it, ranks, tracks) }}")

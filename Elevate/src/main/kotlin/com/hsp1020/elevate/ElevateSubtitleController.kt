@@ -851,7 +851,11 @@ internal class ElevateSubtitleController(
         if (!noReloadEnabled || !externalText(sub)) return false
         val ctx = target.context ?: return false
         // A disabled embedded cache cannot supply its synthetic URL.
-        return !ElevateSubtitleCacheHook.isEmbedded(sub.url) || ElevateSubtitleCacheHook.embeddedEnabled(ctx)
+        return when {
+            ElevateSubtitleCacheHook.isEmbedded(sub.url) -> ElevateSubtitleCacheHook.embeddedEnabled(ctx)
+            ElevateSubtitleCacheHook.isAnissia(sub.url) -> ElevateSubtitleCacheHook.anissiaEnabled(ctx)
+            else -> true
+        }
     }
 
     private fun cancelLateSelection() {
@@ -1654,13 +1658,13 @@ internal class ElevateSubtitleController(
                 if (epoch != embedded.generation) return@launch
                 task.extractionStarted = true
                 val original = if (internalTrack) embedded.translationSource(target, vm, sub)
-                    else if (embeddedAlias) ElevateSubtitleCacheHook.localTrack(context, sub.url)
-                        ?: error("Embedded subtitle expired")
+                    else if (embeddedAlias || ElevateSubtitleCacheHook.isAnissia(sub.url))
+                        ElevateSubtitleCacheHook.localTrack(context, sub.url) ?: error("Original subtitle expired")
                     else sub
                 if (!current()) return@launch
                 val result = ElevateSubtitleTranslation.translate(context, original, language,
                     protectedUrls = vm.state.subtitles.map { it.url }.toSet(), media = key,
-                    sourceBytes = if (!internalTrack && !embeddedAlias) refreshedCues[original.url]?.sourceBytes else null,
+                    sourceBytes = if (!internalTrack && !embeddedAlias) (refreshedCues[sub.url] ?: refreshedCues[original.url])?.sourceBytes else null,
                     embeddedSource = internalTrack || embeddedAlias, promptContext = promptContext,
                     retranslate = retranslate, selectedEngine = engine,
                     sourceReferer = sourcePageReferer(target),

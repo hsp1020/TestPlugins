@@ -29,6 +29,7 @@ internal object SubtitleDiagnostics {
     fun dlRow(s: SubtitleData?): String = if (s == null) "-" else
         sub(s) + " source=" + when {
             ElevateSubtitleCacheHook.isEmbedded(s.url) -> "embedded"
+            ElevateSubtitleCacheHook.isAnissia(s.url) -> "anissia"
             ElevateSubtitleCacheHook.isLocal(s.url) -> "translation"
             else -> "other"
         } + " name=[" + dlText(s.originalName) + "] suffix=[" + dlText(s.nameSuffix) + "]"

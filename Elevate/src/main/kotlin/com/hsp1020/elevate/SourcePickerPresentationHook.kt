@@ -9,9 +9,22 @@ import androidx.fragment.app.FragmentManager
 import androidx.lifecycle.MutableLiveData
 import androidx.lifecycle.Observer
 import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.Lifecycle
 import com.lagradost.cloudstream3.CommonActivity
 import com.lagradost.cloudstream3.MainActivity
 import com.lagradost.cloudstream3.R
+import com.lagradost.cloudstream3.LoadResponse
+import com.lagradost.cloudstream3.TvType
+import com.lagradost.cloudstream3.isMovieType
+import com.lagradost.cloudstream3.ui.player.SubtitleData
+import com.lagradost.cloudstream3.utils.downloader.DownloadObjects
+import com.lagradost.cloudstream3.utils.downloader.DownloadUtils.downloadSubtitle
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import com.lagradost.cloudstream3.mvvm.Resource
 import com.lagradost.cloudstream3.sortUrls
 import com.lagradost.cloudstream3.ui.player.LOADTYPE_INAPP_DOWNLOAD
@@ -35,12 +48,25 @@ import com.lagradost.cloudstream3.utils.SubtitleHelper
 import com.lagradost.cloudstream3.utils.txt
 
 /** Present native source and subtitle pickers without changing selection objects. */
-internal class SourcePickerPresentationHook(private val app: Application) :
+internal class SourcePickerPresentationHook(private val app: Application,
+    private val presentation: (LoadResponse) -> ElevateMetadataSwap.PlayerPresentation? = { null }
+) :
     Application.ActivityLifecycleCallbacks {
+    companion object {
+        @Volatile private var active: SourcePickerPresentationHook? = null
+
+        suspend fun anissiaForDownload(episode: ResultEpisode): ElevateAnissiaSearch.Request? =
+            withContext(Dispatchers.Main.immediate) { active?.requestFor(episode) }
+
+        suspend fun responseForDownload(episode: ResultEpisode): LoadResponse? =
+            withContext(Dispatchers.Main.immediate) { active?.loadedResponse(episode) }
+    }
+
     private var host: FragmentActivity? = null
     private data class Binding(
         val model: ResultViewModel2,
-        val popup: Observer<SelectPopup?>
+        val popup: Observer<SelectPopup?>,
+        val cancel: () -> Unit
     )
     private val observers = HashMap<Fragment, Binding>()
     private fun capturedResult(callback: Any, depth: Int = 7): LinkLoadingResult? {
@@ -72,6 +98,44 @@ internal class SourcePickerPresentationHook(private val app: Application) :
         }
         return null
     }
+
+    private fun responseFor(model: ResultViewModel2): LoadResponse? =
+        runCatching { ElevateHostAccess.response?.get(model) as? LoadResponse }.getOrNull()
+
+    private fun owns(model: ResultViewModel2, episode: ResultEpisode): Boolean {
+        fun matches(row: ResultEpisode) = row.id == episode.id && row.apiName == episode.apiName
+        if ((model.movie.value as? Resource.Success)?.value?.second?.let(::matches) == true) return true
+        if ((model.episodes.value as? Resource.Success)?.value.orEmpty().any(::matches)) return true
+        val seasons = runCatching { ElevateHostAccess.episodes?.get(model) as? Map<*, *> }.getOrNull()
+        return seasons?.values?.any { rows ->
+            (rows as? Iterable<*>)?.filterIsInstance<ResultEpisode>()?.any(::matches) == true
+        } == true
+    }
+
+    private fun loadedResponse(episode: ResultEpisode, model: ResultViewModel2? = null): LoadResponse? {
+        val owner = model ?: observers.values.map { it.model }.distinct().firstOrNull { owns(it, episode) }
+        return owner?.takeIf { owns(it, episode) }?.let(::responseFor)
+    }
+
+    private fun requestFor(episode: ResultEpisode, model: ResultViewModel2? = null): ElevateAnissiaSearch.Request? {
+        if (!ElevateSubtitleCacheHook.anissiaEnabled(app)) return null
+        val response = loadedResponse(episode, model)
+        return anissiaRequest(episode, null, response, response?.let(presentation), app)
+    }
+
+    private fun downloadAddedNative(ctx: android.content.Context, model: ResultViewModel2,
+        episode: ResultEpisode, subtitle: SubtitleData): Boolean = runCatching {
+        val response = responseFor(model)?.takeIf { owns(model, episode) } ?: return false
+        // Use the host's real download metadata and downloader, including its filename rules.
+        val method = ResultViewModel2::class.java.getDeclaredMethod("getMeta",
+            ResultEpisode::class.java, String::class.java, String::class.java, String::class.java,
+            Boolean::class.javaPrimitiveType!!, TvType::class.java).apply { isAccessible = true }
+        val meta = method.invoke(model, episode, response.name, response.apiName,
+            response.posterUrl, response.type.isMovieType(), response.type) as DownloadObjects.DownloadEpisodeMetadata
+        downloadSubtitle(ctx, subtitle, meta)
+        ExternalDownloads.toast(ctx, ctx.getString(R.string.download_started))
+        true
+    }.onFailure { android.util.Log.w("ElevateAnissia", "Native subtitle download failed", it) }.getOrDefault(false)
 
     private fun labelOf(link: ExtractorLink): String =
         link.name + " " + Qualities.getStringByInt(link.quality)
@@ -131,7 +195,8 @@ internal class SourcePickerPresentationHook(private val app: Application) :
     }
 
     private fun updatedPopup(
-        fragment: Fragment, model: ResultViewModel2, popup: SelectPopup.SelectText
+        fragment: Fragment, model: ResultViewModel2, popup: SelectPopup.SelectText,
+        supplemental: List<SubtitleData> = emptyList()
     ): SelectPopup? {
         val ctx = fragment.context ?: return null
         val title = popup.getTitle(ctx)
@@ -141,18 +206,24 @@ internal class SourcePickerPresentationHook(private val app: Application) :
             ctx.getString(R.string.episode_action_download_subtitle) -> {
                 val external = ElevateFeaturePrefs.enabled(ctx, ElevateFeature.EXTERNAL_DOWNLOADS) &&
                     ExternalDownloads.selected(ctx) != null
-                if (!external && !panel && !localize) return null
+                val anissia = ElevateSubtitleCacheHook.anissiaEnabled(ctx)
+                if (!external && !panel && !localize && !anissia) return null
                 val captured = capturedResult(popup.callback)?.subs
-                val subs = captured?.takeIf { rows -> rows.size == popup.options.size &&
+                val baseSubs = captured?.takeIf { rows -> rows.size == popup.options.size &&
                     rows.indices.all { rows[it].name == popup.options[it].asString(ctx) } }
                 val episode = capturedEpisode(popup.callback)
                     ?: (model.movie.value as? Resource.Success)?.value?.second
                     ?: (model.episodes.value as? Resource.Success)?.value?.singleOrNull()
+                val supplements = if (anissia && episode != null)
+                    (ElevateSubtitleCacheHook.registeredAnissia(ctx, episode.apiName to episode.id) + supplemental)
+                        .distinctBy { it.url }
+                else emptyList()
+                val subs = baseSubs?.let { rows -> rows + supplements.filter { extra -> rows.none { it.url == extra.url } } }
                 val diag = SubtitleDiagnostics
                 val popupId = System.identityHashCode(popup)
                 diag.log("DL_POPUP_INPUT", "popup=$popupId episode=${episode?.let { it.apiName to it.id }} external=$external localize=$localize options=${popup.options.size} captured=${captured?.size} callback=${popup.callback.javaClass.name}")
                 popup.options.forEachIndexed { i, option ->
-                    diag.log("DL_POPUP_RAW", "popup=$popupId index=$i title=[${diag.dlText(option.asString(ctx))}] ${diag.dlRow(subs?.getOrNull(i))}")
+                    diag.log("DL_POPUP_RAW", "popup=$popupId index=$i title=[${diag.dlText(option.asString(ctx))}] ${diag.dlRow(baseSubs?.getOrNull(i))}")
                 }
                 if (subs == null) captured?.forEachIndexed { i, row ->
                     diag.log("DL_POPUP_CAPTURED", "popup=$popupId index=$i ${diag.dlRow(row)}")
@@ -179,11 +250,18 @@ internal class SourcePickerPresentationHook(private val app: Application) :
                     if (options.indices.all { options[it].first == popup.options[it] }) null
                     else SelectPopup.SelectArray(popup.text, options, popup.callback)
                 } else {
-                    val fileChoices = if (external || panel)
-                        SubtitleLanguageNormalizer.subtitleChoices(ctx, subs, includeUnclassified = true)
+                    val valid = subs.indices.filter { index ->
+                        val row = subs[index]
+                        !ElevateSubtitleCacheHook.isAnissia(row.url) ||
+                            ElevateSubtitleCacheHook.localTrack(ctx, row.url) != null
+                    }
+                    val fileChoices = if (external || panel || anissia)
+                        SubtitleLanguageNormalizer.subtitleChoices(ctx, valid.map { subs[it] }, includeUnclassified = true)
+                            .map { it.copy(originalIndex = valid[it.originalIndex]) }
                     else emptyList()
-                    val options = if (panel) fileChoices.map { txt(it.title) to it.originalIndex }
-                    else subs.mapIndexed { index, sub ->
+                    val options = if (panel || anissia) fileChoices.map { txt(it.title) to it.originalIndex }
+                    else valid.map { index ->
+                        val sub = subs[index]
                         val label = if (localize) SubtitleLanguageNormalizer.localized(sub).name else null
                         (label?.let { txt(it) } ?: popup.options[index]) to index
                     }
@@ -192,24 +270,21 @@ internal class SourcePickerPresentationHook(private val app: Application) :
                         popup.text, options
                     ) { originalIndex ->
                         diag.log("DL_POPUP_SELECT", "popup=$popupId originalIndex=$originalIndex ${diag.dlRow(originalIndex?.let { subs.getOrNull(it) })}")
-                        if (!external || episode == null || originalIndex == null) {
-                            popup.callback(originalIndex)
-                        } else {
-                            val subtitle = subs.getOrNull(originalIndex)
-                            val label = fileChoices.firstOrNull { it.originalIndex == originalIndex }?.title
-                            val target = if (ElevateFeaturePrefs.enabled(ctx, ElevateFeature.EXTERNAL_DOWNLOADS))
-                                ExternalDownloads.selected(ctx) else null
-                            if (subtitle == null || label == null || target == null) {
-                                popup.callback(originalIndex)
-                            } else {
-                                val title = (model.page.value as? Resource.Success)?.value?.title
-                                    ?: episode.headerName
-                                if (!ExternalDownloads.handoffManualSubtitle(
-                                        ctx, target, episode, title, subtitle, label
-                                    )) ExternalDownloads.toast(ctx, "Cannot open external downloader")
-                                popup.callback(null)
-                            }
-                        }
+                        val subtitle = originalIndex?.let(subs::getOrNull)
+                        val label = fileChoices.firstOrNull { it.originalIndex == originalIndex }?.title
+                        val target = if (external && ElevateFeaturePrefs.enabled(ctx, ElevateFeature.EXTERNAL_DOWNLOADS))
+                            ExternalDownloads.selected(ctx) else null
+                        if (subtitle != null && label != null && episode != null && target != null) {
+                            val title = (model.page.value as? Resource.Success)?.value?.title ?: episode.headerName
+                            if (!ExternalDownloads.handoffManualSubtitle(ctx, target, episode, title, subtitle, label))
+                                ExternalDownloads.toast(ctx, "Cannot open external downloader")
+                            popup.callback(null)
+                        } else if (originalIndex != null && originalIndex >= (baseSubs?.size ?: 0)) {
+                            // Supplemented row wasn't in the immutable original callback's list.
+                            if (episode == null || subtitle == null || !downloadAddedNative(ctx, model, episode, subtitle))
+                                ExternalDownloads.toast(ctx, "Cannot download subtitle")
+                            popup.callback(null)
+                        } else popup.callback(originalIndex)
                     }
                 }
             }
@@ -264,35 +339,91 @@ internal class SourcePickerPresentationHook(private val app: Application) :
         }
         val model = ViewModelProvider(fragment)[ResultViewModel2::class.java]
         var replacement: SelectPopup? = null
-        val observer = Observer<SelectPopup?> { popup ->
-            if (popup !is SelectPopup.SelectText || popup === replacement) return@Observer
-            val ctx = fragment.context
-            val subtitle = ctx != null && popup.getTitle(ctx) == ctx.getString(R.string.episode_action_download_subtitle)
-            val revised = runCatching { updatedPopup(fragment, model, popup) }
-                .onFailure { if (subtitle) SubtitleDiagnostics.log("DL_POPUP_ERROR",
+        var pending: Job? = null
+        var deferredPopup: SelectPopup.SelectText? = null
+        val mutable = model.selectPopup as? MutableLiveData<SelectPopup?>
+
+        fun finish(popup: SelectPopup.SelectText, extra: List<SubtitleData> = emptyList(), deferred: Boolean = false) {
+            val revised = runCatching { updatedPopup(fragment, model, popup, extra) }
+                .onFailure { SubtitleDiagnostics.log("DL_POPUP_ERROR",
                     "popup=${System.identityHashCode(popup)} type=${it.javaClass.simpleName}") }.getOrNull()
-            val mutable = model.selectPopup as? MutableLiveData<SelectPopup?>
-            if (subtitle && ctx != null) {
-                val diag = SubtitleDiagnostics
-                val popupId = System.identityHashCode(popup)
+            val ctx = fragment.context
+            if (ctx != null && popup.getTitle(ctx) == ctx.getString(R.string.episode_action_download_subtitle)) {
                 val array = revised as? SelectPopup.SelectArray
-                val applied = array != null && mutable != null
-                val finalRows = if (applied && array != null) array.options else popup.options.mapIndexed { i, label -> label to i }
-                diag.log("DL_POPUP_FINAL", "popup=$popupId applied=$applied count=${finalRows.size}")
+                val finalRows = array?.options ?: popup.options.mapIndexed { i, label -> label to i }
+                SubtitleDiagnostics.log("DL_POPUP_FINAL",
+                    "popup=${System.identityHashCode(popup)} applied=${array != null} count=${finalRows.size}")
                 finalRows.forEachIndexed { i, (label, original) ->
-                    diag.log("DL_POPUP_FINAL_ROW", "popup=$popupId position=$i originalIndex=$original title=[${diag.dlText(label.asString(ctx))}]")
+                    SubtitleDiagnostics.log("DL_POPUP_FINAL_ROW",
+                        "popup=${System.identityHashCode(popup)} position=$i originalIndex=$original title=[${SubtitleDiagnostics.dlText(label.asString(ctx))}]")
                 }
             }
-            if (revised == null || mutable == null) return@Observer
-            replacement = revised
-            mutable.value = revised
+            if (revised != null && mutable != null) {
+                replacement = revised
+                mutable.value = revised
+            } else if (deferred && mutable != null && mutable.value == null) {
+                // The shared search deferred this original picker, but could not augment it.
+                replacement = popup
+                mutable.value = popup
+            }
         }
-        observers[fragment] = Binding(model, observer)
+
+        val observer = Observer<SelectPopup?> { popup ->
+            if (popup === replacement || popup !is SelectPopup.SelectText) return@Observer
+            pending?.cancel()
+            deferredPopup = null
+            val ctx = fragment.context
+            if (ctx != null && mutable != null && ElevateSubtitleCacheHook.anissiaEnabled(ctx) &&
+                popup.getTitle(ctx) == ctx.getString(R.string.episode_action_download_subtitle)) {
+                val episode = capturedEpisode(popup.callback)
+                    ?: (model.movie.value as? Resource.Success)?.value?.second
+                    ?: (model.episodes.value as? Resource.Success)?.value?.singleOrNull()
+                val captured = capturedResult(popup.callback)?.subs
+                if (episode != null && captured != null && captured.size == popup.options.size) {
+                    val key = episode.apiName to episode.id
+                    val existing = ElevateSubtitleCacheHook.registeredAnissia(ctx, key)
+                    val already = captured.any {
+                        ElevateSubtitleCacheHook.isAnissia(it.url) && ElevateSubtitleCacheHook.localTrack(ctx, it.url) != null
+                    }
+                    val request = if (!already && existing.isEmpty() && !AnissiaDownloadLookup.recentlyCompleted(key))
+                        requestFor(episode, model) else null
+                    if (request != null && (request.movie || request.episode != null)) {
+                        // A saturated native cache bypasses its provider. Resolve through the
+                        // same shared loader before showing the existing picker, not a new dialog.
+                        deferredPopup = popup
+                        mutable.value = null
+                        pending = fragment.lifecycleScope.launch {
+                            val extra = try {
+                                AnissiaDownloadLookup.load(ctx, key, request, AnissiaTrace().child("download-popup-${episode.id}"),
+                                    updated = { requestFor(episode, model)
+                                        ?.takeIf { it.title != request.title || it.preferredTitles != request.preferredTitles } })
+                            } catch (e: CancellationException) { throw e }
+                            catch (e: Exception) {
+                                android.util.Log.w("ElevateAnissia", "Download subtitle search failed", e)
+                                emptyList()
+                            }
+                            if (deferredPopup === popup && fragment.isAdded && fragment.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED) &&
+                                mutable.value == null && owns(model, episode)) {
+                                deferredPopup = null
+                                finish(popup, extra, deferred = true)
+                            }
+                        }
+                        return@Observer
+                    }
+                }
+            }
+            finish(popup)
+        }
+        observers[fragment] = Binding(model, observer) {
+            deferredPopup = null
+            pending?.cancel()
+        }
         model.selectPopup.observeForever(observer)
     }
 
     private fun release(fragment: Fragment) {
         observers.remove(fragment)?.let { binding ->
+            binding.cancel()
             binding.model.selectPopup.removeObserver(binding.popup)
         }
     }
@@ -318,11 +449,13 @@ internal class SourcePickerPresentationHook(private val app: Application) :
     }
 
     fun start() {
+        active = this
         app.registerActivityLifecycleCallbacks(this)
         (CommonActivity.activity as? FragmentActivity)?.let(::use)
     }
 
     fun stop() {
+        if (active === this) active = null
         app.unregisterActivityLifecycleCallbacks(this)
         host?.supportFragmentManager?.unregisterFragmentLifecycleCallbacks(callbacks)
         observers.keys.toList().forEach(::release)

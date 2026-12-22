@@ -26,10 +26,10 @@ internal object ElevateSubtitleDownloads {
     fun handles(url: String) = ElevateSubtitleCacheHook.isLocal(url)
     suspend fun bytes(ctx: Context, url: String): ByteArray {
         check(context != null && handles(url)) { "Subtitle download unavailable" }
-        if (ElevateSubtitleCacheHook.isEmbedded(url)) return withContext(Dispatchers.IO) {
+        if (ElevateSubtitleCacheHook.isEmbedded(url) || ElevateSubtitleCacheHook.isAnissia(url)) return withContext(Dispatchers.IO) {
             val track = ElevateSubtitleCacheHook.localTrack(ctx, url)
             SubtitleDiagnostics.log("DL_BYTES", "alias=${SubtitleDiagnostics.key(url)} resolved=${track != null} ${SubtitleDiagnostics.dlRow(track)}")
-            if (track == null) throw IOException("Embedded subtitle expired")
+            if (track == null) throw IOException("Original subtitle expired")
             java.io.File(java.net.URI(track.url)).readBytes().also {
                 SubtitleDiagnostics.log("DL_BYTES_READY", "alias=${SubtitleDiagnostics.key(url)} bytes=${it.size}")
             }

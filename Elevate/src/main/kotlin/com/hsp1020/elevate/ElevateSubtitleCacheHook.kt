@@ -38,7 +38,7 @@ internal object ElevateSubtitleCacheHook {
         install()
         if (fragment is ResultFragmentPhone || fragment is ResultFragmentTv) {
             ElevateHttpCallHooks.ensureInstalled()
-            context?.let { pruneEmbedded(it) }
+            context?.let { pruneEmbedded(it); pruneAnissia(it) }
         }
     }
 
@@ -62,7 +62,7 @@ internal object ElevateSubtitleCacheHook {
     }
 
     fun stop() {
-        context?.let { pruneEmbedded(it, include = false) }
+        context?.let { pruneEmbedded(it, include = false); pruneAnissia(it, include = false) }
         context = null
         MainActivity.afterPluginsLoadedEvent -= plugins
         APIHolder.allProviders.withLock {
@@ -156,6 +156,19 @@ internal object ElevateSubtitleCacheHook {
                         val rows = registered(ctx, key)
                         SubtitleDiagnostics.log("DL_RESTORE", "episode=$key rows=${rows.size} embedded=${rows.count { isEmbedded(it.url) }} captured=${captured != null} output=${output != null}")
                         publish(rows)
+                        // ResultViewModel uses a page-less temporary generator for native
+                        // download requests. Playback already uses the same auto search
+                        // through its model observer, so do not start a second player job.
+                        if (gen.page == null && anissiaEnabled(ctx) && rows.none { isAnissia(it.url) }) {
+                            val request = SourcePickerPresentationHook.anissiaForDownload(ep)
+                            if (request != null) {
+                                val trace = AnissiaTrace().child("download-${ep.id}")
+                                AnissiaDownloadLookup.load(ctx, key, request, trace,
+                                    updated = { SourcePickerPresentationHook.anissiaForDownload(ep)
+                                        ?.takeIf { it.title != request.title || it.preferredTitles != request.preferredTitles } },
+                                    publish = ::publish)
+                            }
+                        }
                     }
                 } catch (e: CancellationException) {
                     SubtitleDiagnostics.log("DL_RESTORE_CANCEL", "provider=${source.name}")
@@ -196,8 +209,11 @@ internal object ElevateSubtitleCacheHook {
 
     private const val LOCAL = "https://elevate-subtitles.invalid/"
     private const val EMBEDDED = "embedded/"
+    private const val ANISSIA = "anissia/"
     fun isLocal(url: String) = url.startsWith(LOCAL)
     fun isEmbedded(url: String) = url.startsWith(LOCAL + EMBEDDED)
+    fun isAnissia(url: String) = url.startsWith(LOCAL + ANISSIA)
+    fun anissiaEnabled(ctx: Context) = ElevateFeaturePrefs.enabled(ctx, ElevateFeature.ANISSIA_SUBTITLES)
     fun embeddedEnabled(ctx: Context) = ElevateFeaturePrefs.enabled(ctx, ElevateFeature.EMBEDDED_SUBTITLES)
 
     fun mediaKey(ctx: Context, vm: PlayerGeneratorViewModel): Pair<String, Int>? {
@@ -224,7 +240,7 @@ internal object ElevateSubtitleCacheHook {
     }.getOrNull()
 
     private fun bindCached(ctx: Context, key: Pair<String, Int>, name: String,
-                           track: SubtitleData, meta: JSONObject) {
+                           track: SubtitleData, meta: JSONObject): SubtitleData {
         meta.put("target", track.originalName).put("suffix", track.nameSuffix)
             .put("lang", track.languageCode).put(key.toString(), true)
         index(ctx).edit().putString(name, meta.toString()).apply()
@@ -232,6 +248,7 @@ internal object ElevateSubtitleCacheHook {
         if (isEmbedded(row.url)) SubtitleDiagnostics.log("DL_INDEX_WRITE",
             "episode=$key extension=${meta.optString("extension")} ${SubtitleDiagnostics.dlRow(row)}")
         addToCache(key, listOf(row))
+        return row
     }
 
     @Synchronized
@@ -254,6 +271,78 @@ internal object ElevateSubtitleCacheHook {
         SubtitleDiagnostics.log("DL_BIND_INPUT", "episode=$key alias=${SubtitleDiagnostics.key(LOCAL + name)} extension=$extension oldName=[${SubtitleDiagnostics.dlText(meta.optString("target"))}] oldSuffix=[${SubtitleDiagnostics.dlText(meta.optString("suffix"))}] ${SubtitleDiagnostics.dlRow(track)}")
         bindCached(ctx, key, name, track, meta)
     }
+
+    /** Register the same downloaded original for player, native and external downloaders. */
+    @Synchronized
+    fun bindAnissia(ctx: Context, key: Pair<String, Int>, track: SubtitleData): SubtitleData? {
+        if (!anissiaEnabled(ctx)) return null
+        val local = if (isAnissia(track.url)) localTrack(ctx, track.url) ?: return null else track
+        if (!isAnissiaDownloadedSubtitle(ctx, local)) return null
+        val fileName = Uri.parse(local.url).lastPathSegment ?: return null
+        val file = freshAnissiaFile(ctx, fileName) ?: return null
+        if (Uri.fromFile(file).toString() != local.url) return null
+        val name = ANISSIA + file.name + ".srt"
+        val meta = runCatching { JSONObject(index(ctx).getString(name, null) ?: "{}") }.getOrDefault(JSONObject())
+        if (meta.optBoolean(key.toString())) {
+            val row = runCatching { localTrack(ctx, LOCAL + name, meta) }.getOrNull()
+                ?.copy(url = LOCAL + name, origin = SubtitleOrigin.URL)
+            if (row != null) {
+                addToCache(key, listOf(row))
+                return row
+            }
+        }
+        return bindCached(ctx, key, name, local, meta)
+    }
+
+    @Synchronized
+    fun unbindAnissia(ctx: Context, key: Pair<String, Int>, url: String) {
+        if (!isAnissia(url)) return
+        val name = url.removePrefix(LOCAL)
+        val prefs = index(ctx)
+        val meta = runCatching { JSONObject(prefs.getString(name, null) ?: "{}") }.getOrNull() ?: return
+        meta.remove(key.toString())
+        val edit = prefs.edit()
+        if (meta.keys().asSequence().any { it.startsWith("(") && meta.optBoolean(it) })
+            edit.putString(name, meta.toString())
+        else edit.remove(name)
+        edit.apply()
+        cache(key)?.let { synchronized(it) { it.subtitleCache.removeAll { row -> row.url == url } } }
+    }
+
+    private fun anissiaFile(ctx: Context, name: String): File? =
+        name.takeIf { it.startsWith(ANISSIA) && it.endsWith(".srt") }
+            ?.removePrefix(ANISSIA)?.removeSuffix(".srt")?.let { freshAnissiaFile(ctx, it) }
+
+    /** Same cache lifetime as the original Anissia file; no copies or TTL extension. */
+    @Synchronized
+    fun pruneAnissia(ctx: Context, include: Boolean = anissiaEnabled(ctx)) {
+        val prefs = index(ctx)
+        val valid = hashSetOf<String>()
+        val edit = prefs.edit()
+        var changed = false
+        for ((name, raw) in prefs.all) {
+            if (!name.startsWith(ANISSIA)) continue
+            val meta = runCatching { JSONObject(raw as String) }.getOrNull()
+            if (meta == null || anissiaFile(ctx, name) == null) {
+                edit.remove(name); changed = true
+            } else if (include) valid.add(LOCAL + name)
+        }
+        if (changed) edit.apply()
+        val caches = synchronized(RepoLinkGenerator.cache) { RepoLinkGenerator.cache.values.toList() }
+        for (cache in caches) synchronized(cache) {
+            cache.subtitleCache.removeAll { isAnissia(it.url) && it.url !in valid }
+        }
+    }
+
+    fun hasAnissiaBinding(ctx: Context, key: Pair<String, Int>): Boolean =
+        anissiaEnabled(ctx) && index(ctx).all.any { (name, raw) ->
+            name.startsWith(ANISSIA) && runCatching {
+                JSONObject(raw as String).optBoolean(key.toString()) && anissiaFile(ctx, name) != null
+            }.getOrDefault(false)
+        }
+
+    fun registeredAnissia(ctx: Context, key: Pair<String, Int>): List<SubtitleData> =
+        if (!anissiaEnabled(ctx)) emptyList() else registered(ctx, key, onlyAnissia = true)
 
     private fun embeddedFile(ctx: Context, name: String, meta: JSONObject): File? {
         if (!name.startsWith(EMBEDDED) || !name.endsWith(".srt")) return null
@@ -289,15 +378,19 @@ internal object ElevateSubtitleCacheHook {
         }
     }
 
-    private fun registered(ctx: Context, key: Pair<String, Int>): List<SubtitleData> {
+    private fun registered(ctx: Context, key: Pair<String, Int>, onlyAnissia: Boolean = false): List<SubtitleData> {
         val original = embeddedEnabled(ctx)
         val translate = ElevateSubtitleTranslation.translationEnabled(ctx)
-        if (!original && !translate) return emptyList()
+        val anissia = anissiaEnabled(ctx)
+        if (!original && !translate && !anissia) return emptyList()
         return index(ctx).all.mapNotNull { (name, raw) ->
+            if (onlyAnissia && !name.startsWith(ANISSIA)) return@mapNotNull null
             val meta = runCatching { JSONObject(raw as String) }.getOrNull() ?: return@mapNotNull null
             if (!meta.optBoolean(key.toString())) return@mapNotNull null
             if (name.startsWith(EMBEDDED)) {
                 if (!original) return@mapNotNull null
+            } else if (name.startsWith(ANISSIA)) {
+                if (!anissia) return@mapNotNull null
             } else if (!translate || !ElevateSubtitleTranslation.validConfig(meta.optString("config"))) return@mapNotNull null
             val row = localTrack(ctx, LOCAL + name, meta)?.copy(url = LOCAL + name, origin = SubtitleOrigin.URL)
             if (name.startsWith(EMBEDDED)) SubtitleDiagnostics.log("DL_INDEX_READ",
@@ -309,6 +402,13 @@ internal object ElevateSubtitleCacheHook {
     fun localTrack(ctx: Context, url: String, saved: JSONObject? = null): SubtitleData? {
         if (!isLocal(url)) return null
         val name = url.removePrefix(LOCAL)
+        if (isAnissia(url)) {
+            if (!anissiaEnabled(ctx)) return null
+            val meta = saved ?: index(ctx).getString(name, null)?.let { runCatching { JSONObject(it) }.getOrNull() } ?: return null
+            val file = anissiaFile(ctx, name) ?: return null
+            return SubtitleData(meta.getString("target"), meta.getString("suffix"), Uri.fromFile(file).toString(),
+                SubtitleOrigin.DOWNLOADED_FILE, ElevateSubtitleTranslation.subtitleMime(file), emptyMap(), meta.optString("lang"))
+        }
         if (isEmbedded(url)) {
             if (!embeddedEnabled(ctx)) return null
             val meta = saved ?: index(ctx).getString(name, null)?.let { JSONObject(it) } ?: return null

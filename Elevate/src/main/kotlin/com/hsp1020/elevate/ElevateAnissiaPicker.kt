@@ -31,6 +31,7 @@ import androidx.appcompat.widget.SearchView
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.ViewModelProvider
 import com.google.android.material.button.MaterialButton
 import com.lagradost.cloudstream3.R
 import com.lagradost.cloudstream3.LoadResponse
@@ -42,6 +43,9 @@ import com.lagradost.cloudstream3.ui.player.GeneratorPlayer
 import com.lagradost.cloudstream3.ui.player.SubtitleData
 import com.lagradost.cloudstream3.ui.player.SubtitleOrigin
 import com.lagradost.cloudstream3.CommonActivity.showToast
+import com.lagradost.cloudstream3.utils.DOWNLOAD_HEADER_CACHE
+import com.lagradost.cloudstream3.utils.DataStore.getKey
+import com.lagradost.cloudstream3.utils.downloader.DownloadObjects
 import com.lagradost.cloudstream3.utils.UIHelper.fixSystemBarsPadding
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -156,11 +160,23 @@ internal fun anissiaRequest(vm: PlayerGeneratorViewModel,
     metadata: LoadResponse? = vm.state.generatorState?.response, context: Context? = null,
     trace: AnissiaTrace? = null): ElevateAnissiaSearch.Request? {
     val state = vm.state.generatorState
-    val episode = state?.meta as? ResultEpisode
-    val offline = state?.meta as? ExtractorUri
-    val shown = state?.response?.let(presentation)
+    return anissiaRequest(state?.meta as? ResultEpisode, state?.meta as? ExtractorUri,
+        metadata, state?.response?.let(presentation), context, trace, vm.state.instance, state?.id)
+}
+
+/** Shared by player, downloaded media and the native result/download generator. */
+internal fun anissiaRequest(episode: ResultEpisode?, offline: ExtractorUri?,
+    metadata: LoadResponse?, shown: ElevateMetadataSwap.PlayerPresentation?, context: Context?,
+    trace: AnissiaTrace? = null, instance: Int? = null, mediaId: Int? = episode?.id
+): ElevateAnissiaSearch.Request? {
+    val header = context?.let { ctx -> offline?.parentId?.let {
+        ctx.getKey<DownloadObjects.DownloadHeaderCached>(DOWNLOAD_HEADER_CACHE, it.toString())
+    } }
+    val saved = context?.let { ctx -> offline?.let { ElevateOfflineMedia.identity(ctx, it) } }
+    val titleIdentity = context?.let { ElevateOfflineMedia.titleIdentity(it, offline?.parentId) }
     val display = shown?.title?.takeIf(String::isNotBlank)
-    val title = display ?: episode?.headerName ?: offline?.headerName ?: metadata?.name
+    val title = listOfNotNull(display, episode?.headerName, offline?.headerName, metadata?.name, header?.name)
+        .firstOrNull(String::isNotBlank)
     trace?.let {
         val source = when {
             display != null -> "presentation"
@@ -169,8 +185,8 @@ internal fun anissiaRequest(vm: PlayerGeneratorViewModel,
             metadata?.name != null -> "metadata"
             else -> "none"
         }
-        it.event("TITLE_INPUT", "instance=${vm.state.instance} id=${state?.id} source=$source page=${SubtitleDiagnostics.key(state?.response?.url)} " +
-            "selected=${AnissiaTrace.titleKey(title)} response=${state?.response != null} " +
+        it.event("TITLE_INPUT", "instance=$instance id=$mediaId source=$source page=${SubtitleDiagnostics.key(metadata?.url)} " +
+            "selected=${AnissiaTrace.titleKey(title)} response=${metadata != null} " +
             "snapshot=${shown != null} locale=${shown?.locale} provider=${shown?.provider} " +
             "display=${AnissiaTrace.titleKey(shown?.title)} episode=${AnissiaTrace.titleKey(episode?.headerName)} " +
             "offline=${AnissiaTrace.titleKey(offline?.headerName)} metadata=${AnissiaTrace.titleKey(metadata?.name)} " +
@@ -178,15 +194,24 @@ internal fun anissiaRequest(vm: PlayerGeneratorViewModel,
     }
     if (title.isNullOrBlank()) return null
     val row = episode?.let { shown?.present(it) ?: it }
-    val type = row?.tvType ?: offline?.tvType ?: metadata?.type
+    val type = row?.tvType ?: offline?.tvType ?: metadata?.type ?: header?.type
     val movie = type?.isMovieType() == true
     val sync = metadata?.syncData.orEmpty() + shown?.sync.orEmpty()
-    val ids = ElevateMediaIdentity.collect(metadata, episodeData = episode?.data, extraSync = shown?.sync)
+    val ids = ElevateMediaIdentity.collect(metadata, episodeData = episode?.data, extraSync = shown?.sync,
+        urls = listOfNotNull(header?.url)).merge(saved?.let {
+        ElevateMediaIdentity.Ids(it.imdb, it.tmdb, it.mal, it.anilist, it.kitsu, it.simkl, it.original,
+            it.imdbSeason, it.imdbEpisode)
+    } ?: ElevateMediaIdentity.Ids()).merge(titleIdentity?.let {
+        ElevateMediaIdentity.Ids(it.imdb, it.tmdb, it.mal, it.anilist, it.kitsu, it.simkl, it.original)
+    } ?: ElevateMediaIdentity.Ids())
     val season = if (movie) null else row?.season ?: offline?.season
     val number = if (movie) null else row?.episode ?: offline?.episode
     val sourceSeason = ids.imdbSeason ?: season
-    if (!ElevateMediaIdentity.anime(metadata, row, ids, sync, extraType = offline?.tvType,
-            cachedAnime = context?.let { ElevateOfflineMedia.anime(it, offline?.parentId) },
+    val cachedAnissia = if (offline != null && header != null && context != null && mediaId != null)
+        ElevateSubtitleCacheHook.hasAnissiaBinding(context, header.apiName to mediaId) else false
+    if (!ElevateMediaIdentity.anime(metadata, row, ids, sync, extraType = offline?.tvType ?: header?.type,
+            cachedAnime = (context?.let { ElevateOfflineMedia.anime(it, offline?.parentId) } == true ||
+                saved?.anime == true || titleIdentity?.anime == true || cachedAnissia).takeIf { it },
             extraTags = shown?.genres, traceFeature = "ANISSIA",
             cachedSourceAnime = {
                 !movie && ElevateAnimeIdResolver.cachedSourceKitsuEpisode(ids.imdb, sourceSeason,
@@ -218,11 +243,36 @@ internal fun anissiaRequest(vm: PlayerGeneratorViewModel,
 private const val ANISSIA_CACHE_DIRECTORY = "elevate-anissia"
 
 internal fun isAnissiaDownloadedSubtitle(context: Context, subtitle: SubtitleData): Boolean {
+    if (ElevateSubtitleCacheHook.isAnissia(subtitle.url)) return true
     if (subtitle.origin != SubtitleOrigin.DOWNLOADED_FILE) return false
     val uri = Uri.parse(subtitle.url)
     val path = uri.path ?: return false
     return uri.scheme == "file" && File(path).parentFile == File(context.cacheDir, ANISSIA_CACHE_DIRECTORY)
 }
+
+internal fun freshAnissiaFile(context: Context, name: String): File? {
+    if (name.isBlank() || File(name).name != name || name.startsWith(".") ||
+        name.substringAfterLast('.').lowercase(Locale.ROOT) !in setOf("srt", "ssa", "ass", "vtt", "smi", "sami")) return null
+    val directory = File(context.cacheDir, ANISSIA_CACHE_DIRECTORY)
+    val file = File(directory, name)
+    return runCatching { file.takeIf {
+        it.isFile && it.length() > 0 && it.length() <= 40L * 1024 * 1024 &&
+            it.canonicalFile.parentFile == directory.canonicalFile &&
+            System.currentTimeMillis() - it.lastModified() in 0 until ElevateSubtitleTranslation.CACHE_TTL_MS
+    } }.getOrNull()
+}
+
+internal fun anissiaOnline(context: Context): Boolean = runCatching {
+    val manager = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+        ?: return@runCatching false
+    if (Build.VERSION.SDK_INT >= 23) {
+        manager.getNetworkCapabilities(manager.activeNetwork)
+            ?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) == true
+    } else {
+        @Suppress("DEPRECATION")
+        manager.activeNetworkInfo?.isConnected == true
+    }
+}.getOrDefault(false)
 
 internal fun importNativeSubtitles(fragment: GeneratorPlayer, rows: List<SubtitleData>) {
     AnissiaTrace.track(rows.first().url)?.event("PLAYER_NATIVE_IMPORT", "reload=true count=${rows.size}")
@@ -786,8 +836,51 @@ private object AnissiaFiles {
 internal suspend fun loadAutomaticAnissia(ctx: Context, request: ElevateAnissiaSearch.Request,
     online: Boolean, trace: AnissiaTrace, updatedRequest: suspend () -> ElevateAnissiaSearch.Request?,
     currentSourceNames: suspend () -> List<String> = { request.sourceNames },
+    mediaKey: Pair<String, Int>? = null,
     publish: suspend (List<SubtitleData>) -> Unit) {
-    AnissiaFiles.automatic(ctx, request, online, trace, updatedRequest, currentSourceNames, publish)
+    val seen = hashSetOf<String>()
+    suspend fun emit(rows: List<SubtitleData>) {
+        if (!ElevateFeaturePrefs.enabled(ctx, ElevateFeature.ANISSIA_SUBTITLES)) return
+        val available = withContext(Dispatchers.IO) {
+            rows.map { row -> mediaKey?.let { ElevateSubtitleCacheHook.bindAnissia(ctx, it, row) } ?: row }
+        }.filter { seen.add(it.url) }
+        if (available.isNotEmpty()) publish(available)
+    }
+    // Same confirmed episode bindings survive locale changes and source mirrors.
+    mediaKey?.let { key -> emit(withContext(Dispatchers.IO) {
+        ElevateSubtitleCacheHook.registeredAnissia(ctx, key)
+    }) }
+    AnissiaFiles.automatic(ctx, request, online, trace, updatedRequest, currentSourceNames, ::emit)
+}
+
+/** The result downloader and player share the same validated files and search engine. */
+internal object AnissiaDownloadLookup {
+    // Only bridge a fresh generator result to its immediately following native popup.
+    // Do not permanently cache a failed search or suppress a later explicit attempt.
+    private val completed = LinkedHashMap<Pair<String, Int>, Long>()
+    @Synchronized fun recentlyCompleted(key: Pair<String, Int>): Boolean =
+        completed.remove(key)?.let { SystemClock.elapsedRealtime() - it in 0..5000 } == true
+
+    suspend fun load(ctx: Context, key: Pair<String, Int>, request: ElevateAnissiaSearch.Request,
+        trace: AnissiaTrace, updated: suspend () -> ElevateAnissiaSearch.Request? = { null },
+        publish: suspend (List<SubtitleData>) -> Unit = {}
+    ): List<SubtitleData> {
+        if (!ElevateFeaturePrefs.enabled(ctx, ElevateFeature.ANISSIA_SUBTITLES)) return emptyList()
+        if (!request.movie && request.episode == null) return emptyList()
+        val existing = withContext(Dispatchers.IO) { ElevateSubtitleCacheHook.registeredAnissia(ctx, key) }
+        if (existing.isNotEmpty()) { publish(existing); return existing }
+        val result = LinkedHashMap<String, SubtitleData>()
+        loadAutomaticAnissia(ctx, request, anissiaOnline(ctx), trace, updated,
+            mediaKey = key) { rows ->
+            val fresh = rows.filter { result.putIfAbsent(it.url, it) == null }
+            if (fresh.isNotEmpty()) publish(fresh)
+        }
+        synchronized(this) {
+            completed[key] = SystemClock.elapsedRealtime()
+            if (completed.size > 64) completed.remove(completed.keys.first())
+        }
+        return result.values.toList()
+    }
 }
 
 internal class ElevateAnissiaPicker(
@@ -838,16 +931,23 @@ internal class ElevateAnissiaPicker(
     private fun toast(message: String = ctx.getString(R.string.no_subtitles)) {
         if (active()) showToast(message, Toast.LENGTH_SHORT)
     }
-    private fun finish(subtitle: SubtitleData): Boolean {
+    private fun finish(subtitle: SubtitleData, verified: Boolean = true): Boolean {
         if (!active()) { trace.event("SUBTITLE_APPLY_ABORT", "reason=inactive"); close(); return false }
-        AnissiaTrace.bind(subtitle.url, trace)
-        trace.event("SUBTITLE_APPLY_START", "id=${SubtitleDiagnostics.key(subtitle.url)} format=${subtitle.mimeType}")
+        val key = if (verified) ElevateSubtitleCacheHook.mediaKey(ctx,
+            ViewModelProvider(fragment)[PlayerGeneratorViewModel::class.java]) else null
+        val previous = key?.let { ElevateSubtitleCacheHook.registeredAnissia(ctx, it).map { row -> row.url }.toSet() }.orEmpty()
+        val published = key?.let { ElevateSubtitleCacheHook.bindAnissia(ctx, it, subtitle) } ?: subtitle
+        val newBinding = key != null && ElevateSubtitleCacheHook.isAnissia(published.url) && published.url !in previous
+        AnissiaTrace.bind(published.url, trace)
+        trace.event("SUBTITLE_APPLY_START", "id=${SubtitleDiagnostics.key(published.url)} format=${published.mimeType}")
         close()
         try {
-            val applied = applySubtitle(subtitle)
+            val applied = applySubtitle(published)
+            if (!applied && newBinding && key != null) ElevateSubtitleCacheHook.unbindAnissia(ctx, key, published.url)
             trace.event(if (applied) "SUBTITLE_APPLIED" else "SUBTITLE_APPLY_FAILED", "selectionCallbackReturned=$applied")
             return applied
         } catch (e: Exception) {
+            if (newBinding && key != null) ElevateSubtitleCacheHook.unbindAnissia(ctx, key, published.url)
             trace.failure("SUBTITLE_APPLY_FAILED", e)
             throw e
         }
@@ -1048,7 +1148,7 @@ internal class ElevateAnissiaPicker(
                     val pending = choice.pending
                     if (pending != null) {
                         val (subtitle, file) = AnissiaFiles.prepareManual(ctx, pending)
-                        if (active() && id == serial && finish(subtitle))
+                        if (active() && id == serial && finish(subtitle, AnissiaFiles.manualNotice(pending, request) == null))
                             AnissiaFiles.cacheManual(ctx, pending, file, request, trace)
                         return@launch
                     }

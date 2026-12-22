@@ -257,15 +257,17 @@ internal class ElevateDownloadMetadataCapture(private val application: Applicati
     private suspend fun capture(item: DownloadObjects.DownloadQueueItem) {
         val needAudio = ElevateFeaturePrefs.enabled(application, ElevateFeature.AUDIO_TRACKS)
         val needSkip = ElevateFeaturePrefs.enabled(application, ElevateFeature.SKIP)
+        val needAnissia = ElevateFeaturePrefs.enabled(application, ElevateFeature.ANISSIA_SUBTITLES)
+        val needAnime = needSkip || needAnissia
         val needRuntime = ElevateFeaturePrefs.enabled(application, ElevateFeature.WATCH_PROGRESS_SYNC) ||
             ElevateFeaturePrefs.enabled(application, ElevateFeature.AUTO_MARK_WATCHED)
-        if (!needAudio && !needSkip && !needRuntime) return
+        if (!needAudio && !needAnime && !needRuntime) return
         val episode = item.episode
         val parent = item.resultId
         val episodeExpected = ElevateWatchProgressRules.expectedDurationMs(episode.runTime)
         ElevateOfflineMedia.putExpectedDuration(application, episode.id, episodeExpected)
-        if (!needAudio && !needSkip && (!item.isMovie || episodeExpected != null)) return
-        val knownAnime = if (needSkip) {
+        if (!needAudio && !needAnime && (!item.isMovie || episodeExpected != null)) return
+        val knownAnime = if (needAnime) {
             val animeTypes = setOf(TvType.Anime, TvType.AnimeMovie, TvType.OVA)
             val direct = runCatching {
                 val j = JSONObject(episode.data)
@@ -273,12 +275,12 @@ internal class ElevateDownloadMetadataCapture(private val application: Applicati
             }.getOrNull()
             direct ?: if (item.resultType in animeTypes || episode.tvType in animeTypes) true else null
         } else null
-        if (needSkip && knownAnime != null) ElevateOfflineMedia.putAnime(application, parent, knownAnime)
-        val response = loadDetail(item) ?: return
+        if (needAnime && knownAnime != null) ElevateOfflineMedia.putAnime(application, parent, knownAnime)
+        val response = SourcePickerPresentationHook.responseForDownload(episode) ?: loadDetail(item) ?: return
         // Saved playback duration is milliseconds; episode metadata is minutes.
         val expected = ElevateWatchProgressRules.expectedDurationMs(response, episode)
         ElevateOfflineMedia.putExpectedDuration(application, episode.id, expected)
-        if (!needAudio && !needSkip) return
+        if (!needAudio && !needAnime) return
         // A representative series runtime is only a prefetch fallback, not an
         // authoritative episode length. Never reuse a rejected saved duration.
         val prefetchExpected = expected ?: ElevateWatchProgressRules.expectedDurationMs(response.duration)
@@ -288,7 +290,7 @@ internal class ElevateDownloadMetadataCapture(private val application: Applicati
         if (needAudio) response.syncData["original_language"]?.trim()?.takeIf(String::isNotBlank)
             ?.let { ElevateOfflineMedia.putOriginalLanguage(application, parent, it) }
         val identity = ElevateSkipRepository.identity(response, episode, duration)
-        if (needSkip && knownAnime == null && identity.anime) {
+        if (needAnime && knownAnime == null && identity.anime) {
             ElevateOfflineMedia.putAnime(application, parent, true)
         }
         if (listOf(identity.imdb, identity.tmdb, identity.mal,

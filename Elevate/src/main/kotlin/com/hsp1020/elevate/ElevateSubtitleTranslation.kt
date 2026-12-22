@@ -88,6 +88,8 @@ internal object ElevateSubtitleTranslation {
             return EmbeddedTextSession.supports(sub, player)
         if (ElevateSubtitleCacheHook.isEmbedded(sub.url))
             return ElevateSubtitleCacheHook.embeddedEnabled(context)
+        if (ElevateSubtitleCacheHook.isAnissia(sub.url))
+            return ElevateSubtitleCacheHook.anissiaEnabled(context)
         if (ElevateSubtitleCacheHook.isLocal(sub.url)) return false
         if (isLocalResult(context, sub)) return false
         return isSubtitleRequestUrl(sub.url)
