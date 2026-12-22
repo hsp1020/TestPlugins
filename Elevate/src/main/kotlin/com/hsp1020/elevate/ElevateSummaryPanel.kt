@@ -28,10 +28,51 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.isActive
 
+/** Only the current episode's two reusable results and last completed view are retained. */
+internal class ElevateSummarySession {
+    private var episode: Pair<Int, Any?>? = null
+    private var recap: String? = null
+    private var full: String? = null
+    var last: String? = null
+        private set
+
+    fun bind(instance: Int, meta: Any?) {
+        val key = instance to meta
+        if (episode != key) {
+            clear()
+            episode = key
+        }
+    }
+
+    fun cached(range: SummaryRange): String? = when (range) {
+        SummaryRange.PREVIOUS -> recap
+        SummaryRange.FULL -> full
+        else -> null
+    }
+
+    fun record(range: SummaryRange, output: SummaryOutput) {
+        if (!output.successful) return
+        when (range) {
+            SummaryRange.PREVIOUS -> recap = output.text
+            SummaryRange.FULL -> full = output.text
+            else -> Unit
+        }
+        last = output.text
+    }
+
+    fun clear() {
+        episode = null
+        recap = null
+        full = null
+        last = null
+    }
+}
+
 /** Content for the existing player overlay. It does not own a window or player state. */
 internal class ElevateSummaryPanel(
     private val fragment: GeneratorPlayer,
     private val vm: PlayerGeneratorViewModel,
+    private val session: ElevateSummarySession,
     private val presentation: (LoadResponse) -> ElevateMetadataSwap.PlayerPresentation?,
     private val previousEpisodes: () -> List<ResultEpisode>,
     private val isOpen: () -> Boolean,
@@ -156,9 +197,11 @@ internal class ElevateSummaryPanel(
 
     fun opened() {
         cancel()
-        openedFor = playback()
+        val snapshot = playback()
+        openedFor = snapshot
+        session.bind(snapshot.instance, snapshot.meta)
         updateActions()
-        show(initialMessage)
+        show(session.last ?: initialMessage)
         if (tv) first.requestFocus()
     }
 
@@ -172,21 +215,22 @@ internal class ElevateSummaryPanel(
     }
 
     fun checkPlayback() {
-        val snapshot = openedFor ?: return
         if (!isOpen()) {
             cancel()
-        } else if (snapshot != playback()) {
+        } else if (openedFor != playback()) {
             invalidatePlayback()
         }
     }
 
     fun invalidatePlayback() {
         cancel()
-        show(initialMessage)
+        val snapshot = playback()
+        session.bind(snapshot.instance, snapshot.meta)
         if (isOpen()) {
-            openedFor = playback()
+            openedFor = snapshot
             updateActions()
         }
+        show(session.last ?: initialMessage)
     }
 
     fun cancel() {
@@ -199,6 +243,16 @@ internal class ElevateSummaryPanel(
     private fun submit(range: SummaryRange) {
         if (!isOpen() || !ElevateFeaturePrefs.enabled(ctx, ElevateFeature.AI_SUMMARY)) return
         val snapshot = playback()
+        session.bind(snapshot.instance, snapshot.meta)
+        // A completed Full/Recap is safe to reuse: Full was already explicitly
+        // confirmed. Timed scopes never return a cached result on a button press.
+        session.cached(range)?.let { cached ->
+            cancel()
+            openedFor = snapshot
+            session.record(range, SummaryOutput(cached, successful = true))
+            show(cached)
+            return
+        }
         // First Full press only displays an inline warning. Bind confirmation
         // to this playback so a different episode/source cannot inherit it.
         if (range == SummaryRange.FULL && fullConfirmationFor != snapshot) {
@@ -209,13 +263,13 @@ internal class ElevateSummaryPanel(
             return
         }
         fullConfirmationFor = null
+        task?.cancel()
+        openedFor = snapshot
         val position = fragment.player.getPosition() ?: if (range == SummaryRange.PREVIOUS ||
             range == SummaryRange.FULL) 0L else {
             show("Playback position is unavailable.")
             return
         }
-        task?.cancel()
-        openedFor = snapshot
         show(if (range == SummaryRange.FULL) "Summarizing full story (spoilers)…" else "Summarizing…")
         task = fragment.viewLifecycleOwner.lifecycleScope.launch {
             val output = try {
@@ -226,10 +280,13 @@ internal class ElevateSummaryPanel(
             } catch (failure: Exception) {
                 // Avoid logging model input/output or credential-bearing transport errors.
                 android.util.Log.w("ElevateSummary", "Summary failed: ${failure.javaClass.simpleName}")
-                "Could not generate a summary."
+                SummaryOutput("Could not generate a summary.")
             }
             if (isActive && isOpen() && openedFor == snapshot && snapshot == playback() &&
-                ElevateFeaturePrefs.enabled(ctx, ElevateFeature.AI_SUMMARY)) show(output)
+                ElevateFeaturePrefs.enabled(ctx, ElevateFeature.AI_SUMMARY)) {
+                session.record(range, output)
+                show(output.text)
+            }
         }
     }
 }

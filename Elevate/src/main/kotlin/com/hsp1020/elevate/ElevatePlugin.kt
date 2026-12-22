@@ -1178,6 +1178,7 @@ internal class NativeEpisodeOverlayHook(
                 fragment, root, overlay, title, list, { selector }, { openWithoutPause() },
                 { instance, subtitle -> onManualSubtitle(fragment, instance, subtitle) }, presentation
             ) else null
+        private val summarySession = ElevateSummarySession()
         private var summaryPanel: ElevateSummaryPanel? = null
         private var summarySideInstance: Int? = null
         private var summaryButton: MaterialButton? = null
@@ -1191,6 +1192,7 @@ internal class NativeEpisodeOverlayHook(
 
         fun refreshSummaryButton() {
             if (!summaryEnabled) {
+                summarySession.clear()
                 if (summaryPanel != null) {
                     closeSummary()
                     // A toggle-off must not briefly expose restored native children mid-animation.
@@ -1272,7 +1274,7 @@ internal class NativeEpisodeOverlayHook(
             val alreadyShowing = runCatching { shown.getBoolean(fragment) }.getOrNull() ?: return
             val oldStatus = runCatching { previous.getBoolean(fragment) }.getOrNull() ?: return
             val vm = ViewModelProvider(fragment)[PlayerGeneratorViewModel::class.java]
-            val panel = ElevateSummaryPanel(fragment, vm, presentation, {
+            val panel = ElevateSummaryPanel(fragment, vm, summarySession, presentation, {
                 val state = vm.state.generatorState
                 val current = state?.meta as? ResultEpisode
                 // A filtered adapter only has the selected season; never use it as the
@@ -1614,6 +1616,7 @@ internal class NativeEpisodeOverlayHook(
         fun restoreNativeSpeedLimit() = speedControls?.restoreNativeLimit()
 
         fun detach() {
+            summarySession.clear()
             if (summaryPanel != null) {
                 closeSummary()
                 overlay?.animate()?.cancel()

@@ -22,6 +22,8 @@ internal enum class SummaryRange(val label: String, val windowMs: Long? = null) 
     LAST_10M("Last 10m", 600_000L), SO_FAR("So Far"), FULL("Full")
 }
 
+internal data class SummaryOutput(val text: String, val successful: Boolean = false)
+
 /** Read-only, on-demand story recap. No media lookup or playback mutations. */
 internal object ElevateSummary {
     private const val TAG = "ElevateSummary"
@@ -107,14 +109,14 @@ internal object ElevateSummary {
         fragment: GeneratorPlayer, vm: PlayerGeneratorViewModel,
         presentation: (LoadResponse) -> ElevateMetadataSwap.PlayerPresentation?,
         previousEpisodes: List<ResultEpisode>, range: SummaryRange, positionMs: Long
-    ): String {
-        val context = fragment.context ?: return "No active playback."
+    ): SummaryOutput {
+        val context = fragment.context ?: return SummaryOutput("No active playback.")
         val app = context.applicationContext
-        if (!ElevateFeaturePrefs.enabled(app, ElevateFeature.AI_SUMMARY)) return "AI Summary is disabled."
-        val view = fragment.view ?: return "No active playback."
-        val state = vm.state.generatorState ?: return "No active playback."
+        if (!ElevateFeaturePrefs.enabled(app, ElevateFeature.AI_SUMMARY)) return SummaryOutput("AI Summary is disabled.")
+        val view = fragment.view ?: return SummaryOutput("No active playback.")
+        val state = vm.state.generatorState ?: return SummaryOutput("No active playback.")
         val instance = vm.state.instance
-        val media = fragment.playerView?.player ?: return "No active playback."
+        val media = fragment.playerView?.player ?: return SummaryOutput("No active playback.")
         val mediaItem = media.currentMediaItem
         val source = ElevateHostAccess.currentLink(fragment)
         val response = state.response
@@ -131,8 +133,8 @@ internal object ElevateSummary {
             media.currentMediaItem == mediaItem && ElevateHostAccess.currentLink(fragment) == source &&
             ElevateFeaturePrefs.enabled(app, ElevateFeature.AI_SUMMARY)
 
-        val chosen = engine(app) ?: return "Select a GPT or Gemini engine in Elevate translation settings."
-        if (!configured(app, chosen)) return "Configure ${chosen.label} in Elevate translation settings."
+        val chosen = engine(app) ?: return SummaryOutput("Select a GPT or Gemini engine in Elevate translation settings.")
+        if (!configured(app, chosen)) return SummaryOutput("Configure ${chosen.label} in Elevate translation settings.")
         val locale = translationTargetLanguage(context) ?: "en"
         val base = JSONObject()
         putText(base, "work_title", title)
@@ -140,7 +142,7 @@ internal object ElevateSummary {
         val input: JSONObject
         var plotOnly = false
         if (range == SummaryRange.PREVIOUS) {
-            if (isMovie || originalEpisode == null) return "No previous episodes available."
+            if (isMovie || originalEpisode == null) return SummaryOutput("No previous episodes available.")
             // The screen snapshot can cover seasons previously loaded by the native panel.
             // Prefer the current generator's complete list; never request additional metadata.
             val generatorRows = state.allMeta?.filterIsInstance<ResultEpisode>().orEmpty()
@@ -150,10 +152,10 @@ internal object ElevateSummary {
                 } == 1
             } ?: generatorRows
             val earlier = previous(rows, originalEpisode, snapshot?.specialSeasonIndex)
-            if (earlier.isEmpty()) return "No previous episodes available."
+            if (earlier.isEmpty()) return SummaryOutput("No previous episodes available.")
             val presented = earlier.map { snapshot?.present(it) ?: it }
             if (presented.none { !it.description.isNullOrBlank() || !it.name.isNullOrBlank() })
-                return "No previous episode information available."
+                return SummaryOutput("No previous episode information available.")
             input = base.put("previous_episodes", JSONArray(presented.map(::episodeJson)))
         } else {
             if (!isMovie && episode != null) base.put("episode", episodeJson(episode))
@@ -164,10 +166,10 @@ internal object ElevateSummary {
                 putText(row, "title", offline.name)
                 base.put("episode", row)
             }
-            if (range != SummaryRange.FULL && positionMs < 0L) return "Playback position unavailable."
+            if (range != SummaryRange.FULL && positionMs < 0L) return SummaryOutput("Playback position unavailable.")
             val cues = ElevateSubtitleHook.summaryCues(fragment, vm, presentation)
             currentCoroutineContext().ensureActive()
-            if (!current()) return "Playback changed. Try again."
+            if (!current()) return SummaryOutput("Playback changed. Try again.")
             val selected = withContext(Dispatchers.Default) {
                 JSONArray().apply {
                     cues.orEmpty().asSequence().filter { inRange(it, range, positionMs) }
@@ -180,19 +182,19 @@ internal object ElevateSummary {
             }
             if (selected.length() == 0) {
                 if (range != SummaryRange.FULL)
-                    return if (cues.isNullOrEmpty()) "No readable subtitles available."
-                        else "No dialogue in the selected range."
+                    return SummaryOutput(if (cues.isNullOrEmpty()) "No readable subtitles available."
+                        else "No dialogue in the selected range.")
                 if (mainPlot.isNullOrBlank() && episode?.description.isNullOrBlank())
-                    return "No readable subtitles or plot available."
+                    return SummaryOutput("No readable subtitles or plot available.")
                 plotOnly = true
             }
             input = base.put("scope", range.label).put("subtitles", selected)
             if (range != SummaryRange.FULL) input.put("playback_ms", positionMs)
         }
-        if (!current()) return "Playback changed. Try again."
+        if (!current()) return SummaryOutput("Playback changed. Try again.")
         val encoded = withContext(Dispatchers.Default) { input.toString() }
         if (encoded.toByteArray(Charsets.UTF_8).size > MAX_INPUT_BYTES)
-            return "The story data exceeds the summary input limit."
+            return SummaryOutput("The story data exceeds the summary input limit.")
         val scope = when {
             range == SummaryRange.PREVIOUS ->
                 "Recap the supplied previous episodes chronologically. Use the main plot for the premise and context, " +
@@ -235,9 +237,9 @@ internal object ElevateSummary {
             translator.stop()
         }
         currentCoroutineContext().ensureActive()
-        if (!current()) return "Playback changed. Try again."
+        if (!current()) return SummaryOutput("Playback changed. Try again.")
         Log.i(TAG, "RESULT range=${range.name} success=${!result.isNullOrBlank()}")
-        return if (result.isNullOrBlank()) "Summary could not be generated. Check the configured AI engine."
-            else if (plotOnly) "Plot-only summary (no readable subtitles).\n\n$result" else result
+        return if (result.isNullOrBlank()) SummaryOutput("Summary could not be generated. Check the configured AI engine.")
+            else SummaryOutput(if (plotOnly) "Plot-only summary (no readable subtitles).\n\n$result" else result, successful = true)
     }
 }
