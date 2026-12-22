@@ -30,15 +30,15 @@ import kotlinx.coroutines.isActive
 
 /** Only the current episode's two reusable results and last completed view are retained. */
 internal class ElevateSummarySession {
-    private var episode: Pair<Int, Any?>? = null
+    private var episode: Triple<Int, Any?, TranslationEngine>? = null
     var recap: SummaryOutput? = null
         private set
     private var full: String? = null
     var last: String? = null
         private set
 
-    fun bind(instance: Int, meta: Any?) {
-        val key = instance to meta
+    fun bind(instance: Int, meta: Any?, engine: TranslationEngine) {
+        val key = Triple(instance, meta, engine)
         if (episode != key) {
             clear()
             episode = key
@@ -184,11 +184,11 @@ internal class ElevateSummaryPanel(
             action(SummaryRange.FULL)), LinearLayout.LayoutParams(-1, -2))
     }
     private data class Playback(val instance: Int, val meta: Any?, val link: Any?,
-        val player: Any?, val mediaItem: Any?)
+        val player: Any?, val mediaItem: Any?, val engine: TranslationEngine)
     private fun playback(): Playback {
         val player = fragment.playerView?.player
         return Playback(vm.state.instance, vm.state.generatorState?.meta,
-            ElevateHostAccess.currentLink(fragment), player, player?.currentMediaItem)
+            ElevateHostAccess.currentLink(fragment), player, player?.currentMediaItem, ElevateSummary.engine(ctx))
     }
     private var openedFor: Playback? = null
     private var fullConfirmationFor: Playback? = null
@@ -203,7 +203,7 @@ internal class ElevateSummaryPanel(
         cancel()
         val snapshot = playback()
         openedFor = snapshot
-        session.bind(snapshot.instance, snapshot.meta)
+        session.bind(snapshot.instance, snapshot.meta, snapshot.engine)
         updateActions()
         show(session.last ?: initialMessage)
         if (tv) first.requestFocus()
@@ -229,7 +229,7 @@ internal class ElevateSummaryPanel(
     fun invalidatePlayback() {
         cancel()
         val snapshot = playback()
-        session.bind(snapshot.instance, snapshot.meta)
+        session.bind(snapshot.instance, snapshot.meta, snapshot.engine)
         if (isOpen()) {
             openedFor = snapshot
             updateActions()
@@ -247,7 +247,7 @@ internal class ElevateSummaryPanel(
     private fun submit(range: SummaryRange, refreshRecap: Boolean = false) {
         if (!isOpen() || !ElevateFeaturePrefs.enabled(ctx, ElevateFeature.AI_SUMMARY)) return
         val snapshot = playback()
-        session.bind(snapshot.instance, snapshot.meta)
+        session.bind(snapshot.instance, snapshot.meta, snapshot.engine)
         // Full is already explicitly confirmed. Recap checks its input-keyed
         // memory/disk cache in the request; timed scopes always regenerate.
         session.cached(range)?.let { cached ->

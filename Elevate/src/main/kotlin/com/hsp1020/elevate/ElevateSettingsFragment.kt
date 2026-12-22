@@ -152,6 +152,7 @@ internal object ElevateFeaturePrefs {
     const val GEMINI_API_KEY = "GEMINI_API_KEY"
     const val ACTOR_TRANSLATION_ENGINE = "ACTOR_TRANSLATION_ENGINE"
     const val SUBTITLE_TRANSLATION_ENGINE = "SUBTITLE_TRANSLATION_ENGINE"
+    const val AI_SUMMARY_ENGINE = "AI_SUMMARY_ENGINE"
     const val GPT_API_KEY = "GPT_API_KEY"
     const val METADATA_SWAP_ADDON_URL = "METADATA_SWAP_ADDON_URL"
     fun isSubtitleKey(key: String?) = key == ElevateFeature.SUBTITLE_TRANSLATION.name ||
@@ -737,26 +738,36 @@ class ElevateSettingsFragment(private val host: FragmentActivity,
                     }
                 } else null
                 val translationControls = if (feature == ElevateFeature.PLOT_TRANSLATION ||
-                    feature == ElevateFeature.ACTOR_INFORMATION || feature == ElevateFeature.SUBTITLE_TRANSLATION) {
+                    feature == ElevateFeature.ACTOR_INFORMATION || feature == ElevateFeature.SUBTITLE_TRANSLATION ||
+                    feature == ElevateFeature.AI_SUMMARY) {
                     LinearLayout(ctx).apply {
                         orientation = LinearLayout.VERTICAL
                         setPaddingRelative(dp(24), 0, 0, dp(ELEVATE_SETTINGS_GROUP_GAP_DP))
                         val actor = feature == ElevateFeature.ACTOR_INFORMATION
                         val subtitle = feature == ElevateFeature.SUBTITLE_TRANSLATION
+                        val summary = feature == ElevateFeature.AI_SUMMARY
                         val enginePreference = when {
+                            summary -> ElevateFeaturePrefs.AI_SUMMARY_ENGINE
                             subtitle -> ElevateFeaturePrefs.SUBTITLE_TRANSLATION_ENGINE
                             actor -> ElevateFeaturePrefs.ACTOR_TRANSLATION_ENGINE
                             else -> ElevateFeaturePrefs.PLOT_TRANSLATION_ENGINE
                         }
-                        val engines = if (subtitle) ElevateSubtitleTranslation.engines else TranslationEngine.options(actor)
+                        val engines = when {
+                            summary -> ElevateSummary.engines
+                            subtitle -> ElevateSubtitleTranslation.engines
+                            else -> TranslationEngine.options(actor)
+                        }
                         fun selectedEngine(): TranslationEngine {
                             val value = preferences.getString(enginePreference, null)
-                            return if (subtitle) ElevateSubtitleTranslation.engineFromPreference(value)
-                                else TranslationEngine.fromPreference(value, actor)
+                            return when {
+                                summary -> ElevateSummary.engineFromPreference(value)
+                                subtitle -> ElevateSubtitleTranslation.engineFromPreference(value)
+                                else -> TranslationEngine.fromPreference(value, actor)
+                            }
                         }
                         val selected = selectedEngine()
                         addView(TextView(ctx).apply {
-                            text = "Translator"
+                            text = if (summary) "AI Provider" else "Translator"
                             applyElevateSettingsText(14f, 400, 18f)
                             setPadding(0, dp(ELEVATE_SETTINGS_GROUP_GAP_DP), 0, dp(ELEVATE_SETTINGS_LABEL_GAP_DP))
                         })

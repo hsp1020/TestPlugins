@@ -36,9 +36,15 @@ internal object ElevateSummary {
     internal const val RECAP_TTL_MS = 30L * 24 * 60 * 60 * 1000
 
     internal fun buildRecapKey(work: String?, provider: String?, episodeId: Int, season: Int?,
-        episode: Int, instructions: String, encoded: String): String {
+        episode: Int, instructions: String, encoded: String, engine: TranslationEngine): String {
+        val model = when (engine) {
+            TranslationEngine.Gemini -> GEMINI_MODEL
+            TranslationEngine.GeminiAccount -> ANTIGRAVITY_MODEL
+            else -> GPT_MODEL
+        }
         val key = JSONArray().put(work ?: "").put(provider ?: "").put(episodeId)
-            .put(season ?: JSONObject.NULL).put(episode).put(instructions).put(encoded).toString()
+            .put(season ?: JSONObject.NULL).put(episode).put(instructions).put(encoded)
+            .put(engine.name).put(model).toString()
         return MessageDigest.getInstance("SHA-256").digest(key.toByteArray(Charsets.UTF_8))
             .joinToString("") { "%02x".format(it.toInt() and 0xff) }
     }
@@ -91,20 +97,14 @@ internal object ElevateSummary {
             else -> false
         }
 
-    private fun engine(context: Context): TranslationEngine? {
-        val prefs = context.getSharedPreferences(ElevateFeaturePrefs.FILE, Context.MODE_PRIVATE)
-        // Follow an explicitly chosen generative subtitle engine, then the plot engine.
-        // Never silently switch to another provider after a request fails.
-        val subtitle = prefs.getString(ElevateFeaturePrefs.SUBTITLE_TRANSLATION_ENGINE, null)
-        val selected = ElevateSubtitleTranslation.engineFromPreference(subtitle)
-        val plot = TranslationEngine.fromPreference(prefs.getString(ElevateFeaturePrefs.PLOT_TRANSLATION_ENGINE, null))
-        return when {
-            subtitle != null && selected.isLlm -> selected
-            plot.isLlm -> plot
-            selected.isLlm -> selected
-            else -> null
-        }
-    }
+    val engines = TranslationEngine.options(actor = false).filter { it.isLlm }
+
+    fun engineFromPreference(value: String?): TranslationEngine =
+        engines.firstOrNull { it.name == value } ?: TranslationEngine.Gemini
+
+    fun engine(context: Context): TranslationEngine = engineFromPreference(
+        context.getSharedPreferences(ElevateFeaturePrefs.FILE, Context.MODE_PRIVATE)
+            .getString(ElevateFeaturePrefs.AI_SUMMARY_ENGINE, null))
 
     internal fun inRange(cue: SubtitleCue, range: SummaryRange, positionMs: Long): Boolean {
         if (cue.durationMs <= 0L || cue.startTimeMs < 0L) return false
@@ -148,16 +148,14 @@ internal object ElevateSummary {
         val title = snapshot?.title ?: response?.name ?: offline?.headerName ?: episode?.headerName
         val mainPlot = snapshot?.text?.takeIf { it.isNotBlank() } ?: response?.plot
 
+        val chosen = engine(app)
         fun current() = fragment.isAdded && fragment.view === view &&
             vm.state.instance == instance && fragment.playerView?.player === media &&
             media.currentMediaItem == mediaItem && ElevateHostAccess.currentLink(fragment) == source &&
-            ElevateFeaturePrefs.enabled(app, ElevateFeature.AI_SUMMARY)
+            ElevateFeaturePrefs.enabled(app, ElevateFeature.AI_SUMMARY) && engine(app) == chosen
 
-        val chosen = engine(app)
-        if (range != SummaryRange.PREVIOUS) {
-            if (chosen == null) return SummaryOutput("Select a GPT or Gemini engine in Elevate translation settings.")
-            if (!configured(app, chosen)) return SummaryOutput("Configure ${chosen.label} in Elevate translation settings.")
-        }
+        if (range != SummaryRange.PREVIOUS && !configured(app, chosen))
+            return SummaryOutput("Configure ${chosen.label} in AI Summary settings.")
         val locale = translationTargetLanguage(context) ?: "en"
         val base = JSONObject()
         putText(base, "work_title", title)
@@ -265,7 +263,7 @@ internal object ElevateSummary {
         val recapKey = if (range == SummaryRange.PREVIOUS && originalEpisode != null)
             withContext(Dispatchers.Default) {
                 buildRecapKey(response?.url, response?.apiName, originalEpisode.id, season(originalEpisode),
-                    originalEpisode.episode, instructions, encoded)
+                    originalEpisode.episode, instructions, encoded, chosen)
             } else null
         if (recapKey != null && !refreshRecap) {
             val memory = memoryRecap?.takeIf { recapIsFresh(it, recapKey, System.currentTimeMillis()) }
@@ -284,9 +282,9 @@ internal object ElevateSummary {
         }
         currentCoroutineContext().ensureActive()
         if (!current()) return SummaryOutput("Playback changed. Try again.")
-        val activeEngine = chosen ?: return SummaryOutput("Select a GPT or Gemini engine in Elevate translation settings.")
+        val activeEngine = chosen
         if (range == SummaryRange.PREVIOUS) {
-            if (!configured(app, activeEngine)) return SummaryOutput("Configure ${activeEngine.label} in Elevate translation settings.")
+            if (!configured(app, activeEngine)) return SummaryOutput("Configure ${activeEngine.label} in AI Summary settings.")
             onRecapGenerating()
         }
         val translator = ElevateTranslation(app, activeEngine)
