@@ -470,7 +470,7 @@ internal class ElevateTranslation(
     private val separator = PAPAGO_BATCH_SEPARATOR
 
     private fun translationKey(source: TranslationInput, target: String, papago: Boolean): String {
-        val engine = if (llm) "${when { gemini -> GEMINI_MODEL; antigravity -> ANTIGRAVITY_MODEL; else -> GPT_METADATA_MODEL }}:typed-v1:${source.type.tag}"
+        val engine = if (llm) "${when { gemini -> GEMINI_MODEL; antigravity -> ANTIGRAVITY_MODEL; else -> GPT_MODEL }}:typed-v1:${source.type.tag}"
             else if (papago) "papago" else "translateHtml"
         return "$engine\u0000$target\u0000${source.text}"
     }

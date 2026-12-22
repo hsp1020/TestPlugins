@@ -236,14 +236,9 @@ internal object ElevateGptAuth {
                     val catalog = json(Request.Builder().url("$RESOURCE/models")
                         .header("Authorization", "Bearer " + record.getString("access")).build(), 4L * 1024 * 1024).getJSONArray("models")
                     val available = (0 until catalog.length()).mapNotNull { catalog.optJSONObject(it)?.optString("slug") }.toSet()
-                    val required = setOf(GPT_METADATA_MODEL, GPT_SUBTITLE_MODEL)
-                    check(required.any { it in available }) {
-                        "Neither GPT translation model is available for this ChatGPT account"
+                    check(GPT_MODEL in available) {
+                        "GPT model $GPT_MODEL is not available for this ChatGPT account"
                     }
-                    // Do not block login for the available feature or silently substitute another model.
-                    val missing = required - available
-                    if (missing.isNotEmpty()) android.util.Log.w("ElevateGPT",
-                        "GPT_ACCOUNT_MODELS_UNAVAILABLE models=${missing.joinToString(",")}")
                     ensureActive()
                     write(ctx, "account", record.toString())
                 } catch (e: Exception) {

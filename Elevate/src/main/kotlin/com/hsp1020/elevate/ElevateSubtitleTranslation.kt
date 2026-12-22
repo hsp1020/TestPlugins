@@ -60,14 +60,14 @@ internal object ElevateSubtitleTranslation {
         when (engine) {
             TranslationEngine.Gemini -> SubtitleTranslation.VERSION
             TranslationEngine.GeminiAccount -> "subtitle-v5:$ANTIGRAVITY_MODEL"
-            TranslationEngine.GptApi, TranslationEngine.GptAccount -> "subtitle-v5:$GPT_SUBTITLE_MODEL"
+            TranslationEngine.GptApi, TranslationEngine.GptAccount -> "subtitle-v5:$GPT_MODEL"
             // Old Auto files may contain mixed-engine cues. Keep manual caches.
             TranslationEngine.Auto -> "subtitle-web-v2:Auto"
             else -> "subtitle-web-v1:${engine.name}"
         }
-    // Keep previously registered Luna subtitles readable until normal expiry.
+    // Previously registered Sol translations remain readable until normal expiry.
     // New translation/cache lookups use only the current model; do not migrate old files.
-    fun validConfig(config: String) = config == "subtitle-v5:gpt-6-luna" || engines.any { version(it) == config }
+    fun validConfig(config: String) = config == "subtitle-v5:gpt-6.2-sol" || engines.any { version(it) == config }
 
     private fun isLocalResult(context: Context, sub: SubtitleData): Boolean =
         sub.origin == SubtitleOrigin.DOWNLOADED_FILE &&

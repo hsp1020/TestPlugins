@@ -20,8 +20,7 @@ import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
-internal const val GPT_METADATA_MODEL = "gpt-6-luna"
-internal const val GPT_SUBTITLE_MODEL = "gpt-6.2-sol"
+internal const val GPT_MODEL = "gpt-6-luna"
 internal const val GPT_HTTP_PARALLELISM = 20
 internal val gptHttpGate = Semaphore(GPT_HTTP_PARALLELISM)
 
@@ -88,10 +87,10 @@ internal object ElevateGptTranslation {
         }
         for (i in 0 until contents.length()) input.put(JSONObject()
             .put("role", "user").put("content", prefix + parts(contents.getJSONObject(i))))
-        val result = JSONObject().put("model", if (metadata) GPT_METADATA_MODEL else GPT_SUBTITLE_MODEL)
+        val result = JSONObject().put("model", GPT_MODEL)
             .put("instructions", instructions).put("input", input)
             .put("store", false).put("stream", true)
-            .put("reasoning", JSONObject().put("effort", if (metadata) "none" else "low"))
+            .put("reasoning", JSONObject().put("effort", "none"))
         // Both subtitle and metadata requests use a root object around ID/text rows.
         if (!summary) result.put("text", JSONObject().put("format", JSONObject().put("type", "json_object")))
         // ChatGPT plan usage rejects max_output_tokens; only the key route permits it.
@@ -155,7 +154,7 @@ internal object ElevateGptTranslation {
                                 subtitleStream: SubtitleTranslation.Stream? = null,
                                 summary: Boolean = false,
                                 delta: (String) -> Unit): Boolean {
-        Log.i(TAG, "GPT_START engine=$engine purpose=$purpose model=${if (metadata) GPT_METADATA_MODEL else GPT_SUBTITLE_MODEL}")
+        Log.i(TAG, "GPT_START engine=$engine purpose=$purpose model=$GPT_MODEL")
         val bearer = try {
             ElevateGptAuth.bearer(context, engine)
         } catch (e: CancellationException) { throw e }
