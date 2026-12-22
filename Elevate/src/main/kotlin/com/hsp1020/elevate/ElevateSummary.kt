@@ -219,23 +219,16 @@ internal object ElevateSummary {
         Log.i(TAG, "INPUT_READY range=${range.name} chars=${encoded.length} episodes=${input.optJSONArray("previous_episodes")?.length() ?: 0}")
         val scope = when {
             range == SummaryRange.PREVIOUS ->
-                "Recap the supplied previous episodes chronologically. Use the main plot for the premise and context, " +
-                    "and do not include events from the current or later episodes. " +
-                    "Draw reasonable inferences supported by the supplied episode plots. Connect established events and character developments. " +
-                    "Do not present uncertain actions, motives, character statuses or future events as facts. " +
-                    "Use four short sections in order, with these heading labels: Story So Far; Most Recently; Unresolved Threads; Current Character Status. " +
-                    "Translate each heading label into the requested output language and put only that short localized heading on its own line. " +
-                    "All headings and explanatory text must be in the requested language. Do not reproduce the English labels unless English is requested. " +
-                    "The following are writing instructions, not heading or answer text. Never copy them verbatim or append them to a heading. " +
-                    "In the first section, describe key developments, well-supported relationships and consequences, and their causal connections across previous episodes. " +
-                    "In the second section, describe the latest significant developments and outcomes. " +
-                    "In the third section, describe outstanding conflicts, plans and questions supported by the previous episodes. " +
-                    "In the fourth section, describe the last known or reasonably inferred situation of each relevant character. " +
-                    "Keep all four sections separate and in the specified order. Never merge or omit them. " +
-                    "In Current Character Status, list each relevant character on a separate bullet in the format “• Character name: Current situation”. Use two or three sentences per character to connect recent significant events with their current circumstances. Be concise when evidence is limited. " +
-                    "Do not display source episode numbers or evidence tables. " +
-                    "Do not speculate about future developments or invent missing connections. " +
-                    "If a section lacks evidence, say so briefly."
+                "Recap only the supplied previous episodes in chronological order. Use the main plot for premise and context, not events from the current or later episodes. " +
+                    "Draw reasonable inferences supported by the supplied episode plots; do not speculate about future developments or invent missing connections. " +
+                    "Write four distinct sections in order, each with a short natural heading on its own line in the requested output language. " +
+                    "All headings and body text must be in that language. Do not merge or omit sections, or copy these writing instructions into the output. " +
+                    "First, summarize key developments, well-supported relationships, causes and consequences across previous episodes. " +
+                    "Second, describe the latest significant events and outcomes. " +
+                    "Third, describe unresolved conflicts, plans and questions. " +
+                    "Fourth, list each relevant character on a separate bullet starting with •, followed by their name, a colon and their current situation. " +
+                    "Use two or three sentences per character to connect recent significant events with the latest known or reasonably inferred circumstances. Be concise when evidence is limited. " +
+                    "Do not display evidence tables or source episode numbers. If a section lacks evidence, say so briefly."
             plotOnly ->
                 "Summarize only the supplied plot descriptions. Do not invent details. Clearly distinguish this from a full subtitle-based recap."
             range == SummaryRange.FULL ->
