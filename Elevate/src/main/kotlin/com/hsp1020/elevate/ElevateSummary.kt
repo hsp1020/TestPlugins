@@ -238,7 +238,7 @@ internal object ElevateSummary {
             plotOnly ->
                 "Summarize only the supplied plot descriptions. Do not invent details. Clearly distinguish this from a full subtitle-based recap."
             range == SummaryRange.FULL ->
-                "Summarize the complete episode or movie in narrative order using the supplied plot and timestamped subtitles, clearly distinguishing actual events from memories, dreams and mistaken perceptions. " +
+                "Summarize the complete episode or movie using the supplied plot and subtitle timestamp order. Distinguish actual events from memories, dreams and mistaken perceptions, and connect later revelations to earlier events without retelling the same event as a separate occurrence. " +
                     "Cover major turning points, character decisions and development, their causes and consequences, and the ending when supported by the evidence. " +
                     "Scale the level of detail to the length and complexity of the story without omitting important developments."
             range == SummaryRange.SO_FAR ->
