@@ -70,26 +70,30 @@ internal object ElevateGptTranslation {
 
     private val metadataClient by lazy { client.newBuilder().callTimeout(30, TimeUnit.SECONDS).build() }
 
-    internal fun payload(prompt: JSONObject, engine: TranslationEngine, metadata: Boolean): JSONObject {
+    internal fun payload(prompt: JSONObject, engine: TranslationEngine, metadata: Boolean,
+                         summary: Boolean = false): JSONObject {
         require(engine.isGpt)
         fun parts(message: JSONObject): String {
             val entries = message.getJSONArray("parts")
             return (0 until entries.length()).joinToString("\n\n") { entries.getJSONObject(it).getString("text") }
         }
         val instructions = parts(prompt.getJSONObject("systemInstruction")) +
-            if (metadata) "\nReturn a JSON object with a single key items containing the array of {id,text} translations." else ""
+            if (metadata && !summary) "\nReturn a JSON object with a single key items containing the array of {id,text} translations." else ""
         val contents = prompt.getJSONArray("contents")
         val input = JSONArray()
-        val prefix = if (metadata) "Translate the following JSON:"
-            else prompt.optString("subtitleInputPrefix", "Translate the following JSON:")
+        val prefix = when {
+            summary -> ""
+            metadata -> "Translate the following JSON:\n"
+            else -> prompt.optString("subtitleInputPrefix", "Translate the following JSON:") + "\n"
+        }
         for (i in 0 until contents.length()) input.put(JSONObject()
-            .put("role", "user").put("content", "$prefix\n" + parts(contents.getJSONObject(i))))
+            .put("role", "user").put("content", prefix + parts(contents.getJSONObject(i))))
         val result = JSONObject().put("model", if (metadata) GPT_METADATA_MODEL else GPT_SUBTITLE_MODEL)
             .put("instructions", instructions).put("input", input)
             .put("store", false).put("stream", true)
             .put("reasoning", JSONObject().put("effort", if (metadata) "none" else "low"))
-            // Both subtitle and metadata requests use a root object around ID/text rows.
-            .put("text", JSONObject().put("format", JSONObject().put("type", "json_object")))
+        // Both subtitle and metadata requests use a root object around ID/text rows.
+        if (!summary) result.put("text", JSONObject().put("format", JSONObject().put("type", "json_object")))
         // ChatGPT plan usage rejects max_output_tokens; only the key route permits it.
         if (engine == TranslationEngine.GptApi) result.put("max_output_tokens",
             prompt.getJSONObject("generationConfig").getInt("maxOutputTokens"))
@@ -149,6 +153,7 @@ internal object ElevateGptTranslation {
     private suspend fun request(context: Context, engine: TranslationEngine, prompt: JSONObject,
                                 metadata: Boolean, purpose: String, performanceId: String? = null,
                                 subtitleStream: SubtitleTranslation.Stream? = null,
+                                summary: Boolean = false,
                                 delta: (String) -> Unit): Boolean {
         Log.i(TAG, "GPT_START engine=$engine purpose=$purpose model=${if (metadata) GPT_METADATA_MODEL else GPT_SUBTITLE_MODEL}")
         val bearer = try {
@@ -159,7 +164,7 @@ internal object ElevateGptTranslation {
               throw e
           }
         Log.i(TAG, "GPT_AUTH_READY engine=$engine purpose=$purpose")
-        val body = payload(prompt, engine, metadata).toString()
+        val body = payload(prompt, engine, metadata, summary).toString()
         val request = Request.Builder().url("https://api.openai.com/v1/responses")
             .header("Authorization", "Bearer $bearer")
             .cacheControl(CacheControl.Builder().noCache().noStore().build())
@@ -256,6 +261,12 @@ internal object ElevateGptTranslation {
             reportFailure(engine, purpose, "metadata-json", e)
             throw e
         }
+    }
+
+    suspend fun summary(context: Context, engine: TranslationEngine, prompt: JSONObject): String? {
+        val raw = StringBuilder()
+        val limited = request(context, engine, prompt, true, "summary", summary = true) { raw.append(it) }
+        return if (limited) null else raw.toString().trim().takeIf { it.isNotEmpty() }
     }
 
     suspend fun subtitle(context: Context, engine: TranslationEngine, prompt: JSONObject, stream: SubtitleTranslation.Stream) {

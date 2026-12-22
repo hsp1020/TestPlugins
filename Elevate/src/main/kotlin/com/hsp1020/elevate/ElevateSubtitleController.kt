@@ -2189,6 +2189,29 @@ internal class ElevateSubtitleController(
         }
     }
 
+    suspend fun summaryCues(target: GeneratorPlayer): List<SubtitleCue>? {
+        val vm = model?.takeIf { fragment === target } ?: return null
+        fun sameEmbeddedSource(): Boolean = ElevateHostAccess.currentLink(target)?.let { link ->
+            val location = link.first?.url ?: link.second?.uri?.toString()
+            location != null && location == embedded.source
+        } == true
+        return ElevateSummarySubtitles.read(target, vm, presentation,
+            ownsPlayer = { fragment === target && model === vm },
+            visible = {
+                val sub = target.player.getCurrentPreferredSubtitle()
+                if (sub?.origin != SubtitleOrigin.EMBEDDED_IN_VIDEO || sameEmbeddedSource())
+                    refreshedCues(target, allowAnalysis = true) else null
+            },
+            cached = {
+                if (it.toIntOrNull() == null || sameEmbeddedSource()) cachedCues(it, analysis = true) else null
+            },
+            sourceReferer = { sourcePageReferer(target) },
+            captured = { sub -> if (sameEmbeddedSource()) embedded.portableSelection(sub.url)?.await() else null })
+    }
+
+    fun ownsSummaryPlayer(player: GeneratorPlayer) = fragment === player
+
+
     fun detach(candidate: Fragment? = null) {
         if (candidate != null && candidate !== fragment) return
         fragment?.let { SubtitleDiagnostics.log("PLAYER_DETACH",
@@ -2302,6 +2325,14 @@ internal class ElevateSubtitleHook(
     fun drawingFixChanged() = controller.drawingFixChanged()
     companion object {
         private var current: ElevateSubtitleHook? = null
+        suspend fun summaryCues(
+            candidate: GeneratorPlayer, vm: PlayerGeneratorViewModel,
+            presentation: (LoadResponse) -> ElevateMetadataSwap.PlayerPresentation?
+        ): List<SubtitleCue>? {
+            val active = current?.controller?.takeIf { it.ownsSummaryPlayer(candidate) }
+            if (active != null) return active.summaryCues(candidate)
+            return ElevateSummarySubtitles.read(candidate, vm, presentation)
+        }
         fun active(): ElevateSubtitleHook? = current
 
         fun tryImport(player: GeneratorPlayer, rows: List<SubtitleData>): Boolean {

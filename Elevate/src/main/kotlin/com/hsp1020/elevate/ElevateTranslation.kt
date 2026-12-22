@@ -414,6 +414,58 @@ internal class ElevateTranslation(
         }
     }
 
+    /** On-demand, uncached generation. Keep synopsis and subtitle data out of instructions and logs. */
+    suspend fun summarize(instructions: String, input: String): String? {
+        if (!llm || instructions.isBlank() || input.isBlank()) return null
+        return httpGate.withPermit {
+            if ((gemini && geminiKey.isBlank()) ||
+                (antigravity && !ElevateAntigravityAuth.configured(context)) ||
+                android.os.SystemClock.elapsedRealtime() < llmBlockedUntil) return@withPermit null
+            try {
+                fun parts(text: String) = JSONObject().put("parts", JSONArray().put(JSONObject().put("text", text)))
+                val payload = JSONObject().put("systemInstruction", parts(instructions))
+                    .put("contents", JSONArray().put(parts(input)))
+                    .put("generationConfig", JSONObject().put("temperature", 0.3)
+                        .put("thinkingConfig", JSONObject().put("thinkingLevel", "MINIMAL"))
+                        .put("maxOutputTokens", 2048))
+                if (engine.isGpt) return@withPermit ElevateGptTranslation.summary(context, engine, payload)
+                val encoded = payload.toString()
+                val timing = TranslationPerformance(engine, "summary", false, encoded.length)
+                var outcome = "failed"
+                try {
+                    val request = if (antigravity) ElevateAntigravityAuth.generationRequest(context, payload, false)
+                    else Request.Builder().url(GEMINI_ENDPOINT)
+                        .header("x-goog-api-key", geminiKey)
+                        .cacheControl(CacheControl.Builder().noCache().noStore().build())
+                        .post(encoded.toRequestBody("application/json".toMediaType())).build()
+                    val message = requestGeminiMetadata(request, timing)
+                    timing.geminiUsage(message.optJSONObject("usageMetadata"))
+                    val candidate = message.optJSONArray("candidates")?.optJSONObject(0)
+                        ?: return@withPermit null
+                    if (candidate.optString("finishReason") != "STOP") return@withPermit null
+                    val output = candidate.optJSONObject("content")?.optJSONArray("parts")
+                        ?: return@withPermit null
+                    val raw = buildString {
+                        for (i in 0 until output.length()) {
+                            val part = output.optJSONObject(i) ?: continue
+                            if (!part.optBoolean("thought")) append(part.opt("text") as? String ?: "")
+                        }
+                    }.trim()
+                    timing.text(raw.length)
+                    if (raw.isEmpty()) return@withPermit null
+                    outcome = "complete"
+                    raw
+                } catch (cancelled: CancellationException) {
+                    outcome = "cancelled"
+                    throw cancelled
+                } finally {
+                    timing.log(outcome)
+                }
+            } catch (cancelled: CancellationException) { throw cancelled }
+              catch (_: Exception) { null }
+        }
+    }
+
     private data class Chunk(val source: TranslationInput, val text: String, val language: String?)
     private val separator = PAPAGO_BATCH_SEPARATOR
 

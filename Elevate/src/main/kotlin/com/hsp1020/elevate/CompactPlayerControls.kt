@@ -182,11 +182,13 @@ internal class CompactPlayerControls(private val application: Application) :
             val width = dp(54)
             val height = dp(48)
             val compact = Size(width, height, width, width, height, height, edge, edge)
+            saved.keys.removeAll { it.parent == null && it.text?.toString() == "AI Summary" }
             for (button in buttons()) {
                 if (button !in saved) {
-                    // PiP duplicates the resize button, which may already be compact.
-                    // Restore it from that button's original dimensions instead.
-                    val source = if (button.text?.toString() == "PIP") sample?.let { saved[it] } else null
+                    // Extra controls copy the resize button, which may already be compact.
+                    // Restore from the original resize dimensions rather than the compact copy.
+                    val label = button.text?.toString()
+                    val source = if (label == "PIP" || label == "AI Summary") sample?.let { saved[it] } else null
                     saved[button] = source ?: snapshot(button)
                 }
                 resize(button, compact)

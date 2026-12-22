@@ -653,7 +653,10 @@ internal class ElevatePlayerPanel(
             marginEnd = dp(4)
         })
         addView(syncForward, LinearLayout.LayoutParams(dp(14), dp(14)))
-        setOnClickListener { if (inSync) showTabContents() else showSync() }
+        setOnClickListener {
+            val close = closeSummary
+            if (close != null) close() else if (inSync) showTabContents() else showSync()
+        }
         enableTvFocus()
     }
     private val encodingButton = TextView(ctx).apply {
@@ -966,11 +969,56 @@ internal class ElevatePlayerPanel(
         next?.addListener(cueListener)
     }
     private val touches = ArrayList<View>()
+    private var closeSummary: (() -> Unit)? = null
+    private val summaryShowing get() = closeSummary != null
+    private var summaryContent: View? = null
+    private val summaryVisibility = LinkedHashMap<View, Int>()
+
+    fun installSummaryContent(content: View, close: () -> Unit) {
+        closeSummary = close
+        summaryContent = content
+        cancelSyncCueRetry()
+        stopSyncPosition()
+        observeCuePlayer(false)
+        fun visibility(view: View?, value: Int) {
+            if (view == null) return
+            summaryVisibility[view] = view.visibility
+            view.visibility = value
+        }
+        // Keep the existing tabs, width, background and native sync header.
+        // Replace only the weighted list area and its bottom controls.
+        visibility(body, View.VISIBLE)
+        visibility(sourceActions, View.GONE)
+        visibility(groupScroll, View.GONE)
+        visibility(subtitleActions, View.VISIBLE)
+        visibility(subtitleTools, View.GONE)
+        visibility(list, View.GONE)
+        visibility(subtitleContent, View.GONE)
+        visibility(nativeSync, View.GONE)
+        visibility(episodeTitle, View.GONE)
+        visibility(episodeList, View.GONE)
+        visibility(seasonSelector(), View.GONE)
+        visibility(offlineEpisodeList, View.GONE)
+        updateSyncHeader(true)
+        syncLabel.text = "AI Summary"
+        body.addView(content, LinearLayout.LayoutParams(-1, 0, 1f))
+    }
+
+    fun removeSummaryContent() {
+        summaryContent?.let(body::removeView)
+        summaryContent = null
+        summaryVisibility.forEach { (view, visibility) -> view.visibility = visibility }
+        summaryVisibility.clear()
+        closeSummary = null
+        updateSyncHeader(inSync)
+    }
+
     private val linksChanged = Observer<VideoLive<Set<VideoLink>>> { update ->
         if (tab == Tab.SOURCES) showTabContents()
     }
     private val subtitlesChanged = Observer<VideoLive<Set<SubtitleData>>> { update ->
         syncImportInstance()
+        if (summaryShowing) return@Observer
         onSubtitleOptionsChanged()
         if (tab == Tab.SUBTITLES) {
             if (inSync) updateSyncCues()
@@ -1141,7 +1189,7 @@ internal class ElevatePlayerPanel(
 
     private fun bindRefreshListener() {
         ElevateSubtitleHook.active()?.setPanelListener { target, url ->
-            if (target === fragment && tab == Tab.SUBTITLES) {
+            if (target === fragment && tab == Tab.SUBTITLES && !summaryShowing) {
                 if (inSync) updateSyncCues() else {
                     // Animate only the holder attached to the visible right column.
                     rebindVisibleRefreshButton(url)
@@ -1195,6 +1243,8 @@ internal class ElevatePlayerPanel(
 
     fun isEpisodeTab() = tab == Tab.EPISODES
     fun show(destination: Tab = tab, sync: Boolean = false): Boolean {
+        closeSummary?.invoke()
+        if (summaryShowing) return false
         updateAvailableTabs()
         if (buttons[destination]?.visibility != View.VISIBLE) return false
         if (!overlay.isShown && !openNative()) return false
@@ -1242,6 +1292,7 @@ internal class ElevatePlayerPanel(
     }
 
     private fun showTabContents() {
+        if (summaryShowing) return
         cancelSyncCueRetry()
         stopSyncPosition()
         inSync = false
@@ -1735,6 +1786,7 @@ internal class ElevatePlayerPanel(
     }
 
     private fun showSync() {
+        if (summaryShowing) return
         cancelSyncCueRetry()
         stopSyncPosition()
         bindRefreshListener()

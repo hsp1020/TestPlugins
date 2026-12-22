@@ -19,7 +19,10 @@ import java.io.FileInputStream
 import java.io.IOException
 
 /** Main-thread ownership. A track number is only meaningful within one video source. */
-internal class EmbeddedTextSession(private val onProgress: (String) -> Unit = {}) {
+internal class EmbeddedTextSession(
+    private val waitForIndexUpdates: Boolean = true,
+    private val onProgress: (String) -> Unit = {}
+) {
     companion object {
         private const val CACHE_MAX = 4 * 1024 * 1024
         private const val CACHE_TTL = 3 * 60 * 60 * 1000L
@@ -264,6 +267,7 @@ internal class EmbeddedTextSession(private val onProgress: (String) -> Unit = {}
         return try {
             read()
         } catch (pending: ElevateHostAccess.IndexPending) {
+            if (!waitForIndexUpdates) throw pending
             SubtitleDiagnostics.log("MKV_INDEX_WAIT", "track=${key.track} generation=$generation")
             if (withTimeoutOrNull(10_000L) { signal.await() } == null) throw pending
             read()

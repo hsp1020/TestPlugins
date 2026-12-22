@@ -166,6 +166,54 @@ class PipSubtitleScaler(private val acceptsProvider: (String) -> Boolean) {
     }
 }
 
+/** Match the host's phone/TV button, including its stateful icon tint. */
+internal fun nativeExtraPlayerButton(buttonContext: android.content.Context, sample: MaterialButton,
+    label: String, drawable: android.graphics.drawable.Drawable?): MaterialButton = MaterialButton(buttonContext).apply {
+    id = View.generateViewId()
+    layoutParams = LinearLayout.LayoutParams(sample.layoutParams as LinearLayout.LayoutParams)
+    gravity = sample.gravity
+    minWidth = sample.minWidth
+    minHeight = sample.minHeight
+    setPadding(sample.paddingLeft, sample.paddingTop, sample.paddingRight, sample.paddingBottom)
+    backgroundTintList = sample.backgroundTintList
+    rippleColor = sample.rippleColor
+    strokeColor = sample.strokeColor
+    strokeWidth = sample.strokeWidth
+    cornerRadius = sample.cornerRadius
+    icon = drawable
+    iconTint = sample.iconTint
+    iconSize = sample.iconSize
+    iconPadding = sample.iconPadding
+    iconGravity = sample.iconGravity
+    setTextAppearance(
+        buttonContext,
+        if (sample.tag == buttonContext.getString(R.string.tv_no_focus_tag)) {
+            R.style.VideoButtonTV
+        } else {
+            R.style.VideoButton
+        }
+    )
+    setTextColor(sample.textColors)
+    // The native TV button uses a stateful background drawable, not a tint.
+    if (sample.tag == buttonContext.getString(R.string.tv_no_focus_tag)) {
+        sample.background?.constantState?.newDrawable(buttonContext.resources)?.mutate()?.let {
+            background = it
+        }
+    }
+    setTextSize(TypedValue.COMPLEX_UNIT_PX, sample.textSize)
+    typeface = sample.typeface
+    letterSpacing = sample.letterSpacing
+    textScaleX = sample.textScaleX
+    includeFontPadding = sample.includeFontPadding
+    isAllCaps = false
+    stateListAnimator = sample.stateListAnimator
+    isFocusable = sample.isFocusable
+    contentDescription = label
+    text = label
+    nextFocusUpId = sample.nextFocusUpId
+    nextFocusDownId = sample.nextFocusDownId
+}
+
 private class PipControlButton {
     private var fragment: GeneratorPlayer? = null
     private var root: View? = null
@@ -229,50 +277,8 @@ private class PipControlButton {
                 "pip_24px", "drawable", view.context.packageName
             ).takeIf { it != 0 } ?: R.drawable.ic_baseline_picture_in_picture_alt_24
 
-            val control = MaterialButton(view.context).apply {
-                id = View.generateViewId()
-                layoutParams = LinearLayout.LayoutParams(sample.layoutParams as LinearLayout.LayoutParams)
-                gravity = sample.gravity
-                minWidth = sample.minWidth
-                minHeight = sample.minHeight
-                setPadding(sample.paddingLeft, sample.paddingTop, sample.paddingRight, sample.paddingBottom)
-                backgroundTintList = sample.backgroundTintList
-                rippleColor = sample.rippleColor
-                strokeColor = sample.strokeColor
-                strokeWidth = sample.strokeWidth
-                cornerRadius = sample.cornerRadius
-                icon = androidx.appcompat.content.res.AppCompatResources.getDrawable(context, iconId)
-                iconTint = sample.iconTint
-                iconSize = sample.iconSize
-                iconPadding = sample.iconPadding
-                iconGravity = sample.iconGravity
-                setTextAppearance(
-                    view.context,
-                    if (sample.tag == view.context.getString(R.string.tv_no_focus_tag)) {
-                        R.style.VideoButtonTV
-                    } else {
-                        R.style.VideoButton
-                    }
-                )
-                setTextColor(sample.textColors)
-                // The native TV button uses a stateful background drawable, not a tint.
-                if (sample.tag == view.context.getString(R.string.tv_no_focus_tag)) {
-                    sample.background?.constantState?.newDrawable(view.resources)?.mutate()?.let {
-                        background = it
-                    }
-                }
-                setTextSize(TypedValue.COMPLEX_UNIT_PX, sample.textSize)
-                typeface = sample.typeface
-                letterSpacing = sample.letterSpacing
-                textScaleX = sample.textScaleX
-                includeFontPadding = sample.includeFontPadding
-                isAllCaps = false
-                stateListAnimator = sample.stateListAnimator
-                isFocusable = sample.isFocusable
-                contentDescription = "PIP"
-                text = "PIP"
-                nextFocusUpId = sample.nextFocusUpId
-                nextFocusDownId = sample.nextFocusDownId
+            val control = nativeExtraPlayerButton(view.context, sample, "PIP",
+                androidx.appcompat.content.res.AppCompatResources.getDrawable(view.context, iconId)).apply {
                 setOnClickListener {
                     val current = fragment ?: return@setOnClickListener
                     val host = current.activity ?: return@setOnClickListener

@@ -109,6 +109,7 @@ class ElevatePlugin : Plugin() {
     private var nativeEpisodeOverlay: NativeEpisodeOverlayHook? = null
     private var compactPlayerControls: CompactPlayerControls? = null
     private var nativePanelEnabled = false
+    private var nativeEpisodeListEnabled = false
     private var subtitleHook: ElevateSubtitleHook? = null
     private var downloadedPlayerStability: DownloadedPlayerStabilityHook? = null
     private var activeSettingsDialog: ElevateSettingsFragment? = null
@@ -552,16 +553,21 @@ class ElevatePlugin : Plugin() {
             compactPlayerControls = null
         }
         val panelEnabled = enabled(ElevateFeature.PLAYER_PANEL)
-        if (nativeEpisodeOverlay != null && nativePanelEnabled != panelEnabled) {
+        val episodeListEnabled = enabled(ElevateFeature.EPISODE_OVERLAY)
+        val summaryEnabled = enabled(ElevateFeature.AI_SUMMARY)
+        if (nativeEpisodeOverlay != null && (nativePanelEnabled != panelEnabled ||
+                (nativeEpisodeListEnabled || nativePanelEnabled) != (episodeListEnabled || panelEnabled))) {
             nativeEpisodeOverlay?.stop()
             nativeEpisodeOverlay = null
         }
         nativePanelEnabled = panelEnabled
-        if (enabled(ElevateFeature.EPISODE_OVERLAY) || panelEnabled) {
+        nativeEpisodeListEnabled = episodeListEnabled
+        if (episodeListEnabled || panelEnabled || summaryEnabled) {
             if (nativeEpisodeOverlay == null) {
-                nativeEpisodeOverlay = NativeEpisodeOverlayHook(application, panelEnabled, ::manualSubtitle, ::playerPresentation)
+                nativeEpisodeOverlay = NativeEpisodeOverlayHook(application, panelEnabled,
+                    ::manualSubtitle, ::playerPresentation, episodeListEnabled, summaryEnabled, resources)
                     .also { it.start() }
-            }
+            } else nativeEpisodeOverlay?.setSummaryEnabled(summaryEnabled)
         } else {
             nativeEpisodeOverlay?.stop()
             nativeEpisodeOverlay = null
@@ -697,6 +703,7 @@ class ElevatePlugin : Plugin() {
         subtitleHook?.stop()
         subtitleHook = null
         nativePanelEnabled = false
+        nativeEpisodeListEnabled = false
         ElevateJavaAllocationProfile.shutdown()
         app = null
     }
@@ -1006,12 +1013,22 @@ internal class NativeEpisodeOverlayHook(
     private val application: Application,
     private val playerPanelEnabled: Boolean = false,
     private val onManualSubtitle: (GeneratorPlayer, Int, SubtitleData?) -> Unit,
-    private val presentation: (LoadResponse) -> ElevateMetadataSwap.PlayerPresentation?
+    private val presentation: (LoadResponse) -> ElevateMetadataSwap.PlayerPresentation?,
+    episodeListEnabled: Boolean = true,
+    private var summaryEnabled: Boolean = false,
+    private val pluginResources: android.content.res.Resources? = null
 ) :
     Application.ActivityLifecycleCallbacks {
     private val main = Handler(Looper.getMainLooper())
     private var activity: FragmentActivity? = null
     private val screens = LinkedHashMap<GeneratorPlayer, Screen>()
+    private val standardOverlay = episodeListEnabled || playerPanelEnabled
+
+    fun setSummaryEnabled(enabled: Boolean) {
+        if (summaryEnabled == enabled) return
+        summaryEnabled = enabled
+        screens.values.forEach { it.refreshSummaryButton() }
+    }
 
     fun refreshEpisodes() = screens.values.forEach { it.refreshEpisodes() }
 
@@ -1034,6 +1051,10 @@ internal class NativeEpisodeOverlayHook(
             ).apply { isAccessible = true }
         }.getOrNull()
     }
+    private val summaryIconId by lazy {
+        pluginResources?.getIdentifier("ic_elevate_ai_summary", "drawable", "com.example") ?: 0
+    }
+
     private val lockedField by lazy {
         runCatching {
             FullScreenPlayer::class.java.getDeclaredField("isLocked")
@@ -1092,6 +1113,12 @@ internal class NativeEpisodeOverlayHook(
             overlayCheckQueued = false
             if (!fragment.isAdded || fragment.view !== root) return@Runnable
             val showing = overlay?.isShown == true
+            summaryPanel?.let { summary ->
+                summary.checkPlayback()
+                if (!showing) clearSummary()
+                return@Runnable
+            }
+            if (!standardOverlay) return@Runnable
             if (!showing) {
                 overlayWasShown = false
                 return@Runnable
@@ -1124,6 +1151,13 @@ internal class NativeEpisodeOverlayHook(
 
         private val overlayLayout = ViewTreeObserver.OnGlobalLayoutListener {
             syncPanelArrow()
+            if (summaryEnabled && summaryButton == null) refreshSummaryButton()
+            syncSummaryButtonLabel()
+            if (summaryPanel != null) {
+                scheduleOverlayCheck()
+                return@OnGlobalLayoutListener
+            }
+            if (!standardOverlay) return@OnGlobalLayoutListener
             val showing = overlay?.isShown == true
             val currentAdapter = list?.adapter
             val nativeChanged = currentAdapter is EpisodeAdapter &&
@@ -1144,6 +1178,184 @@ internal class NativeEpisodeOverlayHook(
                 fragment, root, overlay, title, list, { selector }, { openWithoutPause() },
                 { instance, subtitle -> onManualSubtitle(fragment, instance, subtitle) }, presentation
             ) else null
+        private var summaryPanel: ElevateSummaryPanel? = null
+        private var summaryButton: MaterialButton? = null
+        private var summaryPrevious: View? = null
+        private var summaryNext: View? = null
+        private var previousRight = View.NO_ID
+        private var nextLeft = View.NO_ID
+        private var summaryOverlayWidth = ViewGroup.LayoutParams.WRAP_CONTENT
+        private var summaryOverlayBackground: Drawable? = null
+        private val summaryHiddenChildren = LinkedHashMap<View, Int>()
+
+        fun refreshSummaryButton() {
+            if (!summaryEnabled) {
+                if (summaryPanel != null) {
+                    closeSummary()
+                    // A toggle-off must not briefly expose restored native children mid-animation.
+                    overlay?.animate()?.cancel()
+                    overlay?.isGone = true
+                    clearSummary()
+                }
+                removeSummaryButton()
+                return
+            }
+            if (summaryButton != null || overlay == null || overlayShownField == null ||
+                previousPlayStatusField == null || overlayAnimator == null) return
+            val scroll = root.findViewById<View>(R.id.player_controls_scroll) ?: return
+            if (scroll.visibility == View.GONE) return
+            val holder = root.findViewById<LinearLayout>(R.id.player_lock_holder) ?: return
+            val sample = holder.findViewById<MaterialButton>(R.id.player_resize_btt)
+                ?.takeIf { it.parent === holder && it.layoutParams is LinearLayout.LayoutParams } ?: return
+            val resources = pluginResources ?: return
+            val iconId = summaryIconId
+            if (iconId == 0) return
+            val icon = runCatching { resources.getDrawable(iconId, null) }.getOrNull() ?: return
+            // PiP inserts before Speed. Insert after it so neither button owns the
+            // same directional focus link or restores the other's saved state.
+            val previous = holder.findViewById<View>(R.id.player_speed_btt)
+                ?.takeIf { it.parent === holder }
+            val insertion = previous?.let { holder.indexOfChild(it) + 1 } ?: holder.childCount
+            val next = holder.getChildAt(insertion)
+                ?.takeIf { it.isFocusable && it.id != View.NO_ID }
+            summaryButton = nativeExtraPlayerButton(root.context, sample, "AI Summary", icon).apply {
+                setOnClickListener { openSummary() }
+                // A currently hidden resize label is already in native icon-only mode.
+                nextFocusLeftId = previous?.id ?: View.NO_ID
+                nextFocusRightId = next?.id ?: previous?.nextFocusRightId ?: View.NO_ID
+            }
+            val button = summaryButton ?: return
+            summaryPrevious = previous
+            summaryNext = next
+            previousRight = previous?.nextFocusRightId ?: View.NO_ID
+            nextLeft = next?.nextFocusLeftId ?: View.NO_ID
+            holder.addView(button, insertion)
+            previous?.nextFocusRightId = button.id
+            next?.nextFocusLeftId = button.id
+        }
+
+        private fun syncSummaryButtonLabel() {
+            val button = summaryButton ?: return
+            val sample = root.findViewById<MaterialButton>(R.id.player_resize_btt) ?: return
+            if (button.textSize == sample.textSize && button.iconGravity == sample.iconGravity &&
+                button.iconPadding == sample.iconPadding) return
+            button.setTextSize(TypedValue.COMPLEX_UNIT_PX, sample.textSize)
+            button.iconPadding = sample.iconPadding
+            button.iconGravity = sample.iconGravity
+            button.setPadding(sample.paddingLeft, sample.paddingTop, sample.paddingRight, sample.paddingBottom)
+        }
+
+        private fun removeSummaryButton() {
+            val button = summaryButton ?: return
+            summaryPrevious?.takeIf { it.nextFocusRightId == button.id }?.nextFocusRightId = previousRight
+            summaryNext?.takeIf { it.nextFocusLeftId == button.id }?.nextFocusLeftId = nextLeft
+            if (button.hasFocus()) summaryPrevious?.requestFocus()
+            (button.parent as? ViewGroup)?.removeView(button)
+            button.setOnClickListener(null)
+            summaryButton = null
+            summaryPrevious = null
+            summaryNext = null
+        }
+
+        private fun summaryIsOpen(): Boolean = summaryPanel != null &&
+            fragment.isResumed && fragment.view === root && overlay?.isShown == true &&
+            summaryEnabled && runCatching { overlayShownField?.getBoolean(fragment) == true }.getOrDefault(false)
+
+        private fun openSummary() {
+            val surface = overlay ?: return
+            if (!summaryEnabled || !fragment.isResumed || fragment.view !== root ||
+                !fragment.player.isActive() || summaryPanel != null) return
+            val shown = overlayShownField ?: return
+            val previous = previousPlayStatusField ?: return
+            val animate = overlayAnimator ?: return
+            val alreadyShowing = runCatching { shown.getBoolean(fragment) }.getOrNull() ?: return
+            val oldStatus = runCatching { previous.getBoolean(fragment) }.getOrNull() ?: return
+            val vm = ViewModelProvider(fragment)[PlayerGeneratorViewModel::class.java]
+            val panel = ElevateSummaryPanel(fragment, vm, presentation, {
+                val state = vm.state.generatorState
+                val current = state?.meta as? ResultEpisode
+                // A filtered adapter only has the selected season; never use it as the
+                // complete series. For a fresh overlay reuse the underlying panel data.
+                fullEpisodes.takeIf { known -> current != null && known.any { it.id == current.id } }
+                    ?: state?.allMeta?.filterIsInstance<ResultEpisode>().orEmpty()
+            }, ::summaryIsOpen, playerPanel == null, ::closeSummary)
+            summaryPanel = panel
+            try {
+                if (playerPanel != null) {
+                    playerPanel.installSummaryContent(panel.view) {
+                        clearSummary(restoreButtonFocus = false)
+                        playerPanel.onOpened()
+                        scheduleOverlayCheck()
+                    }
+                } else {
+                    summaryOverlayWidth = surface.layoutParams.width
+                    summaryOverlayBackground = surface.background
+                    if (!playerPanelEnabled) surface.layoutParams = surface.layoutParams.apply {
+                        width = maxOf(width, surface.context.dp(360))
+                    }
+                    if (!standardOverlay) summaryOverlayBackground?.constantState
+                        ?.newDrawable(surface.resources)?.mutate()?.let {
+                            it.alpha = (255 * 0.85f).toInt()
+                            surface.background = it
+                        }
+                    for (i in 0 until surface.childCount) {
+                        val child = surface.getChildAt(i)
+                        summaryHiddenChildren[child] = child.visibility
+                        child.visibility = View.GONE
+                    }
+                    surface.addView(panel.view, LinearLayout.LayoutParams(-1, 0, 1f))
+                }
+                if (!standardOverlay) guardAutoHide()
+                // The existing episode-overlay flags and animation own back/close.
+                // Do not call native showEpisodesOverlay(); summary needs no adapter refresh.
+                if (!alreadyShowing) {
+                    previous.setBoolean(fragment, false)
+                    shown.setBoolean(fragment, true)
+                    animate.invoke(fragment, true)
+                }
+                panel.opened()
+            } catch (failure: Exception) {
+                runCatching {
+                    shown.setBoolean(fragment, alreadyShowing)
+                    previous.setBoolean(fragment, oldStatus)
+                    if (!alreadyShowing) {
+                        surface.animate().cancel()
+                        surface.isGone = true
+                    }
+                }
+                clearSummary()
+                Log.w("ElevateSummary", "Unable to open player summary", failure)
+            }
+        }
+
+        private fun closeSummary() {
+            summaryPanel?.cancel()
+            if (fragment.isAdded && fragment.view === root) fragment.onTouchDown()
+        }
+
+        private fun clearSummary(restoreButtonFocus: Boolean = true) {
+            val panel = summaryPanel ?: return
+            panel.cancel()
+            val restoreFocus = panel.view.hasFocus()
+            if (playerPanel != null) playerPanel.removeSummaryContent()
+            else overlay?.removeView(panel.view)
+            summaryHiddenChildren.forEach { (child, visibility) ->
+                if (child.parent === overlay) child.visibility = visibility
+            }
+            summaryHiddenChildren.clear()
+            overlay?.let {
+                if (!playerPanelEnabled) it.layoutParams = it.layoutParams.apply { width = summaryOverlayWidth }
+                if (!standardOverlay) it.background = summaryOverlayBackground
+            }
+            summaryOverlayBackground = null
+            summaryPanel = null
+            overlayWasShown = false
+            if (!standardOverlay) callbackHook.detach()
+            if (restoreButtonFocus && restoreFocus && fragment.isResumed) summaryButton?.requestFocus()
+        }
+
+        fun pauseSummary() = summaryPanel?.invalidatePlayback()
+
         private val nativePanelButtons = if (playerPanel != null) listOf(
             R.id.player_subtitle_offset_btt, R.id.player_sources_btt, R.id.player_tracks_btt
         ).mapNotNull { id ->
@@ -1220,11 +1432,13 @@ internal class NativeEpisodeOverlayHook(
                     "onTracksInfoChanged" -> {
                         original.onTracksInfoChanged()
                         playerPanel?.onTracksChanged()
+                        summaryPanel?.checkPlayback()
                         null
                     }
                     "playerUpdated" -> {
                         original.playerUpdated(args?.get(0))
                         resizeControls?.onVideoChanged()
+                        summaryPanel?.checkPlayback()
                         null
                     }
                     "playerDimensionsLoaded" -> {
@@ -1233,6 +1447,7 @@ internal class NativeEpisodeOverlayHook(
                         null
                     }
                     "nextMirror" -> {
+                        summaryPanel?.invalidatePlayback()
                         original.nextMirror()
                         playerPanel?.onMirrorChanged()
                         null
@@ -1294,7 +1509,8 @@ internal class NativeEpisodeOverlayHook(
         }
 
         fun installRemoteGuard() {
-            if (!fragment.isResumed || fragment.view !== root) return
+            refreshSummaryButton()
+            if (!standardOverlay || !fragment.isResumed || fragment.view !== root) return
             val current = CommonActivity.keyEventListener ?: return
             if (current === guardedKeyListener) return
             removeRemoteGuard()
@@ -1327,6 +1543,11 @@ internal class NativeEpisodeOverlayHook(
         }
 
         fun attach() {
+            refreshSummaryButton()
+            if (!standardOverlay) {
+                if (tree.isAlive) tree.addOnGlobalLayoutListener(overlayLayout)
+                return
+            }
             // Preserve concrete CS3IPlayer for preview scrubbing and compressor.
             speedControls?.attach()
             resizeControls?.attach()
@@ -1365,6 +1586,17 @@ internal class NativeEpisodeOverlayHook(
         fun restoreNativeSpeedLimit() = speedControls?.restoreNativeLimit()
 
         fun detach() {
+            if (summaryPanel != null) {
+                closeSummary()
+                overlay?.animate()?.cancel()
+                overlay?.isGone = true
+                clearSummary()
+            }
+            removeSummaryButton()
+            if (tree.isAlive) tree.removeOnGlobalLayoutListener(overlayLayout)
+            main.removeCallbacks(overlayCheck)
+            overlayCheckQueued = false
+            if (!standardOverlay) return
             val standalone = playerPanelEnabled && !fragment.isThereEpisodes()
             val restoreNativeList = fragment.isAdded && fragment.view === root &&
                 overlay?.isShown == true && filteredAdapter != null &&
@@ -1377,9 +1609,6 @@ internal class NativeEpisodeOverlayHook(
                 episodeButton.onFocusChangeListener = nativeFocusListener
             guardedFocusListener = null
             nativeFocusListener = null
-            if (tree.isAlive) tree.removeOnGlobalLayoutListener(overlayLayout)
-            main.removeCallbacks(overlayCheck)
-            overlayCheckQueued = false
             callbackHook.detach()
             list?.removeOnChildAttachStateChangeListener(cardListener)
             originalCardColors.toMap().forEach { (card, color) ->
@@ -1408,7 +1637,7 @@ internal class NativeEpisodeOverlayHook(
             // Native and pause-free openings share the same season UI setup.
             main.post {
                 if (!fragment.isAdded || fragment.view !== root ||
-                    overlay?.isVisible != true) return@post
+                    overlay?.isVisible != true || summaryPanel != null) return@post
                 guardAutoHide()
                 configureSeasons()
                 playerPanel?.onOpened()
@@ -1641,7 +1870,8 @@ internal class NativeEpisodeOverlayHook(
 
         // A late metadata result must not reset the user's season, scroll or TV focus.
         fun refreshEpisodes() {
-            if (fragment.view !== root || overlay?.isShown != true || fullEpisodes.isEmpty()) return
+            if (fragment.view !== root || overlay?.isShown != true ||
+                summaryPanel != null || fullEpisodes.isEmpty()) return
             val adapter = list?.adapter as? EpisodeAdapter ?: return
             val rows = when (adapter) {
                 filteredAdapter -> fullEpisodes.filter { seasonOf(it) == selectedSeason }
@@ -1687,7 +1917,10 @@ internal class NativeEpisodeOverlayHook(
         }
 
         override fun onFragmentPaused(fm: FragmentManager, fragment: Fragment) {
-            (fragment as? GeneratorPlayer)?.let { screens[it]?.removeRemoteGuard() }
+            (fragment as? GeneratorPlayer)?.let {
+                screens[it]?.removeRemoteGuard()
+                screens[it]?.pauseSummary()
+            }
         }
 
         override fun onFragmentViewDestroyed(fm: FragmentManager, fragment: Fragment) {
