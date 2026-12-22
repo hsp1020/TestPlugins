@@ -71,7 +71,7 @@ internal object ElevateGptTranslation {
             .readTimeout(480, TimeUnit.SECONDS).callTimeout(600, TimeUnit.SECONDS).build()
     }
 
-    private val metadataClient by lazy { client.newBuilder().callTimeout(30, TimeUnit.SECONDS).build() }
+    private val metadataClient by lazy { client.newBuilder().callTimeout(60, TimeUnit.SECONDS).build() }
 
     internal fun payload(prompt: JSONObject, engine: TranslationEngine, metadata: Boolean,
                          summary: Boolean = false): JSONObject {

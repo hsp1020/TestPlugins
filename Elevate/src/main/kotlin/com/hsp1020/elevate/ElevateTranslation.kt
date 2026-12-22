@@ -65,7 +65,7 @@ internal val geminiClient by lazy {
 }
 private val geminiMetadataClient by lazy {
     geminiClient.newBuilder().readTimeout(480, TimeUnit.SECONDS)
-        .callTimeout(30, TimeUnit.SECONDS).build()
+        .callTimeout(60, TimeUnit.SECONDS).build()
 }
 
 internal class SummaryInputLimitException : IOException("AI input limit exceeded")
