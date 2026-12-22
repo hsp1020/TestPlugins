@@ -146,6 +146,7 @@ internal class ElevateSummaryPanel(
             ElevateHostAccess.currentLink(fragment), player, player?.currentMediaItem)
     }
     private var openedFor: Playback? = null
+    private var fullConfirmationFor: Playback? = null
     private var task: Job? = null
 
     private fun show(text: String) {
@@ -192,11 +193,22 @@ internal class ElevateSummaryPanel(
         task?.cancel()
         task = null
         openedFor = null
+        fullConfirmationFor = null
     }
 
     private fun submit(range: SummaryRange) {
         if (!isOpen() || !ElevateFeaturePrefs.enabled(ctx, ElevateFeature.AI_SUMMARY)) return
         val snapshot = playback()
+        // First Full press only displays an inline warning. Bind confirmation
+        // to this playback so a different episode/source cannot inherit it.
+        if (range == SummaryRange.FULL && fullConfirmationFor != snapshot) {
+            cancel()
+            openedFor = snapshot
+            fullConfirmationFor = snapshot
+            show("Contains spoilers. Press Full again to continue.")
+            return
+        }
+        fullConfirmationFor = null
         val position = fragment.player.getPosition() ?: if (range == SummaryRange.PREVIOUS ||
             range == SummaryRange.FULL) 0L else {
             show("Playback position is unavailable.")
