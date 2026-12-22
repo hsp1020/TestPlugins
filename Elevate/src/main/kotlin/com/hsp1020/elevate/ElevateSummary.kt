@@ -207,7 +207,7 @@ internal object ElevateSummary {
                     "Unresolved Threads: Outstanding conflicts, plans and questions supported by the previous episodes. " +
                     "Current Character Status: The last known or reasonably inferred situation of each relevant character. " +
                     "Keep all four sections separate and in the specified order. Never merge or omit them. " +
-                    "In Current Character Status, list each relevant character on a separate bullet in the format “• Character name: Current situation”, using one or two sentences per character. " +
+                    "In Current Character Status, list each relevant character on a separate bullet in the format “• Character name: Current situation”. Use two or three sentences per character to connect recent significant events with their current circumstances. Be concise when evidence is limited. " +
                     "Do not display source episode numbers or evidence tables. " +
                     "Do not speculate about future developments or invent missing connections. " +
                     "If a section lacks evidence, say so briefly."
