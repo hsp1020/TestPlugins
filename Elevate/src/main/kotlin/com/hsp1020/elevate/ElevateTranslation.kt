@@ -68,7 +68,29 @@ private val geminiMetadataClient by lazy {
         .callTimeout(30, TimeUnit.SECONDS).build()
 }
 
-private suspend fun requestGeminiMetadata(request: Request, timing: TranslationPerformance): JSONObject {
+internal class SummaryInputLimitException : IOException("AI input limit exceeded")
+
+// Classify only explicit provider input/context errors, not output exhaustion,
+// rate limits, quota errors, network failures, or arbitrary HTTP 400 responses.
+internal fun isSummaryInputLimit(code: String?, message: String?): Boolean {
+    when (code?.lowercase(Locale.ROOT)) {
+        "context_length_exceeded", "context_window_exceeded", "input_token_limit_exceeded",
+        "input_too_long", "prompt_too_long", "max_input_tokens_exceeded" -> return true
+        "rate_limit_exceeded", "insufficient_quota", "resource_exhausted" -> return false
+    }
+    val text = message?.lowercase(Locale.ROOT) ?: return false
+    if (listOf("rate limit", "per minute", "per day", "quota", "billing").any(text::contains))
+        return false
+    val input = listOf("input token", "prompt token", "context length", "context window",
+        "context limit", "input length", "prompt length", "input is too long",
+        "prompt is too long", "request payload size").any(text::contains)
+    val exceeded = listOf("exceed", "too long", "too large", "greater than", "over the limit",
+        "more than", "at most").any(text::contains)
+    return input && exceeded
+}
+
+private suspend fun requestGeminiMetadata(request: Request, timing: TranslationPerformance,
+                                          summary: Boolean = false): JSONObject {
     return suspendCancellableCoroutine { continuation ->
         val call = geminiMetadataClient.newCall(request)
         continuation.invokeOnCancellation { call.cancel() }
@@ -80,6 +102,15 @@ private suspend fun requestGeminiMetadata(request: Request, timing: TranslationP
                 try {
                     val result = response.use {
                         timing.headers()
+                        if (summary && !it.isSuccessful) {
+                            if (it.code == 413) throw SummaryInputLimitException()
+                            if (it.code == 400 || it.code == 422) {
+                                val error = runCatching { JSONObject(it.peekBody(8192L).string())
+                                    .optJSONObject("error") }.getOrNull()
+                                if (isSummaryInputLimit(error?.optString("code"), error?.optString("message")))
+                                    throw SummaryInputLimitException()
+                            }
+                        }
                         it.accountJson(4L * 1024 * 1024).also { timing.eof() }
                     }
                     if (continuation.isActive) continuation.resume(result)
@@ -438,7 +469,7 @@ internal class ElevateTranslation(
                         .header("x-goog-api-key", geminiKey)
                         .cacheControl(CacheControl.Builder().noCache().noStore().build())
                         .post(encoded.toRequestBody("application/json".toMediaType())).build()
-                    val message = requestGeminiMetadata(request, timing)
+                    val message = requestGeminiMetadata(request, timing, summary = true)
                     timing.geminiUsage(message.optJSONObject("usageMetadata"))
                     val candidate = message.optJSONArray("candidates")?.optJSONObject(0)
                         ?: return@withPermit null
@@ -462,6 +493,7 @@ internal class ElevateTranslation(
                     timing.log(outcome)
                 }
             } catch (cancelled: CancellationException) { throw cancelled }
+              catch (limit: SummaryInputLimitException) { throw limit }
               catch (_: Exception) { null }
         }
     }

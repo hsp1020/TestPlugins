@@ -27,15 +27,17 @@ internal val gptHttpGate = Semaphore(GPT_HTTP_PARALLELISM)
 /** Both GPT authentication modes share the same Responses API and JSON translation prompts. */
 internal object ElevateGptTranslation {
     internal class HttpFailure(val status: Int, val code: String = "-", val param: String = "-",
-                               val requestId: String = "-", val shape: String = "-") : IOException("GPT HTTP $status")
-    private class StreamFailure(val event: String, val code: String, val param: String) :
+                               val requestId: String = "-", val shape: String = "-",
+                               val inputLimit: Boolean = false) : IOException("GPT HTTP $status")
+    private class StreamFailure(val event: String, val code: String, val param: String,
+                                val inputLimit: Boolean = false) :
         IOException("GPT response failed")
     private const val TAG = "ElevateGPT"
     // Keep HTTP/auth failure diagnostics free of response messages, prompts and credentials.
     private fun safeField(value: String?) = value?.takeIf {
         it.matches(Regex("[A-Za-z0-9_.:/-]{1,128}"))
     } ?: "-"
-    private fun httpFailure(response: Response): HttpFailure {
+    private fun httpFailure(response: Response, summary: Boolean): HttpFailure {
         val body = runCatching { JSONObject(response.peekBody(8192L).string()) }.getOrNull()
         val error = body?.optJSONObject("error")
         val shape = when {
@@ -46,7 +48,9 @@ internal object ElevateGptTranslation {
             else -> "non-json-or-empty"
         }
         return HttpFailure(response.code, safeField(error?.optString("code")), safeField(error?.optString("param")),
-            safeField(response.header("x-request-id")), shape)
+            safeField(response.header("x-request-id")), shape,
+            summary && (response.code == 413 || (response.code == 400 || response.code == 422) &&
+                isSummaryInputLimit(error?.optString("code"), error?.optString("message"))))
     }
 
     private fun reportFailure(engine: TranslationEngine, purpose: String, stage: String, failure: Exception) {
@@ -141,7 +145,8 @@ internal object ElevateGptTranslation {
                     val error = event.optJSONObject("response")?.optJSONObject("error")
                         ?: event.optJSONObject("error") ?: event
                     throw StreamFailure(event.getString("type"),
-                        safeField(error.optString("code")), safeField(error.optString("param")))
+                        safeField(error.optString("code")), safeField(error.optString("param")),
+                        isSummaryInputLimit(error.optString("code"), error.optString("message")))
                 }
             }
         }
@@ -187,7 +192,7 @@ internal object ElevateGptTranslation {
                         val events = Events(delta)
                         response.use {
                             timing.headers()
-                            if (!it.isSuccessful) throw httpFailure(it)
+                            if (!it.isSuccessful) throw httpFailure(it, summary)
                             Log.i(TAG, "GPT_HTTP engine=$engine purpose=$purpose http=${it.code} requestId=${safeField(it.header("x-request-id"))}")
                             val source = it.body?.source() ?: error("Empty GPT response")
                             var remaining = MAX_BYTES
@@ -264,7 +269,15 @@ internal object ElevateGptTranslation {
 
     suspend fun summary(context: Context, engine: TranslationEngine, prompt: JSONObject): String? {
         val raw = StringBuilder()
-        val limited = request(context, engine, prompt, true, "summary", summary = true) { raw.append(it) }
+        val limited = try {
+            request(context, engine, prompt, true, "summary", summary = true) { raw.append(it) }
+        } catch (failure: HttpFailure) {
+            if (failure.inputLimit) throw SummaryInputLimitException()
+            throw failure
+        } catch (failure: StreamFailure) {
+            if (failure.inputLimit) throw SummaryInputLimitException()
+            throw failure
+        }
         return if (limited) null else raw.toString().trim().takeIf { it.isNotEmpty() }
     }
 

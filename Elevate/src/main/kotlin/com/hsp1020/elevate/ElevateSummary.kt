@@ -47,8 +47,6 @@ internal object ElevateSummary {
         output.successful && output.recapKey == key && output.recapAt > 0 &&
             now >= output.recapAt && now - output.recapAt < RECAP_TTL_MS
 
-    // Do not silently truncate a season or send additional paid requests to fit it.
-    private const val MAX_INPUT_BYTES = 192_000
     private fun putText(json: JSONObject, key: String, text: String?) {
         text?.trim()?.takeIf { it.isNotEmpty() }?.let { json.put(key, it) }
     }
@@ -218,8 +216,9 @@ internal object ElevateSummary {
         }
         if (!current()) return SummaryOutput("Playback changed. Try again.")
         val encoded = withContext(Dispatchers.Default) { input.toString() }
-        if (encoded.toByteArray(Charsets.UTF_8).size > MAX_INPUT_BYTES)
-            return SummaryOutput("The story data exceeds the summary input limit.")
+        // Keep the complete story in one request. Provider context limits are
+        // token-based, not a fixed UTF-8 byte limit.
+        Log.i(TAG, "INPUT_READY range=${range.name} chars=${encoded.length} episodes=${input.optJSONArray("previous_episodes")?.length() ?: 0}")
         val scope = when {
             range == SummaryRange.PREVIOUS ->
                 "Recap the supplied previous episodes chronologically. Use the main plot for the premise and context, " +
@@ -294,6 +293,9 @@ internal object ElevateSummary {
         Log.i(TAG, "START range=${range.name} engine=${activeEngine.name} chars=${encoded.length} plotOnly=$plotOnly")
         val result = try {
             withContext(Dispatchers.IO) { translator.summarize(instructions, encoded) }
+        } catch (_: SummaryInputLimitException) {
+            Log.w(TAG, "INPUT_LIMIT range=${range.name} engine=${activeEngine.name}")
+            return SummaryOutput("The selected AI provider's input limit was exceeded.")
         } finally {
             translator.stop()
         }
