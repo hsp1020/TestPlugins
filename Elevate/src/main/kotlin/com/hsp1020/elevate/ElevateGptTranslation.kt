@@ -175,7 +175,7 @@ internal object ElevateGptTranslation {
             .post(body.toRequestBody("application/json".toMediaType())).build()
         return suspendCancellableCoroutine { continuation ->
             val timing = TranslationPerformance(engine, purpose, true, body.length).also { it.performanceId = performanceId }
-            val call = (if (metadata) metadataClient else client).newCall(request)
+            val call = (if (metadata && !summary) metadataClient else client).newCall(request)
             continuation.invokeOnCancellation { call.cancel() }
             call.enqueue(object : Callback {
                 override fun onFailure(call: Call, e: IOException) {

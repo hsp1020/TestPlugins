@@ -92,7 +92,7 @@ internal fun isSummaryInputLimit(code: String?, message: String?): Boolean {
 private suspend fun requestGeminiMetadata(request: Request, timing: TranslationPerformance,
                                           summary: Boolean = false): JSONObject {
     return suspendCancellableCoroutine { continuation ->
-        val call = geminiMetadataClient.newCall(request)
+        val call = (if (summary) geminiClient else geminiMetadataClient).newCall(request)
         continuation.invokeOnCancellation { call.cancel() }
         call.enqueue(object : Callback {
             override fun onFailure(call: Call, e: IOException) {
