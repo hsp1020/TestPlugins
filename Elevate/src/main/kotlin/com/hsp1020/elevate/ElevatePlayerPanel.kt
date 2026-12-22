@@ -986,8 +986,9 @@ internal class ElevatePlayerPanel(
             summaryVisibility[view] = view.visibility
             view.visibility = value
         }
-        // Keep the existing tabs, width, background and native sync header.
-        // Replace only the weighted list area and its bottom controls.
+        // Summary is an independent mode of the same overlay. Removing the
+        // 48dp tab row gives that space to the existing weighted result area.
+        visibility(tabs, View.GONE)
         visibility(body, View.VISIBLE)
         visibility(sourceActions, View.GONE)
         visibility(groupScroll, View.GONE)
@@ -1244,7 +1245,6 @@ internal class ElevatePlayerPanel(
 
     fun isEpisodeTab() = tab == Tab.EPISODES
     fun show(destination: Tab = tab, sync: Boolean = false): Boolean {
-        closeSummary?.invoke()
         if (summaryShowing) return false
         updateAvailableTabs()
         if (buttons[destination]?.visibility != View.VISIBLE) return false
@@ -1493,6 +1493,7 @@ internal class ElevatePlayerPanel(
     }
 
     private fun renderSources() {
+        if (summaryShowing) return
         sourceProfileButton.text = QualityDataHelper.getProfileName(qualityProfile()).asString(ctx)
         val source = vm.state.generatorState?.response?.apiName.orEmpty()
         val selected = currentLink() ?: chosenLink

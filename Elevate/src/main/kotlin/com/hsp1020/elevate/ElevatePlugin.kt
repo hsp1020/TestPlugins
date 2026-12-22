@@ -1179,6 +1179,7 @@ internal class NativeEpisodeOverlayHook(
                 { instance, subtitle -> onManualSubtitle(fragment, instance, subtitle) }, presentation
             ) else null
         private var summaryPanel: ElevateSummaryPanel? = null
+        private var summarySideInstance: Int? = null
         private var summaryButton: MaterialButton? = null
         private var summaryPrevious: View? = null
         private var summaryNext: View? = null
@@ -1280,13 +1281,10 @@ internal class NativeEpisodeOverlayHook(
                     ?: state?.allMeta?.filterIsInstance<ResultEpisode>().orEmpty()
             }, ::summaryIsOpen, playerPanel == null, playerPanel?.summaryActionStyle(), ::closeSummary)
             summaryPanel = panel
+            summarySideInstance = vm.state.instance.takeIf { alreadyShowing }
             try {
                 if (playerPanel != null) {
-                    playerPanel.installSummaryContent(panel.view) {
-                        clearSummary(restoreButtonFocus = false)
-                        playerPanel.onOpened()
-                        scheduleOverlayCheck()
-                    }
+                    playerPanel.installSummaryContent(panel.view, ::closeSummary)
                 } else {
                     summaryOverlayWidth = surface.layoutParams.width
                     summaryOverlayBackground = surface.background
@@ -1305,7 +1303,10 @@ internal class NativeEpisodeOverlayHook(
                     }
                     surface.addView(panel.view, LinearLayout.LayoutParams(-1, 0, 1f))
                 }
-                if (!standardOverlay) guardAutoHide()
+                if (!standardOverlay) {
+                    guardAutoHide()
+                    if (fragment.isThereEpisodes()) installRemoteGuard()
+                }
                 // The existing episode-overlay flags and animation own back/close.
                 // Do not call native showEpisodesOverlay(); summary needs no adapter refresh.
                 if (!alreadyShowing) {
@@ -1349,8 +1350,12 @@ internal class NativeEpisodeOverlayHook(
             }
             summaryOverlayBackground = null
             summaryPanel = null
+            summarySideInstance = null
             overlayWasShown = false
-            if (!standardOverlay) callbackHook.detach()
+            if (!standardOverlay) {
+                removeRemoteGuard()
+                callbackHook.detach()
+            }
             if (restoreButtonFocus && restoreFocus && fragment.isResumed) summaryButton?.requestFocus()
         }
 
@@ -1466,7 +1471,29 @@ internal class NativeEpisodeOverlayHook(
             val previous = previousPlayStatusField ?: return false
             val animate = overlayAnimator ?: return false
             val alreadyShowing = runCatching { shown.getBoolean(fragment) }.getOrNull() ?: return false
-            if (alreadyShowing) return false
+            if (summaryPanel != null) {
+                // A side-panel request switches modes in place, without the
+                // native toggle closing the overlay or changing playback.
+                return try {
+                    val restorePrevious = summarySideInstance ==
+                        ViewModelProvider(fragment)[PlayerGeneratorViewModel::class.java].state.instance
+                    clearSummary(restoreButtonFocus = false)
+                    if (!restorePrevious && fragment.isThereEpisodes()) fragment.showEpisodesOverlay()
+                    playerPanel?.onOpened()
+                    // A new side request can arrive during the native close animation.
+                    if (!alreadyShowing) {
+                        previous.setBoolean(fragment, false)
+                        shown.setBoolean(fragment, true)
+                        animate.invoke(fragment, true)
+                    }
+                    if (standardOverlay) scheduleOverlayCheck()
+                    true
+                } catch (failure: Exception) {
+                    Log.w("ElevateSummary", "Unable to switch to player panel", failure)
+                    false // Let the existing native close path recover.
+                }
+            }
+            if (alreadyShowing || !standardOverlay) return false
             val oldStatus = runCatching { previous.getBoolean(fragment) }.getOrNull() ?: return false
             return try {
                 // Standalone videos need the panel, not an unused EpisodeAdapter.
@@ -1510,7 +1537,8 @@ internal class NativeEpisodeOverlayHook(
 
         fun installRemoteGuard() {
             refreshSummaryButton()
-            if (!standardOverlay || !fragment.isResumed || fragment.view !== root) return
+            if ((!standardOverlay && (summaryPanel == null || !fragment.isThereEpisodes())) ||
+                !fragment.isResumed || fragment.view !== root) return
             val current = CommonActivity.keyEventListener ?: return
             if (current === guardedKeyListener) return
             removeRemoteGuard()
