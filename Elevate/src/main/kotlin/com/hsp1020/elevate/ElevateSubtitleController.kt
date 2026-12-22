@@ -512,6 +512,7 @@ internal class ElevateSubtitleController(
                     }
                 }
                 val (reference, fit) = match ?: return@launch trace("STOP", "reason=no-fit")
+                val nativeAss = ElevateLibassOverlay.support(f.player) != null
                 val result = kotlinx.coroutines.withContext(Dispatchers.Default) {
                     val chosen = reference.id
                     val sections = buildString {
@@ -527,7 +528,15 @@ internal class ElevateSubtitleController(
                     val cues = raw.cues.mapIndexed { i, cue ->
                         cue.copy(startTimeMs = fit.time(cue.startTimeMs, i), endTimeMs = fit.time(cue.endTimeMs, i))
                     }
-                    raw.copy(cues = cues, timeline = SubtitleTimeline(
+                    val ass = if (nativeAss) raw.assScript?.let { script ->
+                        val retimed = AssOverlayTiming.retime(script, starts, fit::time)
+                        if (retimed == null) {
+                            trace("STOP", "reason=ass-retime-unsupported")
+                            return@withContext null
+                        }
+                        retimed
+                    } else raw.assScript
+                    raw.copy(cues = cues, assScript = ass, timeline = SubtitleTimeline(
                         LongArray(cues.size) { cues[it].startTimeMs }, LongArray(cues.size) { cues[it].endTimeMs }))
                 } ?: return@launch
                 val prepared = result

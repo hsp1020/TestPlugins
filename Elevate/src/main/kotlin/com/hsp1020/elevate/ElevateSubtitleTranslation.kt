@@ -206,7 +206,7 @@ internal object ElevateSubtitleTranslation {
         return text
     }
 
-    private fun readSourceText(context: Context, bytes: ByteArray, embeddedSource: Boolean): String {
+    internal fun readSourceText(context: Context, bytes: ByteArray, embeddedSource: Boolean): String {
         // Matroska text is UTF-8; do not apply the user's external-file encoding override.
         if (embeddedSource) return checkedText(bytes)
         ElevateSami.convert(bytes)?.let { return it.toString(Charsets.UTF_8) }

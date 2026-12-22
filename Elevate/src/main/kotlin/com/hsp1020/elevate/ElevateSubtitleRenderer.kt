@@ -79,7 +79,10 @@ internal object ElevateSubtitleLoader {
         val drawingFixEnabled: Boolean = false,
         val sourceEntry: Entry? = null,
         // Native output stays in charge until alignment succeeds.
-        val analysisOnly: Boolean = false
+        val analysisOnly: Boolean = false,
+        // Full original script (not Media3's drawing-filtered display copy).
+        // Used only by the existing native libass renderer, including retimed output.
+        val assScript: ByteArray? = null
     ) {
         fun matchesDrawingPolicy() = !preserveAssLayout || drawingFixEnabled == AssDrawingFix.enabled
     }
@@ -269,7 +272,7 @@ internal object ElevateSubtitleLoader {
                         afterForbidden: Boolean = false): Prepared = withContext(Dispatchers.IO) {
         val bytes = readBytes(entry.originalUrl, entry.headers, MAX_SUB_BYTES, sourceReferer, afterForbidden)
         check(bytes.isNotEmpty()) { "Empty subtitle" }
-        val decoded = decode(bytes)
+        val decoded = decode(bytes, entry.embedded)
         decoded.copy(sourceBytes = bytes.takeIf { it.size <= 1024 * 1024 }, sourceEntry = entry)
     }
 
@@ -283,11 +286,11 @@ internal object ElevateSubtitleLoader {
         // Preserve the original sourceBytes contract. A translated display file
         // must not become the original-language input of a later Gemini request.
         val bytes = prepared.sourceBytes ?: readBytes(entry.originalUrl, entry.headers, MAX_SUB_BYTES)
-        return decode(bytes).copy(sourceBytes = prepared.sourceBytes, sourceEntry = entry)
+        return decode(bytes, entry.embedded).copy(sourceBytes = prepared.sourceBytes, sourceEntry = entry)
     }
 
     suspend fun preview(text: String): Prepared = withContext(Dispatchers.Default) {
-        decode(text.toByteArray(Charsets.UTF_8))
+        decode(text.toByteArray(Charsets.UTF_8), utf8 = true)
     }
 
     // CloudStream added an optional libass argument without retaining the old JVM
@@ -313,12 +316,18 @@ internal object ElevateSubtitleLoader {
         else constructor.newInstance(format, null)
     }
 
-    private suspend fun decode(input: ByteArray): Prepared = try {
+    private suspend fun decode(input: ByteArray, utf8: Boolean = false): Prepared = try {
         val bytes = if (ElevateSami.enabled) withContext(Dispatchers.Default) { ElevateSami.convert(input) ?: input } else input
         val preview = bytes.copyOfRange(0, minOf(bytes.size, 256)).toString(Charsets.UTF_8)
         check(!preview.contains("<html", true)) { "Unexpected HTML" }
         val type = ElevateSubtitleTranslation.subtitleMime(bytes)
         val isAss = type == MimeTypes.TEXT_SSA
+        val script = if (isAss && ElevateLibassOverlay.available()) withContext(Dispatchers.Default) {
+            if (utf8) bytes else CloudStreamApp.context?.let { context ->
+                runCatching { ElevateSubtitleTranslation.readSourceText(context, bytes, false)
+                    .toByteArray(Charsets.UTF_8).let { if (it.contentEquals(bytes)) bytes else it } }.getOrNull()
+            } ?: bytes
+        } else null
         var prepared: Prepared
         do {
             prepared = withContext(Dispatchers.Default) {
@@ -341,7 +350,7 @@ internal object ElevateSubtitleLoader {
                 val timeline = SubtitleTimeline(
                     cues.map { it.startTimeMs }.toLongArray(), cues.map { it.endTimeMs }.toLongArray()
                 )
-                Prepared(cues, timeline, isAss, mimeType = type, drawingFixEnabled = fix)
+                Prepared(cues, timeline, isAss, mimeType = type, drawingFixEnabled = fix, assScript = script)
             }
         } while (!prepared.matchesDrawingPolicy())
         check(prepared.cues.isNotEmpty()) { "No valid subtitle cues" }
@@ -362,6 +371,9 @@ internal class ElevateSubtitleOverlay {
     private var originalOutput: View? = null
     private var originalOutputAlpha = 1f
     private var overlay: SubtitleView? = null
+    private var nativeAss: ElevateLibassOverlay? = null
+    private var nativeMode = false
+    private var lastPrepared: ElevateSubtitleLoader.Prepared? = null
     private var host: FragmentActivity? = null
     private var targetUrl: String? = null
     private var firstCueLogged = false
@@ -376,18 +388,18 @@ internal class ElevateSubtitleOverlay {
     private val tick = Runnable { synchronize() }
     private val pipListener = Consumer<PictureInPictureModeChangedInfo> { applyAppearance() }
     private val styleListener: (com.lagradost.cloudstream3.ui.subtitles.SaveCaptionStyle) -> Unit = {
-        overlay?.post { if (overlay != null) { applyAppearance(); rendered = null; synchronize() } }
+        original?.post { if (fragment != null) { applyAppearance(); rendered = null; synchronize() } }
     }
 
     fun onPlayerEvent() {
-        if (overlay != null) {
+        if (fragment != null) {
             ensureOutputVisible()
             synchronize()
         }
     }
 
     fun onSubtitleOffsetChanged() {
-        if (overlay == null) return
+        if (fragment == null) return
         // Core setSubtitleOffset() resets TextRenderer's position and native cues.
         // Retain the refreshed layer above the native output without reloading it.
         ensureOutputVisible()
@@ -397,15 +409,18 @@ internal class ElevateSubtitleOverlay {
 
     private fun ensureOutputVisible() {
         val native = original ?: return
-        val view = overlay ?: return
+        val view = overlay
         val output = native.getChildAt(0)
-        val reordered = view.parent === native &&
-            native.indexOfChild(view) != native.childCount - 1
         val repaired = output != null && output !== view && output.alpha != 0f
         if (repaired) output?.alpha = 0f
-        if (reordered) view.bringToFront()
-        if (view.visibility != View.VISIBLE) view.visibility = View.VISIBLE
-        if (view.alpha != 1f) view.alpha = 1f
+        if (view != null) {
+            if (view.parent === native && native.indexOfChild(view) != native.childCount - 1)
+                view.bringToFront()
+            if (view.visibility != View.VISIBLE) view.visibility = View.VISIBLE
+            if (view.alpha != 1f) view.alpha = 1f
+        }
+        // Native libass is a different view and keeps the physical track selected.
+        nativeAss?.ensure()
     }
 
     fun usesTimeline(candidate: GeneratorPlayer, url: String, expected: SubtitleTimeline): Boolean =
@@ -413,7 +428,8 @@ internal class ElevateSubtitleOverlay {
 
     fun isAttached(candidate: GeneratorPlayer, url: String): Boolean =
         fragment === candidate && candidate.playerView?.player === mediaPlayer &&
-            targetUrl == url && overlay != null && overlay?.parent === original
+            targetUrl == url && ((nativeMode && nativeAss != null) ||
+                (overlay != null && overlay?.parent === original))
 
     fun bind(candidate: GeneratorPlayer) {
         if (fragment == null) return
@@ -430,28 +446,25 @@ internal class ElevateSubtitleOverlay {
     fun attach(candidate: GeneratorPlayer, subtitleUrl: String,
                prepared: ElevateSubtitleLoader.Prepared,
                allowed: (() -> Boolean)? = null) {
-        val parsed = prepared.cues
         val player = candidate.playerView?.player
         val native = candidate.subView
         val nativeOutput = native?.getChildAt(0)
         val selectedUrl = candidate.player.getCurrentPreferredSubtitle()?.url
         if (player == null || native == null || nativeOutput == null ||
-            !(allowed?.invoke() ?: (selectedUrl == subtitleUrl))) {
-            return
-        }
-        if (fragment === candidate && mediaPlayer === player &&
-            original === native && targetUrl == subtitleUrl && overlay != null) {
+            !(allowed?.invoke() ?: (selectedUrl == subtitleUrl))) return
+        if (fragment === candidate && mediaPlayer === player && original === native &&
+            targetUrl == subtitleUrl && isAttached(candidate, subtitleUrl)) {
             previewAllowed = allowed
-            if (cues !== parsed) {
-                cues = parsed
-                timeline = prepared.timeline
-                preserveAssLayout = prepared.preserveAssLayout
-                rendered = null
-                synchronize()
-            }
+            if (lastPrepared !== prepared) configureOutput(prepared)
             return
         }
+
         detach()
+        val support = ElevateLibassOverlay.support(candidate.player)
+        val bridge = support?.let { ElevateLibassOverlay.open(it, player) }
+        // If the native host changed its ABI, do not draw a competing overlay.
+        // The controller's existing late-external failure path can use native reload.
+        if (support != null && bridge == null) return
         fragment = candidate
         mediaPlayer = player
         original = native
@@ -460,25 +473,68 @@ internal class ElevateSubtitleOverlay {
         firstCueLogged = false
         targetUrl = subtitleUrl
         previewAllowed = allowed
-        cues = parsed
-        timeline = prepared.timeline
-        preserveAssLayout = prepared.preserveAssLayout
-        val view = SubtitleView(native.context).apply {
-            isClickable = false
-            isFocusable = false
-            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
-        }
-        // Inherit CloudStream's control-avoidance translation from the native subtitle view.
-        native.addView(view, FrameLayout.LayoutParams(-1, -1))
-        overlay = view
+        nativeAss = bridge
         nativeOutput.alpha = 0f
-        SubtitleDiagnostics.log("OVERLAY_ATTACH", "id=${SubtitleDiagnostics.key(subtitleUrl)} nativeAlpha=${nativeOutput.alpha}")
         host = candidate.activity as? FragmentActivity
         host?.addOnPictureInPictureModeChangedListener(pipListener)
         SubtitlesFragment.applyStyleEvent += styleListener
-        applyAppearance()
-        synchronize()
+        configureOutput(prepared)
+        SubtitleDiagnostics.log("OVERLAY_ATTACH", "id=${SubtitleDiagnostics.key(subtitleUrl)} nativeAlpha=${nativeOutput.alpha} libass=$nativeMode")
+    }
 
+    private fun configureOutput(prepared: ElevateSubtitleLoader.Prepared) {
+        lastPrepared = prepared
+        cues = prepared.cues
+        timeline = prepared.timeline
+        preserveAssLayout = prepared.preserveAssLayout
+        rendered = null
+        val bridge = nativeAss
+        val script = prepared.assScript
+        if (bridge != null && script != null) {
+            nativeMode = true
+            // There must be only one visible renderer. Keep the host SubtitleView
+            // suppressed but never create an extra cue overlay for native ASS.
+            removeCueView()
+            bridge.show(script, current = {
+                val current = fragment
+                current != null && current.playerView?.player === mediaPlayer &&
+                    outputAllowed(current, targetUrl) && lastPrepared === prepared && nativeMode
+            }) {
+                if (lastPrepared === prepared && nativeMode && fragment != null) {
+                    // Native parse/ABI failure: preserve existing no-reload cue fallback,
+                    // while the old native layer stays suppressed.
+                    nativeMode = false
+                    bridge.suppress()
+                    showCueView()
+                    synchronize()
+                }
+            }
+        } else {
+            nativeMode = false
+            bridge?.suppress()
+            showCueView()
+        }
+        ensureOutputVisible()
+        synchronize()
+    }
+
+    private fun removeCueView() {
+        val view = overlay ?: return
+        (view.parent as? FrameLayout)?.removeView(view)
+        overlay = null
+    }
+
+    private fun showCueView() {
+        val native = original ?: return
+        if (overlay == null) {
+            overlay = SubtitleView(native.context).apply {
+                isClickable = false
+                isFocusable = false
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                native.addView(this, FrameLayout.LayoutParams(-1, -1))
+            }
+        }
+        applyAppearance()
     }
 
     private fun applyAppearance() {
@@ -500,15 +556,23 @@ internal class ElevateSubtitleOverlay {
         main.removeCallbacks(tick)
         val candidate = fragment ?: return
         val player = mediaPlayer ?: return
-        val view = overlay ?: return
         if (candidate.playerView?.player !== player ||
             !outputAllowed(candidate, targetUrl)) {
             detach()
             return
         }
         val offset = candidate.player.getSubtitleOffset()
+        val offsetChanged = lastOffset != offset
         lastOffset = offset
         val time = player.currentPosition + offset
+        if (nativeMode) {
+            nativeAss?.ensure()
+            // The native time renderer already applies the host manual offset.
+            // While paused or on explicit offset edits, force a render at that same time.
+            if (offsetChanged || !player.isPlaying) nativeAss?.renderAt(time)
+            return
+        }
+        val view = overlay ?: return
         val indexes = timeline?.activeAt(time) ?: emptyList()
         if (indexes != rendered) {
             val style = SubtitlesFragment.getCurrentSavedStyle()
@@ -553,18 +617,22 @@ internal class ElevateSubtitleOverlay {
     fun detach(clearPreviousCues: Boolean = false) {
         main.removeCallbacks(tick)
         host?.removeOnPictureInPictureModeChangedListener(pipListener)
-        if (overlay != null) SubtitlesFragment.applyStyleEvent -= styleListener
+        if (original != null) SubtitlesFragment.applyStyleEvent -= styleListener
         val view = overlay
-        if (view != null) SubtitleDiagnostics.log("OVERLAY_DETACH", "id=${SubtitleDiagnostics.key(targetUrl)} " +
+        if (view != null || nativeMode) SubtitleDiagnostics.log("OVERLAY_DETACH", "id=${SubtitleDiagnostics.key(targetUrl)} " +
             "overlayCues=${SubtitleDiagnostics.viewCues(view)} nativeCues=${SubtitleDiagnostics.viewCues(original)} restoreAlpha=$originalOutputAlpha")
         // Clear native cues before restoring alpha only while the previous track is still
         // selected. Same-track refresh/style/sync and already-switched tracks
         // must keep their current native cues.
-        if (clearPreviousCues && view != null &&
+        if (clearPreviousCues && original != null &&
             fragment?.player?.getCurrentPreferredSubtitle()?.url == targetUrl) {
             original?.setCues(emptyList())
         }
-        (view?.parent as? FrameLayout)?.removeView(view)
+        nativeAss?.close()
+        nativeAss = null
+        nativeMode = false
+        lastPrepared = null
+        removeCueView()
         originalOutput?.alpha = originalOutputAlpha
         // TextRenderer can replace its output when the subtitle offset changes.
         // Restore the current native output too if it is no longer the original view.
