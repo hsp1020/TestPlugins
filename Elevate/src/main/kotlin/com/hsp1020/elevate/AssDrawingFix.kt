@@ -2,6 +2,7 @@ package com.hsp1020.elevate
 
 import android.app.Activity
 import android.app.Application
+import android.content.Context
 import android.os.Bundle
 import android.view.View
 import android.util.Log
@@ -83,7 +84,8 @@ internal class AssDrawingFix(private val application: Application) : Application
     }
 
     private class Parser(
-        private val original: SubtitleParser, private val gate: Gate, private val sampleColumns: Int
+        private val original: SubtitleParser, private val gate: Gate, private val sampleColumns: Int,
+        private val filterDrawing: Boolean = true
     ) : SubtitleParser {
         // Media3 is compile-only: host D8 may expose Java default methods as
         // abstract interface methods. Emit every method on this plugin class.
@@ -94,7 +96,7 @@ internal class AssDrawingFix(private val application: Application) : Application
         private fun filtered(data: ByteArray, offset: Int, length: Int): ByteArray? =
             if (!gate.active) null else try {
                 (if (original is CustomDecoder) ElevateSami.convert(data, offset, length) else null)
-                    ?: if (enabled) AssDrawingFilter.filter(data, offset, length, sampleColumns) else null
+                    ?: if (enabled && filterDrawing) AssDrawingFilter.filter(data, offset, length, sampleColumns) else null
             } catch (_: Exception) { null }
 
         override fun parse(data: ByteArray, outputOptions: SubtitleParser.OutputOptions,
@@ -124,7 +126,10 @@ internal class AssDrawingFix(private val application: Application) : Application
 
         override fun create(format: Format): SubtitleParser {
             val parser = original.create(format)
-            return if (gate.allows() && format.sampleMimeType == MimeTypes.TEXT_SSA)
+            // MKV libass receives the raw samples from the extractor, not this no-op parser.
+            // Keep the drawing fix for other formats and ordinary fallback parsers.
+            return if (gate.allows() && format.sampleMimeType == MimeTypes.TEXT_SSA &&
+                parser.javaClass.name != "com.lagradost.cloudstream3.ui.player.LibassSubtitleSupport\$NoOpSubtitleParser")
                 Parser(parser, gate, columns(format)) else parser
         }
     }
@@ -141,8 +146,12 @@ internal class AssDrawingFix(private val application: Application) : Application
                     val parser = member?.get(decoder)
                     // The native factory still owns latestDecoder and its sync cue list.
                     // CloudStream also detects SSA by content when the supplied MIME is wrong.
-                    if (member != null && parser is CustomDecoder)
-                        member.set(decoder, Parser(parser, gate, columns(format)))
+                    if (member != null && parser is CustomDecoder) {
+                        // Only skip drawing removal when this decoder really has native libass;
+                        // an enabled preference alone does not guarantee native initialization.
+                        val nativeAss = read(parser, "assSupport") != null
+                        member.set(decoder, Parser(parser, gate, columns(format), !nativeAss))
+                    }
                 } catch (failure: Exception) { warn("external parser", failure) }
                 catch (failure: LinkageError) { warn("external parser", failure) }
             }
@@ -239,9 +248,13 @@ internal class AssDrawingFix(private val application: Application) : Application
         }
     }
 
+    private val fontFallback = LibassFontFallback(application)
     private val owners = LinkedHashSet<FragmentActivity>()
     private val sessions = LinkedHashMap<AbstractPlayerFragment<*>, Session>()
     private val lifecycle = object : FragmentManager.FragmentLifecycleCallbacks() {
+        override fun onFragmentPreAttached(fm: FragmentManager, f: Fragment, context: Context) {
+            if (enabled && f is AbstractPlayerFragment<*>) fontFallback.refresh()
+        }
         override fun onFragmentViewCreated(fm: FragmentManager, f: Fragment, v: View, state: Bundle?) = bind(f)
         override fun onFragmentResumed(fm: FragmentManager, f: Fragment) = bind(f)
         override fun onFragmentViewDestroyed(fm: FragmentManager, f: Fragment) {
@@ -274,6 +287,7 @@ internal class AssDrawingFix(private val application: Application) : Application
         val running = enabled || ElevateSami.enabled
         enabled = drawing
         ElevateSami.enabled = sami
+        fontFallback.configure(drawing)
         if (running) return
         application.registerActivityLifecycleCallbacks(this)
         PipLibraryNavigation.currentPlayerHost()?.let(::use)
@@ -282,6 +296,7 @@ internal class AssDrawingFix(private val application: Application) : Application
     fun stop() {
         enabled = false
         ElevateSami.enabled = false
+        fontFallback.configure(false)
         application.unregisterActivityLifecycleCallbacks(this)
         owners.forEach { it.supportFragmentManager.unregisterFragmentLifecycleCallbacks(lifecycle) }
         owners.clear()

@@ -139,8 +139,8 @@ internal enum class ElevateFeature(
         "Prevent scrolling issues caused by duplicate listeners."),
     SUBTITLE_SYNC_REPAIR("Stability & Repairs", "Subtitle Sync List Recovery",
         "Restore missing subtitle sync lists."),
-    ASS_DRAWING_FIX("Stability & Repairs", "ASS/SSA Drawing Fix",
-        "Prevent ASS/SSA vector drawings from appearing as coordinate text.")
+    ASS_DRAWING_FIX("Stability & Repairs", "ASS/SSA Fix",
+        "Fix ASS/SSA drawing artifacts and use the selected subtitle font when libass needs a fallback.")
 }
 
 internal object ElevateFeaturePrefs {
