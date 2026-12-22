@@ -22,7 +22,7 @@ internal object ElevateMetadataDiskCache {
     private val limits = mapOf("manifest" to 100, "meta" to 200,
         "tmdb_detail" to 700, "tmdb_season" to 300, "tmdb_logo" to 200,
         "anime_mapping" to 5000, "tmdb_imdb" to 5000, "imdb_tmdb" to 5000,
-        "tmdb_find_missing" to 1000, "kitsuapi" to 1000, "plot_translation" to 1200, "anissia_title" to 300, "story_recap" to 100)
+        "tmdb_find_missing" to 1000, "kitsuapi" to 1000, "plot_translation" to 1200, "anissia_title" to 300, "story_recap" to 100, "full_summary" to 100)
     private val quotaScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var quotaRunning = false
     private val changedDuringQuota = HashSet<File>()
@@ -92,9 +92,8 @@ internal object ElevateMetadataDiskCache {
                     val destination = file(dir, kind, key)
                     val renamed = temp.renameTo(destination)
                     if (renamed) {
-                        // Recaps are generated on demand; cap this small category
-                        // immediately without adding a periodic scan or timer.
-                        if (kind == "story_recap") trimRecaps(dir, destination)
+                        // On-demand summaries have their own bounded categories.
+                        if (kind == "story_recap" || kind == "full_summary") trimSummaries(dir, kind, destination)
                         if (quotaRunning) changedDuringQuota.add(destination)
                         writesSinceQuota++
                         val now = SystemClock.elapsedRealtime()
@@ -114,10 +113,10 @@ internal object ElevateMetadataDiskCache {
         }
     }
 
-    private fun trimRecaps(dir: File, keep: File) {
-        val names = dir.list { _, name -> name.startsWith("story_recap_") && name.endsWith(".gz") }
+    private fun trimSummaries(dir: File, kind: String, keep: File) {
+        val names = dir.list { _, name -> name.startsWith(kind + "_") && name.endsWith(".gz") }
             ?: return
-        val excess = names.size - limits.getValue("story_recap")
+        val excess = names.size - limits.getValue(kind)
         if (excess <= 0) return
         names.asSequence().filter { it != keep.name }
             .map { File(dir, it) }.map { it to it.lastModified() }

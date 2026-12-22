@@ -33,7 +33,7 @@ internal class ElevateSummarySession {
     private var episode: Triple<Int, Any?, TranslationEngine>? = null
     var recap: SummaryOutput? = null
         private set
-    private var full: String? = null
+    private var full: SummaryOutput? = null
     var last: String? = null
         private set
 
@@ -45,7 +45,8 @@ internal class ElevateSummarySession {
         }
     }
 
-    fun cached(range: SummaryRange): String? = when (range) {
+    fun cached(range: SummaryRange): SummaryOutput? = when (range) {
+        SummaryRange.PREVIOUS -> recap
         SummaryRange.FULL -> full
         else -> null
     }
@@ -54,7 +55,7 @@ internal class ElevateSummarySession {
         if (!output.successful) return
         when (range) {
             SummaryRange.PREVIOUS -> recap = output
-            SummaryRange.FULL -> full = output.text
+            SummaryRange.FULL -> full = output
             else -> Unit
         }
         last = output.text
@@ -155,8 +156,8 @@ internal class ElevateSummaryPanel(
         includeFontPadding = false
         if (tv) isFocusable = true
         setOnClickListener { submit(range) }
-        if (range == SummaryRange.PREVIOUS) setOnLongClickListener {
-            submit(range, refreshRecap = true)
+        if (range.cacheKind != null) setOnLongClickListener {
+            submit(range, refreshCache = true)
             true
         }
     }
@@ -192,6 +193,7 @@ internal class ElevateSummaryPanel(
     }
     private var openedFor: Playback? = null
     private var fullConfirmationFor: Playback? = null
+    private var fullRefreshPending = false
     private var task: Job? = null
 
     private fun show(text: String) {
@@ -242,31 +244,28 @@ internal class ElevateSummaryPanel(
         task = null
         openedFor = null
         fullConfirmationFor = null
+        fullRefreshPending = false
     }
 
-    private fun submit(range: SummaryRange, refreshRecap: Boolean = false) {
+    private fun submit(range: SummaryRange, refreshCache: Boolean = false) {
         if (!isOpen() || !ElevateFeaturePrefs.enabled(ctx, ElevateFeature.AI_SUMMARY)) return
         val snapshot = playback()
         session.bind(snapshot.instance, snapshot.meta, snapshot.engine)
-        // Full is already explicitly confirmed. Recap checks its input-keyed
-        // memory/disk cache in the request; timed scopes always regenerate.
-        session.cached(range)?.let { cached ->
-            cancel()
-            openedFor = snapshot
-            session.record(range, SummaryOutput(cached, successful = true))
-            show(cached)
-            return
-        }
-        // First Full press only displays an inline warning. Bind confirmation
-        // to this playback so a different episode/source cannot inherit it.
-        if (range == SummaryRange.FULL && fullConfirmationFor != snapshot) {
+        // Both reusable modes validate their complete input before using cache.
+        val cached = session.cached(range)
+        // Preserve first-time spoiler confirmation even on a disk-cache hit.
+        if (range == SummaryRange.FULL && cached == null && fullConfirmationFor != snapshot) {
             cancel()
             openedFor = snapshot
             fullConfirmationFor = snapshot
+            fullRefreshPending = refreshCache
             show("Contains spoilers. Press Full again to continue.")
             return
         }
+        val regenerate = refreshCache || (range == SummaryRange.FULL &&
+            fullConfirmationFor == snapshot && fullRefreshPending)
         fullConfirmationFor = null
+        fullRefreshPending = false
         task?.cancel()
         openedFor = snapshot
         val position = fragment.player.getPosition() ?: if (range == SummaryRange.PREVIOUS ||
@@ -274,17 +273,17 @@ internal class ElevateSummaryPanel(
             show("Playback position is unavailable.")
             return
         }
-        // Avoid flashing a loading message on normal recap cache hits. Long
-        // presses always show the same loading state as a fresh request.
-        if (range != SummaryRange.PREVIOUS || refreshRecap)
-            show(if (range == SummaryRange.FULL) "Summarizing full story (spoilers)…" else "Summarizing…")
+        val generating = if (range == SummaryRange.FULL) "Summarizing full story (spoilers)…" else "Summarizing…"
+        // Full must read the exact subtitle input before checking its cache.
+        if (range.cacheKind == null || regenerate) show(generating)
+        else if (range == SummaryRange.FULL) show("Reading subtitles…")
         task = fragment.viewLifecycleOwner.lifecycleScope.launch {
             val output = try {
                 ElevateSummary.request(fragment, vm, presentation,
                     if (range == SummaryRange.PREVIOUS) previousEpisodes() else emptyList(), range, position,
-                    refreshRecap, session.recap) {
+                    regenerate, cached) {
                     if (isOpen() && openedFor == snapshot && snapshot == playback())
-                        show("Summarizing…")
+                        show(generating)
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled

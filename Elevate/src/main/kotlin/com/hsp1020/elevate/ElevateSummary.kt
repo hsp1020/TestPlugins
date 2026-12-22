@@ -21,21 +21,26 @@ import java.security.MessageDigest
 internal enum class SummaryRange(val label: String, val windowMs: Long? = null) {
     PREVIOUS("Story Recap"), LAST_30S("Last 30s", 30_000L),
     LAST_2M("Last 2m", 120_000L), LAST_5M("Last 5m", 300_000L),
-    LAST_10M("Last 10m", 600_000L), SO_FAR("So Far"), FULL("Full")
+    LAST_10M("Last 10m", 600_000L), SO_FAR("So Far"), FULL("Full");
+
+    val cacheKind: String? get() = when (this) {
+        PREVIOUS -> "story_recap"
+        FULL -> "full_summary"
+        else -> null
+    }
 }
 
 internal data class SummaryOutput(
     val text: String, val successful: Boolean = false,
-    val recapKey: String? = null, val recapAt: Long = 0L
+    val cacheKey: String? = null, val cacheAt: Long = 0L
 )
 
 /** Read-only, on-demand story recap. No media lookup or playback mutations. */
 internal object ElevateSummary {
     private const val TAG = "ElevateSummary"
-    private const val RECAP_CACHE = "story_recap"
-    internal const val RECAP_TTL_MS = 30L * 24 * 60 * 60 * 1000
+    internal const val CACHE_TTL_MS = 30L * 24 * 60 * 60 * 1000
 
-    internal fun buildRecapKey(work: String?, provider: String?, episodeId: Int, season: Int?,
+    internal fun buildSummaryKey(work: String?, provider: String?, episodeId: Int, season: Int?,
         episode: Int, instructions: String, encoded: String, engine: TranslationEngine): String {
         val model = when (engine) {
             TranslationEngine.Gemini -> GEMINI_MODEL
@@ -49,9 +54,9 @@ internal object ElevateSummary {
             .joinToString("") { "%02x".format(it.toInt() and 0xff) }
     }
 
-    internal fun recapIsFresh(output: SummaryOutput, key: String, now: Long): Boolean =
-        output.successful && output.recapKey == key && output.recapAt > 0 &&
-            now >= output.recapAt && now - output.recapAt < RECAP_TTL_MS
+    internal fun cacheIsFresh(output: SummaryOutput, key: String, now: Long): Boolean =
+        output.successful && output.cacheKey == key && output.cacheAt > 0 &&
+            now >= output.cacheAt && now - output.cacheAt < CACHE_TTL_MS
 
     private fun putText(json: JSONObject, key: String, text: String?) {
         text?.trim()?.takeIf { it.isNotEmpty() }?.let { json.put(key, it) }
@@ -127,8 +132,8 @@ internal object ElevateSummary {
         fragment: GeneratorPlayer, vm: PlayerGeneratorViewModel,
         presentation: (LoadResponse) -> ElevateMetadataSwap.PlayerPresentation?,
         previousEpisodes: List<ResultEpisode>, range: SummaryRange, positionMs: Long,
-        refreshRecap: Boolean = false, memoryRecap: SummaryOutput? = null,
-        onRecapGenerating: () -> Unit = {}
+        refreshCache: Boolean = false, memoryCached: SummaryOutput? = null,
+        onGenerating: () -> Unit = {}
     ): SummaryOutput {
         val context = fragment.context ?: return SummaryOutput("No active playback.")
         val app = context.applicationContext
@@ -154,7 +159,8 @@ internal object ElevateSummary {
             media.currentMediaItem == mediaItem && ElevateHostAccess.currentLink(fragment) == source &&
             ElevateFeaturePrefs.enabled(app, ElevateFeature.AI_SUMMARY) && engine(app) == chosen
 
-        if (range != SummaryRange.PREVIOUS && !configured(app, chosen))
+        val cacheKind = range.cacheKind
+        if (cacheKind == null && !configured(app, chosen))
             return SummaryOutput("Configure ${chosen.label} in AI Summary settings.")
         val locale = translationTargetLanguage(context) ?: "en"
         val base = JSONObject()
@@ -251,34 +257,37 @@ internal object ElevateSummary {
             Draw reasonable inferences supported by the supplied evidence. Do not present uncertain actions, motives, speakers, character statuses or events beyond the requested range as facts. Do not invent missing events or visual details.
             Ignore irrelevant lyrics and non-dialogue captions. Avoid repetition and long quotations. Return plain text readable on a player panel, not JSON or markup.
         """.trimIndent()
-        // The exact local input and prompt participate in the key, so changing a
-        // plot, locale or prompt cannot reuse an older recap. No extra metadata lookup.
-        val recapKey = if (range == SummaryRange.PREVIOUS && originalEpisode != null)
+        // Exact input (including subtitle timestamps and text for Full) and
+        // prompt distinguish versions, languages and plot-only results.
+        val cacheKey = cacheKind?.let {
             withContext(Dispatchers.Default) {
-                buildRecapKey(response?.url, response?.apiName, originalEpisode.id, season(originalEpisode),
-                    originalEpisode.episode, instructions, encoded, chosen)
-            } else null
-        if (recapKey != null && !refreshRecap) {
-            val memory = memoryRecap?.takeIf { recapIsFresh(it, recapKey, System.currentTimeMillis()) }
+                buildSummaryKey(response?.url ?: offline?.let { "offline:${it.parentId}" },
+                    response?.apiName, originalEpisode?.id ?: offline?.parentId ?: 0,
+                    originalEpisode?.let(::season) ?: offline?.season,
+                    originalEpisode?.episode ?: offline?.episode ?: 0, instructions, encoded, chosen)
+            }
+        }
+        if (cacheKind != null && cacheKey != null && !refreshCache) {
+            val memory = memoryCached?.takeIf { cacheIsFresh(it, cacheKey, System.currentTimeMillis()) }
             val cached = memory ?: try {
-                ElevateMetadataDiskCache.read(RECAP_CACHE, recapKey)?.takeIf { it.body.isNotBlank() }
-                    ?.let { SummaryOutput(it.body, true, recapKey, it.at) }
+                ElevateMetadataDiskCache.read(cacheKind, cacheKey)?.takeIf { it.body.isNotBlank() }
+                    ?.let { SummaryOutput(it.body, true, cacheKey, it.at) }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) { null }
             currentCoroutineContext().ensureActive()
             if (!current()) return SummaryOutput("Playback changed. Try again.")
             if (cached != null) {
-                Log.i(TAG, "CACHE_HIT range=PREVIOUS source=${if (memory != null) "memory" else "disk"}")
+                Log.i(TAG, "CACHE_HIT range=${range.name} source=${if (memory != null) "memory" else "disk"}")
                 return cached
             }
         }
         currentCoroutineContext().ensureActive()
         if (!current()) return SummaryOutput("Playback changed. Try again.")
         val activeEngine = chosen
-        if (range == SummaryRange.PREVIOUS) {
+        if (cacheKind != null) {
             if (!configured(app, activeEngine)) return SummaryOutput("Configure ${activeEngine.label} in AI Summary settings.")
-            onRecapGenerating()
+            onGenerating()
         }
         val translator = ElevateTranslation(app, activeEngine)
         Log.i(TAG, "START range=${range.name} engine=${activeEngine.name} chars=${encoded.length} plotOnly=$plotOnly")
@@ -294,19 +303,20 @@ internal object ElevateSummary {
         if (!current()) return SummaryOutput("Playback changed. Try again.")
         Log.i(TAG, "RESULT range=${range.name} success=${!result.isNullOrBlank()}")
         if (result.isNullOrBlank()) return SummaryOutput("Summary could not be generated. Check the configured AI engine.")
-        if (recapKey != null) {
+        val text = if (plotOnly) "Plot-only summary (no readable subtitles).\n\n$result" else result
+        if (cacheKind != null && cacheKey != null) {
             val at = System.currentTimeMillis()
-            // Replace only after a successful generation. Failed refreshes leave
-            // both the prior on-disk entry and the session's completed text intact.
+            // Replace only after a successful generation. Failed refreshes
+            // leave both the prior disk entry and session result intact.
             try {
-                ElevateMetadataDiskCache.write(RECAP_CACHE, recapKey, result, RECAP_TTL_MS, at)
+                ElevateMetadataDiskCache.write(cacheKind, cacheKey, text, CACHE_TTL_MS, at)
             } catch (cancelled: CancellationException) {
                 throw cancelled
-            } catch (_: Exception) { /* A local write failure must not hide a valid recap. */ }
+            } catch (_: Exception) { /* A local write failure must not hide a valid summary. */ }
             currentCoroutineContext().ensureActive()
             if (!current()) return SummaryOutput("Playback changed. Try again.")
-            return SummaryOutput(result, true, recapKey, at)
+            return SummaryOutput(text, true, cacheKey, at)
         }
-        return SummaryOutput(if (plotOnly) "Plot-only summary (no readable subtitles).\n\n$result" else result, successful = true)
+        return SummaryOutput(text, successful = true)
     }
 }
