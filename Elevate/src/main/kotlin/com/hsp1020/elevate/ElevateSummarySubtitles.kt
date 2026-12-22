@@ -165,9 +165,9 @@ internal object ElevateSummarySubtitles {
                 .takeIf { it >= 0 } ?: languages.size
         val ranked = options.sortedWith(compareBy<SubtitleData> { bucket(it) }
             .thenBy { SubtitleLanguageNormalizer.subtitlePriority(it, ranks, tracks) })
-        // Try the highest-ranked available track per distinct language tier.
-        // A broken preferred URL must not block access to the next language.
-        for (option in ranked.distinctBy { it.url }.distinctBy(::bucket)) {
+        // Try every distinct URL in priority order until a readable track is found.
+        // A broken preferred URL must not skip the remaining tracks in its language tier.
+        for (option in ranked.distinctBy { it.url }) {
             if (!current()) return null
             load(option, active = false)?.let { return it }
         }
