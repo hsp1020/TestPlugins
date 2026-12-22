@@ -22,7 +22,7 @@ internal object ElevateMetadataDiskCache {
     private val limits = mapOf("manifest" to 100, "meta" to 200,
         "tmdb_detail" to 700, "tmdb_season" to 300, "tmdb_logo" to 200,
         "anime_mapping" to 5000, "tmdb_imdb" to 5000, "imdb_tmdb" to 5000,
-        "tmdb_find_missing" to 1000, "kitsuapi" to 1000, "plot_translation" to 1200, "anissia_title" to 300)
+        "tmdb_find_missing" to 1000, "kitsuapi" to 1000, "plot_translation" to 1200, "anissia_title" to 300, "story_recap" to 100)
     private val quotaScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var quotaRunning = false
     private val changedDuringQuota = HashSet<File>()
@@ -92,6 +92,9 @@ internal object ElevateMetadataDiskCache {
                     val destination = file(dir, kind, key)
                     val renamed = temp.renameTo(destination)
                     if (renamed) {
+                        // Recaps are generated on demand; cap this small category
+                        // immediately without adding a periodic scan or timer.
+                        if (kind == "story_recap") trimRecaps(dir, destination)
                         if (quotaRunning) changedDuringQuota.add(destination)
                         writesSinceQuota++
                         val now = SystemClock.elapsedRealtime()
@@ -109,6 +112,16 @@ internal object ElevateMetadataDiskCache {
                 temp.delete()
             }
         }
+    }
+
+    private fun trimRecaps(dir: File, keep: File) {
+        val names = dir.list { _, name -> name.startsWith("story_recap_") && name.endsWith(".gz") }
+            ?: return
+        val excess = names.size - limits.getValue("story_recap")
+        if (excess <= 0) return
+        names.asSequence().filter { it != keep.name }
+            .map { File(dir, it) }.map { it to it.lastModified() }
+            .sortedBy { it.second }.take(excess).forEach { it.first.delete() }
     }
 
     private fun pruneQuota(dir: File) {

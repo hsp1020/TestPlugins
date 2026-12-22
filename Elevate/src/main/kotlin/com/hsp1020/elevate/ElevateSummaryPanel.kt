@@ -31,7 +31,8 @@ import kotlinx.coroutines.isActive
 /** Only the current episode's two reusable results and last completed view are retained. */
 internal class ElevateSummarySession {
     private var episode: Pair<Int, Any?>? = null
-    private var recap: String? = null
+    var recap: SummaryOutput? = null
+        private set
     private var full: String? = null
     var last: String? = null
         private set
@@ -45,7 +46,6 @@ internal class ElevateSummarySession {
     }
 
     fun cached(range: SummaryRange): String? = when (range) {
-        SummaryRange.PREVIOUS -> recap
         SummaryRange.FULL -> full
         else -> null
     }
@@ -53,7 +53,7 @@ internal class ElevateSummarySession {
     fun record(range: SummaryRange, output: SummaryOutput) {
         if (!output.successful) return
         when (range) {
-            SummaryRange.PREVIOUS -> recap = output.text
+            SummaryRange.PREVIOUS -> recap = output
             SummaryRange.FULL -> full = output.text
             else -> Unit
         }
@@ -155,6 +155,10 @@ internal class ElevateSummaryPanel(
         includeFontPadding = false
         if (tv) isFocusable = true
         setOnClickListener { submit(range) }
+        if (range == SummaryRange.PREVIOUS) setOnLongClickListener {
+            submit(range, refreshRecap = true)
+            true
+        }
     }
     private val previous = action(SummaryRange.PREVIOUS)
     private val first = action(SummaryRange.LAST_30S)
@@ -240,12 +244,12 @@ internal class ElevateSummaryPanel(
         fullConfirmationFor = null
     }
 
-    private fun submit(range: SummaryRange) {
+    private fun submit(range: SummaryRange, refreshRecap: Boolean = false) {
         if (!isOpen() || !ElevateFeaturePrefs.enabled(ctx, ElevateFeature.AI_SUMMARY)) return
         val snapshot = playback()
         session.bind(snapshot.instance, snapshot.meta)
-        // A completed Full/Recap is safe to reuse: Full was already explicitly
-        // confirmed. Timed scopes never return a cached result on a button press.
+        // Full is already explicitly confirmed. Recap checks its input-keyed
+        // memory/disk cache in the request; timed scopes always regenerate.
         session.cached(range)?.let { cached ->
             cancel()
             openedFor = snapshot
@@ -270,11 +274,18 @@ internal class ElevateSummaryPanel(
             show("Playback position is unavailable.")
             return
         }
-        show(if (range == SummaryRange.FULL) "Summarizing full story (spoilers)…" else "Summarizing…")
+        // Avoid flashing a loading message on normal recap cache hits. Long
+        // presses always show the same loading state as a fresh request.
+        if (range != SummaryRange.PREVIOUS || refreshRecap)
+            show(if (range == SummaryRange.FULL) "Summarizing full story (spoilers)…" else "Summarizing…")
         task = fragment.viewLifecycleOwner.lifecycleScope.launch {
             val output = try {
                 ElevateSummary.request(fragment, vm, presentation,
-                    if (range == SummaryRange.PREVIOUS) previousEpisodes() else emptyList(), range, position)
+                    if (range == SummaryRange.PREVIOUS) previousEpisodes() else emptyList(), range, position,
+                    refreshRecap, session.recap) {
+                    if (isOpen() && openedFor == snapshot && snapshot == playback())
+                        show("Summarizing…")
+                }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {

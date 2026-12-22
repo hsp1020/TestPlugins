@@ -9,12 +9,14 @@ import com.lagradost.cloudstream3.ui.player.GeneratorPlayer
 import com.lagradost.cloudstream3.ui.player.PlayerGeneratorViewModel
 import com.lagradost.cloudstream3.ui.player.SubtitleCue
 import com.lagradost.cloudstream3.ui.result.ResultEpisode
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
+import java.security.MessageDigest
 
 internal enum class SummaryRange(val label: String, val windowMs: Long? = null) {
     PREVIOUS("Story Recap"), LAST_30S("Last 30s", 30_000L),
@@ -22,11 +24,29 @@ internal enum class SummaryRange(val label: String, val windowMs: Long? = null) 
     LAST_10M("Last 10m", 600_000L), SO_FAR("So Far"), FULL("Full")
 }
 
-internal data class SummaryOutput(val text: String, val successful: Boolean = false)
+internal data class SummaryOutput(
+    val text: String, val successful: Boolean = false,
+    val recapKey: String? = null, val recapAt: Long = 0L
+)
 
 /** Read-only, on-demand story recap. No media lookup or playback mutations. */
 internal object ElevateSummary {
     private const val TAG = "ElevateSummary"
+    private const val RECAP_CACHE = "story_recap"
+    internal const val RECAP_TTL_MS = 30L * 24 * 60 * 60 * 1000
+
+    internal fun buildRecapKey(work: String?, provider: String?, episodeId: Int, season: Int?,
+        episode: Int, instructions: String, encoded: String): String {
+        val key = JSONArray().put(work ?: "").put(provider ?: "").put(episodeId)
+            .put(season ?: JSONObject.NULL).put(episode).put(instructions).put(encoded).toString()
+        return MessageDigest.getInstance("SHA-256").digest(key.toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(it.toInt() and 0xff) }
+    }
+
+    internal fun recapIsFresh(output: SummaryOutput, key: String, now: Long): Boolean =
+        output.successful && output.recapKey == key && output.recapAt > 0 &&
+            now >= output.recapAt && now - output.recapAt < RECAP_TTL_MS
+
     // Do not silently truncate a season or send additional paid requests to fit it.
     private const val MAX_INPUT_BYTES = 192_000
     private fun putText(json: JSONObject, key: String, text: String?) {
@@ -108,7 +128,9 @@ internal object ElevateSummary {
     suspend fun request(
         fragment: GeneratorPlayer, vm: PlayerGeneratorViewModel,
         presentation: (LoadResponse) -> ElevateMetadataSwap.PlayerPresentation?,
-        previousEpisodes: List<ResultEpisode>, range: SummaryRange, positionMs: Long
+        previousEpisodes: List<ResultEpisode>, range: SummaryRange, positionMs: Long,
+        refreshRecap: Boolean = false, memoryRecap: SummaryOutput? = null,
+        onRecapGenerating: () -> Unit = {}
     ): SummaryOutput {
         val context = fragment.context ?: return SummaryOutput("No active playback.")
         val app = context.applicationContext
@@ -133,8 +155,11 @@ internal object ElevateSummary {
             media.currentMediaItem == mediaItem && ElevateHostAccess.currentLink(fragment) == source &&
             ElevateFeaturePrefs.enabled(app, ElevateFeature.AI_SUMMARY)
 
-        val chosen = engine(app) ?: return SummaryOutput("Select a GPT or Gemini engine in Elevate translation settings.")
-        if (!configured(app, chosen)) return SummaryOutput("Configure ${chosen.label} in Elevate translation settings.")
+        val chosen = engine(app)
+        if (range != SummaryRange.PREVIOUS) {
+            if (chosen == null) return SummaryOutput("Select a GPT or Gemini engine in Elevate translation settings.")
+            if (!configured(app, chosen)) return SummaryOutput("Configure ${chosen.label} in Elevate translation settings.")
+        }
         val locale = translationTargetLanguage(context) ?: "en"
         val base = JSONObject()
         putText(base, "work_title", title)
@@ -235,8 +260,37 @@ internal object ElevateSummary {
             Draw reasonable inferences supported by the supplied evidence. Do not present uncertain actions, motives, speakers, character statuses or events beyond the requested range as facts. Do not invent missing events or visual details.
             Ignore irrelevant lyrics and non-dialogue captions. Avoid repetition and long quotations. Return plain text readable on a player panel, not JSON or markup.
         """.trimIndent()
-        val translator = ElevateTranslation(app, chosen)
-        Log.i(TAG, "START range=${range.name} engine=${chosen.name} chars=${encoded.length} plotOnly=$plotOnly")
+        // The exact local input and prompt participate in the key, so changing a
+        // plot, locale or prompt cannot reuse an older recap. No extra metadata lookup.
+        val recapKey = if (range == SummaryRange.PREVIOUS && originalEpisode != null)
+            withContext(Dispatchers.Default) {
+                buildRecapKey(response?.url, response?.apiName, originalEpisode.id, season(originalEpisode),
+                    originalEpisode.episode, instructions, encoded)
+            } else null
+        if (recapKey != null && !refreshRecap) {
+            val memory = memoryRecap?.takeIf { recapIsFresh(it, recapKey, System.currentTimeMillis()) }
+            val cached = memory ?: try {
+                ElevateMetadataDiskCache.read(RECAP_CACHE, recapKey)?.takeIf { it.body.isNotBlank() }
+                    ?.let { SummaryOutput(it.body, true, recapKey, it.at) }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) { null }
+            currentCoroutineContext().ensureActive()
+            if (!current()) return SummaryOutput("Playback changed. Try again.")
+            if (cached != null) {
+                Log.i(TAG, "CACHE_HIT range=PREVIOUS source=${if (memory != null) "memory" else "disk"}")
+                return cached
+            }
+        }
+        currentCoroutineContext().ensureActive()
+        if (!current()) return SummaryOutput("Playback changed. Try again.")
+        val activeEngine = chosen ?: return SummaryOutput("Select a GPT or Gemini engine in Elevate translation settings.")
+        if (range == SummaryRange.PREVIOUS) {
+            if (!configured(app, activeEngine)) return SummaryOutput("Configure ${activeEngine.label} in Elevate translation settings.")
+            onRecapGenerating()
+        }
+        val translator = ElevateTranslation(app, activeEngine)
+        Log.i(TAG, "START range=${range.name} engine=${activeEngine.name} chars=${encoded.length} plotOnly=$plotOnly")
         val result = try {
             withContext(Dispatchers.IO) { translator.summarize(instructions, encoded) }
         } finally {
@@ -245,7 +299,20 @@ internal object ElevateSummary {
         currentCoroutineContext().ensureActive()
         if (!current()) return SummaryOutput("Playback changed. Try again.")
         Log.i(TAG, "RESULT range=${range.name} success=${!result.isNullOrBlank()}")
-        return if (result.isNullOrBlank()) SummaryOutput("Summary could not be generated. Check the configured AI engine.")
-            else SummaryOutput(if (plotOnly) "Plot-only summary (no readable subtitles).\n\n$result" else result, successful = true)
+        if (result.isNullOrBlank()) return SummaryOutput("Summary could not be generated. Check the configured AI engine.")
+        if (recapKey != null) {
+            val at = System.currentTimeMillis()
+            // Replace only after a successful generation. Failed refreshes leave
+            // both the prior on-disk entry and the session's completed text intact.
+            try {
+                ElevateMetadataDiskCache.write(RECAP_CACHE, recapKey, result, RECAP_TTL_MS, at)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) { /* A local write failure must not hide a valid recap. */ }
+            currentCoroutineContext().ensureActive()
+            if (!current()) return SummaryOutput("Playback changed. Try again.")
+            return SummaryOutput(result, true, recapKey, at)
+        }
+        return SummaryOutput(if (plotOnly) "Plot-only summary (no readable subtitles).\n\n$result" else result, successful = true)
     }
 }
