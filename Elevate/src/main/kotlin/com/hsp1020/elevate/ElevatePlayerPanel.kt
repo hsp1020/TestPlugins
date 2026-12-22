@@ -1002,7 +1002,7 @@ internal class ElevatePlayerPanel(
         visibility(seasonSelector(), View.GONE)
         visibility(offlineEpisodeList, View.GONE)
         updateSyncHeader(true)
-        syncLabel.text = "AI Summary"
+        syncLabel.text = elevateRecapLabel(ctx)
         body.addView(content, LinearLayout.LayoutParams(-1, 0, 1f))
     }
 

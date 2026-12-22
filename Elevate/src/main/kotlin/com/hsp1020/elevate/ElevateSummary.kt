@@ -19,7 +19,7 @@ import org.json.JSONObject
 import java.security.MessageDigest
 
 internal enum class SummaryRange(val label: String, val windowMs: Long? = null) {
-    PREVIOUS("Story Recap"), LAST_30S("Last 30s", 30_000L),
+    PREVIOUS("Previously"), LAST_30S("Last 30s", 30_000L),
     LAST_2M("Last 2m", 120_000L), LAST_5M("Last 5m", 300_000L),
     LAST_10M("Last 10m", 600_000L), SO_FAR("So Far"), FULL("Full");
 

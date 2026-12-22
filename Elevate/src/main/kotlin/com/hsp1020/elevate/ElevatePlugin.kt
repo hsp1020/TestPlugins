@@ -1221,7 +1221,8 @@ internal class NativeEpisodeOverlayHook(
             val insertion = previous?.let { holder.indexOfChild(it) + 1 } ?: holder.childCount
             val next = holder.getChildAt(insertion)
                 ?.takeIf { it.isFocusable && it.id != View.NO_ID }
-            summaryButton = nativeExtraPlayerButton(root.context, sample, "AI Summary", icon).apply {
+            summaryButton = nativeExtraPlayerButton(root.context, sample, elevateRecapLabel(root.context), icon).apply {
+                tag = ELEVATE_RECAP_BUTTON_TAG
                 setOnClickListener { openSummary() }
                 // A currently hidden resize label is already in native icon-only mode.
                 nextFocusLeftId = previous?.id ?: View.NO_ID

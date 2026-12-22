@@ -1,5 +1,6 @@
 package com.hsp1020.elevate
 
+import android.content.Context
 import android.graphics.Color
 import android.view.Gravity
 import android.view.LayoutInflater
@@ -27,6 +28,13 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.isActive
+
+internal const val ELEVATE_RECAP_BUTTON_TAG = "elevate_recap_button"
+
+internal fun elevateRecapLabel(ctx: Context): String {
+    val id = ctx.resources.getIdentifier("skip_type_recap", "string", ctx.packageName)
+    return if (id != 0) ctx.getString(id) else "Recap"
+}
 
 /** Only the current episode's two reusable results and last completed view are retained. */
 internal class ElevateSummarySession {
@@ -101,7 +109,7 @@ internal class ElevateSummaryPanel(
     private fun back(close: () -> Unit) = LinearLayout(ctx).apply {
         orientation = LinearLayout.HORIZONTAL
         gravity = Gravity.CENTER
-        contentDescription = "Back from AI Summary"
+        contentDescription = ctx.getString(R.string.go_back)
         if (tv) {
             isFocusable = true
             foreground = AppCompatResources.getDrawable(ctx, R.drawable.outline_drawable_forced)
@@ -111,7 +119,7 @@ internal class ElevateSummaryPanel(
             setColorFilter(Color.WHITE)
         }, LinearLayout.LayoutParams(dp(14), dp(14)))
         addView(TextView(ctx).apply {
-            text = "AI Summary"
+            text = elevateRecapLabel(ctx)
             setTextColor(Color.WHITE)
             textSize = 13f
             applyElevateNativeFont(bold = true)
