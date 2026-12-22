@@ -552,21 +552,8 @@ internal class ElevateSubtitleOverlay {
         }
     }
 
-    // SubRip's parser already handles alignment tags. Do not invoke the host's
-    // second trim() on cues with intentional edge padding: a padded first line
-    // and trailing whitespace-only lines are used for positioning signs.
-    // Keep the original CharSequence (including spans), and still apply the
-    // user's existing caption-removal and style settings afterwards.
-    private fun Cue.Builder.fixOverlayAlignment(): Cue.Builder {
-        val value = text
-        if (lastPrepared?.mimeType == MimeTypes.APPLICATION_SUBRIP && value != null) {
-            val leading = value.takeWhile { it.isWhitespace() }
-            val trailing = value.takeLastWhile { it.isWhitespace() }
-            if (leading.any { it != '\r' && it != '\n' } ||
-                trailing.any { it != '\r' && it != '\n' }) return this
-        }
-        return fixSubtitleAlignment()
-    }
+    private fun Cue.Builder.fixOverlayAlignment() =
+        SrtLayoutFix.align(this, lastPrepared?.mimeType == MimeTypes.APPLICATION_SUBRIP)
 
     private fun synchronize() {
         main.removeCallbacks(tick)

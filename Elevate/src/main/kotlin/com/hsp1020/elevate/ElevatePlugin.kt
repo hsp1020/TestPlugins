@@ -418,9 +418,10 @@ class ElevatePlugin : Plugin() {
         val drawingWasEnabled = AssDrawingFix.enabled
         val drawing = enabled(ElevateFeature.ASS_DRAWING_FIX)
         val sami = enabled(ElevateFeature.SMI_SUBTITLES)
-        if (drawing || sami) {
+        val layout = enabled(ElevateFeature.SRT_LAYOUT_FIX)
+        if (drawing || sami || layout) {
             val filters = assDrawingFix ?: AssDrawingFix(application).also { assDrawingFix = it }
-            filters.configure(drawing, sami)
+            filters.configure(drawing, sami, layout)
         } else {
             assDrawingFix?.stop()
             assDrawingFix = null

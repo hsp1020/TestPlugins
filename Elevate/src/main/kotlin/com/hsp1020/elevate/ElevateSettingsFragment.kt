@@ -140,7 +140,9 @@ internal enum class ElevateFeature(
     SUBTITLE_SYNC_REPAIR("Stability & Repairs", "Subtitle Sync List Recovery",
         "Restore missing subtitle sync lists."),
     ASS_DRAWING_FIX("Stability & Repairs", "ASS/SSA Fix",
-        "Fix ASS/SSA drawing artifacts and use the selected subtitle font when libass needs a fallback.")
+        "Fix ASS/SSA drawing artifacts and use the selected subtitle font when libass needs a fallback."),
+    SRT_LAYOUT_FIX("Stability & Repairs", "SRT Layout Fix",
+        "Preserve spacing and blank lines used to position SRT subtitles. Reopen the video after changing this setting.")
 }
 
 internal object ElevateFeaturePrefs {
