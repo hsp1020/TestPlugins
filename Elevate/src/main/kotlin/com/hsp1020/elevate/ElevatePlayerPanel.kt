@@ -736,6 +736,7 @@ internal class ElevatePlayerPanel(
     private val nativeSync = LayoutInflater.from(ctx).inflate(
         R.layout.subtitle_offset, body, false
     ) as LinearLayout
+    fun summaryActionStyle(): MaterialButton = nativeSync.findViewById(R.id.reset_btt)
     private val offsetInput = nativeSync.findViewById<android.widget.EditText>(R.id.subtitle_offset_input)
     private val offsetHint = nativeSync.findViewById<TextView>(R.id.subtitle_offset_sub_title)
     private val syncList = nativeSync.findViewById<RecyclerView>(R.id.subtitle_offset_recyclerview)

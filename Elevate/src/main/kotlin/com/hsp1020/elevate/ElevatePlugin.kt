@@ -1278,7 +1278,7 @@ internal class NativeEpisodeOverlayHook(
                 // complete series. For a fresh overlay reuse the underlying panel data.
                 fullEpisodes.takeIf { known -> current != null && known.any { it.id == current.id } }
                     ?: state?.allMeta?.filterIsInstance<ResultEpisode>().orEmpty()
-            }, ::summaryIsOpen, playerPanel == null, ::closeSummary)
+            }, ::summaryIsOpen, playerPanel == null, playerPanel?.summaryActionStyle(), ::closeSummary)
             summaryPanel = panel
             try {
                 if (playerPanel != null) {

@@ -2,8 +2,9 @@ package com.hsp1020.elevate
 
 import android.graphics.Color
 import android.view.Gravity
-import android.view.ContextThemeWrapper
+import android.view.LayoutInflater
 import android.view.View
+import android.view.ViewGroup
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
@@ -35,6 +36,7 @@ internal class ElevateSummaryPanel(
     private val previousEpisodes: () -> List<ResultEpisode>,
     private val isOpen: () -> Boolean,
     standaloneHeader: Boolean,
+    syncButtonStyle: MaterialButton?,
     close: () -> Unit
 ) {
     private val ctx = fragment.requireContext()
@@ -74,7 +76,29 @@ internal class ElevateSummaryPanel(
         }, LinearLayout.LayoutParams(-2, -2).apply { marginStart = dp(4) })
         setOnClickListener { close() }
     }
-    private fun action(range: SummaryRange) = MaterialButton(ContextThemeWrapper(ctx, R.style.BlackButton)).apply {
+    // Copy the actual native sync action style. A theme wrapper alone can still
+    // resolve MaterialButton's default accent tint instead of BlackButton.
+    private val actionStyle = syncButtonStyle ?: LayoutInflater.from(ctx)
+        .inflate(R.layout.subtitle_offset, null, false)
+        .findViewById<MaterialButton>(R.id.reset_btt).apply {
+            // The standalone overlay needs only the style sample, not the inflated layout.
+            (parent as? ViewGroup)?.removeView(this)
+        }
+
+    private fun action(range: SummaryRange) = MaterialButton(actionStyle.context).apply {
+        backgroundTintList = actionStyle.backgroundTintList
+        rippleColor = actionStyle.rippleColor
+        strokeColor = actionStyle.strokeColor
+        strokeWidth = actionStyle.strokeWidth
+        shapeAppearanceModel = actionStyle.shapeAppearanceModel
+        setTextColor(actionStyle.textColors)
+        typeface = actionStyle.typeface
+        letterSpacing = actionStyle.letterSpacing
+        textScaleX = actionStyle.textScaleX
+        stateListAnimator = null
+        foreground = actionStyle.foreground?.constantState
+            ?.newDrawable(resources, context.theme)?.mutate()
+        tag = actionStyle.tag
         text = range.label
         if (range == SummaryRange.FULL) contentDescription = "Full, may contain spoilers"
         setTextSize(13f)
@@ -88,7 +112,6 @@ internal class ElevateSummaryPanel(
         insetBottom = 0
         setPadding(dp(4), 0, dp(4), 0)
         includeFontPadding = false
-        applyElevateNativeFont(bold = true)
         if (tv) isFocusable = true
         setOnClickListener { submit(range) }
     }
