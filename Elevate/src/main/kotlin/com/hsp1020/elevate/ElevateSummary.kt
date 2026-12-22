@@ -201,11 +201,14 @@ internal object ElevateSummary {
                     "and do not include events from the current or later episodes. " +
                     "Draw reasonable inferences supported by the supplied episode plots. Connect established events and character developments. " +
                     "Do not present uncertain actions, motives, character statuses or future events as facts. " +
-                    "Organize the recap into four short sections with headings in the requested language: " +
-                    "Story So Far: Key developments, well-supported relationships and consequences, and their causal connections across previous episodes. " +
-                    "Most Recently: The latest significant developments and outcomes. " +
-                    "Unresolved Threads: Outstanding conflicts, plans and questions supported by the previous episodes. " +
-                    "Current Character Status: The last known or reasonably inferred situation of each relevant character. " +
+                    "Use four short sections in order, with these heading labels: Story So Far; Most Recently; Unresolved Threads; Current Character Status. " +
+                    "Translate each heading label into the requested output language and put only that short localized heading on its own line. " +
+                    "All headings and explanatory text must be in the requested language. Do not reproduce the English labels unless English is requested. " +
+                    "The following are writing instructions, not heading or answer text. Never copy them verbatim or append them to a heading. " +
+                    "In the first section, describe key developments, well-supported relationships and consequences, and their causal connections across previous episodes. " +
+                    "In the second section, describe the latest significant developments and outcomes. " +
+                    "In the third section, describe outstanding conflicts, plans and questions supported by the previous episodes. " +
+                    "In the fourth section, describe the last known or reasonably inferred situation of each relevant character. " +
                     "Keep all four sections separate and in the specified order. Never merge or omit them. " +
                     "In Current Character Status, list each relevant character on a separate bullet in the format “• Character name: Current situation”. Use two or three sentences per character to connect recent significant events with their current circumstances. Be concise when evidence is limited. " +
                     "Do not display source episode numbers or evidence tables. " +
