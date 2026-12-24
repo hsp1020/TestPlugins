@@ -687,7 +687,22 @@ internal class ElevateSubtitleController(
             it.key.equals(name, ignoreCase = true)
         }?.value?.joinToString(",")?.take(100) ?: "-"
         val body = http.responseBody
-        val sample = body.copyOf(minOf(body.size, 4096)).toString(Charsets.UTF_8).lowercase()
+        // Cronet may expose compressed error bytes. Decode a bounded sample only.
+        val gzip = body.size >= 2 && body[0] == 0x1f.toByte() && body[1] == 0x8b.toByte()
+        val decoded = if (gzip) runCatching {
+            java.util.zip.GZIPInputStream(java.io.ByteArrayInputStream(body)).use { input ->
+                val output = java.io.ByteArrayOutputStream()
+                val buffer = ByteArray(1024)
+                while (output.size() < 16384) {
+                    val count = input.read(buffer, 0, minOf(buffer.size, 16384 - output.size()))
+                    if (count <= 0) break
+                    output.write(buffer, 0, count)
+                }
+                output.toByteArray()
+            }
+        }.getOrDefault(ByteArray(0)) else body.copyOf(minOf(body.size, 16384))
+        val bodyText = decoded.toString(Charsets.UTF_8)
+        val sample = bodyText.lowercase()
         val hint = when {
             sample.contains("expired") -> "expired"
             sample.contains("signature") -> "signature"
@@ -705,6 +720,37 @@ internal class ElevateSubtitleController(
             "responseHeaderNames=${responseHeaders.keys.filterNotNull().sorted().joinToString(",")} " +
             "server=${header("Server")} contentType=${header("Content-Type")} " +
             "cache=${header("X-Cache")} bodyBytes=${body.size} bodyHint=$hint")
+
+        if (http.responseCode == 403) {
+            val readable = bodyText.isNotBlank() &&
+                bodyText.count { it == '\uFFFD' || (it.isISOControl() && !it.isWhitespace()) } <
+                maxOf(1, bodyText.length / 20)
+            fun redact(value: String): String = value
+                .replace(Regex("""(?i)https?://[^\s<>"']+"""), "[url]")
+                .replace(Regex("""[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}"""), "[email]")
+                .replace(Regex("""\b(?:\d{1,3}\.){3}\d{1,3}\b"""), "[ip]")
+                .replace(Regex("""(?i)\b(?:[0-9a-f]{0,4}:){2,}[0-9a-f:]*\b"""), "[ip]")
+                .replace(Regex("""(?i)\b(?:token|signature|cookie|authorization|session|secret|api[_-]?key)\s*[:=]\s*\S+"""), "[redacted]")
+                .replace(Regex("""[A-Za-z0-9_+/=-]{32,}"""), "[redacted]")
+                .replace(Regex("""\s+"""), " ").trim()
+            fun visibleText(markup: String): String {
+                val clean = markup.replace(Regex("""(?is)<(script|style|noscript|svg|head)\b[^>]*>.*?</\1\s*>"""), " ")
+                return redact(androidx.core.text.HtmlCompat.fromHtml(
+                    clean, androidx.core.text.HtmlCompat.FROM_HTML_MODE_LEGACY
+                ).toString())
+            }
+            val title = if (readable) Regex("""(?is)<title\b[^>]*>(.*?)</title\s*>""")
+                .find(bodyText)?.groupValues?.get(1)?.let(::visibleText)?.take(200) ?: "-" else "-"
+            val excerpt = if (readable) visibleText(bodyText).take(1500) else "-"
+            val cfCode = Regex("""(?i)\b(?:error|code)[\s:]+(10\d{2}|11\d{2})\b""")
+                .find(excerpt)?.groupValues?.get(1) ?: "-"
+            android.util.Log.i("AnilifePlaybackTrace", "stage=PLAYER_HTTP_DETAIL " +
+                "reason=${redact(http.responseMessage.orEmpty()).take(100)} encoding=${header("Content-Encoding")} " +
+                "gzip=$gzip decodedBytes=${decoded.size} readable=$readable " +
+                "cfRay=${header("CF-Ray")} cfMitigated=${header("CF-Mitigated")} " +
+                "date=${header("Date")} cfCode=$cfCode title=$title")
+            android.util.Log.i("AnilifePlaybackTrace", "stage=PLAYER_HTTP_BODY text=$excerpt")
+        }
     }
 
     // Only the current HTTP subtitle owns a native error subscription.
