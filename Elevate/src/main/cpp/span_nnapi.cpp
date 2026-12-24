@@ -49,6 +49,24 @@ struct Reader {
     uint32_t u(){uint32_t v;std::memcpy(&v,take(4),4);return v;}
     std::vector<uint32_t> vec(uint32_t n){if(n>1024)throw std::runtime_error("Graph count");std::vector<uint32_t> v;v.reserve(n);while(n--)v.push_back(u());return v;}
 };
+// Diagnose normal loader access only; never invoke a vendor RPC or change its namespace.
+void probeQualcommTransport() {
+    const char* paths[]={"libcdsprpc.so","/vendor/lib64/libcdsprpc.so"};
+    for(const char* path:paths){
+        (void)dlerror();
+        void* handle=dlopen(path,RTLD_NOW|RTLD_LOCAL);
+        if(!handle){
+            const char* error=dlerror();
+            __android_log_print(ANDROID_LOG_WARN,"ElevateSPAN","QNN_TRANSPORT_LOAD path=%s success=false error=%s",path,error?error:"unknown");
+            continue;
+        }
+        (void)dlerror();
+        const bool rpcSymbol=dlsym(handle,"remote_handle64_open")!=nullptr;
+        __android_log_print(ANDROID_LOG_INFO,"ElevateSPAN","QNN_TRANSPORT_LOAD path=%s success=true remote_handle64_open=%d",path,rpcSymbol?1:0);
+        dlclose(handle);
+        return;
+    }
+}
 void build(Session& s) {
     Reader r{s.weights};
     if(std::memcmp(r.take(4),"SPAN",4)!=0||r.u()!=1||r.u()!=T) throw std::runtime_error("Invalid SPAN model");
@@ -77,22 +95,41 @@ void build(Session& s) {
     check(ANeuralNetworksModel_identifyInputsAndOutputs(s.model,1,&input,1,&output),"io");
     check(ANeuralNetworksModel_relaxComputationFloat32toFloat16(s.model,true),"fp16");
     check(ANeuralNetworksModel_finish(s.model),"finish");
-    uint32_t n=0;check(ANeuralNetworks_getDeviceCount(&n),"devices");
+    uint32_t n=0;
+    const int countCode=ANeuralNetworks_getDeviceCount(&n);
+    __android_log_print(ANDROID_LOG_INFO,"ElevateSPAN","DEVICE_COUNT count=%u code=%d",n,countCode);
+    if(countCode!=ANEURALNETWORKS_NO_ERROR){probeQualcommTransport();check(countCode,"devices");}
     const ANeuralNetworksDevice* selected=nullptr;
     for(uint32_t i=0;i<n;i++){
-        ANeuralNetworksDevice* d=nullptr; int32_t type=0; const char* name=nullptr;
-        if(ANeuralNetworks_getDevice(i,&d)||ANeuralNetworksDevice_getType(d,&type))continue;
-        ANeuralNetworksDevice_getName(d,&name);
-        __android_log_print(ANDROID_LOG_INFO,"ElevateSPAN","DEVICE name=%s type=%d",name?name:"?",type);
-        if(type!=ANEURALNETWORKS_DEVICE_ACCELERATOR)continue;
+        ANeuralNetworksDevice* d=nullptr; int32_t type=0; const char* name=nullptr; const char* version=nullptr;
+        int64_t featureLevel=0;
+        const int deviceCode=ANeuralNetworks_getDevice(i,&d);
+        if(deviceCode!=ANEURALNETWORKS_NO_ERROR||!d){
+            __android_log_print(ANDROID_LOG_WARN,"ElevateSPAN","DEVICE_QUERY_ERROR index=%u stage=getDevice code=%d",i,deviceCode);
+            continue;
+        }
+        const int typeCode=ANeuralNetworksDevice_getType(d,&type);
+        const int nameCode=ANeuralNetworksDevice_getName(d,&name);
+        const int versionCode=ANeuralNetworksDevice_getVersion(d,&version);
+        const int featureCode=ANeuralNetworksDevice_getFeatureLevel(d,&featureLevel);
+        __android_log_print(ANDROID_LOG_INFO,"ElevateSPAN","DEVICE index=%u name=%s type=%d version=%s feature=%lld typeCode=%d nameCode=%d versionCode=%d featureCode=%d",
+            i,name?name:"?",type,version?version:"?",static_cast<long long>(featureLevel),typeCode,nameCode,versionCode,featureCode);
+        if(typeCode!=ANEURALNETWORKS_NO_ERROR||type!=ANEURALNETWORKS_DEVICE_ACCELERATOR||selected)continue;
         const ANeuralNetworksDevice* candidate=d;
         std::unique_ptr<bool[]> supported(new bool[operations]{});
-        if(ANeuralNetworksModel_getSupportedOperationsForDevices(s.model,&candidate,1,supported.get()))continue;
+        const int supportCode=ANeuralNetworksModel_getSupportedOperationsForDevices(s.model,&candidate,1,supported.get());
+        if(supportCode!=ANEURALNETWORKS_NO_ERROR){
+            __android_log_print(ANDROID_LOG_WARN,"ElevateSPAN","DEVICE_SUPPORT_ERROR index=%u name=%s code=%d",i,name?name:"?",supportCode);
+            continue;
+        }
         unsigned count=0;for(unsigned j=0;j<operations;j++)count+=supported[j]?1:0;
         __android_log_print(ANDROID_LOG_INFO,"ElevateSPAN","DEVICE_SUPPORT name=%s supported=%u total=%u",name?name:"?",count,operations);
-        if(count==operations){selected=d;break;}
+        if(count==operations)selected=d;
     }
-    if(!selected)throw std::runtime_error("No accelerator supports entire SPAN graph");
+    if(!selected){
+        probeQualcommTransport();
+        throw std::runtime_error("No accelerator supports entire SPAN graph");
+    }
     check(ANeuralNetworksCompilation_createForDevices(s.model,&selected,1,&s.compilation),"compile");
     check(ANeuralNetworksCompilation_setPreference(s.compilation,ANEURALNETWORKS_PREFER_SUSTAINED_SPEED),"preference");
     const auto start=Clock::now();
@@ -119,7 +156,10 @@ Java_com_hsp1020_elevate_SpanNative_create(JNIEnv* env,jobject,jbyteArray data){
         s->weights.resize(n);env->GetByteArrayRegion(data,0,n,reinterpret_cast<jbyte*>(s->weights.data()));
         if(env->ExceptionCheck())return 0;
         build(*s);return reinterpret_cast<jlong>(s.release());
-    }catch(const std::exception& e){env->ThrowNew(env->FindClass("java/lang/IllegalStateException"),e.what());return 0;}
+    }catch(const std::exception& e){
+        __android_log_print(ANDROID_LOG_WARN,"ElevateSPAN","NATIVE_INIT_ERROR %s",e.what());
+        env->ThrowNew(env->FindClass("java/lang/IllegalStateException"),e.what());return 0;
+    }
 }
 extern "C" JNIEXPORT jdouble JNICALL
 Java_com_hsp1020_elevate_SpanNative_estimateMs(JNIEnv*,jobject,jlong handle,jint w,jint h){
