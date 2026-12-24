@@ -16,6 +16,7 @@ import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceError
+import android.graphics.Bitmap
 import android.util.Log
 import java.net.URI
 import java.net.URLDecoder
@@ -74,9 +75,6 @@ class MovieKing : MainAPI() {
         object LoadFailed : SessionResult()
     }
 
-    // evaluateJavascript wraps the JS return value in JSON quotes when the JS
-    // returns a string (e.g. JSON.stringify(...)). If it returns an object,
-    // evaluateJavascript returns the object JSON directly. Handle both.
     private fun parseJsJsonObject(raw: String?): JSONObject? {
         if (raw == null) return null
         return try {
@@ -87,6 +85,18 @@ class MovieKing : MainAPI() {
             }
         } catch (e: Exception) {
             null
+        }
+    }
+
+    // Strict URL match (ignores trailing slash, fragment, encoding differences).
+    private fun isMatchingUrl(currentUrl: String, expectedUrl: String): Boolean {
+        val curNoFrag = currentUrl.substringBefore("#").trimEnd('/')
+        val expNoFrag = expectedUrl.substringBefore("#").trimEnd('/')
+        if (curNoFrag == expNoFrag) return true
+        return try {
+            URLDecoder.decode(curNoFrag, "UTF-8") == URLDecoder.decode(expNoFrag, "UTF-8")
+        } catch (e: Exception) {
+            false
         }
     }
 
@@ -122,6 +132,19 @@ class MovieKing : MainAPI() {
                     val result = withTimeoutOrNull(timeoutMs) {
                         suspendCancellableCoroutine<SessionResult> { cont ->
                             var completed = false
+                            // If the WebView is ALREADY displaying the target URL
+                            // (e.g. repeated request to the same URL), we can start
+                            // polling immediately. Otherwise we must wait for
+                            // onPageStarted for the target URL — otherwise the poll
+                            // sees the PREVIOUS page's content (stale) and extracts
+                            // the wrong HTML for this request.
+                            val initialViewUrl = view.url
+                            var pageStarted = if (initialViewUrl.isNullOrBlank() || initialViewUrl == "about:blank") {
+                                false
+                            } else {
+                                isMatchingUrl(initialViewUrl, url)
+                            }
+                            var waitLogged = false
                             lateinit var poll: Runnable
 
                             fun finish(r: SessionResult) {
@@ -132,6 +155,12 @@ class MovieKing : MainAPI() {
                             }
 
                             fun extractHtmlAndFinish() {
+                                val curUrl = view.url
+                                if (curUrl == null || !isMatchingUrl(curUrl, url)) {
+                                    trace("WEB_EXTRACT_WRONG_URL", "current=${traceHost(curUrl)} expected=${traceHost(url)}")
+                                    finish(SessionResult.ChallengeStuck)
+                                    return
+                                }
                                 try {
                                     view.evaluateJavascript("document.documentElement.outerHTML") { htmlJson ->
                                         if (completed || !cont.isActive) return@evaluateJavascript
@@ -139,14 +168,14 @@ class MovieKing : MainAPI() {
                                             JSONTokener(htmlJson).nextValue() as? String ?: ""
                                         } catch (e: Exception) { "" }
                                         if (html.isNotBlank()) {
-                                            trace("WEB_HTML_OK", "host=${traceHost(view.url ?: url)} length=${html.length}")
+                                            trace("WEB_HTML_OK", "host=${traceHost(curUrl)} length=${html.length}")
                                             finish(SessionResult.Success(FetchedPage(
-                                                url = view.url ?: url,
+                                                url = curUrl,
                                                 code = 200,
                                                 text = html
                                             )))
                                         } else {
-                                            trace("WEB_HTML_EMPTY", "host=${traceHost(view.url ?: url)}")
+                                            trace("WEB_HTML_EMPTY", "host=${traceHost(curUrl)}")
                                             finish(SessionResult.LoadFailed)
                                         }
                                     }
@@ -159,6 +188,22 @@ class MovieKing : MainAPI() {
                             poll = object : Runnable {
                                 override fun run() {
                                     if (completed || !cont.isActive) return
+                                    // Gate 1: target URL must have started loading.
+                                    if (!pageStarted) {
+                                        if (!waitLogged) {
+                                            trace("WEB_POLL_WAIT_START", "current=${traceHost(view.url)} expected=${traceHost(url)}")
+                                            waitLogged = true
+                                        }
+                                        handler.postDelayed(this, 200L)
+                                        return
+                                    }
+                                    // Gate 2: verify the WebView is actually displaying the
+                                    // target URL before trusting the DOM.
+                                    val curUrl = view.url
+                                    if (curUrl == null || !isMatchingUrl(curUrl, url)) {
+                                        handler.postDelayed(this, 300L)
+                                        return
+                                    }
                                     try {
                                         view.evaluateJavascript(
                                             """(function(){
@@ -215,10 +260,18 @@ class MovieKing : MainAPI() {
                             }
 
                             view.webViewClient = object : WebViewClient() {
+                                override fun onPageStarted(v: WebView?, startedUrl: String?, favicon: Bitmap?) {
+                                    trace("WEB_PAGE_STARTED", "host=${traceHost(startedUrl)}")
+                                    // Only accept a page-start that matches the target URL.
+                                    pageStarted = startedUrl?.let { isMatchingUrl(it, url) } ?: false
+                                    super.onPageStarted(v, startedUrl, favicon)
+                                }
                                 override fun onPageFinished(v: WebView?, finishedUrl: String?) {
                                     trace("WEB_PAGE_FINISHED", "host=${traceHost(finishedUrl)}")
-                                    handler.removeCallbacks(poll)
-                                    handler.post(poll)
+                                    if (pageStarted) {
+                                        handler.removeCallbacks(poll)
+                                        handler.post(poll)
+                                    }
                                 }
                                 override fun onReceivedError(v: WebView?, request: WebResourceRequest?, error: WebResourceError?) {
                                     if (request?.isForMainFrame == true) {
@@ -228,7 +281,7 @@ class MovieKing : MainAPI() {
                                 }
                             }
                             view.loadUrl(url)
-                            handler.postDelayed(poll, 750L)
+                            handler.postDelayed(poll, 300L)
                         }
                     }
 
@@ -241,6 +294,20 @@ class MovieKing : MainAPI() {
                     trace("WEB_TIMEOUT", "host=${traceHost(url)} elapsedMs=$elapsed")
                     val fallback = withTimeoutOrNull(3000L) {
                         suspendCancellableCoroutine<SessionResult> { cont2 ->
+                            // Fallback must ALSO verify URL match — otherwise we'd
+                            // extract stale HTML from a previous page and return
+                            // wrong content.
+                            val curUrl = view.url
+                            if (curUrl == null || curUrl.isBlank() || curUrl == "about:blank") {
+                                trace("WEB_FALLBACK_NO_URL")
+                                cont2.resume(SessionResult.LoadFailed)
+                                return@suspendCancellableCoroutine
+                            }
+                            if (!isMatchingUrl(curUrl, url)) {
+                                trace("WEB_FALLBACK_WRONG_URL", "current=${traceHost(curUrl)} expected=${traceHost(url)}")
+                                cont2.resume(SessionResult.ChallengeStuck)
+                                return@suspendCancellableCoroutine
+                            }
                             try {
                                 view.evaluateJavascript(
                                     """(function(){
@@ -267,9 +334,9 @@ class MovieKing : MainAPI() {
                                             JSONTokener(htmlJson).nextValue() as? String ?: ""
                                         } catch (e: Exception) { "" }
                                         if (html.isNotBlank()) {
-                                            trace("WEB_FALLBACK_OK", "host=${traceHost(view.url ?: url)} length=${html.length}")
+                                            trace("WEB_FALLBACK_OK", "host=${traceHost(curUrl)} length=${html.length}")
                                             cont2.resume(SessionResult.Success(FetchedPage(
-                                                url = view.url ?: url, code = 200, text = html
+                                                url = curUrl, code = 200, text = html
                                             )))
                                         } else {
                                             cont2.resume(SessionResult.LoadFailed)
