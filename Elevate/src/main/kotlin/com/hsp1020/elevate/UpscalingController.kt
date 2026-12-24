@@ -103,6 +103,8 @@ internal class UpscalingController(private val application: Application, private
         private val callbacks = ElevatePlayerCallbacks()
         var bridge: UpscalingBridge? = null
         private var currentPlayer: ExoPlayer? = null
+        private var hasNativeDimensions = false
+        private var awaitingChangedDimensions = false
         private var nativeFallback = false
         private var fallbackReason: String? = null
         private var button: MaterialButton? = null
@@ -133,6 +135,8 @@ internal class UpscalingController(private val application: Application, private
                         if (p !== currentPlayer) {
                             bridge?.stop()
                             bridge = null
+                            hasNativeDimensions = false
+                            awaitingChangedDimensions = false
                             currentPlayer = p
                             if (p != null) {
                                 if (hadPlayer) disabledForVideo = false
@@ -145,7 +149,9 @@ internal class UpscalingController(private val application: Application, private
                                     val display = UpscalingSize(surface?.width ?: 0, surface?.height ?: 0)
                                     if (UpscalingBridge.supportedRuntime()) {
                                         bridge = UpscalingBridge(root.context.applicationContext, resources,
-                                            assets, p, effectiveChoice(), display, {
+                                            assets, p, effectiveChoice(), display, { size ->
+                                            if (currentPlayer === p) repairChangedDimensions(size)
+                                        }, {
                                             if (currentPlayer === p) dialogRefresh?.invoke()
                                         }) { reason ->
                                             if (running && currentPlayer === p && !nativeFallback) fallbackToNative(reason, null)
@@ -168,12 +174,43 @@ internal class UpscalingController(private val application: Application, private
                             return@intercept null
                         }
                     }
-                    ElevatePlayerCallbacks.forward(delegate, method, args)
+                    val result = ElevatePlayerCallbacks.forward(delegate, method, args)
+                    if (method.name == "playerDimensionsLoaded" && args?.size == 2 &&
+                        bridge?.attached == true && !nativeFallback) {
+                        val width = args[0] as? Int ?: 0
+                        val height = args[1] as? Int ?: 0
+                        if (width > 0 && height > 0) {
+                            hasNativeDimensions = true
+                            awaitingChangedDimensions = false
+                        } else if (hasNativeDimensions) {
+                            // Track changes first reset Media3's reported size to UNKNOWN.
+                            // Do not infer a size or overwrite the native event.
+                            val state = currentPlayer?.playbackState
+                            awaitingChangedDimensions = state == androidx.media3.common.Player.STATE_BUFFERING ||
+                                state == androidx.media3.common.Player.STATE_READY
+                        }
+                    }
+                    result
                 }
             }
             addButton()
             if (button == null) root.post {
                 if (running && fragment.view === root && sessions[fragment] === this) addButton()
+            }
+        }
+
+        private fun repairChangedDimensions(size: UpscalingSize) {
+            // Restore only a label that the active native player reset during a real size switch.
+            if (!awaitingChangedDimensions || !running || nativeFallback ||
+                bridge?.attached != true || fragment.view !== root) return
+            awaitingChangedDimensions = false
+            try {
+                fragment.setPlayerDimen(size.width to size.height)
+                Log.i("ElevateUpscaling", "SOURCE_RESOLUTION_TRANSITION ${size.width}x${size.height}")
+            } catch (failure: Exception) {
+                Log.w("ElevateUpscaling", "Source resolution label unavailable", failure)
+            } catch (failure: LinkageError) {
+                Log.w("ElevateUpscaling", "Source resolution label incompatible", failure)
             }
         }
 
@@ -183,6 +220,8 @@ internal class UpscalingController(private val application: Application, private
             fallbackReason = "Not applied · Reopen video to retry"
             bridge?.stop()
             bridge = null
+            hasNativeDimensions = false
+            awaitingChangedDimensions = false
             Log.w("ElevateUpscaling", "Returning to native playback once: $reason", error)
             dialogRefresh?.invoke()
             root.post {
@@ -405,6 +444,8 @@ internal class UpscalingController(private val application: Application, private
             bridge?.stop()
             bridge = null
             currentPlayer = null
+            hasNativeDimensions = false
+            awaitingChangedDimensions = false
             removeButton()
         }
     }

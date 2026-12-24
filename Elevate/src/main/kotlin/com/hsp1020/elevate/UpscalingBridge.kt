@@ -45,6 +45,7 @@ internal class UpscalingBridge(
     private val player: ExoPlayer,
     choice: UpscalingChoice,
     display: UpscalingSize,
+    private val onInputSizeChanged: (UpscalingSize) -> Unit,
     private val onStatusChanged: () -> Unit,
     private val onStall: (String) -> Unit,
 ) {
@@ -111,6 +112,7 @@ internal class UpscalingBridge(
     private val pending = AtomicBoolean(false)
     private var renderer: MediaCodecVideoRenderer? = null
     private var selectedInput: UpscalingSize? = null
+    private var lastDecodedInput: UpscalingSize? = null
     private var lastChoice: UpscalingChoice? = null
     private var lastTarget: UpscalingSize? = null
     private var firstFrameSeen = false
@@ -285,6 +287,21 @@ internal class UpscalingBridge(
                         val result = if (args.isNullOrEmpty()) method.invoke(delegated) else method.invoke(delegated, *args)
                         when (method.name) {
                             "initialize", "onInputStreamChanged", "getInputSurface", "setOutputSurfaceInfo", "release" -> Log.i(TAG, "SINK_${method.name}_OK")
+                        }
+                        if (method.name == "onInputStreamChanged") {
+                            // Only report a real decoded size transition, not the initial stream.
+                            // Media3 supplies the cropped/rotation-adjusted input format here.
+                            val format = args?.firstOrNull { it is Format } as? Format
+                            if (format != null && format.width > 0 && format.height > 0) {
+                                val size = UpscalingSize(format.width, format.height)
+                                val previous = lastDecodedInput
+                                lastDecodedInput = size
+                                if (previous != null && previous != size) {
+                                    appHandler.post {
+                                        if (live.get() && installed.get()) onInputSizeChanged(size)
+                                    }
+                                }
+                            }
                         }
                         if (method.name == "handleInputFrame") {
                             if (!loggedInputAttempt) {
