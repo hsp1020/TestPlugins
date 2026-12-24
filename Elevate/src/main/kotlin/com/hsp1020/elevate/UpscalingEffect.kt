@@ -154,7 +154,7 @@ internal class UpscalingEffect(
                     GlUtil.checkGlError()
                     Log.i(TAG, "LUT_OK asset=${asset.asset} size=${asset.size}")
                 }
-                val floatIntermediates = choice.method !in setOf(UpscalingMethod.EWA, UpscalingMethod.SGSR)
+                val floatIntermediates = choice.method !in setOf(UpscalingMethod.EWA, UpscalingMethod.SGSR, UpscalingMethod.BICUBIC)
                 for ((index, slot) in candidate.slots.withIndex()) {
                     val texture = GlUtil.createTexture(slot.width, slot.height, floatIntermediates)
                     try {

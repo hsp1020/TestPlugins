@@ -11,6 +11,8 @@ import android.util.TypedValue
 import android.view.View
 import android.view.LayoutInflater
 import android.widget.LinearLayout
+import android.widget.FrameLayout
+import android.widget.ScrollView
 import android.widget.TextView
 import androidx.annotation.OptIn
 import androidx.appcompat.app.AlertDialog
@@ -312,29 +314,10 @@ internal class UpscalingController(private val application: Application, private
                 Log.e("ElevateUpscaling", "Native speed layout unavailable", it)
                 null
             }
-            // The native popup can be much narrower than the display (including on tablets).
-            // Use its XML width and the original button text/margins, not the display width alone.
-            val methods = UpscalingMethod.entries.toList()
-            val fullRow = nativeParts(methods.size) ?: return
-            val screenWidth = act.resources.displayMetrics.widthPixels
-            val nativeWidth = fullRow.root.layoutParams?.width?.takeIf { it > 0 } ?: screenWidth
-            val rowMargins = fullRow.row.layoutParams as? LinearLayout.LayoutParams
-            val margins = (rowMargins?.marginStart ?: 0) + (rowMargins?.marginEnd ?: 0)
-            val availableWidth = minOf(screenWidth, nativeWidth) - margins -
-                fullRow.root.paddingLeft - fullRow.root.paddingRight -
-                fullRow.row.paddingLeft - fullRow.row.paddingRight
-            val requiredWidth = methods.zip(fullRow.buttons).maxOf { (method, b) ->
-                val lp = b.layoutParams as LinearLayout.LayoutParams
-                maxOf(b.minWidth, b.paint.measureText(method.label).toInt() + 1 +
-                    b.compoundPaddingLeft + b.compoundPaddingRight) + lp.marginStart + lp.marginEnd
-            }
-            val fits = availableWidth / methods.size >= requiredWidth
-            val methodGroups = if (fits) listOf(methods) else listOf(methods.take(4), methods.drop(4))
-            val methodParts = if (fits) listOf(fullRow) else {
-                fullRow.buttons.drop(4).forEach(fullRow.row::removeView)
-                listOf(fullRow.copy(buttons = fullRow.buttons.take(4)), nativeParts(methodGroups.last().size) ?: return)
-            }
-            Log.i("ElevateUpscaling", "DIALOG_LAYOUT available=$availableWidth requiredPerButton=$requiredWidth rows=${methodGroups.map { it.size }}")
+            // Three consistent native button rows, also on narrow player popups.
+            val methodGroups = UpscalingMethod.entries.toList().chunked(3)
+            val methodParts = methodGroups.map { nativeParts(it.size) ?: return }
+            Log.i("ElevateUpscaling", "DIALOG_LAYOUT rows=${methodGroups.map { it.size }}")
             val modeFirst = nativeParts() ?: return
             val modeSecond = nativeParts() ?: return
             val quality = nativeParts() ?: return
@@ -417,7 +400,13 @@ internal class UpscalingController(private val application: Application, private
             }
             body.addView(quality.row)
             refresh()
-            val popup = AlertDialog.Builder(act, R.style.AlertDialogCustom).setView(body).create()
+            val scroll = ScrollView(act).apply {
+                layoutParams = body.layoutParams
+                isVerticalScrollBarEnabled = false
+                addView(body, FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT))
+            }
+            val popup = AlertDialog.Builder(act, R.style.AlertDialogCustom).setView(scroll).create()
             dialog = popup
             dialogRefresh = ::refresh
             popup.setOnDismissListener { dialogRefresh = null; dialog = null; act.hideSystemUI() }

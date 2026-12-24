@@ -17,13 +17,14 @@ internal enum class Anime4KQuality(val suffix: String, val label: String) {
 }
 internal enum class UpscalingMethod(val label: String, val description: String) {
     NONE("None", "Play without video enhancement."),
+    BICUBIC("Bicubic", "Light · Smooth, natural-looking scaling without additional sharpening. Suitable for movies and TV."),
     SGSR("SGSR", "Light · Mobile-optimized upscaling for performance and power efficiency."),
     FSR("FSR", "Light · Fast general-purpose upscaling for a sharper picture with low GPU overhead."),
     EWA("EWA", "Medium · EWA Lanczos Sharp provides natural-looking upscaling for movies and anime."),
     RAVU("RAVU", "Medium · Balanced detail enhancement with reduced halos around edges. Suitable for movies and anime."),
     FSRCNNX("FSRCNNX", "Heavy · High-quality detail reconstruction, particularly suitable for live-action movies."),
-    ANIME4K("Anime4K", "Variable · Restores anime line art and reduces blur and compression artifacts. GPU load varies by mode and quality."),
-    QUICKSRNET("QuickSRNet", "Experimental · Mobile AI upscaling for sharper images using the device’s supported NPU. Requires supported NPU hardware.")
+    QUICKSRNET("QuickSRNet", "Experimental · Mobile AI upscaling for sharper images using the device’s supported NPU. Requires supported NPU hardware."),
+    ANIME4K("Anime4K", "Variable · Restores anime line art and reduces blur and compression artifacts. GPU load varies by mode and quality.")
 }
 internal data class UpscalingChoice(
     val method: UpscalingMethod,
