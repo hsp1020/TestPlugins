@@ -186,12 +186,6 @@ internal class QuickSrNetUpscaler(
                     if (arch == null) throw e
                     Log.w(TAG, "NNAPI_UNAVAILABLE_TRY_QNN arch=$arch", e)
                 }
-                if (created != 0L && arch != null &&
-                    QuickSrNetNative.estimateMs(created, size.width, size.height) > 32.0) {
-                    Log.i(TAG, "NNAPI_TOO_SLOW_TRY_QNN arch=$arch")
-                    QuickSrNetNative.destroy(created)
-                    created = 0L
-                }
                 if (created == 0L) {
                     check(arch != null) { "QuickSRNet NPU unavailable" }
                     if (synchronized(lock) { closed }) return@execute
@@ -205,29 +199,21 @@ internal class QuickSrNetUpscaler(
                     check(created != 0L)
                 }
                 val estimate = QuickSrNetNative.estimateMs(created, size.width, size.height)
-                Log.i(TAG, "PREFLIGHT model=QuickSRNet-Small backend=$backend input=$size estimatedFrameMs=$estimate budgetMs=32")
-                // Allocate direct RGBA buffers off the GL thread only after preflight passes.
-                // Publish both together with the handle; playback never sees a partial setup.
-                val viable = estimate.isFinite() && estimate <= 32.0
+                Log.i(TAG, "PREFLIGHT model=QuickSRNet-Small backend=$backend input=$size estimatedFrameMs=$estimate performanceLimit=none")
+                // Allocate and physically touch the direct buffer pages on the worker,
+                // rather than faulting them in during the first video frame.
                 val allocationStart = System.nanoTime()
                 if (synchronized(lock) { closed }) return@execute
-                val preparedInput = if (viable) ByteBuffer.allocateDirect(size.width * size.height * 4)
-                    .order(ByteOrder.nativeOrder()) else null
-                val preparedOutput = if (viable) ByteBuffer.allocateDirect(size.width * size.height * 16)
-                    .order(ByteOrder.nativeOrder()) else null
-                if (viable) Log.i(TAG, "BUFFER_READY inputBytes=${preparedInput?.capacity()} outputBytes=${preparedOutput?.capacity()} allocationMs=${(System.nanoTime() - allocationStart) / 1_000_000.0}")
+                val preparedInput = prepareBuffer(4)
+                val preparedOutput = prepareBuffer(16)
+                Log.i(TAG, "BUFFER_READY inputBytes=${preparedInput.capacity()} outputBytes=${preparedOutput.capacity()} allocationMs=${(System.nanoTime() - allocationStart) / 1_000_000.0}")
                 synchronized(lock) {
                     if (!closed) {
-                        if (viable) {
-                            inputBuffer = preparedInput
-                            outputBuffer = preparedOutput
-                            handle = created
-                            created = 0
-                            status("Processing first frame")
-                        } else {
-                            failed = true
-                            status("QuickSRNet NPU too slow")
-                        }
+                        inputBuffer = preparedInput
+                        outputBuffer = preparedOutput
+                        handle = created
+                        created = 0
+                        status("Processing first frame")
                     }
                 }
             } catch (e: Exception) {
@@ -260,12 +246,23 @@ internal class QuickSrNetUpscaler(
         }
     }
 
+    private fun prepareBuffer(bytesPerPixel: Int): ByteBuffer {
+        val bytes = size.width.toLong() * size.height * bytesPerPixel
+        require(bytes in 1L..Int.MAX_VALUE.toLong()) { "QuickSRNet direct-buffer size unsupported" }
+        return ByteBuffer.allocateDirect(bytes.toInt()).order(ByteOrder.nativeOrder()).apply {
+            var offset = 0L
+            while (offset < bytes) {
+                put(offset.toInt(), 0.toByte())
+                offset += 4096L
+            }
+            put((bytes - 1).toInt(), 0.toByte())
+        }
+    }
+
     /** GL thread calls these only; close also occurs on the GL thread. */
     fun ready(): Boolean = !failed && synchronized(lock) { handle != 0L && !closed }
-    fun input(): ByteBuffer = inputBuffer ?: ByteBuffer.allocateDirect(size.width * size.height * 4)
-        .order(ByteOrder.nativeOrder()).also { inputBuffer = it }
-    fun output(): ByteBuffer = outputBuffer ?: ByteBuffer.allocateDirect(size.width * size.height * 16)
-        .order(ByteOrder.nativeOrder()).also { outputBuffer = it }
+    fun input(): ByteBuffer = checkNotNull(inputBuffer)
+    fun output(): ByteBuffer = checkNotNull(outputBuffer)
 
     fun process(): Boolean {
         if (!ready()) return false
@@ -275,9 +272,8 @@ internal class QuickSrNetUpscaler(
             QuickSrNetNative.process(handle, input(), output(), size.width, size.height)
         }
         val ms = (System.nanoTime() - start) / 1_000_000.0
-        if (result != 0 || ms > 40.0) {
-            fail(if (result == 1 || ms > 40.0) "QuickSRNet NPU too slow" else "QuickSRNet NPU processing failed",
-                "FRAME_SKIPPED code=$result inferenceMs=$ms")
+        if (result != 0) {
+            fail("QuickSRNet NPU processing failed", "FRAME_FAILED code=$result inferenceMs=$ms")
             return false
         }
         if (!reported) {
@@ -300,7 +296,6 @@ internal class QuickSrNetUpscaler(
         if (frameCount % 60 == 0) {
             Log.i(TAG, "PERF frames=$frameCount avgMs=${totalFrameMs / frameCount} maxMs=$maxFrameMs")
         }
-        if (totalMs > 41.7) fail("QuickSRNet NPU too slow", "FRAME_BUDGET_EXCEEDED totalMs=$totalMs")
     }
 
     fun fail(reason: String, detail: String) {

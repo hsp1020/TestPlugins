@@ -23,7 +23,7 @@ internal enum class UpscalingMethod(val label: String, val description: String) 
     RAVU("RAVU", "Medium · Balanced detail enhancement with reduced halos around edges. Suitable for movies and anime."),
     FSRCNNX("FSRCNNX", "Heavy · High-quality detail reconstruction, particularly suitable for live-action movies."),
     ANIME4K("Anime4K", "Variable · Restores anime line art and reduces blur and compression artifacts. GPU load varies by mode and quality."),
-    QUICKSRNET("QuickSRNet", "Experimental · Mobile AI upscaling for sharper images using the device’s supported NPU. Bypasses on unsupported or slow hardware.")
+    QUICKSRNET("QuickSRNet", "Experimental · Mobile AI upscaling for sharper images using the device’s supported NPU. Requires supported NPU hardware.")
 }
 internal data class UpscalingChoice(
     val method: UpscalingMethod,

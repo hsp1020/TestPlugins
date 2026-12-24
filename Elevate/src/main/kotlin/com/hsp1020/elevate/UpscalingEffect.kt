@@ -94,7 +94,7 @@ internal class UpscalingEffect(
         private var quickSrNetReadTarget: Target? = null
         private var quickSrNetOutputTexture = 0
         private var quickSrNetOutputSize: UpscalingSize? = null
-        private var quickSrNetTimingReported = false
+        private var quickSrNetTimingFrames = 0
 
         override fun configure(inputWidth: Int, inputHeight: Int): Size {
             releaseChain()
@@ -118,10 +118,10 @@ internal class UpscalingEffect(
                         status("No upscale needed")
                         return Size(inputWidth, inputHeight)
                     }
-                    // Bound RGB readback/output buffers even on unusually large tracks.
+                    // Respect only real texture and Java direct-buffer capacity limits.
                     val max = IntArray(1)
                     GLES20.glGetIntegerv(GLES20.GL_MAX_TEXTURE_SIZE, max, 0)
-                    if (input.width.toLong() * input.height > 1920L * 1080 ||
+                    if (input.width.toLong() * input.height * 16 > Int.MAX_VALUE.toLong() ||
                         input.width * 2L > max[0] || input.height * 2L > max[0] ||
                         target.width > max[0] || target.height > max[0]) {
                         status("QuickSRNet resolution unsupported")
@@ -274,7 +274,7 @@ internal class UpscalingEffect(
             val processor = quickSrNet ?: return null
             if (!processor.ready()) return null
             val stageStart = System.nanoTime()
-            val reportTiming = !quickSrNetTimingReported
+            val reportTiming = quickSrNetTimingFrames < 3 || (quickSrNetTimingFrames + 1) % 60 == 0
             try {
                 val target = quickSrNetReadTarget ?: run {
                     val texture = GlUtil.createTexture(input.width, input.height, false)
@@ -305,15 +305,17 @@ internal class UpscalingEffect(
                     return null
                 }
                 val nativeMs = (System.nanoTime() - nativeStartedAt) / 1_000_000.0
-                val uploadStartedAt = System.nanoTime()
+                val textureStartedAt = System.nanoTime()
                 if (quickSrNetOutputTexture == 0) quickSrNetOutputTexture = GlUtil.createTexture(input.width * 2, input.height * 2, false)
+                val uploadStartedAt = System.nanoTime()
+                val textureCreateMs = (uploadStartedAt - textureStartedAt) / 1_000_000.0
                 GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, quickSrNetOutputTexture)
                 GLES20.glTexSubImage2D(GLES20.GL_TEXTURE_2D, 0, 0, 0, input.width * 2, input.height * 2,
                     GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, processor.output().apply { clear() })
                 GlUtil.checkGlError()
+                quickSrNetTimingFrames++
                 if (reportTiming) {
-                    quickSrNetTimingReported = true
-                    Log.i("ElevateQuickSRNet", "GL_TIMING success=true setupMs=${(readStartedAt - stageStart) / 1_000_000.0} readbackMs=$readMs nativeMs=$nativeMs uploadMs=${(System.nanoTime() - uploadStartedAt) / 1_000_000.0}")
+                    Log.i("ElevateQuickSRNet", "GL_TIMING frame=$quickSrNetTimingFrames success=true setupMs=${(readStartedAt - stageStart) / 1_000_000.0} readbackMs=$readMs nativeMs=$nativeMs textureCreateMs=$textureCreateMs uploadMs=${(System.nanoTime() - uploadStartedAt) / 1_000_000.0}")
                 }
                 return quickSrNetOutputTexture
             } catch (e: Exception) {
@@ -349,7 +351,7 @@ internal class UpscalingEffect(
             quickSrNet?.close()
             quickSrNet = null
             quickSrNetOutputSize = null
-            quickSrNetTimingReported = false
+            quickSrNetTimingFrames = 0
             releaseQuickSrNetTextures()
             plan = null
             programs.forEach { runCatching { it.program.delete() } }

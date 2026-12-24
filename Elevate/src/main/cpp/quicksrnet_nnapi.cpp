@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <dlfcn.h>
 #include <memory>
 #include <stdexcept>
@@ -41,10 +42,6 @@ struct Session {
         ANeuralNetworksExecution* e=nullptr;
         check(ANeuralNetworksExecution_create(compilation,&e),"execution");
         std::unique_ptr<ANeuralNetworksExecution,decltype(&ANeuralNetworksExecution_free)> guard(e,ANeuralNetworksExecution_free);
-        // API 30+ supports a best-effort execution deadline; keep API 29 linkage clean.
-        using TimeoutFn = int (*)(ANeuralNetworksExecution*, uint64_t);
-        static auto timeout = reinterpret_cast<TimeoutFn>(dlsym(RTLD_DEFAULT,"ANeuralNetworksExecution_setTimeout"));
-        if(timeout) (void)timeout(e,40'000'000ULL);
         check(ANeuralNetworksExecution_setInput(e,0,nullptr,input.data(),input.size()),"input");
         check(ANeuralNetworksExecution_setOutput(e,0,nullptr,output.data(),output.size()),"output");
         check(ANeuralNetworksExecution_compute(e),"compute");
@@ -216,7 +213,7 @@ Java_com_hsp1020_elevate_QuickSrNetNative_createQnn(JNIEnv* env,jobject,jbyteArr
 extern "C" JNIEXPORT jdouble JNICALL
 Java_com_hsp1020_elevate_QuickSrNetNative_estimateMs(JNIEnv*,jobject,jlong handle,jint w,jint h){
     auto s=reinterpret_cast<Session*>(handle);
-    if(!s||w<=0||h<=0||w>4096||h>4096)return 1e9;
+    if(!s||w<=0||h<=0||int64_t(w)*h>std::numeric_limits<int32_t>::max()/16)return 1e9;
     const unsigned count=tiles(w,h);
     __android_log_print(ANDROID_LOG_INFO,"ElevateQuickSRNet","ESTIMATE size=%dx%d tiles=%u tileMs=%.2f margin=%u",w,h,count,s->tileMs,M);
     return s->tileMs*count;
@@ -226,9 +223,11 @@ Java_com_hsp1020_elevate_QuickSrNetNative_process(JNIEnv* env,jobject,jlong hand
     auto s=reinterpret_cast<Session*>(handle);
     auto src=static_cast<const uint8_t*>(env->GetDirectBufferAddress(srcBuf));
     auto dst=static_cast<uint8_t*>(env->GetDirectBufferAddress(dstBuf));
-    if(!s||!src||!dst||w<1||h<1||w>4096||h>4096||
-       env->GetDirectBufferCapacity(srcBuf)<int64_t(w)*h*4||
-       env->GetDirectBufferCapacity(dstBuf)<int64_t(w)*h*16)return -1;
+    if(!s||!src||!dst||w<1||h<1)return -1;
+    const int64_t pixels=int64_t(w)*h;
+    if(pixels>std::numeric_limits<int32_t>::max()/16||
+       env->GetDirectBufferCapacity(srcBuf)<pixels*4||
+       env->GetDirectBufferCapacity(dstBuf)<pixels*16)return -1;
     const auto start=Clock::now();
     const uint32_t frame=++s->frames;
     double packMs=0,runMs=0,unpackMs=0;
@@ -256,11 +255,9 @@ Java_com_hsp1020_elevate_QuickSrNetNative_process(JNIEnv* env,jobject,jlong hand
                 quicksrnet_pixels::packRow(rgba,pixelsIn.data(),size_t(y)*T,plane,columns,planar);
             }
             const double tilePack=elapsed(packStart);packMs+=tilePack;
-            if(elapsed(start)>40.)return report(1,"pack");
             const auto runStart=Clock::now();
             s->run();++ran;
             const double tileRun=elapsed(runStart);runMs+=tileRun;
-            if(elapsed(start)>40.)return report(1,"npu");
             const auto unpackStart=Clock::now();
             const int x1=std::min(w,x0+int(CORE)),y1=std::min(h,y0+int(CORE));
             for(int y=y0;y<y1;++y){
@@ -272,7 +269,6 @@ Java_com_hsp1020_elevate_QuickSrNetNative_process(JNIEnv* env,jobject,jlong hand
             const double tileUnpack=elapsed(unpackStart);unpackMs+=tileUnpack;++completed;
             if(frame==1)__android_log_print(ANDROID_LOG_INFO,"ElevateQuickSRNet",
                 "TILE_TIMING index=%u/%u packMs=%.2f npuMs=%.2f unpackMs=%.2f",completed,tiles(w,h),tilePack,tileRun,tileUnpack);
-            if(elapsed(start)>40.)return report(1,"unpack");
         }
         return report(0,"complete");
     }catch(const std::exception& e){
