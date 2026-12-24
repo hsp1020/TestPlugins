@@ -75,9 +75,10 @@ class MovieKing : MainAPI() {
     private fun diagnosticTitle(title: String?): String =
         title.orEmpty().take(100).replace(Regex("[\\p{Cntrl}]"), " ")
 
-    // One bounded observational WebView load for an empty catalog response.
-    // It does not export page data or authentication state to the HTTP client,
-    // except when it observes that a Korean "browser check" page was cleared.
+    // Bounded WebView load for an empty catalog response.
+    // Observes the page and, when it detects that a Korean "browser check"
+    // page was cleared, harvests its cookies into the global sessionCookies
+    // so the HTTP client can reuse them. No other page data is exported.
     private fun startHomeWebDiagnostic(url: String) {
         val context = CloudStreamApp.context ?: return
         if (!homeWebDiagnosticStarted.compareAndSet(false, true)) return
@@ -419,8 +420,17 @@ class MovieKing : MainAPI() {
                     }
                     isDomainChecked = true; return@withLock
                 }
+
+                // HTTP 200 확인 화면이 그대로 돌아온 경우 브루트포스 금지.
+                // 도메인은 살아 있고 챌린지만 남은 상태이므로 isDomainChecked만 세우고 종료.
+                if (isChallenge(res.text, res.code)) {
+                    trace("DOMAIN_CHECK_CHALLENGE",
+                        "host=${traceHost(currentMainUrl)} code=${res.code} bodyLength=${res.text.length}")
+                    isDomainChecked = true; return@withLock
+                }
             } catch (e: WafChallengeException) {
-                trace("DOMAIN_CHECK_ERROR", "type=${e.javaClass.simpleName}")
+                trace("DOMAIN_CHECK_CHALLENGE",
+                    "host=${traceHost(currentMainUrl)} type=${e.javaClass.simpleName}")
                 // 확인 화면은 도메인이 사라졌다는 증거가 아니다.
                 isDomainChecked = true
                 return@withLock
