@@ -5,6 +5,7 @@ import kotlin.math.roundToInt
 
 // Usage descriptions adapted from bloc97/Anime4K v4 advanced guide.
 internal enum class Anime4KMode(val label: String, val restore: String?, val denoise: Boolean, val secondRestore: String?, val description: String) {
+    NONE("None", null, false, null, "Disable Anime4K for this video."),
     A("A", "restore_cnn", false, null, "For most 1080p and older blurred anime. Restores degraded lines and reduces compression artifacts."),
     B("B", "restore_cnn_soft", false, null, "For most 720p or downsampled anime. Softer restoration reduces ringing and aliasing."),
     C("C", null, true, null, "For clean images and anime downsampled to 480p. Upscaling with denoising."),
@@ -98,6 +99,7 @@ internal object Anime4KPlan {
 
     fun build(input: Anime4KSize, display: Anime4KSize, choice: Anime4KChoice,
               read: (String) -> String): Plan {
+        if (choice.mode == Anime4KMode.NONE) return Plan(emptyList(), emptyList(), -1, input, input)
         val target = displayTarget(input, display)
         val canUpscale = target.width.toDouble() / input.width > 1.2 &&
             target.height.toDouble() / input.height > 1.2

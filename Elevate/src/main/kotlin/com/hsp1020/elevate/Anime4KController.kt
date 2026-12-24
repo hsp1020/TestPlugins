@@ -41,14 +41,14 @@ internal class Anime4KController(private val application: Application, private v
     private var running = false
 
     private fun choice(): Anime4KChoice {
-        val mode = runCatching { Anime4KMode.valueOf(prefs.getString("ANIME4K_MODE", "A") ?: "A") }.getOrDefault(Anime4KMode.A)
+        val mode = runCatching { Anime4KMode.valueOf(prefs.getString("ANIME4K_MODE", "A") ?: "A") }.getOrDefault(Anime4KMode.A).takeUnless { it == Anime4KMode.NONE } ?: Anime4KMode.A
         val quality = runCatching { Anime4KQuality.valueOf(prefs.getString("ANIME4K_QUALITY", "FAST") ?: "FAST") }.getOrDefault(Anime4KQuality.FAST)
         return Anime4KChoice(mode, quality)
     }
     private fun select(choice: Anime4KChoice) {
         Log.i("ElevateAnime4K", "PRESET_SELECTED mode=${choice.mode} quality=${choice.quality}")
         prefs.edit().putString("ANIME4K_MODE", choice.mode.name).putString("ANIME4K_QUALITY", choice.quality.name).apply()
-        sessions.values.forEach { it.bridge?.change(choice) }
+        sessions.values.forEach { it.bridge?.change(it.effectiveChoice()) }
     }
 
     private val nativeSettings = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
@@ -108,6 +108,17 @@ internal class Anime4KController(private val application: Application, private v
         private var nextLeft = View.NO_ID
         private var dialog: AlertDialog? = null
         private var dialogRefresh: (() -> Unit)? = null
+        private var disabledForVideo = false
+        private var hadPlayer = false
+
+        fun effectiveChoice(): Anime4KChoice = choice().let { if (disabledForVideo) it.copy(mode = Anime4KMode.NONE) else it }
+        private fun selectMode(mode: Anime4KMode) {
+            disabledForVideo = mode == Anime4KMode.NONE
+            if (disabledForVideo) {
+                Log.i("ElevateAnime4K", "VIDEO_PRESET_NONE")
+                bridge?.change(effectiveChoice())
+            } else select(choice().copy(mode = mode))
+        }
 
         fun bind() {
             val host = ElevatePlayerCallbacks.hostOf(fragment)
@@ -119,6 +130,10 @@ internal class Anime4KController(private val application: Application, private v
                             bridge?.stop()
                             bridge = null
                             currentPlayer = p
+                            if (p != null) {
+                                if (hadPlayer) disabledForVideo = false
+                                hadPlayer = true
+                            }
                             if (p != null && !nativeFallback && running) {
                                 try {
                                     Log.i("ElevateAnime4K", "PLAYER_UPDATED fragment=${fragment.javaClass.simpleName}")
@@ -126,7 +141,7 @@ internal class Anime4KController(private val application: Application, private v
                                     val display = Anime4KSize(surface?.width ?: 0, surface?.height ?: 0)
                                     if (Anime4KBridge.supportedRuntime()) {
                                         bridge = Anime4KBridge(root.context.applicationContext, resources,
-                                            assets, p, choice(), display, {
+                                            assets, p, effectiveChoice(), display, {
                                             if (currentPlayer === p) dialogRefresh?.invoke()
                                         }) { reason ->
                                             if (running && currentPlayer === p && !nativeFallback) fallbackToNative(reason, null)
@@ -232,20 +247,20 @@ internal class Anime4KController(private val application: Application, private v
             // check state, corner radius or window size.
             data class NativeParts(val root: LinearLayout, val label: TextView, val row: LinearLayout,
                                    val buttons: List<MaterialButton>)
-            fun nativeParts(): NativeParts? = runCatching {
+            fun nativeParts(count: Int = 3): NativeParts? = runCatching {
                 val body = LayoutInflater.from(act).inflate(R.layout.speed_dialog, null, false) as LinearLayout
                 val label = body.findViewById<TextView>(R.id.speed_text)
                 val row = body.findViewById<MaterialButton>(R.id.speed_25).parent as LinearLayout
                 val buttons = (0 until row.childCount).mapNotNull { row.getChildAt(it) as? MaterialButton }
-                require(buttons.size >= 3)
-                buttons.drop(3).forEach(row::removeView)
+                require(buttons.size >= count)
+                buttons.drop(count).forEach(row::removeView)
                 body.removeAllViews()
-                NativeParts(body, label, row, buttons.take(3))
+                NativeParts(body, label, row, buttons.take(count))
             }.getOrElse {
                 Log.e("ElevateAnime4K", "Native speed layout unavailable", it)
                 null
             }
-            val first = nativeParts() ?: return
+            val first = nativeParts(4) ?: return
             val second = nativeParts() ?: return
             val third = nativeParts() ?: return
             val info = nativeParts()?.label ?: return
@@ -253,8 +268,8 @@ internal class Anime4KController(private val application: Application, private v
             val modeButtons = linkedMapOf<Anime4KMode, MaterialButton>()
             val qualityButtons = linkedMapOf<Anime4KQuality, MaterialButton>()
             fun refresh() {
-                val selected = choice()
-                val status = bridge?.status ?: fallbackReason ?: "Reopen video to apply"
+                val selected = effectiveChoice()
+                val status = bridge?.status ?: if (selected.mode == Anime4KMode.NONE) "Disabled for this video" else fallbackReason ?: "Reopen video to apply"
                 first.label.text = status
                 info.text = "${selected.mode.label}: ${selected.mode.description}"
                 second.label.text = "Mode: ${selected.mode.label}"
@@ -279,9 +294,10 @@ internal class Anime4KController(private val application: Application, private v
             body.addView(first.label)
             addCompactLabel(info)
             addCompactLabel(second.label)
+            val modesByRow = listOf(Anime4KMode.entries.take(4), Anime4KMode.entries.drop(4))
             listOf(first, second).forEachIndexed { rowIndex, parts ->
-                Anime4KMode.entries.chunked(3)[rowIndex].zip(parts.buttons).forEach { (mode, button) ->
-                    preset(button, mode.label) { select(choice().copy(mode = mode)) }
+                modesByRow[rowIndex].zip(parts.buttons).forEach { (mode, button) ->
+                    preset(button, mode.label) { selectMode(mode) }
                     modeButtons[mode] = button
                 }
                 body.addView(parts.row)
@@ -292,13 +308,14 @@ internal class Anime4KController(private val application: Application, private v
                 qualityButtons[quality] = button
             }
             body.addView(third.row)
-            val rows = modeButtons.values.chunked(3) + listOf(qualityButtons.values.toList())
+            val rows = listOf(first.buttons, second.buttons, third.buttons)
             rows.forEachIndexed { rowIndex, row ->
                 row.forEachIndexed { column, b ->
                     b.nextFocusLeftId = row[(column - 1).coerceAtLeast(0)].id
                     b.nextFocusRightId = row[(column + 1).coerceAtMost(row.lastIndex)].id
-                    b.nextFocusUpId = rows[(rowIndex - 1).coerceAtLeast(0)][column].id
-                    b.nextFocusDownId = rows[(rowIndex + 1).coerceAtMost(rows.lastIndex)][column].id
+                    fun nearest(target: List<MaterialButton>) = target[((2 * column + 1) * target.size / (2 * row.size)).coerceAtMost(target.lastIndex)].id
+                    b.nextFocusUpId = nearest(rows[(rowIndex - 1).coerceAtLeast(0)])
+                    b.nextFocusDownId = nearest(rows[(rowIndex + 1).coerceAtMost(rows.lastIndex)])
                 }
             }
             refresh()
@@ -307,7 +324,7 @@ internal class Anime4KController(private val application: Application, private v
             dialogRefresh = ::refresh
             popup.setOnDismissListener { dialogRefresh = null; dialog = null; act.hideSystemUI() }
             popup.show()
-            modeButtons[choice().mode]?.requestFocus()
+            modeButtons[effectiveChoice().mode]?.requestFocus()
         }
 
         private fun removeButton() {

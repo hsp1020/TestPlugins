@@ -79,4 +79,14 @@ class Anime4KPlanTest {
             assertEquals(Anime4KSize(1280,720), plan.resultSize)
         }
     }
+    @Test fun noneNeverRunsRestorationOrUpscale() {
+        val source = Anime4KSize(1920,1080)
+        for (quality in Anime4KQuality.entries) {
+            val plan = Anime4KPlan.build(source, Anime4KSize(7680,4320),
+                Anime4KChoice(Anime4KMode.NONE, quality)) { error("None must not read any CNN shader") }
+            assertTrue(plan.passes.isEmpty())
+            assertTrue(plan.slots.isEmpty())
+            assertEquals(source, plan.output)
+        }
+    }
 }

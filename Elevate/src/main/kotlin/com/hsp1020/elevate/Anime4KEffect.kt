@@ -116,7 +116,11 @@ internal class Anime4KEffect(
                 }
                 Log.i(TAG, "GLSL_ALL_OK count=${programs.size}")
                 plan = candidate
-                status(if (candidate.passes.isEmpty()) "No upscale needed" else "Processing first frame")
+                status(when {
+                    choice.mode == Anime4KMode.NONE -> "Disabled for this video"
+                    candidate.passes.isEmpty() -> "No upscale needed"
+                    else -> "Processing first frame"
+                })
                 Log.i(TAG, "plan mode=${choice.mode} quality=${choice.quality} passes=${candidate.passes.size} " +
                     "in=${input.width}x${input.height} out=${candidate.output.width}x${candidate.output.height} textures=${targets.size}")
                 return Size(candidate.output.width, candidate.output.height)
