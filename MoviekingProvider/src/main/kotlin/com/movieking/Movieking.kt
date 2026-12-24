@@ -108,11 +108,11 @@ class MovieKing : MainAPI() {
                 val host = traceHost(view.url)
                 try {
                     view.evaluateJavascript(
-                        """(function(){var t=document.body?document.body.innerText:'';return JSON.stringify({ready:document.readyState,cards:document.querySelectorAll('.video-card').length,bodyLength:t.length,checking:/브라우저를 확인|잠시만 기다려|checking your browser|just a moment|please wait/i.test(t)});})()"""
+                        """(function(){var t=document.body?document.body.innerText:'';var checking=/브라우저를 확인|잠시만 기다려|checking your browser|just a moment|please wait/i.test(t);return JSON.stringify({ready:document.readyState,cards:document.querySelectorAll('.video-card').length,bodyLength:t.length,checking:checking,checkText:checking&&t.length<=200?t:null});})()"""
                     ) { result ->
                         if (!finished) {
                             snapshots++
-                            trace("WEB_DIAG_SNAPSHOT", "reason=$reason elapsedMs=$age host=$host title=$title result=${result?.take(250)}")
+                            trace("WEB_DIAG_SNAPSHOT", "reason=$reason elapsedMs=$age host=$host title=$title result=${result?.take(500)}")
                         }
                     }
                 } catch (e: Exception) {
@@ -524,6 +524,9 @@ class MovieKing : MainAPI() {
                 val visibleText = doc.body()?.text().orEmpty()
                 val checking = Regex("브라우저를 확인|잠시만 기다려|checking your browser|just a moment|please wait", RegexOption.IGNORE_CASE).containsMatchIn(visibleText)
                 trace("HOME_EMPTY_HTML", "section=${request.name} title=${diagnosticTitle(doc.title())} htmlLength=${res.text.length} bodyLength=${visibleText.length} checking=$checking")
+                if (checking && visibleText.length in 1..200) {
+                    trace("HOME_CHECK_TEXT", "section=${request.name} text=${visibleText.replace(Regex("[\\p{Cntrl}]"), " ")}")
+                }
                 startHomeWebDiagnostic(url)
             }
             newHomePageResponse(request.name, list, hasNext = list.isNotEmpty())
