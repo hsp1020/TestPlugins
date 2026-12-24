@@ -76,7 +76,8 @@ class MovieKing : MainAPI() {
         title.orEmpty().take(100).replace(Regex("[\\p{Cntrl}]"), " ")
 
     // One bounded observational WebView load for an empty catalog response.
-    // It does not export page data or authentication state to the HTTP client.
+    // It does not export page data or authentication state to the HTTP client,
+    // except when it observes that a Korean "browser check" page was cleared.
     private fun startHomeWebDiagnostic(url: String) {
         val context = CloudStreamApp.context ?: return
         if (!homeWebDiagnosticStarted.compareAndSet(false, true)) return
@@ -140,6 +141,19 @@ class MovieKing : MainAPI() {
                         }
                         override fun onPageFinished(view: WebView?, url: String?) {
                             trace("WEB_DIAG_PAGE_FINISHED", "host=${traceHost(url)} title=${diagnosticTitle(view?.title)}")
+                            // If the diagnostic load cleared the Korean check page,
+                            // harvest its cookies so the HTTP client can reuse them.
+                            runCatching {
+                                view?.evaluateJavascript(
+                                    """(function(){var t=document.body?document.body.innerText:'';return !/브라우저를 확인|잠시만 기다려/i.test(t);})()"""
+                                ) { ok ->
+                                    if (ok == "true") {
+                                        CookieManager.getInstance().getCookie(url)
+                                            ?.takeIf { it.isNotBlank() }
+                                            ?.let { sessionCookies = it }
+                                    }
+                                }
+                            }
                             snapshot("page_finished")
                             super.onPageFinished(view, url)
                         }
@@ -200,7 +214,12 @@ class MovieKing : MainAPI() {
             text.contains("just a moment...") || text.contains("cf-turnstile")
         val otherWaf = text.contains("aws-waf") || text.contains("awswaf") ||
             text.contains("blazingweb")
-        return bunny || cloudflare || otherWaf ||
+
+        // Korean "browser check" interstitial observed on mvking*.org (HTTP 200).
+        val koreanChallenge = html.contains("브라우저를 확인하고 있습니다") ||
+            html.contains("잠시만 기다려 주세요")
+
+        return bunny || cloudflare || otherWaf || koreanChallenge ||
             ((code == 202 || code == 403 || code == 503) &&
                 (text.contains("security service") || text.contains("verify you are human")))
     }
@@ -241,8 +260,14 @@ class MovieKing : MainAPI() {
                     override fun run() {
                         if (completed || !continuation.isActive) return
                         try {
+                            // Ready only when the Korean check text is gone AND
+                            // the catalog has rendered at least one card.
                             webView?.evaluateJavascript(
-                                "document.querySelectorAll('.video-card').length > 0"
+                                """(function(){
+                                    var t = document.body ? document.body.innerText : '';
+                                    var checking = /브라우저를 확인|잠시만 기다려|checking your browser|just a moment/i.test(t);
+                                    return (!checking) && document.querySelectorAll('.video-card').length > 0;
+                                })()"""
                             ) { ready ->
                                 if (completed || !continuation.isActive) return@evaluateJavascript
                                 val cookies = CookieManager.getInstance().getCookie(rootUrl)
