@@ -8,7 +8,10 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.security.MessageDigest
 import java.util.concurrent.Executors
-import java.util.zip.ZipInputStream
+import java.net.HttpURLConnection
+import java.net.URL
+import java.util.zip.Inflater
+import java.util.zip.InflaterInputStream
 
 /** NNAPI and optional Qualcomm HTP. No software inference fallback. */
 internal object SpanNative {
@@ -34,31 +37,28 @@ internal object SpanNative {
         loaded = true
     }
     external fun create(data: ByteArray): Long
-    external fun createQnn(data: ByteArray, directory: String, soc: Int): Long
+    external fun createQnn(data: ByteArray, directory: String, arch: Int): Long
     external fun estimateMs(handle: Long, width: Int, height: Int): Double
     external fun process(handle: Long, input: ByteBuffer, output: ByteBuffer, width: Int, height: Int): Int
     external fun destroy(handle: Long)
 }
 
-/** Extract only the pinned ARM64/v69 vendor runtime, on demand, outside the APK. */
+/** Download only the exact official AAR file ranges required by this SoC. */
 private object SpanQnnRuntime {
-    private val files = linkedMapOf(
-        "libonnxruntime.so" to "f1caf5448b86fb5ab6584f26c219786dc3c807d20b2bc02667782c2dd3c7a32c",
-        "libQnnHtp.so" to "429b74453f3dc95c6b94ca20894b4e5f08fbf8604bf339e37ef30fc17819e542",
-        "libQnnSystem.so" to "dcdef54ab054072c5713974feada8af8c56558da184b7d9228e2e116aa3c7016",
-        "libQnnHtpPrepare.so" to "6db1ae82a43610030e3be326f36cf5f5323ed0f2adf4bb9222e5445e98b86e03",
-        "libQnnHtpV69Stub.so" to "8d57cc81e9be654cd71d25d02fab457ad2c8182145c37cb499015cd6e1b96df7",
-        "libQnnHtpV69Skel.so" to "f9e6fc5a8bcb4dce64e30d63782591bfdc101e469d5e84696515b6e143bfc921",
-    )
     private var cached: File? = null
-    fun soc(): Int? {
+    fun arch(): Int? {
         if (Build.VERSION.SDK_INT < 31) return null
-        return when (Build.SOC_MODEL.uppercase(java.util.Locale.ROOT)) {
-            "SM8450" -> 36
-            "SM8475" -> 42
+        return when (Regex("^SM[0-9]{4}").find(Build.SOC_MODEL.uppercase(java.util.Locale.ROOT))?.value) {
+            "SM8450", "SM8475" -> 69
+            "SM8550", "SM8635", "SM7675" -> 73
+            "SM8650" -> 75
+            "SM8750" -> 79
+            "SM8845", "SM8850" -> 81
+            "SM8950", "SM8975" -> 85
             else -> null
         }
     }
+    private fun hex(digest: MessageDigest) = digest.digest().joinToString("") { "%02x".format(it) }
     private fun sha(file: File): String {
         val digest = MessageDigest.getInstance("SHA-256")
         file.inputStream().buffered().use { stream ->
@@ -69,42 +69,84 @@ private object SpanQnnRuntime {
                 digest.update(buf, 0, read)
             }
         }
-        return digest.digest().joinToString("") { "%02x".format(it) }
+        return hex(digest)
     }
-    @Synchronized
-    fun prepare(context: Context, assets: UpscalingAssets): File {
-        cached?.takeIf { dir -> files.keys.all { File(dir, it).isFile } }?.let { return it }
-        val dir = File(context.codeCacheDir, "elevate-span-qnn-1.29.0-2.42.0-v69").apply { mkdirs() }
-        val missing = files.filter { (name, hash) ->
-            val file = File(dir, name)
-            !file.isFile || sha(file) != hash
-        }.keys.toMutableSet()
-        if (missing.isNotEmpty()) {
-            ZipInputStream(assets.openQnnBundle().buffered()).use { zip ->
-                while (true) {
-                    val entry = zip.nextEntry ?: break
-                    val name = entry.name
-                    if (!entry.isDirectory && name in missing) {
-                        val temp = File.createTempFile("qnn-", ".so", dir)
-                        try {
-                            temp.outputStream().buffered().use { output -> zip.copyTo(output, 128 * 1024) }
-                            check(sha(temp) == files[name]) { "QNN runtime checksum: $name" }
-                            check(temp.setReadOnly())
-                            val target = File(dir, name)
-                            if (target.exists()) check(target.delete())
-                            check(temp.renameTo(target))
-                            missing.remove(name)
-                        } finally {
-                            temp.delete()
+    private fun valid(file: File, entry: SpanQnnArtifacts.Entry): Boolean =
+        file.isFile && file.length() == entry.bytes && sha(file) == entry.sha256
+
+    private fun download(dir: File, entry: SpanQnnArtifacts.Entry, cancelled: () -> Boolean) {
+        val temp = File.createTempFile("qnn-", ".tmp", dir)
+        val end = entry.start + entry.compressed - 1
+        val range = "bytes ${entry.start}-$end/${entry.source.bytes}"
+        val connection = URL(entry.source.url).openConnection() as HttpURLConnection
+        try {
+            connection.instanceFollowRedirects = false
+            connection.connectTimeout = 15000
+            connection.readTimeout = 30000
+            connection.setRequestProperty("Range", "bytes=${entry.start}-$end")
+            connection.setRequestProperty("Accept-Encoding", "identity")
+            Log.i("ElevateSPAN", "QNN_DOWNLOAD_START file=${entry.name} compressedBytes=${entry.compressed}")
+            val code = connection.responseCode
+            check(code == HttpURLConnection.HTTP_PARTIAL && connection.getHeaderField("Content-Range") == range &&
+                connection.contentLengthLong == entry.compressed) {
+                "QNN download ${entry.name} HTTP $code range=${connection.getHeaderField("Content-Range")}"
+            }
+            val inflater = if (entry.method == 8) Inflater(true) else null
+            try {
+                val digest = MessageDigest.getInstance("SHA-256")
+                var bytes = 0L
+                connection.inputStream.buffered().use { raw ->
+                    val stream = if (inflater != null) InflaterInputStream(raw, inflater, 128 * 1024) else raw
+                    stream.use {
+                        temp.outputStream().buffered().use { output ->
+                            val buf = ByteArray(128 * 1024)
+                            while (true) {
+                                check(!cancelled()) { "QNN download cancelled" }
+                                val n = it.read(buf)
+                                if (n < 0) break
+                                bytes += n
+                                check(bytes <= entry.bytes) { "QNN download exceeds expected size" }
+                                digest.update(buf, 0, n)
+                                output.write(buf, 0, n)
+                            }
                         }
                     }
-                    zip.closeEntry()
                 }
+                check(bytes == entry.bytes && hex(digest) == entry.sha256) { "QNN checksum: ${entry.name}" }
+            } finally {
+                inflater?.end()
             }
-            check(missing.isEmpty()) { "Missing QNN runtime files: $missing" }
+            check(temp.setReadOnly())
+            val target = File(dir, entry.name)
+            if (target.exists()) check(target.delete())
+            check(temp.renameTo(target))
+            Log.i("ElevateSPAN", "QNN_DOWNLOAD_OK file=${entry.name} bytes=${entry.bytes}")
+        } finally {
+            connection.disconnect()
+            temp.delete()
         }
+    }
+    @Synchronized
+    fun prepare(context: Context, arch: Int, cancelled: () -> Boolean, status: (String) -> Unit): File {
+        val files = SpanQnnArtifacts.forArch(arch)
+        check(files.any { it.name == "libQnnHtpV${arch}Skel.so" }) { "QNN HTP architecture unsupported" }
+        // noBackupFilesDir persists across plugin and application updates, and is not backed up.
+        val dir = File(context.noBackupFilesDir, "elevate-span-qnn/${SpanQnnArtifacts.VERSION}/v$arch").apply { mkdirs() }
+        cached?.takeIf { it == dir && files.all { e -> File(it, e.name).isFile } }?.let {
+            Log.i("ElevateSPAN", "QNN_RUNTIME_CACHE_HIT arch=$arch")
+            return it
+        }
+        val missing = files.filter { !valid(File(dir, it.name), it) }
+        if (missing.isNotEmpty()) {
+            Log.i("ElevateSPAN", "QNN_DOWNLOAD_PLAN arch=$arch files=${missing.size} bytes=${missing.sumOf { it.compressed }}")
+            missing.forEachIndexed { index, entry ->
+                check(!cancelled()) { "QNN download cancelled" }
+                status("Downloading SPAN QNN (${index + 1}/${missing.size})")
+                download(dir, entry, cancelled)
+            }
+        } else Log.i("ElevateSPAN", "QNN_RUNTIME_CACHE_HIT arch=$arch")
         cached = dir
-        Log.i("ElevateSPAN", "QNN_RUNTIME_OK arch=69 files=${files.size} bytes=${files.keys.sumOf { File(dir, it).length() }}")
+        Log.i("ElevateSPAN", "QNN_RUNTIME_OK arch=$arch files=${files.size} bytes=${files.sumOf { it.bytes }}")
         return dir
     }
 }
@@ -135,29 +177,30 @@ internal class SpanUpscaler(
             var created = 0L
             try {
                 SpanNative.load(context.applicationContext, assets)
-                val soc = SpanQnnRuntime.soc()
+                val arch = SpanQnnRuntime.arch()
                 var backend = "NNAPI"
                 try {
                     created = SpanNative.create(assets.binary("upscaling_span_model"))
                     check(created != 0L)
                 } catch (e: Exception) {
-                    if (soc == null) throw e
-                    Log.w(TAG, "NNAPI_UNAVAILABLE_TRY_QNN soc=$soc", e)
+                    if (arch == null) throw e
+                    Log.w(TAG, "NNAPI_UNAVAILABLE_TRY_QNN arch=$arch", e)
                 }
-                if (created != 0L && soc != null &&
+                if (created != 0L && arch != null &&
                     SpanNative.estimateMs(created, size.width, size.height) > 32.0) {
-                    Log.i(TAG, "NNAPI_TOO_SLOW_TRY_QNN soc=$soc")
+                    Log.i(TAG, "NNAPI_TOO_SLOW_TRY_QNN arch=$arch")
                     SpanNative.destroy(created)
                     created = 0L
                 }
                 if (created == 0L) {
-                    check(soc != null) { "SPAN NPU unavailable" }
+                    check(arch != null) { "SPAN NPU unavailable" }
                     if (synchronized(lock) { closed }) return@execute
                     backend = "QNN_HTP"
                     status("Preparing SPAN QNN")
-                    val directory = SpanQnnRuntime.prepare(context.applicationContext, assets)
+                    val directory = SpanQnnRuntime.prepare(context.applicationContext, arch, { synchronized(lock) { closed } }, status)
                     if (synchronized(lock) { closed }) return@execute
-                    created = SpanNative.createQnn(assets.binary("upscaling_span_qnn_model"), directory.absolutePath, soc)
+                    status("Preparing SPAN QNN")
+                    created = SpanNative.createQnn(assets.binary("upscaling_span_qnn_model"), directory.absolutePath, arch)
                     check(created != 0L)
                 }
                 val estimate = SpanNative.estimateMs(created, size.width, size.height)

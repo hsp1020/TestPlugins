@@ -27,9 +27,15 @@ The FP32 converted graph matched the original ONNX exactly on three 256x256
 RGB inputs. Qualcomm HTP performs inference with FP16 relaxation where
 supported; no CPU/GPU neural inference fallback is allowed.
 
-Runtime: Microsoft ONNX Runtime Android QNN 1.29.0 (MIT; source
-https://github.com/microsoft/onnxruntime/tree/v1.29.0) and Qualcomm QNN Runtime
-2.42.0, obtained from Maven Central during the build. Only the HTP v69
-(SM8450/SM8475) runtime and required ARM64 components are embedded. QNN's
-original LICENSE.pdf and NOTICE.txt are preserved inside the runtime bundle.
-No proprietary Qualcomm SDK source or vendor system libraries are copied.
+Runtime: Microsoft ONNX Runtime Android 1.30.0 and the QNN execution provider
+2.9.0 (MIT; https://github.com/microsoft/onnxruntime/tree/v1.30.0 and
+https://github.com/onnxruntime/onnxruntime-qnn/tree/rel-2.9.0), with Qualcomm QNN
+Runtime 2.53.0. The runtime is not bundled: exact required ZIP members are
+downloaded on demand from the pinned official Maven Central AAR archives,
+verified by SHA-256 and kept in an app-private versioned cache. The HTP
+v69/v73/v75/v79/v81/v85 device variants are selected by supported SoC model.
+Qualcomm's original LICENSE.pdf and NOTICE.txt are saved alongside the cached
+runtime. No proprietary SDK source, Qualcomm binaries or vendor system
+libraries are distributed with this plugin. The three local ORT C API headers
+are unmodified MIT-licensed public headers from the 1.30.0 AAR.
+ONNX exported model SHA-256: eba794dae00d727b3a3f62ead8fb28d13edf0fbf17855c062bda04ae080e109a

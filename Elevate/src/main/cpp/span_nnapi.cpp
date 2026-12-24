@@ -165,9 +165,9 @@ Java_com_hsp1020_elevate_SpanNative_create(JNIEnv* env,jobject,jbyteArray data){
     }
 }
 extern "C" JNIEXPORT jlong JNICALL
-Java_com_hsp1020_elevate_SpanNative_createQnn(JNIEnv* env,jobject,jbyteArray data,jstring path,jint soc){
+Java_com_hsp1020_elevate_SpanNative_createQnn(JNIEnv* env,jobject,jbyteArray data,jstring path,jint arch){
     try{
-        if(!data||!path||(soc!=36&&soc!=42))throw std::runtime_error("QNN v69 unsupported SoC");
+        if(!data||!path||(arch!=69&&arch!=73&&arch!=75&&arch!=79&&arch!=81&&arch!=85))throw std::runtime_error("QNN unsupported HTP architecture");
         auto s=std::make_unique<Session>();
         const auto n=env->GetArrayLength(data);
         if(n<32||n>4*1024*1024)throw std::runtime_error("QNN model size");
@@ -180,7 +180,7 @@ Java_com_hsp1020_elevate_SpanNative_createQnn(JNIEnv* env,jobject,jbyteArray dat
         env->ReleaseStringUTFChars(path,chars);
         s->qnn=std::make_unique<QnnSpanSession>(T);
         const auto init=Clock::now();
-        s->qnn->initialize(dir,std::to_string(soc),T,model);
+        s->qnn->initialize(dir,static_cast<unsigned>(arch),T,model);
         const double compileMs=elapsed(init);
         s->run();
         double sum=0;
@@ -188,7 +188,7 @@ Java_com_hsp1020_elevate_SpanNative_createQnn(JNIEnv* env,jobject,jbyteArray dat
         s->tileMs=sum/3;
         if(!std::all_of(s->output.begin(),s->output.end(),[](float x){return std::isfinite(x);}))
             throw std::runtime_error("Nonfinite QNN warmup output");
-        __android_log_print(ANDROID_LOG_INFO,"ElevateSPAN","NPU_READY device=QNN_HTP soc=%d compileMs=%.1f tileMs=%.2f tile=%u",soc,compileMs,s->tileMs,T);
+        __android_log_print(ANDROID_LOG_INFO,"ElevateSPAN","NPU_READY device=QNN_HTP arch=%d compileMs=%.1f tileMs=%.2f tile=%u",arch,compileMs,s->tileMs,T);
         return reinterpret_cast<jlong>(s.release());
     }catch(const std::exception& e){
         __android_log_print(ANDROID_LOG_WARN,"ElevateSPAN","QNN_INIT_ERROR %s",e.what());

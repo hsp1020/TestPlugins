@@ -43,9 +43,6 @@ jobs:
       - name: Setup SPAN native compiler
         run: sdkmanager "ndk;27.2.12479018"
 
-      - name: Setup SPAN ONNX exporter
-        run: python3 -m pip install --disable-pip-version-check onnx==1.19.1 numpy==2.2.6
-
       - name: Prepare plugin versions
         run: python3 "$GITHUB_WORKSPACE/src/.github/scripts/publish_plugins.py" prepare "$GITHUB_WORKSPACE/src" "$GITHUB_WORKSPACE/builds"
 

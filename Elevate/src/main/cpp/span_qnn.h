@@ -14,6 +14,7 @@ class QnnSpanSession {
     OrtEnv* env=nullptr;
     OrtSessionOptions* options=nullptr;
     OrtSession* session=nullptr;
+    bool registered=false;
     OrtMemoryInfo* memory=nullptr;
     OrtValue* inputValue=nullptr;
     OrtValue* outputValue=nullptr;
@@ -48,11 +49,17 @@ public:
             if(memory)api->ReleaseMemoryInfo(memory);
             if(session)api->ReleaseSession(session);
             if(options)api->ReleaseSessionOptions(options);
+            if(registered&&env){
+                if(auto* error=api->UnregisterExecutionProviderLibrary(env,"QNNExecutionProvider")){
+                    __android_log_print(ANDROID_LOG_WARN,"ElevateSPAN","QNN_UNREGISTER_ERROR %s",api->GetErrorMessage(error));
+                    api->ReleaseStatus(error);
+                }
+            }
             if(env)api->ReleaseEnv(env);
         }
         for(auto it=libraries.rbegin();it!=libraries.rend();++it)dlclose(*it);
     }
-    void initialize(const std::string& dir, const std::string& soc, unsigned tile,
+    void initialize(const std::string& dir, unsigned arch, unsigned tile,
                     const std::vector<uint8_t>& model) {
         // The app-local DSP skeleton is consumed by FastRPC; no system paths are altered.
         // Keep the original paths for other libraries. The private cache directory is stable.
@@ -64,24 +71,55 @@ public:
         load("libcdsprpc.so"); // Normal loader API, already verified on SM-X900.
         load(dir+"/libQnnSystem.so");
         load(dir+"/libQnnHtpPrepare.so");
-        load(dir+"/libQnnHtpV69Stub.so");
+        load(dir+"/libQnnHtpV"+std::to_string(arch)+"Stub.so");
         load(dir+"/libQnnHtp.so");
         void* ort=load(dir+"/libonnxruntime.so");
         auto getBase=reinterpret_cast<decltype(&OrtGetApiBase)>(dlsym(ort,"OrtGetApiBase"));
         if(!getBase)throw std::runtime_error("OrtGetApiBase missing");
         const auto* base=getBase();
         if(!base||(api=base->GetApi(ORT_API_VERSION))==nullptr)throw std::runtime_error("ORT API version unavailable");
-        __android_log_print(ANDROID_LOG_INFO,"ElevateSPAN","QNN_INIT_START soc=%s arch=69 ort=%s",soc.c_str(),base->GetVersionString());
+        __android_log_print(ANDROID_LOG_INFO,"ElevateSPAN","QNN_INIT_START arch=%u ort=%s",arch,base->GetVersionString());
         checkOrt(api->CreateEnv(ORT_LOGGING_LEVEL_WARNING,"ElevateSPAN-QNN",&env),"CreateEnv");
         checkOrt(api->CreateSessionOptions(&options),"CreateSessionOptions");
         checkOrt(api->SetIntraOpNumThreads(options,1),"threads");
         checkOrt(api->SetSessionGraphOptimizationLevel(options,ORT_ENABLE_ALL),"optimize");
         checkOrt(api->AddSessionConfigEntry(options,"session.disable_cpu_ep_fallback","1"),"no CPU fallback");
+        checkOrt(api->AddSessionConfigEntry(options,"session.record_ep_graph_assignment_info","1"),"EP assignment");
+        const std::string ep=dir+"/libonnxruntime_providers_qnn.so";
+        checkOrt(api->RegisterExecutionProviderLibrary(env,"QNNExecutionProvider",ep.c_str()),"QNN provider library");
+        registered=true;
+        const OrtEpDevice* const* devices=nullptr;size_t numDevices=0;
+        checkOrt(api->GetEpDevices(env,&devices,&numDevices),"QNN EP devices");
+        const OrtEpDevice* selected=nullptr;
+        for(size_t i=0;i<numDevices;i++){
+            const char* name=api->EpDevice_EpName(devices[i]);
+            const auto* hardware=api->EpDevice_Device(devices[i]);
+            const int type=hardware?int(api->HardwareDevice_Type(hardware)):-1;
+            __android_log_print(ANDROID_LOG_INFO,"ElevateSPAN","QNN_EP_DEVICE name=%s type=%d",name?name:"?",type);
+            if(name&&std::string(name)=="QNNExecutionProvider"&&
+               (!selected||type==OrtHardwareDeviceType_NPU))selected=devices[i];
+        }
+        if(!selected)throw std::runtime_error("QNN EP device not found");
         const std::string backend=dir+"/libQnnHtp.so";
-        const char* keys[]={"backend_path","htp_arch","soc_model","enable_htp_fp16_precision","htp_performance_mode","offload_graph_io_quantization"};
-        const char* values[]={backend.c_str(),"69",soc.c_str(),"1","sustained_high_performance","0"};
-        checkOrt(api->SessionOptionsAppendExecutionProvider(options,"QNN",keys,values,6),"QNN HTP provider");
+        // The runtime identifies the real SoC. The selected stub/skel matches its HTP
+        // revision; do not force a stale ORT SoC enum or select a CPU/GPU backend.
+        const char* keys[]={"backend_path","enable_htp_fp16_precision","htp_performance_mode","offload_graph_io_quantization"};
+        const char* values[]={backend.c_str(),"1","sustained_high_performance","0"};
+        const OrtEpDevice* selectedDevices[]={selected};
+        checkOrt(api->SessionOptionsAppendExecutionProvider_V2(options,env,selectedDevices,1,keys,values,4),"QNN HTP provider");
         checkOrt(api->CreateSessionFromArray(env,model.data(),model.size(),options,&session),"QNN HTP graph");
+        const OrtEpAssignedSubgraph* const* subgraphs=nullptr;size_t subgraphCount=0,assigned=0;
+        checkOrt(api->Session_GetEpGraphAssignmentInfo(session,&subgraphs,&subgraphCount),"QNN graph assignment");
+        for(size_t i=0;i<subgraphCount;i++){
+            const char* provider=nullptr;
+            const OrtEpAssignedNode* const* nodes=nullptr;size_t count=0;
+            checkOrt(api->EpAssignedSubgraph_GetEpName(subgraphs[i],&provider),"EP name");
+            checkOrt(api->EpAssignedSubgraph_GetNodes(subgraphs[i],&nodes,&count),"EP nodes");
+            __android_log_print(ANDROID_LOG_INFO,"ElevateSPAN","QNN_GRAPH_ASSIGNMENT provider=%s nodes=%zu",provider?provider:"?",count);
+            if(!provider||std::string(provider)!="QNNExecutionProvider")throw std::runtime_error("Non-QNN graph assignment");
+            assigned+=count;
+        }
+        if(!assigned)throw std::runtime_error("No QNN graph nodes assigned");
         api->ReleaseSessionOptions(options);options=nullptr;
         checkOrt(api->CreateCpuMemoryInfo(OrtArenaAllocator,OrtMemTypeDefault,&memory),"memory");
         const int64_t inShape[]={1,3,tile,tile},outShape[]={1,12,tile,tile};

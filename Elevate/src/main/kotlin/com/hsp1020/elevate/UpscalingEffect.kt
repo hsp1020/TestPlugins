@@ -35,11 +35,6 @@ internal class UpscalingAssets(private val resources: Resources) {
         require(id != 0) { "Missing $name" }
         return resources.openRawResource(id).use { it.readBytes() }
     }
-    fun openQnnBundle(): java.io.InputStream {
-        val id = resources.getIdentifier("upscaling_span_qnn_bundle", "raw", "com.example")
-        require(id != 0) { "Missing packaged QNN runtime" }
-        return resources.openRawResource(id)
-    }
     fun lut(asset: UpscalingPlan.StaticTexture): ByteBuffer {
         val id = resources.getIdentifier(asset.asset, "raw", "com.example")
         require(id != 0) { "Missing ${asset.asset}" }
