@@ -19,10 +19,9 @@ import androidx.annotation.OptIn
 import androidx.fragment.app.FragmentActivity
 import com.lagradost.cloudstream3.app
 import com.lagradost.cloudstream3.ui.player.CustomDecoder
-import com.lagradost.cloudstream3.ui.player.CustomDecoder.Companion.fixSubtitleAlignment
 import com.lagradost.cloudstream3.ui.player.GeneratorPlayer
 import com.lagradost.cloudstream3.ui.subtitles.SubtitlesFragment
-import com.lagradost.cloudstream3.ui.subtitles.SubtitlesFragment.Companion.applyStyle
+import com.lagradost.cloudstream3.ui.subtitles.SaveCaptionStyle
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -387,7 +386,7 @@ internal class ElevateSubtitleOverlay {
     private var lastOffset = Long.MIN_VALUE
     private val tick = Runnable { synchronize() }
     private val pipListener = Consumer<PictureInPictureModeChangedInfo> { applyAppearance() }
-    private val styleListener: (com.lagradost.cloudstream3.ui.subtitles.SaveCaptionStyle) -> Unit = {
+    private val styleListener: (SaveCaptionStyle) -> Unit = {
         original?.post { if (fragment != null) { applyAppearance(); rendered = null; synchronize() } }
     }
 
@@ -552,8 +551,8 @@ internal class ElevateSubtitleOverlay {
         }
     }
 
-    private fun Cue.Builder.fixOverlayAlignment() =
-        SrtLayoutFix.align(this, lastPrepared?.mimeType == MimeTypes.APPLICATION_SUBRIP)
+    private fun Cue.Builder.applyOverlayStyle(style: SaveCaptionStyle) =
+        SrtLayoutFix.styleCue(this, lastPrepared?.mimeType == MimeTypes.APPLICATION_SUBRIP, style)
 
     private fun synchronize() {
         main.removeCallbacks(tick)
@@ -589,10 +588,10 @@ internal class ElevateSubtitleOverlay {
                     text.append(cue.text)
                 }
                 listOf(active.first().buildUpon().setText(text)
-                    .fixOverlayAlignment().applyStyle(style).build())
+                    .applyOverlayStyle(style).build())
             } else {
                 active.map { cue ->
-                    cue.buildUpon().fixOverlayAlignment().applyStyle(style).apply {
+                    cue.buildUpon().applyOverlayStyle(style).apply {
                         if (preserveAssLayout) {
                             setLine(cue.line, cue.lineType)
                             setLineAnchor(cue.lineAnchor)

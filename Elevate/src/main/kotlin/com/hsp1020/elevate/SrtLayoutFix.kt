@@ -28,6 +28,26 @@ internal object SrtLayoutFix {
         else builder.fixSubtitleAlignment()
     }
 
+    // Keep the stock caption delimiters, but never consume the next line.
+    private val captionRegex = Regex("""(-\s?|)[\[({][\S\s]*?[])}][ \t]*""")
+
+    fun styleCue(builder: Cue.Builder, isSrt: Boolean, style: SaveCaptionStyle): Cue.Builder {
+        val preserveLayout = enabled && isSrt && hasPadding(builder.text)
+        if (!preserveLayout || !style.removeCaptions) {
+            return align(builder, isSrt).applyStyle(style)
+        }
+        val text = SpannableStringBuilder(builder.text ?: return builder.applyStyle(style))
+        for (match in captionRegex.findAll(text.toString()).toList().asReversed()) {
+            // Keep line breaks even inside a multi-line caption. Existing
+            // indentation and whitespace-only rows outside the caption stay intact.
+            val breaks = match.value.filter { it == '\r' || it == '\n' }
+            text.replace(match.range.first, match.range.last + 1, breaks)
+        }
+        // Do not run the stock caption remover a second time: its trailing
+        // whitespace match would collapse the preserved layout.
+        return builder.setText(text).applyStyle(style.copy(removeCaptions = false))
+    }
+
     /** Only replace the native output for cue groups with preserved layout padding. */
     fun nativeCues(cues: List<Cue>, style: SaveCaptionStyle): List<Cue>? {
         if (!enabled || cues.none { hasPadding(it.text) } ||
@@ -46,8 +66,7 @@ internal object SrtLayoutFix {
                     if (count++ > 0) text.append('\n')
                     text.append(if (hasPadding(value)) value else value.trim())
                 }
-                align(entries.first().buildUpon().setText(text), true)
-                    .applyStyle(style).build()
+                styleCue(entries.first().buildUpon().setText(text), true, style).build()
             }
     }
 }
