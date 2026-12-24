@@ -87,6 +87,14 @@ val compileQuickSrNetNative by tasks.registering(Exec::class) {
     inputs.property("ndkVersion", quickSrNetNdkVersion)
     val output = quickSrNetNativeRes.map { it.file("raw/upscaling_quicksrnet_nnapi.so") }
     outputs.file(output)
+    // The CI cache key covers the entire native source tree and compiler options.
+    // Local builds and cache misses still execute the same pinned NDK compiler.
+    val restoredNative = providers.environmentVariable("ELEVATE_QUICKSRNET_NATIVE_CACHE_READY")
+    onlyIf {
+        val cached = restoredNative.orNull == "true" && output.get().asFile.let { it.isFile && it.length() > 0L }
+        if (cached) logger.lifecycle("QuickSRNet native bridge restored from CI cache")
+        !cached
+    }
     doFirst {
         val sdk = project.extensions.getByType<com.android.build.gradle.BaseExtension>().sdkDirectory
         val os = System.getProperty("os.name").lowercase()
