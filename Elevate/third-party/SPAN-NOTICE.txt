@@ -20,7 +20,7 @@ Adaptation: rearranged original fused convolution weights from OIHW to OHWI
 for NNAPI NHWC, constant 256x256 input tiles; final CRD pixel shuffle and clip
 are performed while packing output RGB. No retraining or synthetic weights.
 
-QNN adaptation: the build reconstructs the same 71-operation graph from the
+QNN adaptation: the offline exporter reconstructs the same 71-operation graph from the
 packed model, converting the convolution weights back from OHWI to OIHW.
 The ONNX input/output use NCHW; the existing CRD pixel shuffle is unchanged.
 The FP32 converted graph matched the original ONNX exactly on three 256x256
@@ -39,3 +39,22 @@ runtime. No proprietary SDK source, Qualcomm binaries or vendor system
 libraries are distributed with this plugin. The three local ORT C API headers
 are unmodified MIT-licensed public headers from the 1.30.0 AAR.
 ONNX exported model SHA-256: eba794dae00d727b3a3f62ead8fb28d13edf0fbf17855c062bda04ae080e109a
+
+Quantized QNN adaptation: W8A16 static QDQ, signed INT8 per-channel convolution
+weights and unsigned 16-bit activations. Same original SPAN graph, float RGB
+input/output, and CRD pixel shuffle; no retraining. The existing float ONNX
+remains the compatibility fallback on HTP. CPU and GPU inference remain
+disabled on Android. Quantized graph SHA-256:
+e8540807d09787ce16707ae5dbce4f1472c43593adfac552db24b749936794bf
+Offline calibration: Kodak photo suite (dataset mirror revision
+dd2e1105fe8d9afe1120cd7e4c0e5e41f509a81b at
+https://github.com/MohamedBakrAli/Kodak-Lossless-True-Color-Image-Suite),
+18 distinct calibration images (two
+256x256 RGB crops each, including 2x bicubic downsampling) plus six neutral
+tiles. Held-out comparison: six different photos, two crops per photo,
+clamped to [0,1] and cropped to the existing 208x208 tile core. Against the
+unaltered float outputs, W8A16 mean PSNR 51.66 dB, worst 48.70 dB, mean
+absolute error 0.49/255. The W8A8 candidate achieved 24.66 dB mean PSNR and
+was rejected. Quality measured using CPU ONNX Runtime 1.24.4, not HTP.
+Developer-only conversion uses onnx 1.19.1, onnxruntime 1.24.4, Pillow 13.0.0
+and NumPy 2.5.5; no exporter or quantizer is run during the Android build.

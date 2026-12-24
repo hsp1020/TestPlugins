@@ -30,7 +30,7 @@ internal class UpscalingAssets(private val resources: Resources) {
         }
     }
     fun binary(name: String): ByteArray {
-        require(name in setOf("upscaling_span_model", "upscaling_span_nnapi", "upscaling_span_qnn_model"))
+        require(name in setOf("upscaling_span_model", "upscaling_span_nnapi", "upscaling_span_qnn_model", "upscaling_span_qnn_int8_model"))
         val id = resources.getIdentifier(name, "raw", "com.example")
         require(id != 0) { "Missing $name" }
         return resources.openRawResource(id).use { it.readBytes() }

@@ -195,13 +195,31 @@ internal class SpanUpscaler(
                 if (created == 0L) {
                     check(arch != null) { "SPAN NPU unavailable" }
                     if (synchronized(lock) { closed }) return@execute
-                    backend = "QNN_HTP"
                     status("Preparing SPAN QNN")
                     val directory = SpanQnnRuntime.prepare(context.applicationContext, arch, { synchronized(lock) { closed } }, status)
                     if (synchronized(lock) { closed }) return@execute
                     status("Preparing SPAN QNN")
-                    created = SpanNative.createQnn(assets.binary("upscaling_span_qnn_model"), directory.absolutePath, arch)
-                    check(created != 0L)
+                    // Keep INT8 convolution weights, but use 16-bit activations:
+                    // W8A8 substantially degrades this model's contrast and detail.
+                    backend = "QNN_HTP_W8A16"
+                    try {
+                        Log.i(TAG, "QNN_MODEL precision=W8A16 arch=$arch")
+                        created = SpanNative.createQnn(assets.binary("upscaling_span_qnn_int8_model"), directory.absolutePath, arch)
+                        check(created != 0L)
+                    } catch (e: Exception) {
+                        // Preserve the already-verified float HTP route if the
+                        // device cannot compile this quantized graph. No CPU/GPU fallback.
+                        if (created != 0L) {
+                            SpanNative.destroy(created)
+                            created = 0L
+                        }
+                        if (synchronized(lock) { closed }) return@execute
+                        Log.w(TAG, "QNN_W8A16_UNAVAILABLE_TRY_FP16 arch=$arch", e)
+                        backend = "QNN_HTP_FP16"
+                        Log.i(TAG, "QNN_MODEL precision=FP16 arch=$arch")
+                        created = SpanNative.createQnn(assets.binary("upscaling_span_qnn_model"), directory.absolutePath, arch)
+                        check(created != 0L)
+                    }
                 }
                 val estimate = SpanNative.estimateMs(created, size.width, size.height)
                 Log.i(TAG, "PREFLIGHT backend=$backend input=$size estimatedFrameMs=$estimate budgetMs=32")
