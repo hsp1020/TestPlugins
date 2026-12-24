@@ -100,7 +100,7 @@ class MovieKing : MainAPI() {
         }
     }
 
-    private inner class WebViewSession {
+    private inner class WebViewSession(private val slot: Int) {
         private val mutex = Mutex()
         private val handler = Handler(Looper.getMainLooper())
         private var webView: WebView? = null
@@ -120,14 +120,18 @@ class MovieKing : MainAPI() {
             return webView
         }
 
-        suspend fun load(url: String, timeoutMs: Long = 25000L): SessionResult {
+        suspend fun load(url: String, timeoutMs: Long = 25000L, requestId: Int, operation: String): SessionResult {
+            val queuedAt = android.os.SystemClock.elapsedRealtime()
+            fun traceRequest(stage: String, details: String) =
+                trace(stage, "id=$requestId slot=$slot op=$operation $details")
+            traceRequest("WEB_QUEUE", "requested=${traceUrl(url)}")
             if (destroyed) return SessionResult.LoadFailed
             return mutex.withLock {
                 if (destroyed) return@withLock SessionResult.LoadFailed
                 withContext(Dispatchers.Main) {
                     val view = ensureWebView() ?: return@withContext SessionResult.LoadFailed
                     val startedAt = android.os.SystemClock.elapsedRealtime()
-                    trace("WEB_START", "host=${traceHost(url)}")
+                    traceRequest("WEB_START", "requested=${traceUrl(url)} previous=${traceUrl(view.url)} queueMs=${startedAt - queuedAt}")
 
                     val result = withTimeoutOrNull(timeoutMs) {
                         suspendCancellableCoroutine<SessionResult> { cont ->
@@ -157,7 +161,7 @@ class MovieKing : MainAPI() {
                             fun extractHtmlAndFinish() {
                                 val curUrl = view.url
                                 if (curUrl == null || !isMatchingUrl(curUrl, url)) {
-                                    trace("WEB_EXTRACT_WRONG_URL", "current=${traceHost(curUrl)} expected=${traceHost(url)}")
+                                    traceRequest("WEB_EXTRACT_WRONG_URL", "current=${traceUrl(curUrl)} expected=${traceUrl(url)}")
                                     finish(SessionResult.ChallengeStuck)
                                     return
                                 }
@@ -168,19 +172,19 @@ class MovieKing : MainAPI() {
                                             JSONTokener(htmlJson).nextValue() as? String ?: ""
                                         } catch (e: Exception) { "" }
                                         if (html.isNotBlank()) {
-                                            trace("WEB_HTML_OK", "host=${traceHost(curUrl)} length=${html.length}")
+                                            traceRequest("WEB_HTML_OK", "current=${traceUrl(curUrl)} length=${html.length}")
                                             finish(SessionResult.Success(FetchedPage(
                                                 url = curUrl,
                                                 code = 200,
                                                 text = html
                                             )))
                                         } else {
-                                            trace("WEB_HTML_EMPTY", "host=${traceHost(curUrl)}")
+                                            traceRequest("WEB_HTML_EMPTY", "host=${traceHost(curUrl)}")
                                             finish(SessionResult.LoadFailed)
                                         }
                                     }
                                 } catch (e: Exception) {
-                                    trace("WEB_HTML_ERR", "type=${e.javaClass.simpleName}")
+                                    traceRequest("WEB_HTML_ERR", "type=${e.javaClass.simpleName}")
                                     finish(SessionResult.LoadFailed)
                                 }
                             }
@@ -191,7 +195,7 @@ class MovieKing : MainAPI() {
                                     // Gate 1: target URL must have started loading.
                                     if (!pageStarted) {
                                         if (!waitLogged) {
-                                            trace("WEB_POLL_WAIT_START", "current=${traceHost(view.url)} expected=${traceHost(url)}")
+                                            traceRequest("WEB_POLL_WAIT_START", "current=${traceUrl(view.url)} expected=${traceUrl(url)}")
                                             waitLogged = true
                                         }
                                         handler.postDelayed(this, 200L)
@@ -226,7 +230,7 @@ class MovieKing : MainAPI() {
                                             if (completed || !cont.isActive) return@evaluateJavascript
                                             val obj = parseJsJsonObject(jsonRaw)
                                             if (obj == null) {
-                                                trace("WEB_POLL_ERR", "raw=${jsonRaw?.take(200)}")
+                                                traceRequest("WEB_POLL_ERR", "raw=${jsonRaw?.take(200)}")
                                                 handler.postDelayed(this, 750L)
                                                 return@evaluateJavascript
                                             }
@@ -235,7 +239,7 @@ class MovieKing : MainAPI() {
                                             val bodyLen = obj.optInt("bodyLen")
                                             val cards = obj.optInt("cards")
                                             val hasDetail = obj.optBoolean("hasDetail")
-                                            trace("WEB_POLL_OK", "checking=$checking hasContent=$hasContent cards=$cards hasDetail=$hasDetail bodyLen=$bodyLen")
+                                            traceRequest("WEB_POLL_OK", "current=${traceUrl(view.url)} elapsedMs=${android.os.SystemClock.elapsedRealtime() - startedAt} checking=$checking hasContent=$hasContent cards=$cards hasDetail=$hasDetail bodyLen=$bodyLen")
                                             if (!checking && hasContent) {
                                                 extractHtmlAndFinish()
                                             } else {
@@ -243,7 +247,7 @@ class MovieKing : MainAPI() {
                                             }
                                         }
                                     } catch (e: Exception) {
-                                        trace("WEB_POLL_ERR", "type=${e.javaClass.simpleName}")
+                                        traceRequest("WEB_POLL_ERR", "type=${e.javaClass.simpleName}")
                                         handler.postDelayed(this, 750L)
                                     }
                                 }
@@ -261,13 +265,13 @@ class MovieKing : MainAPI() {
 
                             view.webViewClient = object : WebViewClient() {
                                 override fun onPageStarted(v: WebView?, startedUrl: String?, favicon: Bitmap?) {
-                                    trace("WEB_PAGE_STARTED", "host=${traceHost(startedUrl)}")
+                                    traceRequest("WEB_PAGE_STARTED", "current=${traceUrl(startedUrl)} expected=${traceUrl(url)} match=${startedUrl?.let { isMatchingUrl(it, url) }} ${traceUrlDifference(startedUrl, url)} elapsedMs=${android.os.SystemClock.elapsedRealtime() - startedAt}")
                                     // Only accept a page-start that matches the target URL.
                                     pageStarted = startedUrl?.let { isMatchingUrl(it, url) } ?: false
                                     super.onPageStarted(v, startedUrl, favicon)
                                 }
                                 override fun onPageFinished(v: WebView?, finishedUrl: String?) {
-                                    trace("WEB_PAGE_FINISHED", "host=${traceHost(finishedUrl)}")
+                                    traceRequest("WEB_PAGE_FINISHED", "current=${traceUrl(finishedUrl)} expected=${traceUrl(url)} match=${finishedUrl?.let { isMatchingUrl(it, url) }} elapsedMs=${android.os.SystemClock.elapsedRealtime() - startedAt}")
                                     if (pageStarted) {
                                         handler.removeCallbacks(poll)
                                         handler.post(poll)
@@ -275,7 +279,7 @@ class MovieKing : MainAPI() {
                                 }
                                 override fun onReceivedError(v: WebView?, request: WebResourceRequest?, error: WebResourceError?) {
                                     if (request?.isForMainFrame == true) {
-                                        trace("WEB_ERROR", "host=${traceHost(request.url?.toString())} code=${error?.errorCode}")
+                                        traceRequest("WEB_ERROR", "host=${traceHost(request.url?.toString())} code=${error?.errorCode}")
                                         finish(SessionResult.LoadFailed)
                                     }
                                 }
@@ -287,11 +291,11 @@ class MovieKing : MainAPI() {
 
                     val elapsed = android.os.SystemClock.elapsedRealtime() - startedAt
                     if (result != null) {
-                        trace("WEB_END", "host=${traceHost(url)} result=${result.javaClass.simpleName} elapsedMs=$elapsed")
+                        traceRequest("WEB_END", "host=${traceHost(url)} result=${result.javaClass.simpleName} elapsedMs=$elapsed")
                         return@withContext result
                     }
 
-                    trace("WEB_TIMEOUT", "host=${traceHost(url)} elapsedMs=$elapsed")
+                    traceRequest("WEB_TIMEOUT", "current=${traceUrl(view.url)} expected=${traceUrl(url)} elapsedMs=$elapsed")
                     val fallback = withTimeoutOrNull(3000L) {
                         suspendCancellableCoroutine<SessionResult> { cont2 ->
                             // Fallback must ALSO verify URL match — otherwise we'd
@@ -299,12 +303,12 @@ class MovieKing : MainAPI() {
                             // wrong content.
                             val curUrl = view.url
                             if (curUrl == null || curUrl.isBlank() || curUrl == "about:blank") {
-                                trace("WEB_FALLBACK_NO_URL", "host=${traceHost(url)}")
+                                traceRequest("WEB_FALLBACK_NO_URL", "host=${traceHost(url)}")
                                 cont2.resume(SessionResult.LoadFailed)
                                 return@suspendCancellableCoroutine
                             }
                             if (!isMatchingUrl(curUrl, url)) {
-                                trace("WEB_FALLBACK_WRONG_URL", "current=${traceHost(curUrl)} expected=${traceHost(url)}")
+                                traceRequest("WEB_FALLBACK_WRONG_URL", "current=${traceUrl(curUrl)} expected=${traceUrl(url)} ${traceUrlDifference(curUrl, url)}")
                                 cont2.resume(SessionResult.ChallengeStuck)
                                 return@suspendCancellableCoroutine
                             }
@@ -319,12 +323,12 @@ class MovieKing : MainAPI() {
                                     if (!cont2.isActive) return@evaluateJavascript
                                     val obj = parseJsJsonObject(jsonRaw)
                                     if (obj == null) {
-                                        trace("WEB_FALLBACK_PARSE_ERR", "raw=${jsonRaw?.take(200)}")
+                                        traceRequest("WEB_FALLBACK_PARSE_ERR", "raw=${jsonRaw?.take(200)}")
                                         if (cont2.isActive) cont2.resume(SessionResult.ChallengeStuck)
                                         return@evaluateJavascript
                                     }
                                     if (obj.optBoolean("checking")) {
-                                        trace("WEB_FALLBACK_STILL_CHALLENGE", "bodyLen=${obj.optInt("bodyLen")}")
+                                        traceRequest("WEB_FALLBACK_STILL_CHALLENGE", "bodyLen=${obj.optInt("bodyLen")}")
                                         if (cont2.isActive) cont2.resume(SessionResult.ChallengeStuck)
                                         return@evaluateJavascript
                                     }
@@ -334,7 +338,7 @@ class MovieKing : MainAPI() {
                                             JSONTokener(htmlJson).nextValue() as? String ?: ""
                                         } catch (e: Exception) { "" }
                                         if (html.isNotBlank()) {
-                                            trace("WEB_FALLBACK_OK", "host=${traceHost(curUrl)} length=${html.length}")
+                                            traceRequest("WEB_FALLBACK_OK", "host=${traceHost(curUrl)} length=${html.length}")
                                             cont2.resume(SessionResult.Success(FetchedPage(
                                                 url = curUrl, code = 200, text = html
                                             )))
@@ -348,7 +352,7 @@ class MovieKing : MainAPI() {
                             }
                         }
                     }
-                    trace("WEB_FALLBACK", "host=${traceHost(url)} result=${fallback?.javaClass?.simpleName}")
+                    traceRequest("WEB_FALLBACK", "host=${traceHost(url)} result=${fallback?.javaClass?.simpleName}")
                     fallback ?: SessionResult.ChallengeStuck
                 }
             }
@@ -368,12 +372,13 @@ class MovieKing : MainAPI() {
     @Volatile private var sessionPool: List<WebViewSession>? = null
     private val sessionLock = Mutex()
     private val sessionRR = AtomicInteger(0)
+    private val requestSequence = AtomicInteger(0)
 
     private suspend fun getOrCreatePool(): List<WebViewSession> {
         sessionPool?.let { return it }
         sessionLock.withLock {
             sessionPool?.let { return it }
-            val pool = List(sessionPoolSize) { WebViewSession() }
+            val pool = List(sessionPoolSize) { WebViewSession(it + 1) }
             sessionPool = pool
             return pool
         }
@@ -387,6 +392,28 @@ class MovieKing : MainAPI() {
     private fun traceHost(url: String?): String = runCatching {
         url?.let { URI(it).host }
     }.getOrNull() ?: "-"
+
+    // Diagnostic metadata only: never log query values except public page numbers.
+    private fun traceUrl(url: String?): String = runCatching {
+        if (url.isNullOrBlank()) return@runCatching "-"
+        val uri = android.net.Uri.parse(url)
+        val path = uri.encodedPath.orEmpty()
+        val safePath = when {
+            path == "/" || path.isEmpty() -> "/"
+            path == "/search" || path == "/search/" -> path
+            path.startsWith("/video/") -> path.take(240)
+            else -> "/[other-path]"
+        }
+        val keys = uri.queryParameterNames.sorted().joinToString(",") { it.take(40) }
+        val page = uri.getQueryParameter("page")?.toIntOrNull()
+        "${uri.host ?: "-"}$safePath keys=[$keys] page=${page ?: "-"}"
+    }.getOrDefault("[invalid-url]")
+
+    private fun traceUrlDifference(actual: String?, expected: String): String = runCatching {
+        val a = android.net.Uri.parse(actual.orEmpty())
+        val b = android.net.Uri.parse(expected)
+        "schemeMatch=${a.scheme == b.scheme} hostMatch=${a.host == b.host} pathMatch=${a.encodedPath == b.encodedPath} decodedPathMatch=${a.path == b.path} queryMatch=${a.encodedQuery == b.encodedQuery} fragmentMatch=${a.fragment == b.fragment}"
+    }.getOrDefault("urlCompareUnavailable=true")
 
     private fun trace(stage: String, details: String) {
         Log.i("MovieKingTrace", "stage=$stage $details")
@@ -418,28 +445,29 @@ class MovieKing : MainAPI() {
                 (text.contains("security service") || text.contains("verify you are human")))
     }
 
-    private suspend fun safeGet(url: String, timeout: Long = 25L): FetchedPage {
+    private suspend fun safeGet(url: String, timeout: Long = 25L, operation: String = "unspecified"): FetchedPage {
         val startedAt = android.os.SystemClock.elapsedRealtime()
-        trace("HTTP_START", "host=${traceHost(url)} timeoutSec=$timeout")
+        val requestId = requestSequence.incrementAndGet()
+        trace("HTTP_START", "id=$requestId op=$operation requested=${traceUrl(url)} timeoutSec=$timeout")
         val pool = getOrCreatePool()
         val session = pool[sessionRR.getAndIncrement() % pool.size]
-        val result = session.load(url, timeout * 1000L)
+        val result = session.load(url, timeout * 1000L, requestId, operation)
 
         return when (result) {
             is SessionResult.Success -> {
                 val page = result.page
-                trace("HTTP_PAGE_OK", "host=${traceHost(url)} finalHost=${traceHost(page.url)} length=${page.text.length} elapsedMs=${android.os.SystemClock.elapsedRealtime() - startedAt}")
+                trace("HTTP_PAGE_OK", "id=$requestId op=$operation requested=${traceUrl(url)} final=${traceUrl(page.url)} length=${page.text.length} elapsedMs=${android.os.SystemClock.elapsedRealtime() - startedAt}")
                 if (isChallenge(page.text, page.code)) {
                     throw WafChallengeException("WAF 확인 화면이 계속 반환됨: ${origin(url)}")
                 }
                 page
             }
             SessionResult.ChallengeStuck -> {
-                trace("HTTP_CHALLENGE_STUCK", "host=${traceHost(url)} elapsedMs=${android.os.SystemClock.elapsedRealtime() - startedAt}")
+                trace("HTTP_CHALLENGE_STUCK", "id=$requestId op=$operation requested=${traceUrl(url)} elapsedMs=${android.os.SystemClock.elapsedRealtime() - startedAt}")
                 throw WafChallengeException("WAF 확인 화면이 계속 반환됨: ${origin(url)}")
             }
             SessionResult.LoadFailed -> {
-                trace("HTTP_LOAD_FAILED", "host=${traceHost(url)} elapsedMs=${android.os.SystemClock.elapsedRealtime() - startedAt}")
+                trace("HTTP_LOAD_FAILED", "id=$requestId op=$operation requested=${traceUrl(url)} elapsedMs=${android.os.SystemClock.elapsedRealtime() - startedAt}")
                 throw Exception("WebView 로드 실패: $url")
             }
         }
@@ -479,7 +507,7 @@ class MovieKing : MainAPI() {
             }
             trace("DOMAIN_CHECK", "host=${traceHost(currentMainUrl)} cached=${cachedDomain != null}")
             try {
-                val res = safeGet(currentMainUrl, timeout = 15L)
+                val res = safeGet(currentMainUrl, timeout = 15L, operation = "domain")
                 val finalUrl = origin(res.url).trimEnd('/')
                 if (res.text.contains("video-card")) {
                     if (currentMainUrl != finalUrl) updateDomain(finalUrl)
@@ -550,13 +578,13 @@ class MovieKing : MainAPI() {
         checkAndUpdateDomain()
         return try {
             var searchUrl = "$mainUrl/search?k=$query"
-            var res = safeGet(searchUrl)
+            var res = safeGet(searchUrl, operation = "search")
             val finalUrl = res.url
             val redirectedDomain = Regex("^https?://[^/]+").find(finalUrl)?.value ?: mainUrl
             if (redirectedDomain != mainUrl || !finalUrl.contains("search")) {
                 if (redirectedDomain != mainUrl) updateDomain(redirectedDomain)
                 searchUrl = "$mainUrl/search?k=$query"
-                res = safeGet(searchUrl)
+                res = safeGet(searchUrl, operation = "search")
             }
             if (!res.url.contains("search")) return emptyList()
             res.document.select(".video-card").mapNotNull { it.toSearchResponse() }
@@ -567,12 +595,14 @@ class MovieKing : MainAPI() {
     }
 
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
+        val homeStarted = android.os.SystemClock.elapsedRealtime()
         trace("HOME_START", "page=$page section=${request.name}")
         checkAndUpdateDomain()
+        trace("HOME_DOMAIN_READY", "page=$page section=${request.name} elapsedMs=${android.os.SystemClock.elapsedRealtime() - homeStarted}")
         val separator = if (request.data.contains("?")) "&" else "?"
         var url = "$mainUrl${request.data}${separator}page=$page"
         return try {
-            var res = safeGet(url)
+            var res = safeGet(url, operation = "home:${request.name}:$page")
             val finalUrl = res.url
             val redirectedDomain = Regex("^https?://[^/]+").find(finalUrl)?.value ?: mainUrl
             val decodedRequestData = URLDecoder.decode(request.data, "UTF-8").substringBefore("?")
@@ -580,12 +610,12 @@ class MovieKing : MainAPI() {
             if (redirectedDomain != mainUrl || !decodedFinalUrl.contains(decodedRequestData)) {
                 if (redirectedDomain != mainUrl) updateDomain(redirectedDomain)
                 url = "$mainUrl${request.data}${separator}page=$page"
-                res = safeGet(url)
+                res = safeGet(url, operation = "home:${request.name}:$page")
             }
             val doc = res.document
             val cards = doc.select(".video-card")
             val list = cards.mapNotNull { it.toSearchResponse(request.name) }
-            trace("HOME_RESULT", "page=$page section=${request.name} code=${res.code} cards=${cards.size} items=${list.size}")
+            trace("HOME_RESULT", "page=$page section=${request.name} code=${res.code} requested=${traceUrl(url)} final=${traceUrl(res.url)} cards=${cards.size} items=${list.size} totalMs=${android.os.SystemClock.elapsedRealtime() - homeStarted}")
             newHomePageResponse(request.name, list, hasNext = list.isNotEmpty())
         } catch (e: Exception) {
             if (e is CancellationException) throw e
@@ -627,7 +657,10 @@ class MovieKing : MainAPI() {
         val finalUrl = if (!cleanUrl.startsWith(mainUrl) && (cleanUrl.contains("mvking") || cleanUrl.contains("movieking"))) {
             mainUrl + cleanUrl.replace(Regex("^https?://[^/]+"), "")
         } else cleanUrl
-        val doc = safeGet(finalUrl).document
+        trace("DETAIL_REQUEST", "original=${traceUrl(url)} requested=${traceUrl(finalUrl)} posterParamRemoved=${passedPoster != null}")
+        val detailPage = safeGet(finalUrl, operation = "detail")
+        val doc = detailPage.document
+        trace("DETAIL_DOM", "requested=${traceUrl(finalUrl)} final=${traceUrl(detailPage.url)} detailTitle=${doc.selectFirst("h3.title") != null || doc.selectFirst("h1.text-secondary") != null} detailInfo=${doc.select(".single-video-info-content p.text-secondary").size} episodeNodes=${doc.select(".video-slider-right-list .eps_a").size} cards=${doc.select(".video-card").size}")
         val title = (doc.selectFirst("h3.title")?.text() ?: doc.selectFirst("h1.text-secondary")?.text() ?: "Unknown").replace(titleRegex, "").trim()
         val poster = passedPoster ?: doc.selectFirst(".single-video-left img")?.attr("src") ?: ""
         val intro = doc.selectFirst(".single-video-info-content h6:contains(소개)")?.nextElementSibling()?.text()?.trim() ?: "설명이 없습니다."
@@ -650,6 +683,7 @@ class MovieKing : MainAPI() {
         val isSeries = episodeList.size > 1 || episodeList.any {
             it.name?.contains(Regex("회|화|부|ep|episode", RegexOption.IGNORE_CASE)) == true
         }
+        trace("DETAIL_RESULT", "requested=${traceUrl(finalUrl)} titlePresent=${title.isNotBlank() && title != "Unknown"} episodes=${episodeList.size} series=$isSeries hasYear=${year != null} tags=${tags.size}")
         return if (!isSeries) {
             newMovieLoadResponse(title, finalUrl, TvType.Movie, finalUrl) {
                 this.posterUrl = fixUrl(poster); this.year = year; this.plot = intro; this.tags = tags
@@ -668,7 +702,7 @@ class MovieKing : MainAPI() {
             targetData = mainUrl + targetData.replace(Regex("https?://[^/]+"), "")
         }
         return try {
-            val detailRes = safeGet(targetData)
+            val detailRes = safeGet(targetData, operation = "links")
             val iframe = detailRes.document.selectFirst("iframe#view_iframe")
             val rawSrc = iframe?.attr("src")?.trim().orEmpty()
             if (rawSrc.isBlank()) return false
