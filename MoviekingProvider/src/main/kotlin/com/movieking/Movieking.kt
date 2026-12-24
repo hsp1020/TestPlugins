@@ -299,7 +299,7 @@ class MovieKing : MainAPI() {
                             // wrong content.
                             val curUrl = view.url
                             if (curUrl == null || curUrl.isBlank() || curUrl == "about:blank") {
-                                trace("WEB_FALLBACK_NO_URL")
+                                trace("WEB_FALLBACK_NO_URL", "host=${traceHost(url)}")
                                 cont2.resume(SessionResult.LoadFailed)
                                 return@suspendCancellableCoroutine
                             }
