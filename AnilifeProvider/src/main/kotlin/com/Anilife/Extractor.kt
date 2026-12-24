@@ -419,7 +419,16 @@ class AnilifeExtractor : ExtractorApi() {
             trimmed.startsWith("#EXT-X-KEY") && trimmed.contains("/v/key7")
         }?.trim()
 
-        if (keyLine == null) {
+        // A local snapshot is safe for a finished media playlist only.
+        // Keep dynamic/variable manifests on the native path so refresh and substitution still work.
+        val snapshotSupported = playlistLines.any { it.trim() == "#EXT-X-ENDLIST" } &&
+            playlistLines.none {
+                val line = it.trim()
+                line.startsWith("#EXT-X-STREAM-INF") ||
+                    line.startsWith("#EXT-X-DEFINE") || line.contains("{\$")
+            }
+        if (keyLine == null && !snapshotSupported) {
+            trace?.invoke("PLAYLIST_ROUTE", "native_dynamic_or_variable")
             callback(newExtractorLink(name, name, requestUrl, ExtractorLinkType.M3U8) {
                 this.referer = "$playerOrigin/"
                 this.headers = headers
@@ -427,8 +436,10 @@ class AnilifeExtractor : ExtractorApi() {
             return true
         }
 
-        val ivHex = keyIvRegex.find(keyLine)?.groupValues?.get(1)
-        val parsedIv = if (ivHex != null) {
+        val ivHex = keyLine?.let { keyIvRegex.find(it)?.groupValues?.get(1) }
+        val parsedIv = if (keyLine == null) {
+            ByteArray(0)
+        } else if (ivHex != null) {
             decodeHex(ivHex)
         } else {
             // HLS AES-128: without an explicit IV, the first segment uses its sequence number.
@@ -463,12 +474,18 @@ class AnilifeExtractor : ExtractorApi() {
                         } else {
                             sb.append(trimmed).append("\n")
                         }
+                    } else if (keyLine == null) {
+                        // Resolve standard URI attributes against the original manifest.
+                        // Do not change remote credentials or segment requests.
+                        sb.append(keyUriRegex.replace(trimmed) { match ->
+                            "URI=\"${resolveUrl(baseUri, requestUrl, match.groupValues[1])}\""
+                        }).append("\n")
                     } else {
                         sb.append(trimmed).append("\n")
                     }
                 } else {
                     val absSeg = resolveUrl(baseUri, requestUrl, trimmed)
-                    if (testSegmentForSession == null) testSegmentForSession = absSeg
+                    if (keyLine != null && testSegmentForSession == null) testSegmentForSession = absSeg
                     sb.append(absSeg).append("\n")
                 }
             }
@@ -476,7 +493,7 @@ class AnilifeExtractor : ExtractorApi() {
             proxy.addSession(
                 id = sessionId,
                 playlist = sb.toString(),
-                capturedKeys = sessionKeys,
+                capturedKeys = if (keyLine != null) sessionKeys else mutableSetOf(),
                 headers = headers,
                 iv = parsedIv,
                 keyUrl = keyUrlForSession,
@@ -486,7 +503,7 @@ class AnilifeExtractor : ExtractorApi() {
         }
 
         val (proxy, prefix) = proxyPrefixHolder
-        val session = proxy.getSession(sessionId)
+        val session = if (keyLine != null) proxy.getSession(sessionId) else null
 
         // Pre-verify level-7 key so we can fall back to a top-level player WebView key hook if needed.
         val verified = if (session != null) {
@@ -504,6 +521,7 @@ class AnilifeExtractor : ExtractorApi() {
         }
 
         val finalUrl = "$prefix/$videoId/playlist.m3u8"
+        trace?.invoke("PLAYLIST_ROUTE", if (keyLine == null) "local_standard" else "local_existing")
         callback(newExtractorLink(name, name, finalUrl, ExtractorLinkType.M3U8) {
             this.referer = "$playerOrigin/"
             this.headers = headers
