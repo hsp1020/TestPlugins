@@ -45,6 +45,7 @@ internal class Anime4KBridge(
     private val player: ExoPlayer,
     choice: Anime4KChoice,
     display: Anime4KSize,
+    private val onStatusChanged: () -> Unit,
     private val onStall: (String) -> Unit,
 ) {
     companion object {
@@ -119,10 +120,17 @@ internal class Anime4KBridge(
     private val looper = player.playbackLooper
     private val handler = Handler(looper)
 
+    private fun updateStatus(value: String) {
+        if (state.getAndSet(value) != value) {
+            Log.i(TAG, "STATUS $value")
+            appHandler.post { if (live.get()) onStatusChanged() }
+        }
+    }
+
     fun install(): Boolean {
         Log.i(TAG, "INSTALL_START mode=${requested.get().mode} quality=${requested.get().quality} display=${outputSize.get()} runtime=${MediaLibraryInfo::class.java.getField("VERSION").get(null)}")
         fun skip(reason: String): Boolean {
-            state.set(reason)
+            updateStatus(reason)
             Log.w(TAG, "INSTALL_SKIP reason=$reason")
             return false
         }
@@ -155,7 +163,7 @@ internal class Anime4KBridge(
                 if (!live.get() || hw.state != Renderer.STATE_DISABLED || sink.get(hw) != null ||
                     !owned.getBoolean(hw) || initialized.getBoolean(hw) || videoEffects.get(hw) != null) {
                     Log.w(TAG, "ATTACH_SKIP rendererState=${hw.state} existingSink=${sink.get(hw) != null} owned=${owned.getBoolean(hw)} initialized=${initialized.getBoolean(hw)} effects=${videoEffects.get(hw) != null}")
-                    state.set("Reopen video to apply")
+                    updateStatus("Reopen video to apply")
                     return@createMessage
                 }
                 val resourceContext = object : ContextWrapper(hostContext) {
@@ -171,9 +179,15 @@ internal class Anime4KBridge(
                     val reported = AtomicBoolean(false)
                     val outputLogged = AtomicBoolean(false)
                     val tracedListener = Proxy.newProxyInstance(VideoFrameProcessor.Listener::class.java.classLoader,
-                        arrayOf(VideoFrameProcessor.Listener::class.java)) { _, method, args ->
+                        arrayOf(VideoFrameProcessor.Listener::class.java)) trace@{ _, method, args ->
                         when (method.name) {
-                            "onInputStreamRegistered" -> Log.i(TAG, "PROCESSOR_INPUT_REGISTERED")
+                            "onInputStreamRegistered" -> {
+                                Log.i(TAG, "PROCESSOR_INPUT_REGISTERED")
+                                // SingleInputVideoGraph intentionally inherits this no-op default.
+                                // Its host DEX desugars the interface; reflective dispatch of the
+                                // non-overridden default raises AbstractMethodError. Observe only.
+                                return@trace null
+                            }
                             "onOutputSizeChanged" -> Log.i(TAG, "PROCESSOR_OUTPUT_SIZE ${args?.getOrNull(0)}x${args?.getOrNull(1)}")
                             "onOutputFrameAvailableForRendering" -> if (outputLogged.compareAndSet(false, true)) Log.i(TAG, "PROCESSOR_FIRST_OUTPUT")
                             "onError" -> Log.e(TAG, "PROCESSOR_ERROR", args?.getOrNull(0) as? Throwable)
@@ -236,7 +250,7 @@ internal class Anime4KBridge(
                             if (format != null && unsupported(format)) {
                                 val failure = UnsupportedVideo()
                                 Log.w(TAG, "FORMAT_UNSUPPORTED mime=${format.sampleMimeType} color=${format.colorInfo}")
-                                state.set("Unsupported video; using native playback")
+                                updateStatus("Unsupported video; using native playback")
                                 if (method.name == "initialize") throw VideoSink.VideoSinkException(failure, format)
                                 throw failure
                             }
@@ -293,7 +307,7 @@ internal class Anime4KBridge(
                 sink.set(hw, proxy)
                 applyEffect(force = true)
                 installed.set(true)
-                state.set("Waiting for video")
+                updateStatus("Waiting for video")
                 Log.i(TAG, "VideoSink attached")
             } catch (failure: Exception) {
                 if (proxy != null && runCatching { sink.get(hw) === proxy }.getOrDefault(false)) runCatching {
@@ -303,7 +317,7 @@ internal class Anime4KBridge(
                 runCatching { graph?.release() }
                 processingExecutor?.shutdown()
                 renderer = null
-                state.set("Connection failed")
+                updateStatus("Connection failed")
                 Log.w(TAG, "VideoSink setup failed; native playback", failure)
             } catch (failure: LinkageError) {
                 if (proxy != null && runCatching { sink.get(hw) === proxy }.getOrDefault(false)) runCatching {
@@ -313,7 +327,7 @@ internal class Anime4KBridge(
                 runCatching { graph?.release() }
                 processingExecutor?.shutdown()
                 renderer = null
-                state.set("Incompatible media library")
+                updateStatus("Incompatible media library")
                 Log.w(TAG, "VideoSink linkage failed; native playback", failure)
             }
         }.send()
@@ -327,7 +341,7 @@ internal class Anime4KBridge(
             if (!live.get() || !installed.get() || !firstFrameSeen) return@post
             try { applyEffect(force = false) }
             catch (failure: Exception) {
-                state.set("Mode change failed")
+                updateStatus("Mode change failed")
                 Log.w(TAG, "Effect update failed", failure)
                 appHandler.post { if (live.get()) onStall("Anime4K mode change failed") }
             }
@@ -343,7 +357,7 @@ internal class Anime4KBridge(
         Log.i(TAG, "EFFECT_APPLY mode=${choice.mode} quality=${choice.quality} target=$target initial=$force")
         val generation = ++effectGeneration
         firstFrameSeen = false
-        val effect: Effect = Anime4KEffect(assets, choice, outputSize::get, state::set) { configuredDisplay ->
+        val effect: Effect = Anime4KEffect(assets, choice, outputSize::get, ::updateStatus) { configuredDisplay ->
             anyFrameProcessed.set(true)
             appHandler.removeCallbacks(startupWatchdog)
             // Do not re-register a Media3 input stream during its initial configuration.

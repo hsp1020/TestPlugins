@@ -116,7 +116,7 @@ internal class Anime4KEffect(
                 }
                 Log.i(TAG, "GLSL_ALL_OK count=${programs.size}")
                 plan = candidate
-                status(if (candidate.passes.isEmpty()) "No upscale needed" else "Active")
+                status(if (candidate.passes.isEmpty()) "No upscale needed" else "Processing first frame")
                 Log.i(TAG, "plan mode=${choice.mode} quality=${choice.quality} passes=${candidate.passes.size} " +
                     "in=${input.width}x${input.height} out=${candidate.output.width}x${candidate.output.height} textures=${targets.size}")
                 return Size(candidate.output.width, candidate.output.height)
@@ -175,8 +175,10 @@ internal class Anime4KEffect(
                 GlUtil.checkGlError()
                 if (firstFrame) {
                     firstFrame = false
-                    if (current != null && current.passes.isNotEmpty())
+                    if (current != null && current.passes.isNotEmpty()) {
+                        status("Active")
                         Log.i(TAG, "First processed frame: ${choice.mode}/${choice.quality}")
+                    }
                     onFirstFrame(configuredDisplay)
                 }
             } catch (failure: Exception) {

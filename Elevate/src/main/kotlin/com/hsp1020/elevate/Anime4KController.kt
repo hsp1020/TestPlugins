@@ -8,9 +8,8 @@ import android.content.res.Resources
 import android.os.Bundle
 import android.util.Log
 import android.util.TypedValue
-import android.view.ContextThemeWrapper
-import android.view.Gravity
 import android.view.View
+import android.view.LayoutInflater
 import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.annotation.OptIn
@@ -108,6 +107,7 @@ internal class Anime4KController(private val application: Application, private v
         private var previousRight = View.NO_ID
         private var nextLeft = View.NO_ID
         private var dialog: AlertDialog? = null
+        private var dialogRefresh: (() -> Unit)? = null
 
         fun bind() {
             val host = ElevatePlayerCallbacks.hostOf(fragment)
@@ -126,7 +126,9 @@ internal class Anime4KController(private val application: Application, private v
                                     val display = Anime4KSize(surface?.width ?: 0, surface?.height ?: 0)
                                     if (Anime4KBridge.supportedRuntime()) {
                                         bridge = Anime4KBridge(root.context.applicationContext, resources,
-                                            assets, p, choice(), display) { reason ->
+                                            assets, p, choice(), display, {
+                                            if (currentPlayer === p) dialogRefresh?.invoke()
+                                        }) { reason ->
                                             if (running && currentPlayer === p && !nativeFallback) fallbackToNative(reason, null)
                                         }.also { Log.i("ElevateAnime4K", "INSTALL_QUEUED result=${it.install()}") }
                                     } else {
@@ -159,10 +161,11 @@ internal class Anime4KController(private val application: Application, private v
         private fun fallbackToNative(reason: String, error: Throwable?, onReloadFailure: () -> Unit = {}) {
             if (nativeFallback) return
             nativeFallback = true
-            fallbackReason = reason
+            fallbackReason = "Not applied · Reopen video to retry"
             bridge?.stop()
             bridge = null
             Log.w("ElevateAnime4K", "Returning to native playback once: $reason", error)
+            dialogRefresh?.invoke()
             root.post {
                 if (fragment.isAdded && fragment.view === root) {
                     try {
@@ -224,66 +227,68 @@ internal class Anime4KController(private val application: Application, private v
         private fun showDialog() {
             val act = fragment.activity ?: return
             if (dialog?.isShowing == true) return
-            fun dp(n: Int) = (n * act.resources.displayMetrics.density + 0.5f).toInt()
-            val body = LinearLayout(act).apply {
-                orientation = LinearLayout.VERTICAL
-                setPadding(dp(14), dp(14), dp(14), dp(14))
+            // Inflate the real CloudStream speed layout. Reuse its TextViews,
+            // MaterialButtons, layout margins and theme; no custom font, tint,
+            // check state, corner radius or window size.
+            data class NativeParts(val root: LinearLayout, val label: TextView, val row: LinearLayout,
+                                   val buttons: List<MaterialButton>)
+            fun nativeParts(): NativeParts? = runCatching {
+                val body = LayoutInflater.from(act).inflate(R.layout.speed_dialog, null, false) as LinearLayout
+                val label = body.findViewById<TextView>(R.id.speed_text)
+                val row = body.findViewById<MaterialButton>(R.id.speed_25).parent as LinearLayout
+                val buttons = (0 until row.childCount).mapNotNull { row.getChildAt(it) as? MaterialButton }
+                require(buttons.size >= 3)
+                buttons.drop(3).forEach(row::removeView)
+                body.removeAllViews()
+                NativeParts(body, label, row, buttons.take(3))
+            }.getOrElse {
+                Log.e("ElevateAnime4K", "Native speed layout unavailable", it)
+                null
             }
-            fun title(text: String, size: Float) = TextView(act).apply {
-                this.text = text
-                textSize = size
-                gravity = Gravity.CENTER
-                setPadding(0, dp(8), 0, dp(8))
-            }
-            body.addView(title("Anime4K", 20f))
-            val description = title(bridge?.status ?: fallbackReason ?: "Reopen video to apply", 12f)
-            body.addView(description)
-            body.addView(title("Mode", 14f))
+            val first = nativeParts() ?: return
+            val second = nativeParts() ?: return
+            val third = nativeParts() ?: return
+            val body = first.root
             val modeButtons = linkedMapOf<Anime4KMode, MaterialButton>()
             val qualityButtons = linkedMapOf<Anime4KQuality, MaterialButton>()
             fun refresh() {
                 val selected = choice()
-                modeButtons.forEach { (mode, b) ->
-                    b.isSelected = selected.mode == mode
-                    b.isChecked = b.isSelected
-                    b.strokeWidth = if (b.isSelected) dp(2) else 0
-                }
-                qualityButtons.forEach { (quality, b) ->
-                    b.isSelected = selected.quality == quality
-                    b.isChecked = b.isSelected
-                    b.strokeWidth = if (b.isSelected) dp(2) else 0
-                }
-                description.text = bridge?.status ?: fallbackReason ?: "Reopen video to apply"
+                val status = bridge?.status ?: fallbackReason ?: "Reopen video to apply"
+                first.label.text = "Anime4K · $status"
+                second.label.text = "Mode: ${selected.mode.label}"
+                third.label.text = "Quality: ${selected.quality.label}"
             }
-            fun preset(label: String, click: () -> Unit): MaterialButton =
-                MaterialButton(ContextThemeWrapper(act, R.style.BlackButton)).apply {
-                    id = View.generateViewId()
-                    isAllCaps = false
-                    isCheckable = true
-                    text = label
-                    minWidth = 0
-                    minimumWidth = 0
-                    strokeColor = textColors
-                    layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
-                    setOnClickListener { click(); refresh() }
-                }
-            Anime4KMode.entries.chunked(3).forEach { modesInRow ->
-                val row = LinearLayout(act).apply { orientation = LinearLayout.HORIZONTAL }
-                modesInRow.forEach { mode ->
-                    val b = preset(mode.label) { select(choice().copy(mode = mode)) }
-                    modeButtons[mode] = b
-                    row.addView(b)
-                }
-                body.addView(row)
+            // Native presets are momentary buttons, not checkboxes. Show the
+            // selected values in native labels instead of inventing a checked tint.
+            fun preset(view: MaterialButton, label: String, click: () -> Unit) {
+                view.id = View.generateViewId()
+                view.text = label
+                view.setOnClickListener { click(); refresh() }
             }
-            body.addView(title("Quality", 14f))
-            val qualities = LinearLayout(act).apply { orientation = LinearLayout.HORIZONTAL }
-            Anime4KQuality.entries.forEach { quality ->
-                val b = preset(quality.label) { select(choice().copy(quality = quality)) }
-                qualityButtons[quality] = b
-                qualities.addView(b)
+            fun addCompactLabel(label: TextView) {
+                label.id = View.generateViewId()
+                val params = LinearLayout.LayoutParams(label.layoutParams as LinearLayout.LayoutParams)
+                // Retain the XML's horizontal margins. Collapse only vertical margins
+                // between the additional rows to fit the native dialog on landscape.
+                params.topMargin = 0
+                params.bottomMargin = 0
+                body.addView(label, params)
             }
-            body.addView(qualities)
+            body.addView(first.label)
+            addCompactLabel(second.label)
+            listOf(first, second).forEachIndexed { rowIndex, parts ->
+                Anime4KMode.entries.chunked(3)[rowIndex].zip(parts.buttons).forEach { (mode, button) ->
+                    preset(button, mode.label) { select(choice().copy(mode = mode)) }
+                    modeButtons[mode] = button
+                }
+                body.addView(parts.row)
+            }
+            addCompactLabel(third.label)
+            Anime4KQuality.entries.zip(third.buttons).forEach { (quality, button) ->
+                preset(button, quality.label) { select(choice().copy(quality = quality)) }
+                qualityButtons[quality] = button
+            }
+            body.addView(third.row)
             val rows = modeButtons.values.chunked(3) + listOf(qualityButtons.values.toList())
             rows.forEachIndexed { rowIndex, row ->
                 row.forEachIndexed { column, b ->
@@ -296,9 +301,9 @@ internal class Anime4KController(private val application: Application, private v
             refresh()
             val popup = AlertDialog.Builder(act, R.style.AlertDialogCustom).setView(body).create()
             dialog = popup
-            popup.setOnDismissListener { dialog = null; act.hideSystemUI() }
+            dialogRefresh = ::refresh
+            popup.setOnDismissListener { dialogRefresh = null; dialog = null; act.hideSystemUI() }
             popup.show()
-            popup.window?.setLayout(minOf(dp(500), act.resources.displayMetrics.widthPixels), -2)
             modeButtons[choice().mode]?.requestFocus()
         }
 
@@ -315,6 +320,7 @@ internal class Anime4KController(private val application: Application, private v
         }
         fun detach() {
             dialog?.dismiss()
+            dialogRefresh = null
             dialog = null
             callbacks.detach()
             bridge?.stop()
