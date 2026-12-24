@@ -272,7 +272,7 @@ internal class Anime4KController(private val application: Application, private v
                 val selected = effectiveChoice()
                 val status = bridge?.status ?: if (selected.mode == Anime4KMode.NONE) "Disabled for this video" else fallbackReason ?: "Reopen video to apply"
                 first.label.text = status
-                info.text = "${selected.mode.label}: ${selected.mode.description}"
+                info.text = selected.mode.description
                 second.label.text = "Mode: ${selected.mode.label}"
                 third.label.text = "Quality: ${selected.quality.label}"
             }
