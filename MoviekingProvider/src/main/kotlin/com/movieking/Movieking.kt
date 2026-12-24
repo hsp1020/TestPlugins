@@ -24,6 +24,7 @@ import java.net.URLEncoder
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -107,7 +108,7 @@ class MovieKing : MainAPI() {
     // same work. Never accept a different work, category, or origin.
     private fun matchesRequestedPage(actual: String, expected: String, operation: String): Boolean {
         if (isMatchingUrl(actual, expected)) return true
-        if (operation != "detail") return false
+        if (operation != "detail" && operation != "links") return false
         return runCatching {
             val a = android.net.Uri.parse(actual)
             val b = android.net.Uri.parse(expected)
@@ -127,7 +128,7 @@ class MovieKing : MainAPI() {
         private var webView: WebView? = null
         @Volatile private var destroyed = false
 
-        private fun ensureWebView(): WebView? {
+        private fun ensureWebView(requestId: Int): WebView? {
             if (destroyed) return null
             val context = CloudStreamApp.context ?: return null
             if (webView == null) {
@@ -137,6 +138,7 @@ class MovieKing : MainAPI() {
                     settings.domStorageEnabled = true
                     settings.userAgentString = browserUserAgent
                 }
+                trace("WEB_CREATE", "id=$requestId slot=$slot activeRefs=${liveWebViews.incrementAndGet()}")
             }
             return webView
         }
@@ -150,7 +152,7 @@ class MovieKing : MainAPI() {
             return mutex.withLock {
                 if (destroyed) return@withLock SessionResult.LoadFailed
                 withContext(Dispatchers.Main) {
-                    val view = ensureWebView() ?: return@withContext SessionResult.LoadFailed
+                    val view = ensureWebView(requestId) ?: return@withContext SessionResult.LoadFailed
                     val startedAt = android.os.SystemClock.elapsedRealtime()
                     traceRequest("WEB_START", "requested=${traceUrl(url)} previous=${traceUrl(view.url)} queueMs=${startedAt - queuedAt}")
 
@@ -263,6 +265,7 @@ class MovieKing : MainAPI() {
                                             val readyForType = when {
                                                 operation.startsWith("home:") || operation == "search" -> !hasDetail && cards > 0
                                                 operation == "detail" -> hasDetail && obj.optBoolean("detailTitle")
+                                                operation == "links" -> hasDetail
                                                 else -> hasContent
                                             }
                                             traceRequest("WEB_POLL_OK", "current=${traceUrl(view.url)} elapsedMs=${android.os.SystemClock.elapsedRealtime() - startedAt} checking=$checking hasContent=$hasContent pageMatches=$pageMatches readyForType=$readyForType cards=$cards hasDetail=$hasDetail bodyLen=$bodyLen")
@@ -360,7 +363,7 @@ class MovieKing : MainAPI() {
                                         if (cont2.isActive) cont2.resume(SessionResult.ChallengeStuck)
                                         return@evaluateJavascript
                                     }
-                                    if (operation == "detail" || operation.startsWith("home:") || operation == "search") {
+                                    if (operation == "detail" || operation == "links" || operation.startsWith("home:") || operation == "search") {
                                         traceRequest("WEB_FALLBACK_UNVERIFIED_DOM", "current=${traceUrl(curUrl)}")
                                         cont2.resume(SessionResult.LoadFailed)
                                         return@evaluateJavascript
@@ -391,17 +394,30 @@ class MovieKing : MainAPI() {
             }
         }
 
+        // The pool retains only lightweight slots. Each completed request
+        // releases its actual WebView before returning the slot to the pool.
+        private fun releaseWebView(requestId: Int?, reason: String) {
+            val view = webView ?: return
+            webView = null
+            handler.removeCallbacksAndMessages(null)
+            runCatching { view.webViewClient = WebViewClient() }
+            runCatching { view.stopLoading() }
+            val released = runCatching { view.destroy() }.isSuccess
+            trace("WEB_DESTROY", "id=${requestId ?: "-"} slot=$slot reason=$reason destroyed=$released activeRefs=${liveWebViews.decrementAndGet()}")
+        }
+
+        suspend fun release(requestId: Int) = withContext(NonCancellable + Dispatchers.Main) {
+            releaseWebView(requestId, "request_end")
+        }
+
         fun destroy() {
             destroyed = true
-            handler.post {
-                runCatching { webView?.stopLoading() }
-                runCatching { webView?.destroy() }
-                webView = null
-            }
+            handler.post { releaseWebView(null, "domain_change") }
         }
     }
 
-    private val sessionPoolSize = 3
+    private val sessionPoolSize = 5
+    private val liveWebViews = AtomicInteger(0)
     private inner class SessionPool {
         val sessions = List(sessionPoolSize) { WebViewSession(it + 1) }
         val permits = Semaphore(sessionPoolSize)
@@ -495,7 +511,11 @@ class MovieKing : MainAPI() {
                 trace("POOL_ACQUIRED", "id=$requestId op=$operation slot=${session.slot} queueMs=${android.os.SystemClock.elapsedRealtime() - startedAt}")
                 session.load(url, timeout * 1000L, requestId, operation)
             } finally {
-                pool.available.offer(session)
+                try {
+                    session.release(requestId)
+                } finally {
+                    pool.available.offer(session)
+                }
             }
         } finally {
             pool.permits.release()
