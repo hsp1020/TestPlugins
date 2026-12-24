@@ -2,7 +2,7 @@ package com.hsp1020.elevate
 
 // Exact immutable Maven AAR member ranges and SHA-256 hashes, generated from the official archives.
 // Only selected ARM64 files are downloaded; no remote code is loaded without hash verification.
-internal object SpanQnnArtifacts {
+internal object QnnArtifacts {
     const val VERSION = "ort-1.30.0-qnn-2.53.0-ep-2.9.0"
     data class Source(val url: String, val bytes: Long)
     data class Entry(val name: String, val source: Source, val start: Long, val compressed: Long,

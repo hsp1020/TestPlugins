@@ -1,5 +1,5 @@
-// LiveActionV1 SPAN inference using the Android system NNAPI.
-// The packed graph contains the original author's fused convolution weights.
+// QuickSRNet Small W8A8 inference using system NNAPI or Qualcomm HTP.
+// The packed graph uses official learned weights and per-channel encodings.
 // No CPU/GPU fallback is permitted for the neural inference.
 #include <android/NeuralNetworks.h>
 #include <android/log.h>
@@ -14,10 +14,10 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
-#include "span_qnn.h"
+#include "quicksrnet_qnn.h"
 
 namespace {
-constexpr unsigned T=256, M=24, CORE=T-2*M;
+constexpr unsigned T=512, M=4, CORE=T-2*M;
 using Clock=std::chrono::steady_clock;
 double elapsed(Clock::time_point t) { return std::chrono::duration<double,std::milli>(Clock::now()-t).count(); }
 void check(int code,const char* stage) {
@@ -27,13 +27,15 @@ struct Session {
     std::vector<uint8_t> weights;
     ANeuralNetworksModel* model=nullptr;
     ANeuralNetworksCompilation* compilation=nullptr;
-    std::vector<float> input=std::vector<float>(T*T*3);
-    std::vector<float> output=std::vector<float>(T*T*12);
+    std::vector<uint8_t> input;
+    std::vector<uint8_t> output;
     double tileMs=0;
-    std::unique_ptr<QnnSpanSession> qnn;
+    std::unique_ptr<QnnImageSession> qnn;
     ~Session(){ if(compilation)ANeuralNetworksCompilation_free(compilation); if(model)ANeuralNetworksModel_free(model); }
+    std::vector<uint8_t>& inputBytes(){return qnn?qnn->inputBytes():input;}
+    const std::vector<uint8_t>& outputBytes() const{return qnn?qnn->outputBytes():output;}
     void run(){
-        if(qnn){qnn->run(input,output);return;}
+        if(qnn){qnn->run();return;}
         ANeuralNetworksExecution* e=nullptr;
         check(ANeuralNetworksExecution_create(compilation,&e),"execution");
         std::unique_ptr<ANeuralNetworksExecution,decltype(&ANeuralNetworksExecution_free)> guard(e,ANeuralNetworksExecution_free);
@@ -41,8 +43,8 @@ struct Session {
         using TimeoutFn = int (*)(ANeuralNetworksExecution*, uint64_t);
         static auto timeout = reinterpret_cast<TimeoutFn>(dlsym(RTLD_DEFAULT,"ANeuralNetworksExecution_setTimeout"));
         if(timeout) (void)timeout(e,40'000'000ULL);
-        check(ANeuralNetworksExecution_setInput(e,0,nullptr,input.data(),input.size()*sizeof(float)),"input");
-        check(ANeuralNetworksExecution_setOutput(e,0,nullptr,output.data(),output.size()*sizeof(float)),"output");
+        check(ANeuralNetworksExecution_setInput(e,0,nullptr,input.data(),input.size()),"input");
+        check(ANeuralNetworksExecution_setOutput(e,0,nullptr,output.data(),output.size()),"output");
         check(ANeuralNetworksExecution_compute(e),"compute");
     }
 };
@@ -60,47 +62,63 @@ void probeQualcommTransport() {
         void* handle=dlopen(path,RTLD_NOW|RTLD_LOCAL);
         if(!handle){
             const char* error=dlerror();
-            __android_log_print(ANDROID_LOG_WARN,"ElevateSPAN","QNN_TRANSPORT_LOAD path=%s success=false error=%s",path,error?error:"unknown");
+            __android_log_print(ANDROID_LOG_WARN,"ElevateQuickSRNet","QNN_TRANSPORT_LOAD path=%s success=false error=%s",path,error?error:"unknown");
             continue;
         }
         (void)dlerror();
         const bool rpcSymbol=dlsym(handle,"remote_handle64_open")!=nullptr;
-        __android_log_print(ANDROID_LOG_INFO,"ElevateSPAN","QNN_TRANSPORT_LOAD path=%s success=true remote_handle64_open=%d",path,rpcSymbol?1:0);
+        __android_log_print(ANDROID_LOG_INFO,"ElevateQuickSRNet","QNN_TRANSPORT_LOAD path=%s success=true remote_handle64_open=%d",path,rpcSymbol?1:0);
         dlclose(handle);
         return;
     }
 }
 void build(Session& s) {
+    s.input.resize(T*T*3);s.output.resize(T*T*12);
     Reader r{s.weights};
-    if(std::memcmp(r.take(4),"SPAN",4)!=0||r.u()!=1||r.u()!=T) throw std::runtime_error("Invalid SPAN model");
-    uint32_t operands=r.u(), operations=r.u(), input=r.u(), output=r.u();
-    if(operands>1024||operations>1024||!operations||input>=operands||output>=operands)throw std::runtime_error("Graph limits");
+    if(std::memcmp(r.take(4),"QSR8",4)!=0||r.u()!=1||r.u()!=T||r.u()!=4)
+        throw std::runtime_error("Invalid QuickSRNet model");
+    constexpr uint32_t operations=4;
+    constexpr float pixelScale=1.f/255.f;
     check(ANeuralNetworksModel_create(&s.model),"model");
-    for(uint32_t i=0;i<operands;i++){
-        uint32_t typ=r.u(), rank=r.u(); if(typ>1||rank>4)throw std::runtime_error("Operand");
-        auto dims=r.vec(rank);uint32_t size=r.u();
-        const auto* data=r.take(size);
-        ANeuralNetworksOperandType desc{};
-        desc.type=typ?ANEURALNETWORKS_INT32:ANEURALNETWORKS_TENSOR_FLOAT32;
-        desc.dimensionCount=rank;desc.dimensions=rank?dims.data():nullptr;
-        check(ANeuralNetworksModel_addOperand(s.model,&desc),"operand");
-        if(size)check(ANeuralNetworksModel_setOperandValue(s.model,i,data,size),"constant");
+    uint32_t next=0;
+    auto operand=[&](int32_t type,std::vector<uint32_t> dims,float scale=0.f) {
+        ANeuralNetworksOperandType d{};
+        d.type=type;d.dimensionCount=dims.size();d.dimensions=dims.empty()?nullptr:dims.data();d.scale=scale;d.zeroPoint=0;
+        check(ANeuralNetworksModel_addOperand(s.model,&d),"operand");
+        return next++;
+    };
+    auto constant=[&](uint32_t id,const void* data,size_t bytes) {
+        check(ANeuralNetworksModel_setOperandValue(s.model,id,data,bytes),"constant");
+    };
+    const uint32_t input=operand(ANEURALNETWORKS_TENSOR_QUANT8_ASYMM,{1,T,T,3},pixelScale);
+    uint32_t previous=input;
+    const uint32_t padding=operand(ANEURALNETWORKS_INT32,{}),stride=operand(ANEURALNETWORKS_INT32,{}),fuse=operand(ANEURALNETWORKS_INT32,{});
+    const int32_t same=ANEURALNETWORKS_PADDING_SAME,one=1,none=ANEURALNETWORKS_FUSED_NONE;
+    constant(padding,&same,4);constant(stride,&one,4);constant(fuse,&none,4);
+    for(uint32_t layer=0;layer<operations;++layer){
+        const uint32_t ic=r.u(),oc=r.u();
+        if(ic!=(layer==0?3u:32u)||oc!=(layer==3?12u:32u))throw std::runtime_error("QuickSRNet layer shape");
+        std::vector<float> scales(oc);
+        std::memcpy(scales.data(),r.take(oc*4),oc*4);
+        if(!std::all_of(scales.begin(),scales.end(),[](float v){return std::isfinite(v)&&v>0.f;}))
+            throw std::runtime_error("QuickSRNet weight scale");
+        const auto weights=operand(ANEURALNETWORKS_TENSOR_QUANT8_SYMM_PER_CHANNEL,{oc,3,3,ic});
+        const ANeuralNetworksSymmPerChannelQuantParams quant{0,oc,scales.data()};
+        check(ANeuralNetworksModel_setOperandSymmPerChannelQuantParams(s.model,weights,&quant),"weight scales");
+        constant(weights,r.take(size_t(oc)*ic*9),size_t(oc)*ic*9);
+        const auto bias=operand(ANEURALNETWORKS_TENSOR_INT32,{oc});
+        constant(bias,r.take(oc*4),oc*4);
+        const auto output=operand(ANEURALNETWORKS_TENSOR_QUANT8_ASYMM,{1,T,T,oc},pixelScale);
+        const uint32_t args[]={previous,weights,bias,padding,stride,stride,fuse};
+        check(ANeuralNetworksModel_addOperation(s.model,ANEURALNETWORKS_CONV_2D,7,args,1,&output),"conv");
+        previous=output; // Saturating uint8 output is exactly the model's ReLU1 range.
     }
-    const ANeuralNetworksOperationType types[]={
-        ANEURALNETWORKS_CONV_2D,ANEURALNETWORKS_LOGISTIC,ANEURALNETWORKS_MUL,
-        ANEURALNETWORKS_ADD,ANEURALNETWORKS_SUB,ANEURALNETWORKS_CONCATENATION};
-    for(uint32_t i=0;i<operations;i++){
-        auto k=r.u(),ni=r.u(),no=r.u();if(k>=6||!ni||no!=1)throw std::runtime_error("Operation");
-        auto in=r.vec(ni),out=r.vec(no);
-        check(ANeuralNetworksModel_addOperation(s.model,types[k],ni,in.data(),no,out.data()),"operation");
-    }
-    if(r.p!=s.weights.size())throw std::runtime_error("Trailing graph data");
-    check(ANeuralNetworksModel_identifyInputsAndOutputs(s.model,1,&input,1,&output),"io");
-    check(ANeuralNetworksModel_relaxComputationFloat32toFloat16(s.model,true),"fp16");
+    if(r.p!=s.weights.size())throw std::runtime_error("Trailing model data");
+    check(ANeuralNetworksModel_identifyInputsAndOutputs(s.model,1,&input,1,&previous),"io");
     check(ANeuralNetworksModel_finish(s.model),"finish");
     uint32_t n=0;
     const int countCode=ANeuralNetworks_getDeviceCount(&n);
-    __android_log_print(ANDROID_LOG_INFO,"ElevateSPAN","DEVICE_COUNT count=%u code=%d",n,countCode);
+    __android_log_print(ANDROID_LOG_INFO,"ElevateQuickSRNet","DEVICE_COUNT count=%u code=%d",n,countCode);
     if(countCode!=ANEURALNETWORKS_NO_ERROR){probeQualcommTransport();check(countCode,"devices");}
     const ANeuralNetworksDevice* selected=nullptr;
     for(uint32_t i=0;i<n;i++){
@@ -108,50 +126,48 @@ void build(Session& s) {
         int64_t featureLevel=0;
         const int deviceCode=ANeuralNetworks_getDevice(i,&d);
         if(deviceCode!=ANEURALNETWORKS_NO_ERROR||!d){
-            __android_log_print(ANDROID_LOG_WARN,"ElevateSPAN","DEVICE_QUERY_ERROR index=%u stage=getDevice code=%d",i,deviceCode);
+            __android_log_print(ANDROID_LOG_WARN,"ElevateQuickSRNet","DEVICE_QUERY_ERROR index=%u stage=getDevice code=%d",i,deviceCode);
             continue;
         }
         const int typeCode=ANeuralNetworksDevice_getType(d,&type);
         const int nameCode=ANeuralNetworksDevice_getName(d,&name);
         const int versionCode=ANeuralNetworksDevice_getVersion(d,&version);
         const int featureCode=ANeuralNetworksDevice_getFeatureLevel(d,&featureLevel);
-        __android_log_print(ANDROID_LOG_INFO,"ElevateSPAN","DEVICE index=%u name=%s type=%d version=%s feature=%lld typeCode=%d nameCode=%d versionCode=%d featureCode=%d",
+        __android_log_print(ANDROID_LOG_INFO,"ElevateQuickSRNet","DEVICE index=%u name=%s type=%d version=%s feature=%lld typeCode=%d nameCode=%d versionCode=%d featureCode=%d",
             i,name?name:"?",type,version?version:"?",static_cast<long long>(featureLevel),typeCode,nameCode,versionCode,featureCode);
         if(typeCode!=ANEURALNETWORKS_NO_ERROR||type!=ANEURALNETWORKS_DEVICE_ACCELERATOR||selected)continue;
         const ANeuralNetworksDevice* candidate=d;
         std::unique_ptr<bool[]> supported(new bool[operations]{});
         const int supportCode=ANeuralNetworksModel_getSupportedOperationsForDevices(s.model,&candidate,1,supported.get());
         if(supportCode!=ANEURALNETWORKS_NO_ERROR){
-            __android_log_print(ANDROID_LOG_WARN,"ElevateSPAN","DEVICE_SUPPORT_ERROR index=%u name=%s code=%d",i,name?name:"?",supportCode);
+            __android_log_print(ANDROID_LOG_WARN,"ElevateQuickSRNet","DEVICE_SUPPORT_ERROR index=%u name=%s code=%d",i,name?name:"?",supportCode);
             continue;
         }
         unsigned count=0;for(unsigned j=0;j<operations;j++)count+=supported[j]?1:0;
-        __android_log_print(ANDROID_LOG_INFO,"ElevateSPAN","DEVICE_SUPPORT name=%s supported=%u total=%u",name?name:"?",count,operations);
+        __android_log_print(ANDROID_LOG_INFO,"ElevateQuickSRNet","DEVICE_SUPPORT name=%s supported=%u total=%u",name?name:"?",count,operations);
         if(count==operations)selected=d;
     }
     if(!selected){
         probeQualcommTransport();
-        throw std::runtime_error("No accelerator supports entire SPAN graph");
+        throw std::runtime_error("No accelerator supports entire QuickSRNet graph");
     }
     check(ANeuralNetworksCompilation_createForDevices(s.model,&selected,1,&s.compilation),"compile");
     check(ANeuralNetworksCompilation_setPreference(s.compilation,ANEURALNETWORKS_PREFER_SUSTAINED_SPEED),"preference");
     const auto start=Clock::now();
     check(ANeuralNetworksCompilation_finish(s.compilation),"compile_finish");
     const auto compileMs=elapsed(start);
+    for(size_t i=0;i<s.input.size();++i)s.input[i]=static_cast<uint8_t>(i*131u+i/251u);
     s.run(); // Warm up separately from the steady-state timings.
     double sum=0;
     for(int i=0;i<3;i++){auto t=Clock::now();s.run();sum+=elapsed(t);}
     s.tileMs=sum/3;
-    if(!std::all_of(s.output.begin(),s.output.end(),[](float x){return std::isfinite(x);}))
-        throw std::runtime_error("Nonfinite warmup output");
     const char* name=nullptr;ANeuralNetworksDevice_getName(selected,&name);
-    __android_log_print(ANDROID_LOG_INFO,"ElevateSPAN","NPU_READY device=%s compileMs=%.1f tileMs=%.2f tile=%u",name?name:"?",compileMs,s.tileMs,T);
+    __android_log_print(ANDROID_LOG_INFO,"ElevateQuickSRNet","NPU_READY device=%s compileMs=%.1f tileMs=%.2f tile=%u",name?name:"?",compileMs,s.tileMs,T);
 }
 unsigned tiles(int w,int h){return ((w+CORE-1)/CORE)*((h+CORE-1)/CORE);}
-inline uint8_t quant(float x){return static_cast<uint8_t>((std::clamp(x,0.f,1.f)*255.f+0.5f));}
 }
 extern "C" JNIEXPORT jlong JNICALL
-Java_com_hsp1020_elevate_SpanNative_create(JNIEnv* env,jobject,jbyteArray data){
+Java_com_hsp1020_elevate_QuickSrNetNative_create(JNIEnv* env,jobject,jbyteArray data){
     try{
         auto s=std::make_unique<Session>();
         const auto n=env->GetArrayLength(data);
@@ -160,12 +176,12 @@ Java_com_hsp1020_elevate_SpanNative_create(JNIEnv* env,jobject,jbyteArray data){
         if(env->ExceptionCheck())return 0;
         build(*s);return reinterpret_cast<jlong>(s.release());
     }catch(const std::exception& e){
-        __android_log_print(ANDROID_LOG_WARN,"ElevateSPAN","NATIVE_INIT_ERROR %s",e.what());
+        __android_log_print(ANDROID_LOG_WARN,"ElevateQuickSRNet","NATIVE_INIT_ERROR %s",e.what());
         env->ThrowNew(env->FindClass("java/lang/IllegalStateException"),e.what());return 0;
     }
 }
 extern "C" JNIEXPORT jlong JNICALL
-Java_com_hsp1020_elevate_SpanNative_createQnn(JNIEnv* env,jobject,jbyteArray data,jstring path,jint arch){
+Java_com_hsp1020_elevate_QuickSrNetNative_createQnn(JNIEnv* env,jobject,jbyteArray data,jstring path,jint arch){
     try{
         if(!data||!path||(arch!=69&&arch!=73&&arch!=75&&arch!=79&&arch!=81&&arch!=85))throw std::runtime_error("QNN unsupported HTP architecture");
         auto s=std::make_unique<Session>();
@@ -178,29 +194,33 @@ Java_com_hsp1020_elevate_SpanNative_createQnn(JNIEnv* env,jobject,jbyteArray dat
         if(!chars)return 0;
         const std::string dir(chars);
         env->ReleaseStringUTFChars(path,chars);
-        s->qnn=std::make_unique<QnnSpanSession>(T);
+        s->qnn=std::make_unique<QnnImageSession>(T);
         const auto init=Clock::now();
         s->qnn->initialize(dir,static_cast<unsigned>(arch),T,model);
         const double compileMs=elapsed(init);
+        auto& warm=s->inputBytes();
+        for(size_t i=0;i<warm.size();++i)warm[i]=static_cast<uint8_t>(i*131u+i/251u);
         s->run();
         double sum=0;
         for(int i=0;i<3;i++){auto t=Clock::now();s->run();sum+=elapsed(t);}
         s->tileMs=sum/3;
-        if(!std::all_of(s->output.begin(),s->output.end(),[](float x){return std::isfinite(x);}))
-            throw std::runtime_error("Nonfinite QNN warmup output");
-        __android_log_print(ANDROID_LOG_INFO,"ElevateSPAN","NPU_READY device=QNN_HTP arch=%d compileMs=%.1f tileMs=%.2f tile=%u",arch,compileMs,s->tileMs,T);
+        __android_log_print(ANDROID_LOG_INFO,"ElevateQuickSRNet","NPU_READY device=QNN_HTP arch=%d compileMs=%.1f tileMs=%.2f tile=%u",arch,compileMs,s->tileMs,T);
         return reinterpret_cast<jlong>(s.release());
     }catch(const std::exception& e){
-        __android_log_print(ANDROID_LOG_WARN,"ElevateSPAN","QNN_INIT_ERROR %s",e.what());
+        __android_log_print(ANDROID_LOG_WARN,"ElevateQuickSRNet","QNN_INIT_ERROR %s",e.what());
         env->ThrowNew(env->FindClass("java/lang/IllegalStateException"),e.what());return 0;
     }
 }
 extern "C" JNIEXPORT jdouble JNICALL
-Java_com_hsp1020_elevate_SpanNative_estimateMs(JNIEnv*,jobject,jlong handle,jint w,jint h){
-    auto s=reinterpret_cast<Session*>(handle);return s&&w>0&&h>0?s->tileMs*tiles(w,h):1e9;
+Java_com_hsp1020_elevate_QuickSrNetNative_estimateMs(JNIEnv*,jobject,jlong handle,jint w,jint h){
+    auto s=reinterpret_cast<Session*>(handle);
+    if(!s||w<=0||h<=0||w>4096||h>4096)return 1e9;
+    const unsigned count=tiles(w,h);
+    __android_log_print(ANDROID_LOG_INFO,"ElevateQuickSRNet","ESTIMATE size=%dx%d tiles=%u tileMs=%.2f margin=%u",w,h,count,s->tileMs,M);
+    return s->tileMs*count;
 }
 extern "C" JNIEXPORT jint JNICALL
-Java_com_hsp1020_elevate_SpanNative_process(JNIEnv* env,jobject,jlong handle,jobject srcBuf,jobject dstBuf,jint w,jint h){
+Java_com_hsp1020_elevate_QuickSrNetNative_process(JNIEnv* env,jobject,jlong handle,jobject srcBuf,jobject dstBuf,jint w,jint h){
     auto s=reinterpret_cast<Session*>(handle);
     auto src=static_cast<const uint8_t*>(env->GetDirectBufferAddress(srcBuf));
     auto dst=static_cast<uint8_t*>(env->GetDirectBufferAddress(dstBuf));
@@ -209,24 +229,33 @@ Java_com_hsp1020_elevate_SpanNative_process(JNIEnv* env,jobject,jlong handle,job
        env->GetDirectBufferCapacity(dstBuf)<int64_t(w)*h*16)return -1;
     const auto start=Clock::now();
     try{
+        auto& pixelsIn=s->inputBytes();
+        const auto& pixelsOut=s->outputBytes();
+        const bool planar=bool(s->qnn);
+        constexpr size_t plane=size_t(T)*T;
         for(int y0=0;y0<h;y0+=CORE)for(int x0=0;x0<w;x0+=CORE){
             int sx=std::clamp(x0-int(M),0,std::max(0,w-int(T)));
             int sy=std::clamp(y0-int(M),0,std::max(0,h-int(T)));
             // glReadPixels and texture upload use bottom-up rows; model uses top-down RGB.
-            std::fill(s->input.begin(),s->input.end(),0.f);
+            // Feed the backend's native layout directly (QNN NCHW, NNAPI NHWC);
+            // no secondary RGB transposes or float conversion.
+            if(w<int(T)||h<int(T))std::fill(pixelsIn.begin(),pixelsIn.end(),uint8_t(0));
             for(int y=0;y<int(T)&&sy+y<h;y++)for(int x=0;x<int(T)&&sx+x<w;x++){
                 auto p=src+(size_t(h-1-(sy+y))*w+sx+x)*4;
-                auto q=s->input.data()+(size_t(y)*T+x)*3;
-                for(int c=0;c<3;c++)q[c]=p[c]/255.f;
+                const size_t pixel=size_t(y)*T+x;
+                for(int c=0;c<3;c++)pixelsIn[planar?size_t(c)*plane+pixel:pixel*3+c]=p[c];
             }
             s->run();
             if(elapsed(start)>40.)return 1; // Abandon rather than stall the playback queue.
             for(int y=y0;y<std::min(h,y0+int(CORE));y++)for(int x=x0;x<std::min(w,x0+int(CORE));x++){
-                const auto p=s->output.data()+(size_t(y-sy)*T+x-sx)*12;
+                const size_t pixel=size_t(y-sy)*T+x-sx;
                 // The PyTorch ONNX graph has CRD pixel shuffle: c*4+dy*2+dx.
                 for(int dy=0;dy<2;dy++)for(int dx=0;dx<2;dx++){
                     auto q=dst+(size_t(2*h-1-(2*y+dy))*2*w+2*x+dx)*4;
-                    for(int c=0;c<3;c++){float v=p[c*4+dy*2+dx];if(!std::isfinite(v))return -2;q[c]=quant(v);}
+                    for(int c=0;c<3;c++){
+                        const size_t channel=c*4+dy*2+dx;
+                        q[c]=pixelsOut[planar?channel*plane+pixel:pixel*12+channel];
+                    }
                     q[3]=255;
                 }
             }
@@ -234,8 +263,8 @@ Java_com_hsp1020_elevate_SpanNative_process(JNIEnv* env,jobject,jlong handle,job
         }
         return 0;
     }catch(const std::exception& e){
-        __android_log_print(ANDROID_LOG_WARN,"ElevateSPAN","INFERENCE_ERROR %s",e.what());return -3;
+        __android_log_print(ANDROID_LOG_WARN,"ElevateQuickSRNet","INFERENCE_ERROR %s",e.what());return -3;
     }
 }
 extern "C" JNIEXPORT void JNICALL
-Java_com_hsp1020_elevate_SpanNative_destroy(JNIEnv*,jobject,jlong handle){delete reinterpret_cast<Session*>(handle);}
+Java_com_hsp1020_elevate_QuickSrNetNative_destroy(JNIEnv*,jobject,jlong handle){delete reinterpret_cast<Session*>(handle);}

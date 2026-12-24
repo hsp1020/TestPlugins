@@ -1,0 +1,41 @@
+QuickSRNet Small 2x W8A8
+Qualcomm AI Research, CVPR Workshops 2023.
+Paper: https://arxiv.org/abs/2303.04336
+Source: https://github.com/quic/aimet-model-zoo/tree/develop/aimet_zoo_torch/quicksrnet
+BSD 3-Clause License; see QuickSRNet-LICENSE.txt.
+
+Official model artifacts (release phase_2_january_artifacts):
+quicksrnet_small_2x_checkpoint_int8.pth
+SHA-256 c44018306bac901cd64e206c54af5f447205416c28778e0ebc09bf433f66b208
+quicksrnet_small_2x_checkpoint_int8_params_only.encodings
+SHA-256 e2e5223c7d14dfdef5ba0c36c351008a1b219e5927b84d52dcb94bb29a51063b
+Model card: quicksrnet_small_2x_w8a8.json.
+
+Adaptation: 32 channels, four convolution layers, same trained checkpoint
+and per-channel INT8 weight encodings, unsigned RGB 8-bit input, unsigned
+8-bit activations with [0,1] saturation, and int32 bias. CRD pixel shuffle
+of the 12 packed output channels remains in the native bridge. The model
+is evaluated on 512x512 tiles with four-pixel receptive-field margins.
+No retraining, dependency installation or model export during build.
+The offline exported model was tested on eight Kodak natural photos
+(512x512 crops, bicubic 2x degradation). Mean RGB PSNR: bicubic 29.20 dB,
+official float checkpoint 31.40 dB, adapted W8A8 model 30.51 dB.
+The packed NNAPI and ONNX weight/scale/bias arrays matched exactly.
+A 1280x720 image processed in six overlapping 512x512 tiles matched
+full-frame ONNX inference with zero differing packed output bytes.
+These checks are on CPU ONNX Runtime, not a phone or an official test set.
+Model SHA-256:
+NNAPI: eca992c2cdeab042474bbe1cd6b138ba657b26c253bd311244c6cc1c0718869d
+ONNX: b1db3933408952823cf6b8663310600b01d08022afb150d98a9c9ccc02acead9
+
+Runtime: Microsoft ONNX Runtime Android 1.30.0 and QNN EP 2.9.0 (MIT;
+https://github.com/microsoft/onnxruntime/tree/v1.30.0 and
+https://github.com/onnxruntime/onnxruntime-qnn/tree/rel-2.9.0), with
+Qualcomm QNN Runtime 2.53.0. Exact ZIP members are downloaded on demand
+from pinned official Maven Central AARs, verified by SHA-256, and kept
+in the existing app-private cache. HTP v69/v73/v75/v79/v81/v85 variants
+are selected by supported SoC model. Original Qualcomm LICENSE.pdf and
+NOTICE.txt are stored alongside the cached runtime. No proprietary SDK
+source, Qualcomm runtime binaries or system libraries are bundled.
+Only accelerator-supported whole-model inference is permitted; no CPU
+or GPU neural fallback. ORT public C headers are unmodified.

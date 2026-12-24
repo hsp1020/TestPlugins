@@ -41,7 +41,8 @@ internal class UpscalingController(private val application: Application, private
     private var running = false
 
     private fun choice(): UpscalingChoice {
-        val method = runCatching { UpscalingMethod.valueOf(prefs.getString("UPSCALING_METHOD", "ANIME4K") ?: "ANIME4K") }
+        val saved = prefs.getString("UPSCALING_METHOD", "ANIME4K") ?: "ANIME4K"
+        val method = runCatching { UpscalingMethod.valueOf(if (saved == "SPAN") "QUICKSRNET" else saved) }
             .getOrDefault(UpscalingMethod.ANIME4K).takeUnless { it == UpscalingMethod.NONE } ?: UpscalingMethod.ANIME4K
         val mode = runCatching { Anime4KMode.valueOf(prefs.getString("UPSCALING_ANIME4K_MODE", "A") ?: "A") }.getOrDefault(Anime4KMode.A)
         val quality = runCatching { Anime4KQuality.valueOf(prefs.getString("UPSCALING_ANIME4K_QUALITY", "FAST") ?: "FAST") }.getOrDefault(Anime4KQuality.FAST)

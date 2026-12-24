@@ -14,19 +14,19 @@ import java.util.zip.Inflater
 import java.util.zip.InflaterInputStream
 
 /** NNAPI and optional Qualcomm HTP. No software inference fallback. */
-internal object SpanNative {
+internal object QuickSrNetNative {
     private var loaded = false
     @Synchronized
     fun load(context: Context, assets: UpscalingAssets) {
         if (loaded) return
         require(Build.VERSION.SDK_INT >= 29 && "arm64-v8a" in Build.SUPPORTED_64_BIT_ABIS &&
-            android.os.Process.is64Bit()) { "SPAN requires 64-bit Android 10+" }
-        val bytes = assets.binary("upscaling_span_nnapi")
+            android.os.Process.is64Bit()) { "QuickSRNet requires 64-bit Android 10+" }
+        val bytes = assets.binary("upscaling_quicksrnet_nnapi")
         val hash = MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
-        val dir = File(context.codeCacheDir, "elevate-span").apply { mkdirs() }
-        val file = File(dir, "libspan_$hash.so")
+        val dir = File(context.codeCacheDir, "elevate-quicksrnet").apply { mkdirs() }
+        val file = File(dir, "libquicksrnet_$hash.so")
         if (!file.isFile || !file.readBytes().contentEquals(bytes)) {
-            val tmp = File.createTempFile("span-", ".so", dir)
+            val tmp = File.createTempFile("quicksrnet-", ".so", dir)
             try {
                 tmp.writeBytes(bytes)
                 check(tmp.setReadOnly())
@@ -44,7 +44,7 @@ internal object SpanNative {
 }
 
 /** Download only the exact official AAR file ranges required by this SoC. */
-private object SpanQnnRuntime {
+private object QnnRuntime {
     private var cached: File? = null
     fun arch(): Int? {
         if (Build.VERSION.SDK_INT < 31) return null
@@ -71,10 +71,10 @@ private object SpanQnnRuntime {
         }
         return hex(digest)
     }
-    private fun valid(file: File, entry: SpanQnnArtifacts.Entry): Boolean =
+    private fun valid(file: File, entry: QnnArtifacts.Entry): Boolean =
         file.isFile && file.length() == entry.bytes && sha(file) == entry.sha256
 
-    private fun download(dir: File, entry: SpanQnnArtifacts.Entry, cancelled: () -> Boolean) {
+    private fun download(dir: File, entry: QnnArtifacts.Entry, cancelled: () -> Boolean) {
         val temp = File.createTempFile("qnn-", ".tmp", dir)
         val end = entry.start + entry.compressed - 1
         val range = "bytes ${entry.start}-$end/${entry.source.bytes}"
@@ -85,7 +85,7 @@ private object SpanQnnRuntime {
             connection.readTimeout = 30000
             connection.setRequestProperty("Range", "bytes=${entry.start}-$end")
             connection.setRequestProperty("Accept-Encoding", "identity")
-            Log.i("ElevateSPAN", "QNN_DOWNLOAD_START file=${entry.name} compressedBytes=${entry.compressed}")
+            Log.i("ElevateQuickSRNet", "QNN_DOWNLOAD_START file=${entry.name} compressedBytes=${entry.compressed}")
             val code = connection.responseCode
             check(code == HttpURLConnection.HTTP_PARTIAL && connection.getHeaderField("Content-Range") == range &&
                 connection.contentLengthLong == entry.compressed) {
@@ -120,7 +120,7 @@ private object SpanQnnRuntime {
             val target = File(dir, entry.name)
             if (target.exists()) check(target.delete())
             check(temp.renameTo(target))
-            Log.i("ElevateSPAN", "QNN_DOWNLOAD_OK file=${entry.name} bytes=${entry.bytes}")
+            Log.i("ElevateQuickSRNet", "QNN_DOWNLOAD_OK file=${entry.name} bytes=${entry.bytes}")
         } finally {
             connection.disconnect()
             temp.delete()
@@ -128,30 +128,30 @@ private object SpanQnnRuntime {
     }
     @Synchronized
     fun prepare(context: Context, arch: Int, cancelled: () -> Boolean, status: (String) -> Unit): File {
-        val files = SpanQnnArtifacts.forArch(arch)
+        val files = QnnArtifacts.forArch(arch)
         check(files.any { it.name == "libQnnHtpV${arch}Skel.so" }) { "QNN HTP architecture unsupported" }
-        // noBackupFilesDir persists across plugin and application updates, and is not backed up.
-        val dir = File(context.noBackupFilesDir, "elevate-span-qnn/${SpanQnnArtifacts.VERSION}/v$arch").apply { mkdirs() }
+        // Retain the original on-disk QNN cache key so upgrades reuse verified libraries.
+        val dir = File(context.noBackupFilesDir, "elevate-span-qnn/${QnnArtifacts.VERSION}/v$arch").apply { mkdirs() }
         cached?.takeIf { it == dir && files.all { e -> File(it, e.name).isFile } }?.let {
-            Log.i("ElevateSPAN", "QNN_RUNTIME_CACHE_HIT arch=$arch")
+            Log.i("ElevateQuickSRNet", "QNN_RUNTIME_CACHE_HIT arch=$arch")
             return it
         }
         val missing = files.filter { !valid(File(dir, it.name), it) }
         if (missing.isNotEmpty()) {
-            Log.i("ElevateSPAN", "QNN_DOWNLOAD_PLAN arch=$arch files=${missing.size} bytes=${missing.sumOf { it.compressed }}")
+            Log.i("ElevateQuickSRNet", "QNN_DOWNLOAD_PLAN arch=$arch files=${missing.size} bytes=${missing.sumOf { it.compressed }}")
             missing.forEachIndexed { index, entry ->
                 check(!cancelled()) { "QNN download cancelled" }
-                status("Downloading SPAN QNN (${index + 1}/${missing.size})")
+                status("Downloading QuickSRNet QNN (${index + 1}/${missing.size})")
                 download(dir, entry, cancelled)
             }
-        } else Log.i("ElevateSPAN", "QNN_RUNTIME_CACHE_HIT arch=$arch")
+        } else Log.i("ElevateQuickSRNet", "QNN_RUNTIME_CACHE_HIT arch=$arch")
         cached = dir
-        Log.i("ElevateSPAN", "QNN_RUNTIME_OK arch=$arch files=${files.size} bytes=${files.sumOf { it.bytes }}")
+        Log.i("ElevateQuickSRNet", "QNN_RUNTIME_OK arch=$arch files=${files.size} bytes=${files.sumOf { it.bytes }}")
         return dir
     }
 }
 
-internal class SpanUpscaler(
+internal class QuickSrNetUpscaler(
     context: Context,
     assets: UpscalingAssets,
     private val size: UpscalingSize,
@@ -170,59 +170,42 @@ internal class SpanUpscaler(
     private var outputBuffer: ByteBuffer? = null
 
     init {
-        status("Preparing SPAN NPU")
+        status("Preparing QuickSRNet NPU")
         // Compilation and tile warmup never block Media3's GL thread.
         preparation.execute {
             if (synchronized(lock) { closed }) return@execute
             var created = 0L
             try {
-                SpanNative.load(context.applicationContext, assets)
-                val arch = SpanQnnRuntime.arch()
+                QuickSrNetNative.load(context.applicationContext, assets)
+                val arch = QnnRuntime.arch()
                 var backend = "NNAPI"
                 try {
-                    created = SpanNative.create(assets.binary("upscaling_span_model"))
+                    created = QuickSrNetNative.create(assets.binary("upscaling_quicksrnet_model"))
                     check(created != 0L)
                 } catch (e: Exception) {
                     if (arch == null) throw e
                     Log.w(TAG, "NNAPI_UNAVAILABLE_TRY_QNN arch=$arch", e)
                 }
                 if (created != 0L && arch != null &&
-                    SpanNative.estimateMs(created, size.width, size.height) > 32.0) {
+                    QuickSrNetNative.estimateMs(created, size.width, size.height) > 32.0) {
                     Log.i(TAG, "NNAPI_TOO_SLOW_TRY_QNN arch=$arch")
-                    SpanNative.destroy(created)
+                    QuickSrNetNative.destroy(created)
                     created = 0L
                 }
                 if (created == 0L) {
-                    check(arch != null) { "SPAN NPU unavailable" }
+                    check(arch != null) { "QuickSRNet NPU unavailable" }
                     if (synchronized(lock) { closed }) return@execute
-                    status("Preparing SPAN QNN")
-                    val directory = SpanQnnRuntime.prepare(context.applicationContext, arch, { synchronized(lock) { closed } }, status)
+                    status("Preparing QuickSRNet QNN")
+                    val directory = QnnRuntime.prepare(context.applicationContext, arch, { synchronized(lock) { closed } }, status)
                     if (synchronized(lock) { closed }) return@execute
-                    status("Preparing SPAN QNN")
-                    // Keep INT8 convolution weights, but use 16-bit activations:
-                    // W8A8 substantially degrades this model's contrast and detail.
-                    backend = "QNN_HTP_W8A16"
-                    try {
-                        Log.i(TAG, "QNN_MODEL precision=W8A16 arch=$arch")
-                        created = SpanNative.createQnn(assets.binary("upscaling_span_qnn_int8_model"), directory.absolutePath, arch)
-                        check(created != 0L)
-                    } catch (e: Exception) {
-                        // Preserve the already-verified float HTP route if the
-                        // device cannot compile this quantized graph. No CPU/GPU fallback.
-                        if (created != 0L) {
-                            SpanNative.destroy(created)
-                            created = 0L
-                        }
-                        if (synchronized(lock) { closed }) return@execute
-                        Log.w(TAG, "QNN_W8A16_UNAVAILABLE_TRY_FP16 arch=$arch", e)
-                        backend = "QNN_HTP_FP16"
-                        Log.i(TAG, "QNN_MODEL precision=FP16 arch=$arch")
-                        created = SpanNative.createQnn(assets.binary("upscaling_span_qnn_model"), directory.absolutePath, arch)
-                        check(created != 0L)
-                    }
+                    status("Preparing QuickSRNet QNN")
+                    backend = "QNN_HTP_W8A8"
+                    Log.i(TAG, "QNN_MODEL model=QuickSRNet-Small precision=W8A8 arch=$arch")
+                    created = QuickSrNetNative.createQnn(assets.binary("upscaling_quicksrnet_qnn_model"), directory.absolutePath, arch)
+                    check(created != 0L)
                 }
-                val estimate = SpanNative.estimateMs(created, size.width, size.height)
-                Log.i(TAG, "PREFLIGHT backend=$backend input=$size estimatedFrameMs=$estimate budgetMs=32")
+                val estimate = QuickSrNetNative.estimateMs(created, size.width, size.height)
+                Log.i(TAG, "PREFLIGHT model=QuickSRNet-Small backend=$backend input=$size estimatedFrameMs=$estimate budgetMs=32")
                 synchronized(lock) {
                     if (!closed) {
                         if (estimate.isFinite() && estimate <= 32.0) {
@@ -231,7 +214,7 @@ internal class SpanUpscaler(
                             status("Processing first frame")
                         } else {
                             failed = true
-                            status("SPAN NPU too slow")
+                            status("QuickSRNet NPU too slow")
                         }
                     }
                 }
@@ -239,7 +222,7 @@ internal class SpanUpscaler(
                 synchronized(lock) {
                     if (!closed) {
                         failed = true
-                        status("SPAN NPU unavailable")
+                        status("QuickSRNet NPU unavailable")
                         Log.w(TAG, "INIT_FAILED", e)
                     }
                 }
@@ -247,7 +230,7 @@ internal class SpanUpscaler(
                 synchronized(lock) {
                     if (!closed) {
                         failed = true
-                        status("SPAN memory unavailable")
+                        status("QuickSRNet memory unavailable")
                         Log.w(TAG, "INIT_MEMORY_UNAVAILABLE", e)
                     }
                 }
@@ -255,12 +238,12 @@ internal class SpanUpscaler(
                 synchronized(lock) {
                     if (!closed) {
                         failed = true
-                        status("SPAN NPU unavailable")
+                        status("QuickSRNet NPU unavailable")
                         Log.w(TAG, "NATIVE_UNAVAILABLE", e)
                     }
                 }
             } finally {
-                if (created != 0L) SpanNative.destroy(created)
+                if (created != 0L) QuickSrNetNative.destroy(created)
             }
         }
     }
@@ -277,11 +260,11 @@ internal class SpanUpscaler(
         val start = System.nanoTime()
         val result = synchronized(lock) {
             if (closed || handle == 0L) return false
-            SpanNative.process(handle, input(), output(), size.width, size.height)
+            QuickSrNetNative.process(handle, input(), output(), size.width, size.height)
         }
         val ms = (System.nanoTime() - start) / 1_000_000.0
         if (result != 0 || ms > 40.0) {
-            fail(if (result == 1 || ms > 40.0) "SPAN NPU too slow" else "SPAN NPU processing failed",
+            fail(if (result == 1 || ms > 40.0) "QuickSRNet NPU too slow" else "QuickSRNet NPU processing failed",
                 "FRAME_SKIPPED code=$result inferenceMs=$ms")
             return false
         }
@@ -305,7 +288,7 @@ internal class SpanUpscaler(
         if (frameCount % 60 == 0) {
             Log.i(TAG, "PERF frames=$frameCount avgMs=${totalFrameMs / frameCount} maxMs=$maxFrameMs")
         }
-        if (totalMs > 41.7) fail("SPAN NPU too slow", "FRAME_BUDGET_EXCEEDED totalMs=$totalMs")
+        if (totalMs > 41.7) fail("QuickSRNet NPU too slow", "FRAME_BUDGET_EXCEEDED totalMs=$totalMs")
     }
 
     fun fail(reason: String, detail: String) {
@@ -314,7 +297,7 @@ internal class SpanUpscaler(
         Log.w(TAG, detail)
         status(reason)
         synchronized(lock) {
-            if (handle != 0L) SpanNative.destroy(handle)
+            if (handle != 0L) QuickSrNetNative.destroy(handle)
             handle = 0L
         }
         inputBuffer = null
@@ -324,7 +307,7 @@ internal class SpanUpscaler(
     fun close() {
         synchronized(lock) {
             closed = true
-            if (handle != 0L) SpanNative.destroy(handle)
+            if (handle != 0L) QuickSrNetNative.destroy(handle)
             handle = 0L
         }
         inputBuffer = null
@@ -332,9 +315,9 @@ internal class SpanUpscaler(
     }
 
     companion object {
-        private const val TAG = "ElevateSPAN"
+        private const val TAG = "ElevateQuickSRNet"
         private val preparation = Executors.newSingleThreadExecutor { task ->
-            Thread(task, "ElevateSPAN-init").apply { isDaemon = true }
+            Thread(task, "ElevateQuickSRNet-init").apply { isDaemon = true }
         }
     }
 }

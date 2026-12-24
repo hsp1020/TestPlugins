@@ -30,7 +30,7 @@ internal class UpscalingAssets(private val resources: Resources) {
         }
     }
     fun binary(name: String): ByteArray {
-        require(name in setOf("upscaling_span_model", "upscaling_span_nnapi", "upscaling_span_qnn_model", "upscaling_span_qnn_int8_model"))
+        require(name in setOf("upscaling_quicksrnet_model", "upscaling_quicksrnet_nnapi", "upscaling_quicksrnet_qnn_model"))
         val id = resources.getIdentifier(name, "raw", "com.example")
         require(id != 0) { "Missing $name" }
         return resources.openRawResource(id).use { it.readBytes() }
@@ -90,10 +90,10 @@ internal class UpscalingEffect(
         private var copy: GlProgram? = null
         private var firstFrame = true
         private var configuredDisplay = UpscalingSize(0, 0)
-        private var span: SpanUpscaler? = null
-        private var spanReadTarget: Target? = null
-        private var spanOutputTexture = 0
-        private var spanOutputSize: UpscalingSize? = null
+        private var quickSrNet: QuickSrNetUpscaler? = null
+        private var quickSrNetReadTarget: Target? = null
+        private var quickSrNetOutputTexture = 0
+        private var quickSrNetOutputSize: UpscalingSize? = null
 
         override fun configure(inputWidth: Int, inputHeight: Int): Size {
             releaseChain()
@@ -111,7 +111,7 @@ internal class UpscalingEffect(
                     status(if (hdr) "HDR bypass" else "GLES3 unavailable")
                     return Size(inputWidth, inputHeight)
                 }
-                if (choice.method == UpscalingMethod.SPAN) {
+                if (choice.method == UpscalingMethod.QUICKSRNET) {
                     val target = UpscalingPlan.displayTarget(input, configuredDisplay)
                     if (target.width <= input.width || target.height <= input.height) {
                         status("No upscale needed")
@@ -123,11 +123,11 @@ internal class UpscalingEffect(
                     if (input.width.toLong() * input.height > 1920L * 1080 ||
                         input.width * 2L > max[0] || input.height * 2L > max[0] ||
                         target.width > max[0] || target.height > max[0]) {
-                        status("SPAN resolution unsupported")
+                        status("QuickSRNet resolution unsupported")
                         return Size(inputWidth, inputHeight)
                     }
-                    spanOutputSize = target
-                    span = SpanUpscaler(context, assets, input, status)
+                    quickSrNetOutputSize = target
+                    quickSrNet = QuickSrNetUpscaler(context, assets, input, status)
                     return Size(target.width, target.height)
                 }
                 val candidate = UpscalingPlan.build(input, configuredDisplay, choice, assets::read)
@@ -229,15 +229,15 @@ internal class UpscalingEffect(
                 }
                 activePass = programs.size
                 val current = plan
-                val spanStartedAt = if (span != null) System.nanoTime() else 0L
-                val spanResult = drawSpan(inputTexId)
-                val result = spanResult ?: current?.resultSlot?.takeIf { it >= 0 }?.let { targets[it].texture } ?: inputTexId
-                val size = spanOutputSize ?: current?.output ?: input
+                val quickSrNetStartedAt = if (quickSrNet != null) System.nanoTime() else 0L
+                val quickSrNetResult = drawQuickSrNet(inputTexId)
+                val result = quickSrNetResult ?: current?.resultSlot?.takeIf { it >= 0 }?.let { targets[it].texture } ?: inputTexId
+                val size = quickSrNetOutputSize ?: current?.output ?: input
                 GlUtil.focusFramebufferUsingCurrentContext(outputFbo[0], size.width, size.height)
                 checkNotNull(copy).apply {
                     use()
                     setSamplerTexIdUniform("uTex", result, 0)
-                    val source = if (spanResult != null) UpscalingSize(input.width * 2, input.height * 2)
+                    val source = if (quickSrNetResult != null) UpscalingSize(input.width * 2, input.height * 2)
                         else current?.resultSize ?: input
                     setFloatsUniform("uOffset", floatArrayOf(
                         if (source.width > size.width) 0.25f / size.width else 0f,
@@ -246,9 +246,9 @@ internal class UpscalingEffect(
                 }
                 GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
                 GlUtil.checkGlError()
-                if (spanResult != null) {
-                    span?.applied((System.nanoTime() - spanStartedAt) / 1_000_000.0, presentationTimeUs)
-                    if (span?.ready() != true) releaseSpanTextures()
+                if (quickSrNetResult != null) {
+                    quickSrNet?.applied((System.nanoTime() - quickSrNetStartedAt) / 1_000_000.0, presentationTimeUs)
+                    if (quickSrNet?.ready() != true) releaseQuickSrNetTextures()
                 }
                 if (firstFrame) {
                     firstFrame = false
@@ -269,14 +269,14 @@ internal class UpscalingEffect(
             }
         }
 
-        private fun drawSpan(inputTexId: Int): Int? {
-            val processor = span ?: return null
+        private fun drawQuickSrNet(inputTexId: Int): Int? {
+            val processor = quickSrNet ?: return null
             if (!processor.ready()) return null
             try {
-                val target = spanReadTarget ?: run {
+                val target = quickSrNetReadTarget ?: run {
                     val texture = GlUtil.createTexture(input.width, input.height, false)
                     try {
-                        Target(texture, GlUtil.createFboForTexture(texture)).also { spanReadTarget = it }
+                        Target(texture, GlUtil.createFboForTexture(texture)).also { quickSrNetReadTarget = it }
                     } catch (e: Exception) {
                         GlUtil.deleteTexture(texture)
                         throw e
@@ -294,38 +294,38 @@ internal class UpscalingEffect(
                 GLES20.glReadPixels(0, 0, input.width, input.height, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, buffer)
                 GlUtil.checkGlError()
                 if (!processor.process()) {
-                    releaseSpanTextures()
+                    releaseQuickSrNetTextures()
                     return null
                 }
-                if (spanOutputTexture == 0) spanOutputTexture = GlUtil.createTexture(input.width * 2, input.height * 2, false)
-                GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, spanOutputTexture)
+                if (quickSrNetOutputTexture == 0) quickSrNetOutputTexture = GlUtil.createTexture(input.width * 2, input.height * 2, false)
+                GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, quickSrNetOutputTexture)
                 GLES20.glTexSubImage2D(GLES20.GL_TEXTURE_2D, 0, 0, 0, input.width * 2, input.height * 2,
                     GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, processor.output().apply { clear() })
                 GlUtil.checkGlError()
-                return spanOutputTexture
+                return quickSrNetOutputTexture
             } catch (e: Exception) {
-                processor.fail("SPAN NPU processing failed", "GL_TRANSFER_FAILED ${e.javaClass.simpleName}: ${e.message}")
-                releaseSpanTextures()
+                processor.fail("QuickSRNet NPU processing failed", "GL_TRANSFER_FAILED ${e.javaClass.simpleName}: ${e.message}")
+                releaseQuickSrNetTextures()
                 return null
             } catch (e: OutOfMemoryError) {
-                processor.fail("SPAN memory unavailable", "GL_BUFFER_MEMORY_UNAVAILABLE")
-                releaseSpanTextures()
+                processor.fail("QuickSRNet memory unavailable", "GL_BUFFER_MEMORY_UNAVAILABLE")
+                releaseQuickSrNetTextures()
                 return null
             } catch (e: LinkageError) {
-                processor.fail("SPAN NPU unavailable", "NATIVE_FRAME_FAILED ${e.javaClass.simpleName}")
-                releaseSpanTextures()
+                processor.fail("QuickSRNet NPU unavailable", "NATIVE_FRAME_FAILED ${e.javaClass.simpleName}")
+                releaseQuickSrNetTextures()
                 return null
             }
         }
 
-        private fun releaseSpanTextures() {
-            spanReadTarget?.let {
+        private fun releaseQuickSrNetTextures() {
+            quickSrNetReadTarget?.let {
                 runCatching { GlUtil.deleteFbo(it.framebuffer) }
                 runCatching { GlUtil.deleteTexture(it.texture) }
             }
-            spanReadTarget = null
-            if (spanOutputTexture != 0) runCatching { GlUtil.deleteTexture(spanOutputTexture) }
-            spanOutputTexture = 0
+            quickSrNetReadTarget = null
+            if (quickSrNetOutputTexture != 0) runCatching { GlUtil.deleteTexture(quickSrNetOutputTexture) }
+            quickSrNetOutputTexture = 0
         }
 
         private fun setQuad(program: GlProgram) {
@@ -333,10 +333,10 @@ internal class UpscalingEffect(
         }
 
         private fun releaseChain() {
-            span?.close()
-            span = null
-            spanOutputSize = null
-            releaseSpanTextures()
+            quickSrNet?.close()
+            quickSrNet = null
+            quickSrNetOutputSize = null
+            releaseQuickSrNetTextures()
             plan = null
             programs.forEach { runCatching { it.program.delete() } }
             programs.clear()
