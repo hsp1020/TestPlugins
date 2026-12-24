@@ -14,6 +14,7 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <time.h>
 #include <vector>
 #include "quicksrnet_qnn.h"
 #include "quicksrnet_pixels.h"
@@ -37,14 +38,47 @@ struct Session {
     ~Session(){ if(compilation)ANeuralNetworksCompilation_free(compilation); if(model)ANeuralNetworksModel_free(model); }
     std::vector<uint8_t>& inputBytes(){return qnn?qnn->inputBytes():input;}
     const std::vector<uint8_t>& outputBytes() const{return qnn?qnn->outputBytes():output;}
-    void run(){
+    // Diagnostic timing is sampled without changing the synchronous execution path.
+    // Hardware/driver times are reported by the selected NNAPI device, not independent NPU counters.
+    void run(bool traceTiming=false,unsigned tileIndex=0){
         if(qnn){qnn->run();return;}
+        const auto setupStart=Clock::now();
         ANeuralNetworksExecution* e=nullptr;
         check(ANeuralNetworksExecution_create(compilation,&e),"execution");
         std::unique_ptr<ANeuralNetworksExecution,decltype(&ANeuralNetworksExecution_free)> guard(e,ANeuralNetworksExecution_free);
+        int measureCode=-1;
+        if(traceTiming)measureCode=ANeuralNetworksExecution_setMeasureTiming(e,true);
         check(ANeuralNetworksExecution_setInput(e,0,nullptr,input.data(),input.size()),"input");
         check(ANeuralNetworksExecution_setOutput(e,0,nullptr,output.data(),output.size()),"output");
-        check(ANeuralNetworksExecution_compute(e),"compute");
+        if(!traceTiming){check(ANeuralNetworksExecution_compute(e),"compute");return;}
+        const double setupMs=elapsed(setupStart);
+        auto threadCpuMs=[](){
+            timespec ts{};
+            return clock_gettime(CLOCK_THREAD_CPUTIME_ID,&ts)==0
+                ? double(ts.tv_sec)*1000.0+double(ts.tv_nsec)/1000000.0 : -1.0;
+        };
+        const double cpuStart=threadCpuMs();
+        const auto computeStart=Clock::now();
+        const int computeCode=ANeuralNetworksExecution_compute(e);
+        const double wallMs=elapsed(computeStart);
+        const double cpuEnd=threadCpuMs();
+        const double cpuMs=cpuStart>=0 && cpuEnd>=cpuStart ? cpuEnd-cpuStart : -1.0;
+        constexpr uint64_t unavailable=std::numeric_limits<uint64_t>::max();
+        uint64_t hardwareNs=unavailable,driverNs=unavailable;
+        int hardwareCode=-1,driverCode=-1;
+        if(computeCode==ANEURALNETWORKS_NO_ERROR && measureCode==ANEURALNETWORKS_NO_ERROR){
+            hardwareCode=ANeuralNetworksExecution_getDuration(e,ANEURALNETWORKS_DURATION_ON_HARDWARE,&hardwareNs);
+            driverCode=ANeuralNetworksExecution_getDuration(e,ANEURALNETWORKS_DURATION_IN_DRIVER,&driverNs);
+        }
+        const double hardwareMs=hardwareCode==ANEURALNETWORKS_NO_ERROR && hardwareNs!=unavailable ? double(hardwareNs)/1e6 : -1.0;
+        const double driverMs=driverCode==ANEURALNETWORKS_NO_ERROR && driverNs!=unavailable ? double(driverNs)/1e6 : -1.0;
+        auto remainder=[](double total,double part){return total>=0 && part>=0 && total>=part ? total-part : -1.0;};
+        // Off-CPU includes scheduler and synchronous blocking time; not a pure driver queue measurement.
+        __android_log_print(computeCode?ANDROID_LOG_WARN:ANDROID_LOG_INFO,"ElevateQuickSRNet",
+            "NNAPI_TIMING frame=%u tile=%u setupMs=%.3f computeWallMs=%.3f hardwareReportedMs=%.3f driverReportedMs=%.3f driverOtherMs=%.3f runtimeOtherMs=%.3f callerCpuMs=%.3f callerOffCpuMs=%.3f measureCode=%d hardwareCode=%d driverCode=%d computeCode=%d",
+            frames,tileIndex,setupMs,wallMs,hardwareMs,driverMs,remainder(driverMs,hardwareMs),
+            remainder(wallMs,driverMs),cpuMs,remainder(wallMs,cpuMs),measureCode,hardwareCode,driverCode,computeCode);
+        check(computeCode,"compute");
     }
 };
 struct Reader {
@@ -150,15 +184,20 @@ void build(Session& s) {
         probeQualcommTransport();
         throw std::runtime_error("No accelerator supports entire QuickSRNet graph");
     }
+    const char* selectedName=nullptr;
+    ANeuralNetworksDevice_getName(selected,&selectedName);
+    __android_log_print(ANDROID_LOG_INFO,"ElevateQuickSRNet",
+        "NNAPI_SELECTED device=%s accelerator=true explicitDeviceCount=1 referenceCpuFallback=false execution=compute timingSample=warmup_first3_every60",selectedName?selectedName:"?");
     check(ANeuralNetworksCompilation_createForDevices(s.model,&selected,1,&s.compilation),"compile");
     check(ANeuralNetworksCompilation_setPreference(s.compilation,ANEURALNETWORKS_PREFER_SUSTAINED_SPEED),"preference");
     const auto start=Clock::now();
     check(ANeuralNetworksCompilation_finish(s.compilation),"compile_finish");
     const auto compileMs=elapsed(start);
     for(size_t i=0;i<s.input.size();++i)s.input[i]=static_cast<uint8_t>(i*131u+i/251u);
-    s.run(); // Warm up separately from the steady-state timings.
+    // Frame 0 identifies setup/warmup measurements, tiles 0-3.
+    s.run(true,0);
     double sum=0;
-    for(int i=0;i<3;i++){auto t=Clock::now();s.run();sum+=elapsed(t);}
+    for(int i=0;i<3;i++){auto t=Clock::now();s.run(true,unsigned(i+1));sum+=elapsed(t);}
     s.tileMs=sum/3;
     const char* name=nullptr;ANeuralNetworksDevice_getName(selected,&name);
     __android_log_print(ANDROID_LOG_INFO,"ElevateQuickSRNet","NPU_READY device=%s compileMs=%.1f tileMs=%.2f tile=%u",name?name:"?",compileMs,s.tileMs,T);
@@ -256,7 +295,7 @@ Java_com_hsp1020_elevate_QuickSrNetNative_process(JNIEnv* env,jobject,jlong hand
             }
             const double tilePack=elapsed(packStart);packMs+=tilePack;
             const auto runStart=Clock::now();
-            s->run();++ran;
+            s->run(trace,ran+1);++ran;
             const double tileRun=elapsed(runStart);runMs+=tileRun;
             const auto unpackStart=Clock::now();
             const int x1=std::min(w,x0+int(CORE)),y1=std::min(h,y0+int(CORE));
