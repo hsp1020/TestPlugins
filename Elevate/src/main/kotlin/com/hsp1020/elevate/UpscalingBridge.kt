@@ -45,6 +45,7 @@ internal class UpscalingBridge(
     private val player: ExoPlayer,
     choice: UpscalingChoice,
     display: UpscalingSize,
+    private val onSourceSize: (UpscalingSize) -> Unit,
     private val onStatusChanged: () -> Unit,
     private val onStall: (String) -> Unit,
 ) {
@@ -285,6 +286,18 @@ internal class UpscalingBridge(
                         val result = if (args.isNullOrEmpty()) method.invoke(delegated) else method.invoke(delegated, *args)
                         when (method.name) {
                             "initialize", "onInputStreamChanged", "getInputSurface", "setOutputSurfaceInfo", "release" -> Log.i(TAG, "SINK_${method.name}_OK")
+                        }
+                        if (method.name == "onInputStreamChanged") {
+                            // The renderer passes the decoded, cropped and rotation-adjusted size.
+                            // Media3 1.11.1 intentionally does not dispatch this size to the app
+                            // when a VideoSink is present; report only to our UI, not the renderer.
+                            val format = args?.firstOrNull { it is Format } as? Format
+                            if (format != null && format.width > 0 && format.height > 0) {
+                                val size = UpscalingSize(format.width, format.height)
+                                appHandler.post {
+                                    if (live.get() && installed.get()) onSourceSize(size)
+                                }
+                            }
                         }
                         if (method.name == "handleInputFrame") {
                             if (!loggedInputAttempt) {
