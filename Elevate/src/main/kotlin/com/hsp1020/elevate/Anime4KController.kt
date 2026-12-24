@@ -248,13 +248,15 @@ internal class Anime4KController(private val application: Application, private v
             val first = nativeParts() ?: return
             val second = nativeParts() ?: return
             val third = nativeParts() ?: return
+            val info = nativeParts()?.label ?: return
             val body = first.root
             val modeButtons = linkedMapOf<Anime4KMode, MaterialButton>()
             val qualityButtons = linkedMapOf<Anime4KQuality, MaterialButton>()
             fun refresh() {
                 val selected = choice()
                 val status = bridge?.status ?: fallbackReason ?: "Reopen video to apply"
-                first.label.text = "Anime4K · $status"
+                first.label.text = status
+                info.text = "${selected.mode.label}: ${selected.mode.description}"
                 second.label.text = "Mode: ${selected.mode.label}"
                 third.label.text = "Quality: ${selected.quality.label}"
             }
@@ -275,6 +277,7 @@ internal class Anime4KController(private val application: Application, private v
                 body.addView(label, params)
             }
             body.addView(first.label)
+            addCompactLabel(info)
             addCompactLabel(second.label)
             listOf(first, second).forEachIndexed { rowIndex, parts ->
                 Anime4KMode.entries.chunked(3)[rowIndex].zip(parts.buttons).forEach { (mode, button) ->

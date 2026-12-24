@@ -3,13 +3,14 @@ package com.hsp1020.elevate
 import kotlin.math.min
 import kotlin.math.roundToInt
 
-internal enum class Anime4KMode(val label: String, val restore: String?, val denoise: Boolean, val secondRestore: String?) {
-    A("A", "restore_cnn", false, null),
-    B("B", "restore_cnn_soft", false, null),
-    C("C", null, true, null),
-    A_PLUS("A+A", "restore_cnn", false, "restore_cnn"),
-    B_PLUS("B+B", "restore_cnn_soft", false, "restore_cnn_soft"),
-    C_PLUS("C+A", null, true, "restore_cnn")
+// Usage descriptions adapted from bloc97/Anime4K v4 advanced guide.
+internal enum class Anime4KMode(val label: String, val restore: String?, val denoise: Boolean, val secondRestore: String?, val description: String) {
+    A("A", "restore_cnn", false, null, "For most 1080p and older blurred anime. Restores degraded lines and reduces compression artifacts."),
+    B("B", "restore_cnn_soft", false, null, "For most 720p or downsampled anime. Softer restoration reduces ringing and aliasing."),
+    C("C", null, true, null, "For clean images and anime downsampled to 480p. Upscaling with denoising."),
+    A_PLUS("A+A", "restore_cnn", false, "restore_cnn", "Enhanced A for 2× or greater upscaling. Restores more degraded lines; may oversharpen."),
+    B_PLUS("B+B", "restore_cnn_soft", false, "restore_cnn_soft", "Enhanced B for 2× or greater upscaling. Improves perceived detail with softer restoration."),
+    C_PLUS("C+A", null, true, "restore_cnn", "Enhanced C for 2× or greater upscaling. Adds line restoration after denoising for higher perceived sharpness.")
 }
 internal enum class Anime4KQuality(val suffix: String, val label: String) {
     FAST("s", "Fast"), BALANCED("m", "Balanced"), HIGH("l", "High")
