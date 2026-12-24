@@ -5,8 +5,10 @@ import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.CloudStreamApp
 import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lagradost.cloudstream3.utils.loadExtractor
-import com.lagradost.nicehttp.NiceResponse
+import org.jsoup.Jsoup
 import org.jsoup.nodes.Element
+import org.json.JSONObject
+import org.json.JSONTokener
 import android.os.Handler
 import android.os.Looper
 import android.webkit.CookieManager
@@ -20,7 +22,6 @@ import android.util.Log
 import java.net.URI
 import java.net.URLDecoder
 import java.net.URLEncoder
-import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -40,7 +41,6 @@ class MovieKing : MainAPI() {
         private val domainMutex = Mutex()
         private const val PREFS_NAME = "MovieKing_Domain_Cache"
         private const val PREF_KEY = "current_domain"
-        private val homeWebDiagnosticStarted = AtomicBoolean(false)
 
         fun saveDomain(newDomain: String) {
             currentMainUrl = newDomain
@@ -56,13 +56,187 @@ class MovieKing : MainAPI() {
 
     override val supportedTypes = setOf(TvType.TvSeries, TvType.Movie, TvType.AsianDrama, TvType.Anime)
 
-    private val wafMutex = Mutex()
     private val browserUserAgent = "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36"
-    @Volatile private var sessionCookies: String? = null
-    @Volatile private var wafGeneration = 0
-    @Volatile private var nextWafAttemptAt = 0L
 
     private class WafChallengeException(message: String) : Exception(message)
+
+    // Unified response type so both OkHttp and WebView can feed the same call sites.
+    data class FetchedPage(
+        val url: String,
+        val code: Int,
+        val text: String
+    ) {
+        val isSuccessful: Boolean get() = code in 200..299
+        val document: org.jsoup.nodes.Document by lazy { Jsoup.parse(text, url) }
+    }
+
+    sealed class SessionResult {
+        data class Success(val page: FetchedPage) : SessionResult()
+        object ChallengeStuck : SessionResult()
+        object LoadFailed : SessionResult()
+    }
+
+    // One reusable WebView for the whole process.
+    // A fresh WebView re-triggers the Korean "browser check" every time because
+    // the WAF also fingerprints TLS/HTTP2. Keeping one WebView alive means only
+    // the first load pays the challenge; subsequent loads reuse the session.
+    private inner class WebViewSession {
+        private val mutex = Mutex()
+        private val handler = Handler(Looper.getMainLooper())
+        private var webView: WebView? = null
+
+        private fun ensureWebView(): WebView? {
+            val context = CloudStreamApp.context ?: return null
+            if (webView == null) {
+                runCatching { CookieManager.getInstance().setAcceptCookie(true) }
+                webView = WebView(context).apply {
+                    settings.javaScriptEnabled = true
+                    settings.domStorageEnabled = true
+                    settings.userAgentString = browserUserAgent
+                }
+            }
+            return webView
+        }
+
+        suspend fun load(url: String, timeoutMs: Long = 25000L): SessionResult = mutex.withLock {
+            withContext(Dispatchers.Main) {
+                val view = ensureWebView() ?: return@withContext SessionResult.LoadFailed
+                val startedAt = android.os.SystemClock.elapsedRealtime()
+                trace("WEB_START", "host=${traceHost(url)}")
+                val result = withTimeoutOrNull(timeoutMs) {
+                    suspendCancellableCoroutine<SessionResult> { cont ->
+                        var completed = false
+                        lateinit var poll: Runnable
+
+                        fun finish(r: SessionResult) {
+                            if (completed) return
+                            completed = true
+                            handler.removeCallbacks(poll)
+                            if (cont.isActive) cont.resume(r)
+                        }
+
+                        fun extractHtmlAndFinish() {
+                            try {
+                                view.evaluateJavascript("document.documentElement.outerHTML") { htmlJson ->
+                                    if (completed || !cont.isActive) return@evaluateJavascript
+                                    val html = try {
+                                        JSONTokener(htmlJson).nextValue() as? String ?: ""
+                                    } catch (e: Exception) {
+                                        ""
+                                    }
+                                    if (html.isNotBlank()) {
+                                        finish(SessionResult.Success(FetchedPage(
+                                            url = view.url ?: url,
+                                            code = 200,
+                                            text = html
+                                        )))
+                                    } else {
+                                        finish(SessionResult.LoadFailed)
+                                    }
+                                }
+                            } catch (e: Exception) {
+                                finish(SessionResult.LoadFailed)
+                            }
+                        }
+
+                        poll = object : Runnable {
+                            override fun run() {
+                                if (completed || !cont.isActive) return
+                                try {
+                                    view.evaluateJavascript(
+                                        """(function(){
+                                            var t = document.body ? document.body.innerText : '';
+                                            var checking = /브라우저를 확인|잠시만 기다려|checking your browser|just a moment/i.test(t);
+                                            var hasContent = document.querySelectorAll('.video-card').length > 0
+                                                || document.querySelector('#bo_v_movinfo') !== null
+                                                || document.querySelector('iframe#view_iframe') !== null
+                                                || document.querySelector('.single-video-left') !== null;
+                                            return JSON.stringify({
+                                                ready: document.readyState,
+                                                checking: checking,
+                                                hasContent: hasContent,
+                                                bodyLen: t.length
+                                            });
+                                        })()"""
+                                    ) { json ->
+                                        if (completed || !cont.isActive) return@evaluateJavascript
+                                        val obj = try { JSONObject(json) } catch (e: Exception) { null }
+                                        if (obj == null) {
+                                            handler.postDelayed(this, 750L)
+                                            return@evaluateJavascript
+                                        }
+                                        val checking = obj.optBoolean("checking")
+                                        val hasContent = obj.optBoolean("hasContent")
+                                        val ready = obj.optString("ready")
+                                        if (!checking && hasContent && ready == "complete") {
+                                            extractHtmlAndFinish()
+                                        } else {
+                                            handler.postDelayed(this, 750L)
+                                        }
+                                    }
+                                } catch (e: Exception) {
+                                    handler.postDelayed(this, 750L)
+                                }
+                            }
+                        }
+
+                        cont.invokeOnCancellation {
+                            handler.post {
+                                if (!completed) {
+                                    completed = true
+                                    handler.removeCallbacks(poll)
+                                    runCatching { view.stopLoading() }
+                                }
+                            }
+                        }
+
+                        view.webViewClient = object : WebViewClient() {
+                            override fun onPageFinished(v: WebView?, finishedUrl: String?) {
+                                trace("WEB_PAGE_FINISHED", "host=${traceHost(finishedUrl)}")
+                                handler.removeCallbacks(poll)
+                                handler.post(poll)
+                            }
+                            override fun onReceivedError(v: WebView?, request: WebResourceRequest?, error: WebResourceError?) {
+                                if (request?.isForMainFrame == true) {
+                                    trace("WEB_ERROR", "host=${traceHost(request.url?.toString())} code=${error?.errorCode}")
+                                    finish(SessionResult.LoadFailed)
+                                }
+                            }
+                            override fun onReceivedHttpError(v: WebView?, request: WebResourceRequest?, errorResponse: WebResourceResponse?) {
+                                if (request?.isForMainFrame == true && (errorResponse?.statusCode ?: 0) >= 400) {
+                                    trace("WEB_HTTP_ERROR", "host=${traceHost(request.url?.toString())} code=${errorResponse?.statusCode}")
+                                    // 4xx/5xx는 챌린지일 수 있으므로 LoadFailed로 단정하지 않고 폴링 계속
+                                }
+                            }
+                        }
+                        view.loadUrl(url)
+                        handler.postDelayed(poll, 750L)
+                    }
+                }
+                val elapsed = android.os.SystemClock.elapsedRealtime() - startedAt
+                when (result) {
+                    null -> {
+                        trace("WEB_TIMEOUT", "host=${traceHost(url)} elapsedMs=$elapsed")
+                        SessionResult.ChallengeStuck
+                    }
+                    else -> {
+                        trace("WEB_END", "host=${traceHost(url)} result=${result.javaClass.simpleName} elapsedMs=$elapsed")
+                        result
+                    }
+                }
+            }
+        }
+
+        fun destroy() {
+            handler.post {
+                runCatching { webView?.stopLoading() }
+                runCatching { webView?.destroy() }
+                webView = null
+            }
+        }
+    }
+
+    private val browserSession by lazy { WebViewSession() }
 
     private fun traceHost(url: String?): String = runCatching {
         url?.let { URI(it).host }
@@ -72,139 +246,16 @@ class MovieKing : MainAPI() {
         Log.i("MovieKingTrace", "stage=$stage $details")
     }
 
-    private fun diagnosticTitle(title: String?): String =
-        title.orEmpty().take(100).replace(Regex("[\\p{Cntrl}]"), " ")
-
-    // Bounded WebView load for an empty catalog response.
-    // Observes the page and, when it detects that a Korean "browser check"
-    // page was cleared, harvests its cookies into the global sessionCookies
-    // so the HTTP client can reuse them. No other page data is exported.
-    private fun startHomeWebDiagnostic(url: String) {
-        val context = CloudStreamApp.context ?: return
-        if (!homeWebDiagnosticStarted.compareAndSet(false, true)) return
-        val targetUrl = url
-        val handler = Handler(Looper.getMainLooper())
-        handler.post {
-            val startedAt = android.os.SystemClock.elapsedRealtime()
-            var webView: WebView? = null
-            var finished = false
-            var errorCount = 0
-            var snapshots = 0
-            val scheduled = mutableListOf<Runnable>()
-
-            fun finish() {
-                if (finished) return
-                finished = true
-                scheduled.forEach { handler.removeCallbacks(it) }
-                trace("WEB_DIAG_END", "host=${traceHost(webView?.url)} elapsedMs=${android.os.SystemClock.elapsedRealtime() - startedAt} snapshots=$snapshots")
-                runCatching { webView?.stopLoading() }
-                runCatching { webView?.destroy() }
-                webView = null
-            }
-
-            fun snapshot(reason: String) {
-                val view = webView ?: return
-                if (finished) return
-                val age = android.os.SystemClock.elapsedRealtime() - startedAt
-                val title = diagnosticTitle(view.title)
-                val host = traceHost(view.url)
-                try {
-                    view.evaluateJavascript(
-                        """(function(){var t=document.body?document.body.innerText:'';var checking=/브라우저를 확인|잠시만 기다려|checking your browser|just a moment|please wait/i.test(t);return JSON.stringify({ready:document.readyState,cards:document.querySelectorAll('.video-card').length,bodyLength:t.length,checking:checking,checkText:checking&&t.length<=200?t:null});})()"""
-                    ) { result ->
-                        if (!finished) {
-                            snapshots++
-                            trace("WEB_DIAG_SNAPSHOT", "reason=$reason elapsedMs=$age host=$host title=$title result=${result?.take(500)}")
-                        }
-                    }
-                } catch (e: Exception) {
-                    trace("WEB_DIAG_JS_ERROR", "type=${e.javaClass.simpleName}")
-                }
-            }
-
-            fun later(delay: Long, task: () -> Unit) {
-                val runnable = Runnable { if (!finished) task() }
-                scheduled.add(runnable)
-                handler.postDelayed(runnable, delay)
-            }
-
-            trace("WEB_DIAG_START", "host=${traceHost(url)}")
-            try {
-                webView = WebView(context)
-                webView?.apply {
-                    settings.javaScriptEnabled = true
-                    settings.domStorageEnabled = true
-                    settings.mediaPlaybackRequiresUserGesture = true
-                    webViewClient = object : WebViewClient() {
-                        override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
-                            trace("WEB_DIAG_PAGE_START", "host=${traceHost(url)}")
-                            super.onPageStarted(view, url, favicon)
-                        }
-                        override fun onPageFinished(view: WebView?, url: String?) {
-                            trace("WEB_DIAG_PAGE_FINISHED", "host=${traceHost(url)} title=${diagnosticTitle(view?.title)}")
-                            // If the diagnostic load cleared the Korean check page,
-                            // harvest its cookies so the HTTP client can reuse them.
-                            runCatching {
-                                view?.evaluateJavascript(
-                                    """(function(){var t=document.body?document.body.innerText:'';return !/브라우저를 확인|잠시만 기다려/i.test(t);})()"""
-                                ) { ok ->
-                                    if (ok == "true") {
-                                        CookieManager.getInstance().getCookie(url)
-                                            ?.takeIf { it.isNotBlank() }
-                                            ?.let { sessionCookies = it }
-                                    }
-                                }
-                            }
-                            snapshot("page_finished")
-                            super.onPageFinished(view, url)
-                        }
-                        override fun onReceivedError(view: WebView?, request: WebResourceRequest?, error: WebResourceError?) {
-                            if (request?.isForMainFrame == true || errorCount++ < 8) {
-                                trace("WEB_DIAG_ERROR", "host=${traceHost(request?.url?.toString())} mainFrame=${request?.isForMainFrame} code=${error?.errorCode}")
-                            }
-                            super.onReceivedError(view, request, error)
-                        }
-                        override fun onReceivedHttpError(view: WebView?, request: WebResourceRequest?, errorResponse: WebResourceResponse?) {
-                            if (request?.isForMainFrame == true || errorCount++ < 8) {
-                                trace("WEB_DIAG_HTTP_ERROR", "host=${traceHost(request?.url?.toString())} mainFrame=${request?.isForMainFrame} code=${errorResponse?.statusCode}")
-                            }
-                            super.onReceivedHttpError(view, request, errorResponse)
-                        }
-                    }
-                    loadUrl(targetUrl)
-                }
-                listOf(3000L, 8000L, 13000L, 18000L, 24000L).forEach { delay ->
-                    later(delay) { snapshot("timer") }
-                }
-                later(25000L) { finish() }
-            } catch (e: Exception) {
-                trace("WEB_DIAG_CREATE_ERROR", "type=${e.javaClass.simpleName}")
-                finish()
-            }
-        }
-    }
-
-    private fun traceResponse(stage: String, url: String, response: NiceResponse, startedAt: Long) {
-        trace(stage, "host=${traceHost(url)} finalHost=${traceHost(response.url)} " +
-            "code=${response.code} success=${response.isSuccessful} contentType=${response.headers["Content-Type"]} setCookie=${response.headers["Set-Cookie"] != null} " +
-            "elapsedMs=${android.os.SystemClock.elapsedRealtime() - startedAt}")
-    }
-
     private fun origin(url: String): String = Regex("^https?://[^/]+")
         .find(url)?.value ?: mainUrl
 
-    private fun requestHeaders(url: String, referer: String = origin(url)): Map<String, String> {
-        val headers = mutableMapOf(
-            "User-Agent" to browserUserAgent,
-            "Accept" to "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8",
-            "Accept-Language" to "ko-KR,ko;q=0.9,en-US;q=0.8,en;q=0.7",
-            "Referer" to "${referer.trimEnd('/')}/"
-        )
-        if (URI(origin(url)).host.equals(URI(origin(mainUrl)).host, ignoreCase = true)) {
-            sessionCookies?.let { headers["Cookie"] = it }
-        }
-        return headers
-    }
+    // Used only by the domain brute-force (OkHttp) path.
+    private fun requestHeaders(url: String, referer: String = origin(url)): Map<String, String> = mapOf(
+        "User-Agent" to browserUserAgent,
+        "Accept" to "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8",
+        "Accept-Language" to "ko-KR,ko;q=0.9,en-US;q=0.8,en;q=0.7",
+        "Referer" to "${referer.trimEnd('/')}/"
+    )
 
     private fun isChallenge(html: String, code: Int): Boolean {
         val text = html.lowercase()
@@ -216,7 +267,6 @@ class MovieKing : MainAPI() {
         val otherWaf = text.contains("aws-waf") || text.contains("awswaf") ||
             text.contains("blazingweb")
 
-        // Korean "browser check" interstitial observed on mvking*.org (HTTP 200).
         val koreanChallenge = html.contains("브라우저를 확인하고 있습니다") ||
             html.contains("잠시만 기다려 주세요")
 
@@ -225,158 +275,37 @@ class MovieKing : MainAPI() {
                 (text.contains("security service") || text.contains("verify you are human")))
     }
 
-    // WebView가 실제 목록까지 로드한 뒤에만 쿠키를 요청에 재사용한다.
-    private suspend fun obtainBrowserCookies(url: String): Boolean = withContext(Dispatchers.Main) {
-        val context = CloudStreamApp.context ?: run {
-            trace("WEB_UNAVAILABLE", "reason=no_context")
-            return@withContext false
-        }
-        val rootUrl = origin(url)
-        val startedAt = android.os.SystemClock.elapsedRealtime()
-        trace("WEB_START", "host=${traceHost(rootUrl)}")
-        val result = withTimeoutOrNull(25000L) {
-            suspendCancellableCoroutine<Boolean> { continuation ->
-                val handler = Handler(Looper.getMainLooper())
-                var webView: WebView? = null
-                var completed = false
-                var resourceErrors = 0
-                lateinit var poll: Runnable
-
-                fun cleanup() {
-                    handler.removeCallbacks(poll)
-                    webView?.stopLoading()
-                    webView?.destroy()
-                    webView = null
-                }
-
-                fun finish(success: Boolean) {
-                    if (completed) return
-                    completed = true
-                    trace("WEB_FINISH", "success=$success elapsedMs=${android.os.SystemClock.elapsedRealtime() - startedAt}")
-                    cleanup()
-                    if (continuation.isActive) continuation.resume(success)
-                }
-
-                poll = object : Runnable {
-                    override fun run() {
-                        if (completed || !continuation.isActive) return
-                        try {
-                            // Ready only when the Korean check text is gone AND
-                            // the catalog has rendered at least one card.
-                            webView?.evaluateJavascript(
-                                """(function(){
-                                    var t = document.body ? document.body.innerText : '';
-                                    var checking = /브라우저를 확인|잠시만 기다려|checking your browser|just a moment/i.test(t);
-                                    return (!checking) && document.querySelectorAll('.video-card').length > 0;
-                                })()"""
-                            ) { ready ->
-                                if (completed || !continuation.isActive) return@evaluateJavascript
-                                val cookies = CookieManager.getInstance().getCookie(rootUrl)
-                                if (ready == "true" && !cookies.isNullOrBlank()) {
-                                    sessionCookies = cookies
-                                    CookieManager.getInstance().flush()
-                                    finish(true)
-                                } else {
-                                    handler.postDelayed(this, 750L)
-                                }
-                            }
-                        } catch (e: Exception) {
-                            if (resourceErrors++ < 8) trace("WEB_JS_ERROR", "type=${e.javaClass.simpleName}")
-                            handler.postDelayed(this, 750L)
-                        }
-                    }
-                }
-
-                continuation.invokeOnCancellation {
-                    handler.post { finish(false) }
-                }
-                try {
-                    CookieManager.getInstance().setAcceptCookie(true)
-                    webView = WebView(context).apply {
-                        settings.javaScriptEnabled = true
-                        settings.domStorageEnabled = true
-                        settings.userAgentString = browserUserAgent
-                        webViewClient = object : WebViewClient() {
-                            override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
-                                trace("WEB_PAGE_START", "host=${traceHost(url)}")
-                                super.onPageStarted(view, url, favicon)
-                            }
-                            override fun onReceivedError(view: WebView?, request: WebResourceRequest?, error: WebResourceError?) {
-                                if (request?.isForMainFrame == true || resourceErrors++ < 8) {
-                                    trace("WEB_ERROR", "host=${traceHost(request?.url?.toString())} mainFrame=${request?.isForMainFrame} code=${error?.errorCode}")
-                                }
-                                super.onReceivedError(view, request, error)
-                            }
-                            override fun onReceivedHttpError(view: WebView?, request: WebResourceRequest?, errorResponse: WebResourceResponse?) {
-                                if (request?.isForMainFrame == true || resourceErrors++ < 8) {
-                                    trace("WEB_HTTP_ERROR", "host=${traceHost(request?.url?.toString())} mainFrame=${request?.isForMainFrame} code=${errorResponse?.statusCode}")
-                                }
-                                super.onReceivedHttpError(view, request, errorResponse)
-                            }
-                            override fun onPageFinished(view: WebView?, finishedUrl: String?) {
-                                trace("WEB_PAGE_FINISHED", "host=${traceHost(finishedUrl)}")
-                                handler.removeCallbacks(poll)
-                                handler.post(poll)
-                            }
-                        }
-                        loadUrl(rootUrl)
-                    }
-                    handler.postDelayed(poll, 750L)
-                } catch (e: Exception) {
-                    trace("WEB_CREATE_ERROR", "type=${e.javaClass.simpleName}")
-                    finish(false)
-                }
-            }
-        }
-        if (result == null) trace("WEB_TIMEOUT", "elapsedMs=${android.os.SystemClock.elapsedRealtime() - startedAt}")
-        result ?: false
-    }
-
-    private suspend fun safeGet(url: String, timeout: Long = 15L): NiceResponse {
+    // All page fetches go through the WebView session. OkHttp cannot pass the
+    // WAF because the WAF checks TLS/HTTP2 fingerprints that OkHttp cannot fake.
+    private suspend fun safeGet(url: String, timeout: Long = 25L): FetchedPage {
         val startedAt = android.os.SystemClock.elapsedRealtime()
         trace("HTTP_START", "host=${traceHost(url)} timeoutSec=$timeout")
-        var response = try {
-            app.get(url, headers = requestHeaders(url), timeout = timeout)
-        } catch (e: Exception) {
-            if (e is CancellationException) throw e
-            trace("HTTP_ERROR", "host=${traceHost(url)} type=${e.javaClass.simpleName}")
-            throw e
-        }
-        traceResponse("HTTP_RESPONSE", url, response, startedAt)
-        if (!isChallenge(response.text, response.code)) {
-            trace("WEB_NOT_NEEDED", "host=${traceHost(url)} code=${response.code}")
-            return response
-        }
-        trace("HTTP_CHALLENGE", "host=${traceHost(url)} code=${response.code}")
-
-        val generation = wafGeneration
-        wafMutex.withLock {
-            if (generation == wafGeneration && System.currentTimeMillis() >= nextWafAttemptAt) {
-                val obtained = obtainBrowserCookies(url)
-                nextWafAttemptAt = System.currentTimeMillis() + if (obtained) 5000L else 60000L
-                if (obtained) wafGeneration++
+        when (val r = browserSession.load(url, timeout * 1000L)) {
+            is SessionResult.Success -> {
+                val page = r.page
+                trace("HTTP_PAGE_OK", "host=${traceHost(url)} finalHost=${traceHost(page.url)} length=${page.text.length} elapsedMs=${android.os.SystemClock.elapsedRealtime() - startedAt}")
+                if (isChallenge(page.text, page.code)) {
+                    // Defensive: WebView reported content but the HTML is still a challenge.
+                    throw WafChallengeException("WAF 확인 화면이 계속 반환됨: ${origin(url)}")
+                }
+                return page
+            }
+            SessionResult.ChallengeStuck -> {
+                trace("HTTP_CHALLENGE_STUCK", "host=${traceHost(url)} elapsedMs=${android.os.SystemClock.elapsedRealtime() - startedAt}")
+                throw WafChallengeException("WAF 확인 화면이 계속 반환됨: ${origin(url)}")
+            }
+            SessionResult.LoadFailed -> {
+                trace("HTTP_LOAD_FAILED", "host=${traceHost(url)} elapsedMs=${android.os.SystemClock.elapsedRealtime() - startedAt}")
+                throw Exception("WebView 로드 실패: $url")
             }
         }
-        val retryStartedAt = android.os.SystemClock.elapsedRealtime()
-        response = try {
-            app.get(url, headers = requestHeaders(url), timeout = timeout)
-        } catch (e: Exception) {
-            if (e is CancellationException) throw e
-            trace("HTTP_ERROR", "host=${traceHost(url)} type=${e.javaClass.simpleName}")
-            throw e
-        }
-        traceResponse("HTTP_RESPONSE", url, response, retryStartedAt)
-        if (isChallenge(response.text, response.code)) {
-            throw WafChallengeException("WAF 확인 화면이 계속 반환됨: ${origin(url)} (HTTP ${response.code})")
-        }
-        return response
     }
 
     private fun updateDomain(newDomain: String) {
         if (mainUrl != newDomain) {
             trace("DOMAIN_CHANGED", "previous=${traceHost(mainUrl)} current=${traceHost(newDomain)}")
-            sessionCookies = null
-            nextWafAttemptAt = 0L
+            // Invalidate the WebView session — its cookies/fingerprint belong to the old host.
+            browserSession.destroy()
         }
         saveDomain(newDomain)
         mainUrl = currentMainUrl
@@ -410,36 +339,31 @@ class MovieKing : MainAPI() {
             }
 
             trace("DOMAIN_CHECK", "host=${traceHost(currentMainUrl)} cached=${cachedDomain != null}")
-            // 1단계: 현재/캐시된 도메인 유효성 체크
+
+            // 1단계: 현재 도메인을 WebView 세션으로 확인.
             try {
-                val res = safeGet(currentMainUrl, timeout = 5L)
+                val res = safeGet(currentMainUrl, timeout = 15L)
                 val finalUrl = origin(res.url).trimEnd('/')
-                if (res.isSuccessful && res.text.contains("video-card")) {
+                if (res.text.contains("video-card")) {
                     if (currentMainUrl != finalUrl) {
                         updateDomain(finalUrl)
                     }
                     isDomainChecked = true; return@withLock
                 }
-
-                // HTTP 200 확인 화면이 그대로 돌아온 경우 브루트포스 금지.
-                // 도메인은 살아 있고 챌린지만 남은 상태이므로 isDomainChecked만 세우고 종료.
-                if (isChallenge(res.text, res.code)) {
-                    trace("DOMAIN_CHECK_CHALLENGE",
-                        "host=${traceHost(currentMainUrl)} code=${res.code} bodyLength=${res.text.length}")
-                    isDomainChecked = true; return@withLock
-                }
+                // 콘텐츠가 없는데 챌린지도 아니면 빈 페이지. 그래도 도메인은 살아있음.
+                trace("DOMAIN_CHECK_EMPTY", "host=${traceHost(currentMainUrl)} length=${res.text.length}")
+                isDomainChecked = true; return@withLock
             } catch (e: WafChallengeException) {
-                trace("DOMAIN_CHECK_CHALLENGE",
-                    "host=${traceHost(currentMainUrl)} type=${e.javaClass.simpleName}")
-                // 확인 화면은 도메인이 사라졌다는 증거가 아니다.
-                isDomainChecked = true
-                return@withLock
+                trace("DOMAIN_CHECK_CHALLENGE", "host=${traceHost(currentMainUrl)} type=${e.javaClass.simpleName}")
+                // 확인 화면은 도메인이 사라졌다는 증거가 아니다 — 브루트포스 금지.
+                isDomainChecked = true; return@withLock
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
                 trace("DOMAIN_CHECK_ERROR", "type=${e.javaClass.simpleName}")
+                // 로드 실패 → 도메인이 사라졌을 가능성. 브루트포스로 진행.
             }
 
-            // 2단계: TVWiki 스타일 브루트포스 순차 탐색 적용
+            // 2단계: OkHttp 브루트포스 (후보 도메인 존재 여부만 판별, 챌린지 도메인은 스킵).
             val match = Regex("mvking(\\d+)\\.(\\w+)").find(currentMainUrl)
             val startNum = match?.groupValues?.get(1)?.toIntOrNull() ?: 7
             val tld = match?.groupValues?.get(2) ?: "org"
@@ -454,9 +378,7 @@ class MovieKing : MainAPI() {
                             async {
                                 try {
                                     val res = app.get(testDomain, headers = requestHeaders(testDomain), timeout = 3L)
-                                    val extractedTestUrl = origin(res.url)
-                                    val testFinalUrl = extractedTestUrl.replace("http://", "https://")
-
+                                    val testFinalUrl = origin(res.url).replace("http://", "https://")
                                     if (res.isSuccessful && !isChallenge(res.text, res.code) && res.text.contains("video-card")) {
                                         return@async testFinalUrl
                                     }
@@ -464,7 +386,6 @@ class MovieKing : MainAPI() {
                                 null
                             }
                         }
-
                         val foundDomain = deferreds.awaitAll().firstOrNull { it != null }
                         if (foundDomain != null) {
                             updateDomain(foundDomain)
@@ -478,7 +399,7 @@ class MovieKing : MainAPI() {
                 if (e is CancellationException) throw e
             }
 
-            // 3단계: 베이스 주소 폴백 시도
+            // 3단계: 베이스 주소 폴백
             try {
                 val baseRes = app.get("https://mvking7.org", headers = requestHeaders("https://mvking7.org"), timeout = 5L)
                 val baseFinalUrl = origin(baseRes.url).trimEnd('/')
@@ -521,8 +442,7 @@ class MovieKing : MainAPI() {
 
             if (!res.url.contains("search")) return emptyList()
 
-            val items = res.document.select(".video-card").mapNotNull { it.toSearchResponse() }
-            items
+            res.document.select(".video-card").mapNotNull { it.toSearchResponse() }
         } catch (e: Exception) {
             if (e is CancellationException) throw e
             emptyList()
@@ -555,15 +475,6 @@ class MovieKing : MainAPI() {
             val cards = doc.select(".video-card")
             val list = cards.mapNotNull { it.toSearchResponse(request.name) }
             trace("HOME_RESULT", "page=$page section=${request.name} code=${res.code} cards=${cards.size} items=${list.size}")
-            if (res.isSuccessful && cards.isEmpty()) {
-                val visibleText = doc.body()?.text().orEmpty()
-                val checking = Regex("브라우저를 확인|잠시만 기다려|checking your browser|just a moment|please wait", RegexOption.IGNORE_CASE).containsMatchIn(visibleText)
-                trace("HOME_EMPTY_HTML", "section=${request.name} title=${diagnosticTitle(doc.title())} htmlLength=${res.text.length} bodyLength=${visibleText.length} checking=$checking")
-                if (checking && visibleText.length in 1..200) {
-                    trace("HOME_CHECK_TEXT", "section=${request.name} text=${visibleText.replace(Regex("[\\p{Cntrl}]"), " ")}")
-                }
-                startHomeWebDiagnostic(url)
-            }
             newHomePageResponse(request.name, list, hasNext = list.isNotEmpty())
         } catch (e: Exception) {
             if (e is CancellationException) throw e
@@ -654,7 +565,6 @@ class MovieKing : MainAPI() {
             newEpisode(fixUrl(it.attr("href"))) { this.name = it.text().trim() }
         }.reversed()
 
-
         val isSeries = episodeList.size > 1 || episodeList.any {
             it.name?.contains(Regex("회|화|부|ep|episode", RegexOption.IGNORE_CASE)) == true
         }
@@ -701,17 +611,13 @@ class MovieKing : MainAPI() {
             }
 
             var emittedLinks = 0
-            val extractorMatched = loadExtractor(
+            loadExtractor(
                 playerUrl,
                 targetData,
                 subtitleCallback
             ) { link ->
                 emittedLinks++
                 callback(link)
-            }
-
-            if (!extractorMatched) {
-            } else if (emittedLinks == 0) {
             }
 
             emittedLinks > 0
