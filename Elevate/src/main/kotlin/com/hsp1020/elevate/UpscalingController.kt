@@ -304,6 +304,7 @@ internal class UpscalingController(private val application: Application, private
             modeInfo.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             val body = methodParts.first().root
             val title = methodParts.first().label
+            val titleBottomMargin = (title.layoutParams as LinearLayout.LayoutParams).bottomMargin
             val methodButtons = linkedMapOf<UpscalingMethod, MaterialButton>()
             val animeViews = listOf(modeFirst.label, modeInfo, modeFirst.row, modeSecond.row, quality.label, quality.row)
             fun refresh() {
@@ -314,7 +315,15 @@ internal class UpscalingController(private val application: Application, private
                     status == "Active" -> "Upscaling: ${selected.method.label}"
                     else -> status
                 }
-                methodInfo.text = selected.method.description
+                val hasDescription = selected.method != UpscalingMethod.NONE
+                methodInfo.text = if (hasDescription) selected.method.description else ""
+                methodInfo.visibility = if (hasDescription) View.VISIBLE else View.GONE
+                val titleParams = title.layoutParams as LinearLayout.LayoutParams
+                val bottomMargin = if (hasDescription) 0 else titleBottomMargin
+                if (titleParams.bottomMargin != bottomMargin) {
+                    titleParams.bottomMargin = bottomMargin
+                    title.layoutParams = titleParams
+                }
                 modeFirst.label.text = "Mode: ${selected.mode.label}"
                 modeInfo.text = selected.mode.description
                 quality.label.text = "Quality: ${selected.quality.label}"
@@ -345,6 +354,7 @@ internal class UpscalingController(private val application: Application, private
                 body.addView(label, params)
             }
             body.addView(title)
+            addCompactLabel(methodInfo)
             methodGroups.zip(methodParts).forEach { (methods, parts) ->
                 methods.zip(parts.buttons).forEach { (method, button) ->
                     preset(button, method.label) { selectMethod(method) }
@@ -352,7 +362,6 @@ internal class UpscalingController(private val application: Application, private
                 }
                 body.addView(parts.row)
             }
-            addCompactLabel(methodInfo)
             addCompactLabel(modeFirst.label)
             addCompactLabel(modeInfo)
             listOf(Anime4KMode.entries.take(3), Anime4KMode.entries.drop(3))
