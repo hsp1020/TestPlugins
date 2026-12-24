@@ -99,6 +99,8 @@ internal enum class ElevateFeature(
         "Browse sources, audio, subtitles and episodes without pausing. Order and auto-select subtitles, and switch supported subtitles without reloading playback."),
     AI_SUMMARY("Playback & Subtitles", "AI Summary",
         "Summarize previous episodes or a selected playback range with the configured AI engine. Runs only on demand."),
+    ANIME4K("Playback & Subtitles", "Anime4K",
+        "Enhance animation with GPU shaders. Choose mode and quality in the player. Reopen the video after toggling."),
     SOURCE_ORDERING("Playback & Subtitles", "Source Ordering",
         "Apply CloudStream quality profiles to download, external player and Chromecast source lists."),
     COMPACT_PLAYER_CONTROLS("Playback & Subtitles", "Compact Player Controls",

@@ -1,4 +1,5 @@
 import com.lagradost.cloudstream3.gradle.tasks.CompileDexTask
+import com.lagradost.cloudstream3.gradle.tasks.CompileResourcesTask
 import org.gradle.api.tasks.bundling.Zip
 
 version = 3
@@ -39,11 +40,64 @@ tasks.named<CompileDexTask>("compileDex") {
     input.from(webkitDexInput)
 }
 
+// Only the missing effect package is bundled. Host Media3 classes stay compileOnly.
+val effectVersion = "1.11.1"
+val embeddedAnime4KEffect by configurations.creating {
+    isCanBeConsumed = false
+    isTransitive = false
+}
+val embeddedAnime4KRuntime by configurations.creating {
+    isCanBeConsumed = false
+    isTransitive = false
+}
+val effectExtractDir = layout.buildDirectory.dir("intermediates/anime4kEffectAar")
+val extractAnime4KEffect by tasks.registering(Sync::class) {
+    from(embeddedAnime4KEffect.elements.map { files ->
+        zipTree(files.single().asFile).matching { include("classes.jar", "res/raw/**") }
+    })
+    into(effectExtractDir)
+}
+val effectCompileJar = files(effectExtractDir.map { it.file("classes.jar") }).builtBy(extractAnime4KEffect)
+val effectDexInput = layout.buildDirectory.dir("intermediates/anime4kEffectDexInput")
+val prepareAnime4KEffectDex by tasks.registering(Sync::class) {
+    dependsOn(extractAnime4KEffect)
+    from(effectExtractDir.map { zipTree(it.file("classes.jar")).matching { include("**/*.class") } })
+    from(embeddedAnime4KRuntime.elements.map { files ->
+        files.map { zipTree(it.asFile).matching { include("**/*.class"); exclude("META-INF/**", "module-info.class") } }
+    })
+    into(effectDexInput)
+}
+tasks.named<CompileDexTask>("compileDex") {
+    dependsOn(prepareAnime4KEffectDex)
+    input.from(effectDexInput)
+}
+// The pinned .cs3 packager links only the module's resource directory. Merge
+// the effect's GLSL resources before AAPT2; never copy the host resource table.
+val anime4kRes = layout.buildDirectory.dir("intermediates/anime4kMergedRes")
+val prepareAnime4KRes by tasks.registering(Sync::class) {
+    dependsOn(extractAnime4KEffect)
+    from(layout.projectDirectory.dir("src/main/res"))
+    from(effectExtractDir.map { it.dir("res") })
+    into(anime4kRes)
+}
+tasks.named<CompileResourcesTask>("compileResources") {
+    dependsOn(prepareAnime4KRes)
+    input.set(anime4kRes)
+}
+
 tasks.named<Zip>("make") {
     from(layout.projectDirectory.file("third-party/AndroidX-WebKit-LICENSE.txt")) { into("META-INF") }
+    from(layout.projectDirectory.file("third-party/Anime4K-LICENSE.txt")) { into("META-INF") }
+    from(layout.projectDirectory.file("third-party/Media3-LICENSE.txt")) { into("META-INF") }
 }
 
 dependencies {
+    testImplementation("junit:junit:4.13.2")
+    // Compile against only the effect class jar; do not alter the host SDK/Media3 dependencies.
+    compileOnly(effectCompileJar)
+    add(embeddedAnime4KEffect.name, "androidx.media3:media3-effect:$effectVersion@aar")
+    add(embeddedAnime4KRuntime.name, "androidx.concurrent:concurrent-futures:1.2.0@jar")
+    add(embeddedAnime4KRuntime.name, "org.jetbrains.kotlinx:kotlinx-coroutines-guava:1.9.0@jar")
     compileOnly("androidx.webkit:webkit:$webkitVersion")
     add(embeddedAnissiaWebKit.name, "androidx.webkit:webkit:$webkitVersion@aar")
     compileOnly("io.coil-kt.coil3:coil:3.3.0")

@@ -108,6 +108,7 @@ class ElevatePlugin : Plugin() {
     private var httpResponseGuard: ElevateHttpResponseGuard? = null
     private var nativeEpisodeOverlay: NativeEpisodeOverlayHook? = null
     private var compactPlayerControls: CompactPlayerControls? = null
+    private var anime4k: Anime4KController? = null
     private var nativePanelEnabled = false
     private var nativeEpisodeListEnabled = false
     private var subtitleHook: ElevateSubtitleHook? = null
@@ -557,6 +558,12 @@ class ElevatePlugin : Plugin() {
             compactPlayerControls?.stop()
             compactPlayerControls = null
         }
+        if (enabled(ElevateFeature.ANIME4K)) {
+            if (anime4k == null) resources?.let { anime4k = Anime4KController(application, it).also { hook -> hook.start() } }
+        } else {
+            anime4k?.stop()
+            anime4k = null
+        }
         val panelEnabled = enabled(ElevateFeature.PLAYER_PANEL)
         val episodeListEnabled = enabled(ElevateFeature.EPISODE_OVERLAY)
         val summaryEnabled = enabled(ElevateFeature.AI_SUMMARY)
@@ -627,6 +634,8 @@ class ElevatePlugin : Plugin() {
     }
 
     private fun stopAll() {
+        anime4k?.stop()
+        anime4k = null
         activeSettingsDialog?.dismiss()
         activeSettingsDialog = null
         donationPopupBlocker?.stop()
