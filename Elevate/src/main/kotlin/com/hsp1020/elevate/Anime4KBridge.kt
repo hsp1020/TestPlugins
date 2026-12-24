@@ -159,8 +159,8 @@ internal class Anime4KBridge(
                     return@createMessage
                 }
                 val resourceContext = object : ContextWrapper(hostContext) {
-                    override fun getResources(): Resources = resources
-                    override fun getAssets() = resources.assets
+                    override fun getResources(): Resources = this@Anime4KBridge.resources
+                    override fun getAssets() = this@Anime4KBridge.resources.assets
                     override fun getApplicationContext(): Context = this
                 }
                 val scopedFactory = VideoFrameProcessor.Factory { _, debug, color, auto, executor, listener ->
