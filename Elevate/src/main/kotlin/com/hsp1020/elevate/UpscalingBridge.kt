@@ -38,19 +38,19 @@ import java.util.concurrent.atomic.AtomicReference
 /** Explicit factory avoids the host's Class.forName lookup into a child .cs3.
  * Only the stock MediaCodec renderer's uninitialized sink is patched. */
 @OptIn(UnstableApi::class)
-internal class Anime4KBridge(
+internal class UpscalingBridge(
     private val hostContext: Context,
     private val resources: Resources,
-    private val assets: Anime4KAssets,
+    private val assets: UpscalingAssets,
     private val player: ExoPlayer,
-    choice: Anime4KChoice,
-    display: Anime4KSize,
+    choice: UpscalingChoice,
+    display: UpscalingSize,
     private val onStatusChanged: () -> Unit,
     private val onStall: (String) -> Unit,
 ) {
     companion object {
         const val VERSION = "1.11.1"
-        private const val TAG = "ElevateAnime4K"
+        private const val TAG = "ElevateUpscaling"
 
         fun supportedRuntime(): Boolean = runCatching {
             MediaLibraryInfo::class.java.getField("VERSION").get(null) == VERSION
@@ -76,8 +76,8 @@ internal class Anime4KBridge(
         // host's R class or install a dex into its class loader.
         private fun bindSymbols(resources: Resources): Boolean {
             return runCatching {
-                val raw = Class.forName("androidx.media3.effect.R\$raw", false, Anime4KBridge::class.java.classLoader)
-                require(raw.classLoader === Anime4KBridge::class.java.classLoader)
+                val raw = Class.forName("androidx.media3.effect.R\$raw", false, UpscalingBridge::class.java.classLoader)
+                require(raw.classLoader === UpscalingBridge::class.java.classLoader)
                 val fields = raw.fields.filter { it.type == Int::class.javaPrimitiveType &&
                     java.lang.reflect.Modifier.isStatic(it.modifiers) }
                 require(fields.size == 19)
@@ -91,7 +91,7 @@ internal class Anime4KBridge(
         }
     }
 
-    private class UnsupportedVideo : IllegalStateException("Elevate Anime4K: HDR, Dolby Vision, DRM or high bit depth")
+    private class UnsupportedVideo : IllegalStateException("Elevate Upscaling: HDR, Dolby Vision, DRM or high bit depth")
     private val requested = AtomicReference(choice)
     private val outputSize = AtomicReference(display)
     private val state = AtomicReference("Preparing")
@@ -102,7 +102,7 @@ internal class Anime4KBridge(
     private val appHandler = Handler(player.applicationLooper)
     private val startupWatchdog = Runnable {
         if (live.get() && installed.get() && !anyFrameProcessed.get()) {
-            val reason = "Anime4K first frame initialization timeout"
+            val reason = "Upscaling first frame initialization timeout"
             Log.e(TAG, reason)
             onStall(reason)
         }
@@ -110,11 +110,11 @@ internal class Anime4KBridge(
     val attached: Boolean get() = installed.get()
     private val pending = AtomicBoolean(false)
     private var renderer: MediaCodecVideoRenderer? = null
-    private var selectedInput: Anime4KSize? = null
-    private var lastChoice: Anime4KChoice? = null
-    private var lastTarget: Anime4KSize? = null
+    private var selectedInput: UpscalingSize? = null
+    private var lastChoice: UpscalingChoice? = null
+    private var lastTarget: UpscalingSize? = null
     private var firstFrameSeen = false
-    private var effectGeneration = 0L
+    @Volatile private var effectGeneration = 0L
     private var loggedInputAttempt = false
     private var loggedInputAccepted = false
     private val looper = player.playbackLooper
@@ -128,7 +128,7 @@ internal class Anime4KBridge(
     }
 
     fun install(): Boolean {
-        Log.i(TAG, "INSTALL_START mode=${requested.get().mode} quality=${requested.get().quality} display=${outputSize.get()} runtime=${MediaLibraryInfo::class.java.getField("VERSION").get(null)}")
+        Log.i(TAG, "INSTALL_START method=${requested.get().method} mode=${requested.get().mode} quality=${requested.get().quality} display=${outputSize.get()} runtime=${MediaLibraryInfo::class.java.getField("VERSION").get(null)}")
         fun skip(reason: String): Boolean {
             updateStatus(reason)
             Log.w(TAG, "INSTALL_SKIP reason=$reason")
@@ -167,8 +167,8 @@ internal class Anime4KBridge(
                     return@createMessage
                 }
                 val resourceContext = object : ContextWrapper(hostContext) {
-                    override fun getResources(): Resources = this@Anime4KBridge.resources
-                    override fun getAssets() = this@Anime4KBridge.resources.assets
+                    override fun getResources(): Resources = this@UpscalingBridge.resources
+                    override fun getAssets() = this@UpscalingBridge.resources.assets
                     override fun getApplicationContext(): Context = this
                 }
                 val scopedFactory = VideoFrameProcessor.Factory { _, debug, color, auto, executor, listener ->
@@ -198,7 +198,7 @@ internal class Anime4KBridge(
                     } as VideoFrameProcessor.Listener
                     val worker = object : ThreadPoolExecutor(
                         1, 1, 0L, TimeUnit.MILLISECONDS, LinkedBlockingQueue<Runnable>(),
-                        { runnable -> Thread(runnable, "ElevateAnime4K-GL") }
+                        { runnable -> Thread(runnable, "ElevateUpscaling-GL") }
                     ) {
                         override fun afterExecute(task: Runnable, throwable: Throwable?) {
                             super.afterExecute(task, throwable)
@@ -244,7 +244,7 @@ internal class Anime4KBridge(
                     when (method.name) {
                         "equals" -> return@newProxyInstance self === args?.getOrNull(0)
                         "hashCode" -> return@newProxyInstance System.identityHashCode(self)
-                        "toString" -> return@newProxyInstance "ElevateAnime4KVideoSink"
+                        "toString" -> return@newProxyInstance "ElevateUpscalingVideoSink"
                         "initialize", "onInputStreamChanged" -> {
                             val format = args?.firstOrNull { it is Format } as? Format
                             if (format != null && unsupported(format)) {
@@ -255,13 +255,13 @@ internal class Anime4KBridge(
                                 throw failure
                             }
                             if (format != null && format.width > 0 && format.height > 0)
-                                selectedInput = Anime4KSize(format.width, format.height)
+                                selectedInput = UpscalingSize(format.width, format.height)
                             Log.i(TAG, "${method.name}: ${format?.width}x${format?.height}")
                         }
                         "setOutputSurfaceInfo" -> {
                             (args?.getOrNull(1) as? Size)?.let {
                                 if (it.width > 0 && it.height > 0) {
-                                    val next = Anime4KSize(it.width, it.height)
+                                    val next = UpscalingSize(it.width, it.height)
                                     if (outputSize.getAndSet(next) != next) Log.i(TAG, "Output surface: ${next.width}x${next.height}")
                                 }
                             }
@@ -343,7 +343,7 @@ internal class Anime4KBridge(
             catch (failure: Exception) {
                 updateStatus("Mode change failed")
                 Log.w(TAG, "Effect update failed", failure)
-                appHandler.post { if (live.get()) onStall("Anime4K mode change failed") }
+                appHandler.post { if (live.get()) onStall("Upscaling mode change failed") }
             }
         }
     }
@@ -352,12 +352,15 @@ internal class Anime4KBridge(
         val targetRenderer = renderer ?: return
         val choice = requested.get()
         val display = outputSize.get()
-        val target = selectedInput?.let { Anime4KPlan.displayTarget(it, display) } ?: display
+        val target = selectedInput?.let { UpscalingPlan.displayTarget(it, display) } ?: display
         if (!force && lastChoice == choice && lastTarget == target) return
-        Log.i(TAG, "EFFECT_APPLY mode=${choice.mode} quality=${choice.quality} target=$target initial=$force")
+        Log.i(TAG, "EFFECT_APPLY method=${choice.method} mode=${choice.mode} quality=${choice.quality} target=$target initial=$force")
         val generation = ++effectGeneration
         firstFrameSeen = false
-        val effect: Effect = Anime4KEffect(assets, choice, outputSize::get, ::updateStatus) { configuredDisplay ->
+        updateStatus("Preparing")
+        val effect: Effect = UpscalingEffect(assets, choice, outputSize::get, { value ->
+            if (live.get() && generation == effectGeneration && requested.get() == choice) updateStatus(value)
+        }) { configuredDisplay ->
             anyFrameProcessed.set(true)
             appHandler.removeCallbacks(startupWatchdog)
             // Do not re-register a Media3 input stream during its initial configuration.
@@ -365,7 +368,7 @@ internal class Anime4KBridge(
             handler.post {
                 if (!live.get() || !installed.get() || generation != effectGeneration) return@post
                 firstFrameSeen = true
-                lastTarget = selectedInput?.let { Anime4KPlan.displayTarget(it, configuredDisplay) } ?: configuredDisplay
+                lastTarget = selectedInput?.let { UpscalingPlan.displayTarget(it, configuredDisplay) } ?: configuredDisplay
                 queueUpdate()
             }
         }
@@ -374,8 +377,8 @@ internal class Anime4KBridge(
         lastTarget = target
     }
 
-    fun change(choice: Anime4KChoice) {
-        requested.set(choice)
+    fun change(choice: UpscalingChoice) {
+        if (requested.getAndSet(choice) != choice && installed.get()) updateStatus("Preparing")
         queueUpdate()
     }
 

@@ -1,4 +1,5 @@
 <resources>
     <string name="elevate_translate_subtitle">Translate subtitle</string>
     <string name="elevate_translate_failed">Subtitle translation failed</string>
+    <string name="elevate_upscaling">Upscaling</string>
 </resources>

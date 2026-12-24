@@ -5,7 +5,6 @@ import kotlin.math.roundToInt
 
 // Usage descriptions adapted from bloc97/Anime4K v4 advanced guide.
 internal enum class Anime4KMode(val label: String, val restore: String?, val denoise: Boolean, val secondRestore: String?, val description: String) {
-    NONE("None", null, false, null, "Disable Anime4K for this video."),
     A("A", "restore_cnn", false, null, "For most 1080p and older blurred anime. Restores degraded lines and reduces compression artifacts."),
     B("B", "restore_cnn_soft", false, null, "For most 720p or downsampled anime. Softer restoration reduces ringing and aliasing."),
     C("C", null, true, null, "For clean images and anime downsampled to 480p. Upscaling with denoising."),
@@ -16,20 +15,37 @@ internal enum class Anime4KMode(val label: String, val restore: String?, val den
 internal enum class Anime4KQuality(val suffix: String, val label: String) {
     FAST("s", "Fast"), BALANCED("m", "Balanced"), HIGH("l", "High")
 }
-internal data class Anime4KChoice(val mode: Anime4KMode, val quality: Anime4KQuality)
-internal data class Anime4KSize(val width: Int, val height: Int) {
+internal enum class UpscalingMethod(val label: String, val description: String) {
+    NONE("None", "Play without video enhancement."),
+    SGSR("SGSR", "Light · Mobile-optimized upscaling for performance and power efficiency."),
+    FSR("FSR", "Light · Fast general-purpose upscaling for a sharper picture with low GPU overhead."),
+    EWA("EWA", "Medium · EWA Lanczos Sharp provides natural-looking upscaling for movies and anime."),
+    RAVU("RAVU", "Medium · Balanced detail enhancement with reduced halos around edges. Suitable for movies and anime."),
+    FSRCNNX("FSRCNNX", "Heavy · High-quality detail reconstruction, particularly suitable for live-action movies."),
+    ANIME4K("Anime4K", "Variable · Restores anime line art and reduces blur and compression artifacts. GPU load varies by mode and quality.")
+}
+internal data class UpscalingChoice(
+    val method: UpscalingMethod,
+    val mode: Anime4KMode,
+    val quality: Anime4KQuality,
+)
+internal data class UpscalingSize(val width: Int, val height: Int) {
     val valid get() = width > 0 && height > 0
 }
 
-/** Planner for the fixed MIT Anime4K GLSL files shipped with Elevate. No Android or GL calls. */
-internal object Anime4KPlan {
+/** Planner for bundled, fixed upscaling shaders. No Android or GL calls. */
+internal object UpscalingPlan {
     data class Shader(val hook: String, val binds: List<String>, val save: String,
         val width: String, val height: String, val condition: String?, val body: String)
-    data class Binding(val name: String, val slot: Int, val size: Anime4KSize)
-    data class Pass(val shader: Shader, val inputs: List<Binding>, val slot: Int, val size: Anime4KSize)
-    data class Plan(val passes: List<Pass>, val slots: List<Anime4KSize>,
-        val resultSlot: Int, val resultSize: Anime4KSize, val output: Anime4KSize)
-    private data class Value(val id: Int, val size: Anime4KSize)
+    data class Binding(val name: String, val slot: Int, val size: UpscalingSize)
+    data class Pass(val shader: Shader, val inputs: List<Binding>, val slot: Int, val size: UpscalingSize)
+    data class Plan(val passes: List<Pass>, val slots: List<UpscalingSize>,
+        val resultSlot: Int, val resultSize: UpscalingSize, val output: UpscalingSize)
+    enum class StaticTexture(val key: String, val slot: Int, val size: UpscalingSize, val asset: String) {
+        RAVU("ravu_lite_lut4", -2, UpscalingSize(25, 288), "upscaling_ravu_lut"),
+        EWA("ewa_lut", -3, UpscalingSize(1024, 1), "upscaling_ewa_lut")
+    }
+    private data class Value(val id: Int, val size: UpscalingSize)
     private data class Logical(val shader: Shader, val inputs: List<Pair<String, Value>>, val output: Value)
 
     fun parse(source: String): List<Shader> {
@@ -65,12 +81,12 @@ internal object Anime4KPlan {
         return blocks
     }
 
-    fun displayTarget(input: Anime4KSize, display: Anime4KSize): Anime4KSize {
+    fun displayTarget(input: UpscalingSize, display: UpscalingSize): UpscalingSize {
         if (!display.valid || !input.valid) return input
         val scale = minOf(display.width.toDouble() / input.width, display.height.toDouble() / input.height, 4.0)
         // Restoration still operates on the input; never downscale before the model.
         if (scale <= 1.0) return input
-        return Anime4KSize((input.width * scale).roundToInt(), (input.height * scale).roundToInt())
+        return UpscalingSize((input.width * scale).roundToInt(), (input.height * scale).roundToInt())
     }
 
     private fun evaluate(expression: String, lookup: (String) -> Double): Double {
@@ -97,12 +113,36 @@ internal object Anime4KPlan {
         return stack.single().also { require(it.isFinite()) }
     }
 
-    fun build(input: Anime4KSize, display: Anime4KSize, choice: Anime4KChoice,
+    fun build(input: UpscalingSize, display: UpscalingSize, choice: UpscalingChoice,
               read: (String) -> String): Plan {
-        if (choice.mode == Anime4KMode.NONE) return Plan(emptyList(), emptyList(), -1, input, input)
+        if (choice.method == UpscalingMethod.NONE) return Plan(emptyList(), emptyList(), -1, input, input)
         val target = displayTarget(input, display)
         val canUpscale = target.width.toDouble() / input.width > 1.2 &&
             target.height.toDouble() / input.height > 1.2
+        if (choice.method != UpscalingMethod.ANIME4K) {
+            val scale = minOf(target.width.toDouble() / input.width, target.height.toDouble() / input.height)
+            val threshold = when (choice.method) {
+                UpscalingMethod.RAVU -> 1.414214
+                UpscalingMethod.FSRCNNX -> 1.3
+                else -> 1.0
+            }
+            if (!input.valid || scale <= threshold) return Plan(emptyList(), emptyList(), -1, input, input)
+            val luma = choice.method in setOf(UpscalingMethod.RAVU, UpscalingMethod.FSRCNNX)
+            val shaders = buildList {
+                if (luma) add(Shader("MAIN", listOf("MAIN"), "MAIN", "HOOKED.w", "HOOKED.h", null,
+                    "vec4 hook() { return vec4(dot(MAIN_tex(MAIN_pos).rgb, vec3(0.2126,0.7152,0.0722)),0.0,0.0,1.0); }"))
+                addAll(parse(read("upscaling_" + choice.method.name.lowercase(java.util.Locale.ROOT))))
+                // Media3 supplies RGB, not accessible decoder YUV planes. Recombine the enhanced
+                // luma with the original RGB's chroma; do not apply CfL or separate sharpening.
+                if (luma) add(Shader("MAIN", listOf("MAIN", "SOURCE"), "MAIN", "OUTPUT.w", "OUTPUT.h", null,
+                    """vec4 hook() {
+                        vec3 rgb=SOURCE_tex(SOURCE_pos).rgb;
+                        float delta=MAIN_tex(MAIN_pos).r-dot(rgb,vec3(0.2126,0.7152,0.0722));
+                        return vec4(clamp(rgb+delta,0.0,1.0),1.0);
+                    }"""))
+            }
+            return allocate(input, target, shaders, true)
+        }
         val mode = choice.mode
         if (mode.denoise && !canUpscale) return Plan(emptyList(), emptyList(), -1, input, input)
         val suffix = choice.quality.suffix
@@ -126,7 +166,12 @@ internal object Anime4KPlan {
             // PREKERNEL is the final clamp, using statistics from the original frame.
             addAll(clamp.filter { it.hook == "PREKERNEL" })
         }
-        val latest = mutableMapOf("MAIN" to Value(-1, input))
+        return allocate(input, target, shaders, canUpscale)
+    }
+
+    private fun allocate(input: UpscalingSize, target: UpscalingSize, shaders: List<Shader>, canUpscale: Boolean): Plan {
+        val latest = mutableMapOf("MAIN" to Value(-1, input), "SOURCE" to Value(-1, input))
+        StaticTexture.entries.forEach { latest[it.key] = Value(it.slot, it.size) }
         val logical = mutableListOf<Logical>()
         fun named(name: String) = latest.getValue(if (name == "HOOKED") "MAIN" else name)
         fun lookup(token: String): Double {
@@ -137,7 +182,7 @@ internal object Anime4KPlan {
         }
         for (shader in shaders) {
             if (shader.condition?.let { evaluate(it, ::lookup) == 0.0 } == true) continue
-            val size = Anime4KSize(evaluate(shader.width, ::lookup).roundToInt(), evaluate(shader.height, ::lookup).roundToInt())
+            val size = UpscalingSize(evaluate(shader.width, ::lookup).roundToInt(), evaluate(shader.height, ::lookup).roundToInt())
             require(size.valid && size.width <= input.width * 4L && size.height <= input.height * 4L)
             val bindings = shader.binds.map { it to named(it) }
             val output = Value(logical.size, size)
@@ -148,9 +193,10 @@ internal object Anime4KPlan {
         val lastUse = mutableMapOf<Int, Int>()
         logical.forEachIndexed { index, pass -> pass.inputs.forEach { lastUse[it.second.id] = index } }
         lastUse[result.id] = logical.size
-        val slots = mutableListOf<Anime4KSize>()
+        val slots = mutableListOf<UpscalingSize>()
         val free = linkedSetOf<Int>()
         val live = mutableMapOf(-1 to -1)
+        StaticTexture.entries.forEach { live[it.slot] = it.slot }
         val planned = logical.mapIndexed { index, pass ->
             val bindings = pass.inputs.map { (name, value) -> Binding(name, live.getValue(value.id), value.size) }
             // Allocate before freeing bound textures: never sample the draw target.
@@ -170,12 +216,13 @@ internal object Anime4KPlan {
     /** MPV HOOKED and MAIN are aliases for the same current image. */
     fun fragment(pass: Pass): String = buildString {
         appendLine("#version 300 es")
-        appendLine("precision highp float; precision highp sampler2D; in vec2 vPos; out vec4 color;")
+        appendLine("precision highp float; precision highp int; precision highp sampler2D; in vec2 vPos; out vec4 color;")
         val defined = mutableSetOf<String>()
         fun define(name: String, index: Int) {
             if (!defined.add(name)) return
             appendLine("#define ${name}_tex(p) texture(uTex$index,(p))")
-            appendLine("#define ${name}_texOff(o) texture(uTex$index,vPos+(o)*uPt$index)")
+            appendLine("#define ${name}_fetch(p) texelFetch(uTex$index,(p),0)")
+            appendLine("#define ${name}_texOff(o) texture(uTex$index,vPos+vec2(o)*uPt$index)")
             appendLine("#define ${name}_pos vPos")
             appendLine("#define ${name}_size uSize$index")
             appendLine("#define ${name}_pt uPt$index")

@@ -3,6 +3,9 @@ package com.hsp1020.elevate
 import android.content.Context
 import android.content.res.Resources
 import android.opengl.GLES20
+import android.opengl.GLES30
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import android.util.Log
 import androidx.annotation.OptIn
 import androidx.media3.common.VideoFrameProcessingException
@@ -15,35 +18,45 @@ import androidx.media3.effect.GlEffect
 import androidx.media3.effect.GlShaderProgram
 import java.util.concurrent.ConcurrentHashMap
 
-/** Load only the fixed, packaged MIT shader files. Never load arbitrary remote GLSL. */
-internal class Anime4KAssets(private val resources: Resources) {
+/** Load only the fixed, packaged upscaling shader files. Never load arbitrary remote GLSL. */
+internal class UpscalingAssets(private val resources: Resources) {
     private val loaded = ConcurrentHashMap<String, String>()
     fun read(name: String): String = loaded.getOrPut(name) {
-        require(name.matches(Regex("anime4k_[a-z0-9_]+")))
+        require(name.matches(Regex("(anime4k|upscaling)_[a-z0-9_]+")))
         val id = resources.getIdentifier(name, "raw", "com.example")
         require(id != 0) { "Missing $name" }
         resources.openRawResource(id).bufferedReader().use { it.readText() }.also {
-            Log.i("ElevateAnime4K", "SHADER_ASSET_OK name=$name bytes=${it.length}")
+            Log.i("ElevateUpscaling", "SHADER_ASSET_OK name=$name bytes=${it.length}")
+        }
+    }
+    fun lut(asset: UpscalingPlan.StaticTexture): ByteBuffer {
+        val id = resources.getIdentifier(asset.asset, "raw", "com.example")
+        require(id != 0) { "Missing ${asset.asset}" }
+        val bytes = resources.openRawResource(id).use { it.readBytes() }
+        require(bytes.size == asset.size.width * asset.size.height * 16)
+        return ByteBuffer.allocateDirect(bytes.size).order(ByteOrder.LITTLE_ENDIAN).apply {
+            put(bytes)
+            position(0)
         }
     }
 }
 
 @OptIn(UnstableApi::class)
-internal class Anime4KEffect(
-    private val assets: Anime4KAssets,
-    private val choice: Anime4KChoice,
-    private val display: () -> Anime4KSize,
+internal class UpscalingEffect(
+    private val assets: UpscalingAssets,
+    private val choice: UpscalingChoice,
+    private val display: () -> UpscalingSize,
     private val status: (String) -> Unit,
-    private val onFirstFrame: (Anime4KSize) -> Unit,
+    private val onFirstFrame: (UpscalingSize) -> Unit,
 ) : GlEffect {
     override fun toGlShaderProgram(context: Context, useHdr: Boolean): GlShaderProgram {
-        Log.i("ElevateAnime4K", "Creating GL shader program: ${choice.mode}/${choice.quality}")
+        Log.i("ElevateUpscaling", "Creating GL shader program: ${choice.method}/${choice.mode}/${choice.quality}")
         return try {
             Program(assets, choice, display, useHdr, status, onFirstFrame).also {
-                Log.i("ElevateAnime4K", "Created GL shader program")
+                Log.i("ElevateUpscaling", "Created GL shader program")
             }
         } catch (failure: LinkageError) {
-            Log.e("ElevateAnime4K", "GL program linkage failure", failure)
+            Log.e("ElevateUpscaling", "GL program linkage failure", failure)
             throw VideoFrameProcessingException(failure)
         }
     }
@@ -53,27 +66,28 @@ internal class Anime4KEffect(
     override fun isNoOp(inputWidth: Int, inputHeight: Int): Boolean = false
 
     private class Program(
-        private val assets: Anime4KAssets,
-        private val choice: Anime4KChoice,
-        private val display: () -> Anime4KSize,
+        private val assets: UpscalingAssets,
+        private val choice: UpscalingChoice,
+        private val display: () -> UpscalingSize,
         private val hdr: Boolean,
         private val status: (String) -> Unit,
-        private val onFirstFrame: (Anime4KSize) -> Unit,
+        private val onFirstFrame: (UpscalingSize) -> Unit,
     ) : BaseGlShaderProgram(hdr, 2) {
         private data class Target(val texture: Int, val framebuffer: Int)
-        private data class Bound(val program: GlProgram, val pass: Anime4KPlan.Pass)
-        private var plan: Anime4KPlan.Plan? = null
-        private var input = Anime4KSize(0, 0)
+        private data class Bound(val program: GlProgram, val pass: UpscalingPlan.Pass)
+        private var plan: UpscalingPlan.Plan? = null
+        private var input = UpscalingSize(0, 0)
         private val programs = mutableListOf<Bound>()
         private val targets = mutableListOf<Target>()
+        private val staticTextures = mutableMapOf<Int, Int>()
         private var copy: GlProgram? = null
         private var firstFrame = true
-        private var configuredDisplay = Anime4KSize(0, 0)
+        private var configuredDisplay = UpscalingSize(0, 0)
 
         override fun configure(inputWidth: Int, inputHeight: Int): Size {
             releaseChain()
             firstFrame = true
-            input = Anime4KSize(inputWidth, inputHeight)
+            input = UpscalingSize(inputWidth, inputHeight)
             configuredDisplay = display()
             Log.i(TAG, "Configure shader: ${input.width}x${input.height}, display=${configuredDisplay.width}x${configuredDisplay.height}")
             try {
@@ -86,14 +100,32 @@ internal class Anime4KEffect(
                     status(if (hdr) "HDR bypass" else "GLES3 unavailable")
                     return Size(inputWidth, inputHeight)
                 }
-                val candidate = Anime4KPlan.build(input, configuredDisplay, choice, assets::read)
+                val candidate = UpscalingPlan.build(input, configuredDisplay, choice, assets::read)
                 Log.i(TAG, "SHADER_PLAN_OK passes=${candidate.passes.size} slots=${candidate.slots.size} result=${candidate.resultSize}")
                 val max = IntArray(1)
                 GLES20.glGetIntegerv(GLES20.GL_MAX_TEXTURE_SIZE, max, 0)
                 require(max[0] > 0 && candidate.slots.all { it.width <= max[0] && it.height <= max[0] })
                 require(candidate.output.width <= max[0] && candidate.output.height <= max[0])
+                val neededLuts = candidate.passes.flatMap { it.inputs }.map { it.slot }.toSet()
+                for (asset in UpscalingPlan.StaticTexture.entries.filter { it.slot in neededLuts }) {
+                    require(asset.size.width <= max[0] && asset.size.height <= max[0])
+                    val ids = IntArray(1)
+                    GLES20.glGenTextures(1, ids, 0)
+                    require(ids[0] != 0)
+                    staticTextures[asset.slot] = ids[0]
+                    GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, ids[0])
+                    GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_NEAREST)
+                    GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_NEAREST)
+                    GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
+                    GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
+                    GLES30.glTexImage2D(GLES20.GL_TEXTURE_2D, 0, GLES30.GL_RGBA16F, asset.size.width, asset.size.height,
+                        0, GLES20.GL_RGBA, GLES20.GL_FLOAT, assets.lut(asset))
+                    GlUtil.checkGlError()
+                    Log.i(TAG, "LUT_OK asset=${asset.asset} size=${asset.size}")
+                }
+                val floatIntermediates = choice.method !in setOf(UpscalingMethod.EWA, UpscalingMethod.SGSR)
                 for ((index, slot) in candidate.slots.withIndex()) {
-                    val texture = GlUtil.createTexture(slot.width, slot.height, true)
+                    val texture = GlUtil.createTexture(slot.width, slot.height, floatIntermediates)
                     try {
                         val framebuffer = GlUtil.createFboForTexture(texture)
                         targets += Target(texture, framebuffer)
@@ -106,7 +138,7 @@ internal class Anime4KEffect(
                 Log.i(TAG, "FBO_ALL_OK count=${targets.size}")
                 for ((index, pass) in candidate.passes.withIndex()) {
                     try {
-                        val program = GlProgram(VERTEX, Anime4KPlan.fragment(pass))
+                        val program = GlProgram(VERTEX, UpscalingPlan.fragment(pass))
                         programs += Bound(program, pass)
                         setQuad(program)
                     } catch (failure: Throwable) {
@@ -117,11 +149,11 @@ internal class Anime4KEffect(
                 Log.i(TAG, "GLSL_ALL_OK count=${programs.size}")
                 plan = candidate
                 status(when {
-                    choice.mode == Anime4KMode.NONE -> "Disabled for this video"
+                    choice.method == UpscalingMethod.NONE -> "Disabled for this video"
                     candidate.passes.isEmpty() -> "No upscale needed"
                     else -> "Processing first frame"
                 })
-                Log.i(TAG, "plan mode=${choice.mode} quality=${choice.quality} passes=${candidate.passes.size} " +
+                Log.i(TAG, "plan method=${choice.method} mode=${choice.mode} quality=${choice.quality} passes=${candidate.passes.size} " +
                     "in=${input.width}x${input.height} out=${candidate.output.width}x${candidate.output.height} textures=${targets.size}")
                 return Size(candidate.output.width, candidate.output.height)
             } catch (failure: LinkageError) {
@@ -152,7 +184,11 @@ internal class Anime4KEffect(
                     GlUtil.focusFramebufferUsingCurrentContext(target.framebuffer, pass.size.width, pass.size.height)
                     program.use()
                     pass.inputs.forEachIndexed { index, binding ->
-                        val tex = if (binding.slot < 0) inputTexId else targets[binding.slot].texture
+                        val tex = when {
+                            binding.slot == -1 -> inputTexId
+                            binding.slot < -1 -> staticTextures.getValue(binding.slot)
+                            else -> targets[binding.slot].texture
+                        }
                         if (program.getUniformLocation("uTex$index") >= 0)
                             program.setSamplerTexIdUniform("uTex$index", tex, index)
                         program.setFloatsUniformIfPresent("uSize$index", floatArrayOf(binding.size.width.toFloat(), binding.size.height.toFloat()))
@@ -181,7 +217,7 @@ internal class Anime4KEffect(
                     firstFrame = false
                     if (current != null && current.passes.isNotEmpty()) {
                         status("Active")
-                        Log.i(TAG, "First processed frame: ${choice.mode}/${choice.quality}")
+                        Log.i(TAG, "First processed frame: ${choice.method}/${choice.mode}/${choice.quality}")
                     }
                     onFirstFrame(configuredDisplay)
                 }
@@ -209,6 +245,8 @@ internal class Anime4KEffect(
                 runCatching { GlUtil.deleteTexture(it.texture) }
             }
             targets.clear()
+            staticTextures.values.forEach { runCatching { GlUtil.deleteTexture(it) } }
+            staticTextures.clear()
         }
 
         override fun release() {
@@ -223,7 +261,7 @@ internal class Anime4KEffect(
             GLES20.glGetString(GLES20.GL_VERSION)?.contains("OpenGL ES 3") == true
 
         companion object {
-            private const val TAG = "ElevateAnime4K"
+            private const val TAG = "ElevateUpscaling"
             private const val VERTEX = """#version 300 es
                 in vec4 aPosition;
                 out vec2 vPos;

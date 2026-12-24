@@ -1,0 +1,41 @@
+Elevate video upscaling resources
+================================
+
+FSR 1.0.2 (AMD, MIT), mpv port by agyild:
+https://gist.github.com/agyild/82219c545228d70c5604f865ce0b0ce5
+The version used by Wplayer (8bc88a914ecb25944e24cd418db3c28eb1d112d9),
+android/app/src/main/assets/shaders/FSR.glsl, contains the original MIT notice.
+Elevate canonicalizes hook directives, projects RGB to luma in EASU sampling,
+and recombines with source RGB in the RCAS pass.
+See FSR-LICENSE.txt.
+
+Snapdragon GSR 1 (Qualcomm Innovation Center, BSD-3-Clause):
+https://github.com/SnapdragonGameStudios/snapdragon-gsr/blob/d926f074bcb9d714e179f1ce0fcb9ee2eeb5074e/sgsr/v1/include/glsl/sgsr1_shader_mobile_edge_direction.frag
+Adapted to the fixed GLES 3.0 hook pipeline, RGBA with edge direction enabled,
+emulated gather, numerical guards. See SGSR-LICENSE.txt.
+
+RAVU-Lite-AR r4 (bjin, LGPL-3.0-or-later):
+https://github.com/bjin/mpv-prescalers/blob/b3f0a59d68f33b7162051ea5970a5169558f0ea2/ravu-lite-ar-r4.hook
+Shader source included in res/raw/upscaling_ravu.glsl under the same license.
+The separate LUT is the unmodified bytes of the upstream hexadecimal texture
+payload (25 x 288 RGBA, float32 little-endian; uploaded to RGBA16F).
+
+FSRCNNX x2 8-0-4-1 (igv, LGPL-3.0-or-later):
+https://github.com/igv/FSRCNN-TensorFlow/releases/tag/1.1
+Shader source included in res/raw/upscaling_fsrcnnx.glsl under the same license.
+The original release file and Wplayer's copy match SHA-256
+e800dbc5c1c95185cc82216c597724533ff5f2880179f256eef600f03e8dc2ae.
+Both LGPL shaders have canonicalized hook metadata for the plugin's fixed
+planner; learned weights are unchanged. See Upscaling-LGPL-3.0.txt and
+Upscaling-GPL-3.0.txt. The editable shader resources and build scripts are
+available in https://github.com/hsp1020/TestPlugins (Elevate module).
+They may be replaced and rebuilt independently of the CloudStream host;
+the resource files themselves are not obfuscated.
+
+EWA Lanczos Sharp: analytic Jinc-windowed Jinc using the published Robidoux
+blur factor 0.98125058372237073562493 and third Jinc zero 3.2383154841662362.
+The 1024-entry table contains float32 RGBA tuples (weight,0,0,1), little-endian.
+For i in [0,1023], d=i/1023*radius; radius=3.2383154841662362*blur;
+weight=jinc(d/blur)*jinc(d/radius*1.2196698912665045);
+jinc(x)=2*J1(pi*x)/(pi*x), with jinc(0)=1.
+No separate chroma enhancement or sharpening stage is included.

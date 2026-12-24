@@ -25,29 +25,33 @@ import com.lagradost.cloudstream3.R
 import com.lagradost.cloudstream3.ui.player.GeneratorPlayer
 import com.lagradost.cloudstream3.utils.UIHelper.hideSystemUI
 
-internal const val ELEVATE_ANIME4K_BUTTON_TAG = "elevate_anime4k_button"
+internal const val ELEVATE_UPSCALING_BUTTON_TAG = "elevate_upscaling_button"
 
 /** Independent opt-in; use the same fragment and pre-prepare callback lifecycle
  * as native subtitle fixes. No player instance, overlay or polling loop. */
 @OptIn(UnstableApi::class)
-internal class Anime4KController(private val application: Application, private val resources: Resources) :
+internal class UpscalingController(private val application: Application, private val resources: Resources) :
     Application.ActivityLifecycleCallbacks {
     private val prefs = application.getSharedPreferences(ElevateFeaturePrefs.FILE, Context.MODE_PRIVATE)
-    private val assets = Anime4KAssets(resources)
+    private val assets = UpscalingAssets(resources)
     private val nativePrefs = PreferenceManager.getDefaultSharedPreferences(application)
     private val hideNames = application.getString(R.string.hide_player_control_names_key)
     private val owners = linkedSetOf<FragmentActivity>()
     private val sessions = linkedMapOf<GeneratorPlayer, Session>()
     private var running = false
 
-    private fun choice(): Anime4KChoice {
-        val mode = runCatching { Anime4KMode.valueOf(prefs.getString("ANIME4K_MODE", "A") ?: "A") }.getOrDefault(Anime4KMode.A).takeUnless { it == Anime4KMode.NONE } ?: Anime4KMode.A
-        val quality = runCatching { Anime4KQuality.valueOf(prefs.getString("ANIME4K_QUALITY", "FAST") ?: "FAST") }.getOrDefault(Anime4KQuality.FAST)
-        return Anime4KChoice(mode, quality)
+    private fun choice(): UpscalingChoice {
+        val method = runCatching { UpscalingMethod.valueOf(prefs.getString("UPSCALING_METHOD", "ANIME4K") ?: "ANIME4K") }
+            .getOrDefault(UpscalingMethod.ANIME4K).takeUnless { it == UpscalingMethod.NONE } ?: UpscalingMethod.ANIME4K
+        val mode = runCatching { Anime4KMode.valueOf(prefs.getString("UPSCALING_ANIME4K_MODE", "A") ?: "A") }.getOrDefault(Anime4KMode.A)
+        val quality = runCatching { Anime4KQuality.valueOf(prefs.getString("UPSCALING_ANIME4K_QUALITY", "FAST") ?: "FAST") }.getOrDefault(Anime4KQuality.FAST)
+        return UpscalingChoice(method, mode, quality)
     }
-    private fun select(choice: Anime4KChoice) {
-        Log.i("ElevateAnime4K", "PRESET_SELECTED mode=${choice.mode} quality=${choice.quality}")
-        prefs.edit().putString("ANIME4K_MODE", choice.mode.name).putString("ANIME4K_QUALITY", choice.quality.name).apply()
+    private fun select(choice: UpscalingChoice) {
+        Log.i("ElevateUpscaling", "PRESET_SELECTED method=${choice.method} mode=${choice.mode} quality=${choice.quality}")
+        prefs.edit().putString("UPSCALING_METHOD", choice.method.name)
+            .putString("UPSCALING_ANIME4K_MODE", choice.mode.name)
+            .putString("UPSCALING_ANIME4K_QUALITY", choice.quality.name).apply()
         sessions.values.forEach { it.bridge?.change(it.effectiveChoice()) }
     }
 
@@ -62,7 +66,7 @@ internal class Anime4KController(private val application: Application, private v
 
     fun start() {
         if (running) return
-        Log.i("ElevateAnime4K", "FEATURE_START mode=${choice().mode} quality=${choice().quality}")
+        Log.i("ElevateUpscaling", "FEATURE_START method=${choice().method} mode=${choice().mode} quality=${choice().quality}")
         running = true
         nativePrefs.registerOnSharedPreferenceChangeListener(nativeSettings)
         application.registerActivityLifecycleCallbacks(this)
@@ -70,7 +74,7 @@ internal class Anime4KController(private val application: Application, private v
     }
     fun stop() {
         if (!running) return
-        Log.i("ElevateAnime4K", "FEATURE_STOP reopen video to apply")
+        Log.i("ElevateUpscaling", "FEATURE_STOP reopen video to apply")
         running = false
         application.unregisterActivityLifecycleCallbacks(this)
         nativePrefs.unregisterOnSharedPreferenceChangeListener(nativeSettings)
@@ -97,7 +101,7 @@ internal class Anime4KController(private val application: Application, private v
 
     private inner class Session(val fragment: GeneratorPlayer, val root: View) {
         private val callbacks = ElevatePlayerCallbacks()
-        var bridge: Anime4KBridge? = null
+        var bridge: UpscalingBridge? = null
         private var currentPlayer: ExoPlayer? = null
         private var nativeFallback = false
         private var fallbackReason: String? = null
@@ -111,13 +115,13 @@ internal class Anime4KController(private val application: Application, private v
         private var disabledForVideo = false
         private var hadPlayer = false
 
-        fun effectiveChoice(): Anime4KChoice = choice().let { if (disabledForVideo) it.copy(mode = Anime4KMode.NONE) else it }
-        private fun selectMode(mode: Anime4KMode) {
-            disabledForVideo = mode == Anime4KMode.NONE
+        fun effectiveChoice(): UpscalingChoice = choice().let { if (disabledForVideo) it.copy(method = UpscalingMethod.NONE) else it }
+        private fun selectMethod(method: UpscalingMethod) {
+            disabledForVideo = method == UpscalingMethod.NONE
             if (disabledForVideo) {
-                Log.i("ElevateAnime4K", "VIDEO_PRESET_NONE")
+                Log.i("ElevateUpscaling", "VIDEO_PRESET_NONE")
                 bridge?.change(effectiveChoice())
-            } else select(choice().copy(mode = mode))
+            } else select(choice().copy(method = method))
         }
 
         fun bind() {
@@ -136,28 +140,28 @@ internal class Anime4KController(private val application: Application, private v
                             }
                             if (p != null && !nativeFallback && running) {
                                 try {
-                                    Log.i("ElevateAnime4K", "PLAYER_UPDATED fragment=${fragment.javaClass.simpleName}")
+                                    Log.i("ElevateUpscaling", "PLAYER_UPDATED fragment=${fragment.javaClass.simpleName}")
                                     val surface = fragment.playerView?.videoSurfaceView
-                                    val display = Anime4KSize(surface?.width ?: 0, surface?.height ?: 0)
-                                    if (Anime4KBridge.supportedRuntime()) {
-                                        bridge = Anime4KBridge(root.context.applicationContext, resources,
+                                    val display = UpscalingSize(surface?.width ?: 0, surface?.height ?: 0)
+                                    if (UpscalingBridge.supportedRuntime()) {
+                                        bridge = UpscalingBridge(root.context.applicationContext, resources,
                                             assets, p, effectiveChoice(), display, {
                                             if (currentPlayer === p) dialogRefresh?.invoke()
                                         }) { reason ->
                                             if (running && currentPlayer === p && !nativeFallback) fallbackToNative(reason, null)
-                                        }.also { Log.i("ElevateAnime4K", "INSTALL_QUEUED result=${it.install()}") }
+                                        }.also { Log.i("ElevateUpscaling", "INSTALL_QUEUED result=${it.install()}") }
                                     } else {
                                         fallbackReason = "Unsupported Media3 version"
-                                        Log.i("ElevateAnime4K", "Unsupported runtime; native playback")
+                                        Log.i("ElevateUpscaling", "Unsupported runtime; native playback")
                                     }
-                                } catch (failure: Exception) { Log.w("ElevateAnime4K", "Native playback", failure) }
-                                catch (failure: LinkageError) { Log.w("ElevateAnime4K", "Incompatible runtime", failure) }
+                                } catch (failure: Exception) { Log.w("ElevateUpscaling", "Native playback", failure) }
+                                catch (failure: LinkageError) { Log.w("ElevateUpscaling", "Incompatible runtime", failure) }
                             }
                         }
                     }
                     if (method.name == "playerError" && !nativeFallback && bridge?.attached == true) {
                         val error = args?.getOrNull(0) as? Throwable
-                        if (error != null && Anime4KBridge.ownFailure(error)) {
+                        if (error != null && UpscalingBridge.ownFailure(error)) {
                             fallbackToNative(bridge?.status?.takeUnless { it == "Active" } ?: "Native playback fallback", error) {
                                 ElevatePlayerCallbacks.forward(delegate, method, args)
                             }
@@ -179,16 +183,16 @@ internal class Anime4KController(private val application: Application, private v
             fallbackReason = "Not applied · Reopen video to retry"
             bridge?.stop()
             bridge = null
-            Log.w("ElevateAnime4K", "Returning to native playback once: $reason", error)
+            Log.w("ElevateUpscaling", "Returning to native playback once: $reason", error)
             dialogRefresh?.invoke()
             root.post {
                 if (fragment.isAdded && fragment.view === root) {
                     try {
-                        Log.i("ElevateAnime4K", "NATIVE_RELOAD_START")
+                        Log.i("ElevateUpscaling", "NATIVE_RELOAD_START")
                         fragment.player.reloadPlayer(fragment.requireContext())
-                        Log.i("ElevateAnime4K", "NATIVE_RELOAD_REQUESTED")
+                        Log.i("ElevateUpscaling", "NATIVE_RELOAD_REQUESTED")
                     } catch (failure: Exception) {
-                        Log.e("ElevateAnime4K", "Native reload failed", failure)
+                        Log.e("ElevateUpscaling", "Native reload failed", failure)
                         onReloadFailure()
                     }
                 }
@@ -204,7 +208,7 @@ internal class Anime4KController(private val application: Application, private v
             removeButton()
             val sample = holder.findViewById<MaterialButton>(R.id.player_resize_btt)
                 ?.takeIf { it.parent === holder && it.layoutParams is LinearLayout.LayoutParams } ?: return
-            val iconId = resources.getIdentifier("ic_elevate_anime4k", "drawable", "com.example")
+            val iconId = resources.getIdentifier("ic_elevate_upscaling", "drawable", "com.example")
             val icon = if (iconId != 0) runCatching { resources.getDrawable(iconId, null) }.getOrNull() else null
             if (icon == null) return
             // Append to the same native holder, avoiding the PiP/Recap insertion slots.
@@ -213,8 +217,10 @@ internal class Anime4KController(private val application: Application, private v
                 ?: sample
             val index = holder.indexOfChild(left) + 1
             val right = holder.getChildAt(index)?.takeIf { it.isFocusable && it.id != View.NO_ID }
-            val control = nativeExtraPlayerButton(root.context, sample, "Anime4K", icon).apply {
-                tag = ELEVATE_ANIME4K_BUTTON_TAG
+            val labelId = resources.getIdentifier("elevate_upscaling", "string", "com.example")
+            val label = if (labelId != 0) resources.getString(labelId) else "Upscaling"
+            val control = nativeExtraPlayerButton(root.context, sample, label, icon).apply {
+                tag = ELEVATE_UPSCALING_BUTTON_TAG
                 setOnClickListener { showDialog() }
                 nextFocusLeftId = left.id
                 nextFocusRightId = right?.id ?: left.nextFocusRightId
@@ -242,42 +248,71 @@ internal class Anime4KController(private val application: Application, private v
         private fun showDialog() {
             val act = fragment.activity ?: return
             if (dialog?.isShowing == true) return
-            // Inflate the real CloudStream speed layout. Reuse its TextViews,
-            // MaterialButtons, layout margins and theme; no custom font, tint,
-            // check state, corner radius or window size.
+            // Every control is inflated from the host's existing speed dialog.
             data class NativeParts(val root: LinearLayout, val label: TextView, val row: LinearLayout,
                                    val buttons: List<MaterialButton>)
             fun nativeParts(count: Int = 3): NativeParts? = runCatching {
                 val body = LayoutInflater.from(act).inflate(R.layout.speed_dialog, null, false) as LinearLayout
                 val label = body.findViewById<TextView>(R.id.speed_text)
                 val row = body.findViewById<MaterialButton>(R.id.speed_25).parent as LinearLayout
-                val buttons = (0 until row.childCount).mapNotNull { row.getChildAt(it) as? MaterialButton }
+                val buttons = (0 until row.childCount).mapNotNull { row.getChildAt(it) as? MaterialButton }.toMutableList()
+                if (count > buttons.size) {
+                    val extraBody = LayoutInflater.from(act).inflate(R.layout.speed_dialog, null, false)
+                    val extra = extraBody.findViewById<MaterialButton>(R.id.speed_25)
+                    (extra.parent as LinearLayout).removeView(extra)
+                    row.addView(extra)
+                    buttons += extra
+                }
                 require(buttons.size >= count)
                 buttons.drop(count).forEach(row::removeView)
                 body.removeAllViews()
                 NativeParts(body, label, row, buttons.take(count))
             }.getOrElse {
-                Log.e("ElevateAnime4K", "Native speed layout unavailable", it)
+                Log.e("ElevateUpscaling", "Native speed layout unavailable", it)
                 null
             }
-            val first = nativeParts(4) ?: return
-            val second = nativeParts() ?: return
-            val third = nativeParts() ?: return
-            val info = nativeParts()?.label ?: return
-            info.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            val body = first.root
-            val modeButtons = linkedMapOf<Anime4KMode, MaterialButton>()
-            val qualityButtons = linkedMapOf<Anime4KQuality, MaterialButton>()
+            // Wrap on narrow displays rather than compressing labels into each other.
+            val methodGroups = if (act.resources.configuration.screenWidthDp >= 1000)
+                listOf(UpscalingMethod.entries.toList())
+            else listOf(UpscalingMethod.entries.take(4), UpscalingMethod.entries.drop(4))
+            val methodParts = methodGroups.map { nativeParts(it.size) ?: return }
+            val modeFirst = nativeParts() ?: return
+            val modeSecond = nativeParts() ?: return
+            val quality = nativeParts() ?: return
+            val methodInfo = nativeParts()?.label ?: return
+            val modeInfo = nativeParts()?.label ?: return
+            methodInfo.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            modeInfo.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            val body = methodParts.first().root
+            val title = methodParts.first().label
+            val methodButtons = linkedMapOf<UpscalingMethod, MaterialButton>()
+            val animeViews = listOf(modeFirst.label, modeInfo, modeFirst.row, modeSecond.row, quality.label, quality.row)
             fun refresh() {
                 val selected = effectiveChoice()
-                val status = bridge?.status ?: if (selected.mode == Anime4KMode.NONE) "Disabled for this video" else fallbackReason ?: "Reopen video to apply"
-                first.label.text = status
-                info.text = selected.mode.description
-                second.label.text = "Mode: ${selected.mode.label}"
-                third.label.text = "Quality: ${selected.quality.label}"
+                val status = bridge?.status ?: fallbackReason ?: "Reopen video to apply"
+                title.text = when {
+                    selected.method == UpscalingMethod.NONE -> "Upscaling: None"
+                    status == "Active" -> "Upscaling: ${selected.method.label}"
+                    else -> status
+                }
+                methodInfo.text = selected.method.description
+                modeFirst.label.text = "Mode: ${selected.mode.label}"
+                modeInfo.text = selected.mode.description
+                quality.label.text = "Quality: ${selected.quality.label}"
+                val anime = selected.method == UpscalingMethod.ANIME4K
+                animeViews.forEach { it.visibility = if (anime) View.VISIBLE else View.GONE }
+                val rows = methodParts.map { it.buttons } +
+                    if (anime) listOf(modeFirst.buttons, modeSecond.buttons, quality.buttons) else emptyList()
+                rows.forEachIndexed { rowIndex, row ->
+                    row.forEachIndexed { column, b ->
+                        b.nextFocusLeftId = row[(column - 1).coerceAtLeast(0)].id
+                        b.nextFocusRightId = row[(column + 1).coerceAtMost(row.lastIndex)].id
+                        fun nearest(target: List<MaterialButton>) = target[((2 * column + 1) * target.size / (2 * row.size)).coerceAtMost(target.lastIndex)].id
+                        b.nextFocusUpId = nearest(rows[(rowIndex - 1).coerceAtLeast(0)])
+                        b.nextFocusDownId = nearest(rows[(rowIndex + 1).coerceAtMost(rows.lastIndex)])
+                    }
+                }
             }
-            // Native presets are momentary buttons, not checkboxes. Show the
-            // selected values in native labels instead of inventing a checked tint.
             fun preset(view: MaterialButton, label: String, click: () -> Unit) {
                 view.id = View.generateViewId()
                 view.text = label
@@ -286,46 +321,40 @@ internal class Anime4KController(private val application: Application, private v
             fun addCompactLabel(label: TextView) {
                 label.id = View.generateViewId()
                 val params = LinearLayout.LayoutParams(label.layoutParams as LinearLayout.LayoutParams)
-                // Retain the XML's horizontal margins. Collapse only vertical margins
-                // between the additional rows to fit the native dialog on landscape.
                 params.topMargin = 0
                 params.bottomMargin = 0
                 body.addView(label, params)
             }
-            body.addView(first.label)
-            addCompactLabel(second.label)
-            addCompactLabel(info)
-            val modesByRow = listOf(Anime4KMode.entries.take(4), Anime4KMode.entries.drop(4))
-            listOf(first, second).forEachIndexed { rowIndex, parts ->
-                modesByRow[rowIndex].zip(parts.buttons).forEach { (mode, button) ->
-                    preset(button, mode.label) { selectMode(mode) }
-                    modeButtons[mode] = button
+            body.addView(title)
+            methodGroups.zip(methodParts).forEach { (methods, parts) ->
+                methods.zip(parts.buttons).forEach { (method, button) ->
+                    preset(button, method.label) { selectMethod(method) }
+                    methodButtons[method] = button
                 }
                 body.addView(parts.row)
             }
-            addCompactLabel(third.label)
-            Anime4KQuality.entries.zip(third.buttons).forEach { (quality, button) ->
-                preset(button, quality.label) { select(choice().copy(quality = quality)) }
-                qualityButtons[quality] = button
-            }
-            body.addView(third.row)
-            val rows = listOf(first.buttons, second.buttons, third.buttons)
-            rows.forEachIndexed { rowIndex, row ->
-                row.forEachIndexed { column, b ->
-                    b.nextFocusLeftId = row[(column - 1).coerceAtLeast(0)].id
-                    b.nextFocusRightId = row[(column + 1).coerceAtMost(row.lastIndex)].id
-                    fun nearest(target: List<MaterialButton>) = target[((2 * column + 1) * target.size / (2 * row.size)).coerceAtMost(target.lastIndex)].id
-                    b.nextFocusUpId = nearest(rows[(rowIndex - 1).coerceAtLeast(0)])
-                    b.nextFocusDownId = nearest(rows[(rowIndex + 1).coerceAtMost(rows.lastIndex)])
+            addCompactLabel(methodInfo)
+            addCompactLabel(modeFirst.label)
+            addCompactLabel(modeInfo)
+            listOf(Anime4KMode.entries.take(3), Anime4KMode.entries.drop(3))
+                .zip(listOf(modeFirst, modeSecond)).forEach { (modes, parts) ->
+                    modes.zip(parts.buttons).forEach { (mode, button) ->
+                        preset(button, mode.label) { select(choice().copy(mode = mode)) }
+                    }
+                    body.addView(parts.row)
                 }
+            addCompactLabel(quality.label)
+            Anime4KQuality.entries.zip(quality.buttons).forEach { (q, button) ->
+                preset(button, q.label) { select(choice().copy(quality = q)) }
             }
+            body.addView(quality.row)
             refresh()
             val popup = AlertDialog.Builder(act, R.style.AlertDialogCustom).setView(body).create()
             dialog = popup
             dialogRefresh = ::refresh
             popup.setOnDismissListener { dialogRefresh = null; dialog = null; act.hideSystemUI() }
             popup.show()
-            modeButtons[effectiveChoice().mode]?.requestFocus()
+            methodButtons[effectiveChoice().method]?.requestFocus()
         }
 
         private fun removeButton() {

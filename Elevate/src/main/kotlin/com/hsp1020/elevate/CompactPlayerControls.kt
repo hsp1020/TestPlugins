@@ -182,13 +182,13 @@ internal class CompactPlayerControls(private val application: Application) :
             val width = dp(54)
             val height = dp(48)
             val compact = Size(width, height, width, width, height, height, edge, edge)
-            saved.keys.removeAll { it.parent == null && (it.tag == ELEVATE_RECAP_BUTTON_TAG || it.tag == ELEVATE_ANIME4K_BUTTON_TAG) }
+            saved.keys.removeAll { it.parent == null && (it.tag == ELEVATE_RECAP_BUTTON_TAG || it.tag == ELEVATE_UPSCALING_BUTTON_TAG) }
             for (button in buttons()) {
                 if (button !in saved) {
                     // Extra controls copy the resize button, which may already be compact.
                     // Restore from the original resize dimensions rather than the compact copy.
                     val label = button.text?.toString()
-                    val source = if (label == "PIP" || button.tag == ELEVATE_RECAP_BUTTON_TAG || button.tag == ELEVATE_ANIME4K_BUTTON_TAG) sample?.let { saved[it] } else null
+                    val source = if (label == "PIP" || button.tag == ELEVATE_RECAP_BUTTON_TAG || button.tag == ELEVATE_UPSCALING_BUTTON_TAG) sample?.let { saved[it] } else null
                     saved[button] = source ?: snapshot(button)
                 }
                 resize(button, compact)
