@@ -92,7 +92,6 @@ tasks.named<Zip>("make") {
 }
 
 dependencies {
-    testImplementation("junit:junit:4.13.2")
     // Compile against only the effect class jar; do not alter the host SDK/Media3 dependencies.
     compileOnly(effectCompileJar)
     add(embeddedAnime4KEffect.name, "androidx.media3:media3-effect:$effectVersion@aar")
