@@ -293,8 +293,8 @@ internal class Anime4KController(private val application: Application, private v
                 body.addView(label, params)
             }
             body.addView(first.label)
-            addCompactLabel(info)
             addCompactLabel(second.label)
+            addCompactLabel(info)
             val modesByRow = listOf(Anime4KMode.entries.take(4), Anime4KMode.entries.drop(4))
             listOf(first, second).forEachIndexed { rowIndex, parts ->
                 modesByRow[rowIndex].zip(parts.buttons).forEach { (mode, button) ->
