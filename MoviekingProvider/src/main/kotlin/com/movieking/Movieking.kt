@@ -12,6 +12,11 @@ import android.os.Looper
 import android.webkit.CookieManager
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
+import android.webkit.WebResourceError
+import android.graphics.Bitmap
+import android.util.Log
 import java.net.URI
 import java.net.URLDecoder
 import java.net.URLEncoder
@@ -57,6 +62,20 @@ class MovieKing : MainAPI() {
 
     private class WafChallengeException(message: String) : Exception(message)
 
+    private fun traceHost(url: String?): String = runCatching {
+        url?.let { URI(it).host }
+    }.getOrNull() ?: "-"
+
+    private fun trace(stage: String, details: String) {
+        Log.i("MovieKingTrace", "stage=$stage $details")
+    }
+
+    private fun traceResponse(stage: String, url: String, response: NiceResponse, startedAt: Long) {
+        trace(stage, "host=${traceHost(url)} finalHost=${traceHost(response.url)} " +
+            "code=${response.code} success=${response.isSuccessful} " +
+            "elapsedMs=${android.os.SystemClock.elapsedRealtime() - startedAt}")
+    }
+
     private fun origin(url: String): String = Regex("^https?://[^/]+")
         .find(url)?.value ?: mainUrl
 
@@ -89,13 +108,19 @@ class MovieKing : MainAPI() {
 
     // WebView가 실제 목록까지 로드한 뒤에만 쿠키를 요청에 재사용한다.
     private suspend fun obtainBrowserCookies(url: String): Boolean = withContext(Dispatchers.Main) {
-        val context = CloudStreamApp.context ?: return@withContext false
+        val context = CloudStreamApp.context ?: run {
+            trace("WEB_UNAVAILABLE", "reason=no_context")
+            return@withContext false
+        }
         val rootUrl = origin(url)
-        withTimeoutOrNull(25000L) {
+        val startedAt = android.os.SystemClock.elapsedRealtime()
+        trace("WEB_START", "host=${traceHost(rootUrl)}")
+        val result = withTimeoutOrNull(25000L) {
             suspendCancellableCoroutine<Boolean> { continuation ->
                 val handler = Handler(Looper.getMainLooper())
                 var webView: WebView? = null
                 var completed = false
+                var resourceErrors = 0
                 lateinit var poll: Runnable
 
                 fun cleanup() {
@@ -108,6 +133,7 @@ class MovieKing : MainAPI() {
                 fun finish(success: Boolean) {
                     if (completed) return
                     completed = true
+                    trace("WEB_FINISH", "success=$success elapsedMs=${android.os.SystemClock.elapsedRealtime() - startedAt}")
                     cleanup()
                     if (continuation.isActive) continuation.resume(success)
                 }
@@ -130,6 +156,7 @@ class MovieKing : MainAPI() {
                                 }
                             }
                         } catch (e: Exception) {
+                            if (resourceErrors++ < 8) trace("WEB_JS_ERROR", "type=${e.javaClass.simpleName}")
                             handler.postDelayed(this, 750L)
                         }
                     }
@@ -145,7 +172,24 @@ class MovieKing : MainAPI() {
                         settings.domStorageEnabled = true
                         settings.userAgentString = browserUserAgent
                         webViewClient = object : WebViewClient() {
+                            override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+                                trace("WEB_PAGE_START", "host=${traceHost(url)}")
+                                super.onPageStarted(view, url, favicon)
+                            }
+                            override fun onReceivedError(view: WebView?, request: WebResourceRequest?, error: WebResourceError?) {
+                                if (request?.isForMainFrame == true || resourceErrors++ < 8) {
+                                    trace("WEB_ERROR", "host=${traceHost(request?.url?.toString())} mainFrame=${request?.isForMainFrame} code=${error?.errorCode}")
+                                }
+                                super.onReceivedError(view, request, error)
+                            }
+                            override fun onReceivedHttpError(view: WebView?, request: WebResourceRequest?, errorResponse: WebResourceResponse?) {
+                                if (request?.isForMainFrame == true || resourceErrors++ < 8) {
+                                    trace("WEB_HTTP_ERROR", "host=${traceHost(request?.url?.toString())} mainFrame=${request?.isForMainFrame} code=${errorResponse?.statusCode}")
+                                }
+                                super.onReceivedHttpError(view, request, errorResponse)
+                            }
                             override fun onPageFinished(view: WebView?, finishedUrl: String?) {
+                                trace("WEB_PAGE_FINISHED", "host=${traceHost(finishedUrl)}")
                                 handler.removeCallbacks(poll)
                                 handler.post(poll)
                             }
@@ -154,15 +198,31 @@ class MovieKing : MainAPI() {
                     }
                     handler.postDelayed(poll, 750L)
                 } catch (e: Exception) {
+                    trace("WEB_CREATE_ERROR", "type=${e.javaClass.simpleName}")
                     finish(false)
                 }
             }
-        } ?: false
+        }
+        if (result == null) trace("WEB_TIMEOUT", "elapsedMs=${android.os.SystemClock.elapsedRealtime() - startedAt}")
+        result ?: false
     }
 
     private suspend fun safeGet(url: String, timeout: Long = 15L): NiceResponse {
-        var response = app.get(url, headers = requestHeaders(url), timeout = timeout)
-        if (!isChallenge(response.text, response.code)) return response
+        val startedAt = android.os.SystemClock.elapsedRealtime()
+        trace("HTTP_START", "host=${traceHost(url)} timeoutSec=$timeout")
+        var response = try {
+            app.get(url, headers = requestHeaders(url), timeout = timeout)
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            trace("HTTP_ERROR", "host=${traceHost(url)} type=${e.javaClass.simpleName}")
+            throw e
+        }
+        traceResponse("HTTP_RESPONSE", url, response, startedAt)
+        if (!isChallenge(response.text, response.code)) {
+            trace("WEB_NOT_NEEDED", "host=${traceHost(url)} code=${response.code}")
+            return response
+        }
+        trace("HTTP_CHALLENGE", "host=${traceHost(url)} code=${response.code}")
 
         val generation = wafGeneration
         wafMutex.withLock {
@@ -172,7 +232,15 @@ class MovieKing : MainAPI() {
                 if (obtained) wafGeneration++
             }
         }
-        response = app.get(url, headers = requestHeaders(url), timeout = timeout)
+        val retryStartedAt = android.os.SystemClock.elapsedRealtime()
+        response = try {
+            app.get(url, headers = requestHeaders(url), timeout = timeout)
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            trace("HTTP_ERROR", "host=${traceHost(url)} type=${e.javaClass.simpleName}")
+            throw e
+        }
+        traceResponse("HTTP_RESPONSE", url, response, retryStartedAt)
         if (isChallenge(response.text, response.code)) {
             throw WafChallengeException("WAF 확인 화면이 계속 반환됨: ${origin(url)} (HTTP ${response.code})")
         }
@@ -181,6 +249,7 @@ class MovieKing : MainAPI() {
 
     private fun updateDomain(newDomain: String) {
         if (mainUrl != newDomain) {
+            trace("DOMAIN_CHANGED", "previous=${traceHost(mainUrl)} current=${traceHost(newDomain)}")
             sessionCookies = null
             nextWafAttemptAt = 0L
         }
@@ -200,7 +269,10 @@ class MovieKing : MainAPI() {
     )
 
     private suspend fun checkAndUpdateDomain() {
-        if (isDomainChecked) return
+        if (isDomainChecked) {
+            trace("DOMAIN_REUSED", "host=${traceHost(mainUrl)}")
+            return
+        }
         domainMutex.withLock {
             if (isDomainChecked) return@withLock
 
@@ -212,6 +284,7 @@ class MovieKing : MainAPI() {
                 mainUrl = currentMainUrl
             }
 
+            trace("DOMAIN_CHECK", "host=${traceHost(currentMainUrl)} cached=${cachedDomain != null}")
             // 1단계: 현재/캐시된 도메인 유효성 체크
             try {
                 val res = safeGet(currentMainUrl, timeout = 5L)
@@ -223,11 +296,13 @@ class MovieKing : MainAPI() {
                     isDomainChecked = true; return@withLock
                 }
             } catch (e: WafChallengeException) {
+                trace("DOMAIN_CHECK_ERROR", "type=${e.javaClass.simpleName}")
                 // 확인 화면은 도메인이 사라졌다는 증거가 아니다.
                 isDomainChecked = true
                 return@withLock
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
+                trace("DOMAIN_CHECK_ERROR", "type=${e.javaClass.simpleName}")
             }
 
             // 2단계: TVWiki 스타일 브루트포스 순차 탐색 적용
@@ -321,6 +396,7 @@ class MovieKing : MainAPI() {
     }
 
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
+        trace("HOME_START", "page=$page section=${request.name}")
         checkAndUpdateDomain()
         val separator = if (request.data.contains("?")) "&" else "?"
         var url = "$mainUrl${request.data}${separator}page=$page"
@@ -342,10 +418,13 @@ class MovieKing : MainAPI() {
             }
 
             val doc = res.document
-            val list = doc.select(".video-card").mapNotNull { it.toSearchResponse(request.name) }
+            val cards = doc.select(".video-card")
+            val list = cards.mapNotNull { it.toSearchResponse(request.name) }
+            trace("HOME_RESULT", "page=$page section=${request.name} code=${res.code} cards=${cards.size} items=${list.size}")
             newHomePageResponse(request.name, list, hasNext = list.isNotEmpty())
         } catch (e: Exception) {
             if (e is CancellationException) throw e
+            trace("HOME_ERROR", "page=$page section=${request.name} type=${e.javaClass.simpleName}")
             newHomePageResponse(request.name, emptyList(), hasNext = false)
         }
     }
