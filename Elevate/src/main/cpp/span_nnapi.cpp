@@ -14,6 +14,7 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+#include "span_qnn.h"
 
 namespace {
 constexpr unsigned T=256, M=24, CORE=T-2*M;
@@ -29,8 +30,10 @@ struct Session {
     std::vector<float> input=std::vector<float>(T*T*3);
     std::vector<float> output=std::vector<float>(T*T*12);
     double tileMs=0;
+    std::unique_ptr<QnnSpanSession> qnn;
     ~Session(){ if(compilation)ANeuralNetworksCompilation_free(compilation); if(model)ANeuralNetworksModel_free(model); }
     void run(){
+        if(qnn){qnn->run(input,output);return;}
         ANeuralNetworksExecution* e=nullptr;
         check(ANeuralNetworksExecution_create(compilation,&e),"execution");
         std::unique_ptr<ANeuralNetworksExecution,decltype(&ANeuralNetworksExecution_free)> guard(e,ANeuralNetworksExecution_free);
@@ -158,6 +161,37 @@ Java_com_hsp1020_elevate_SpanNative_create(JNIEnv* env,jobject,jbyteArray data){
         build(*s);return reinterpret_cast<jlong>(s.release());
     }catch(const std::exception& e){
         __android_log_print(ANDROID_LOG_WARN,"ElevateSPAN","NATIVE_INIT_ERROR %s",e.what());
+        env->ThrowNew(env->FindClass("java/lang/IllegalStateException"),e.what());return 0;
+    }
+}
+extern "C" JNIEXPORT jlong JNICALL
+Java_com_hsp1020_elevate_SpanNative_createQnn(JNIEnv* env,jobject,jbyteArray data,jstring path,jint soc){
+    try{
+        if(!data||!path||(soc!=36&&soc!=42))throw std::runtime_error("QNN v69 unsupported SoC");
+        auto s=std::make_unique<Session>();
+        const auto n=env->GetArrayLength(data);
+        if(n<32||n>4*1024*1024)throw std::runtime_error("QNN model size");
+        std::vector<uint8_t> model(n);
+        env->GetByteArrayRegion(data,0,n,reinterpret_cast<jbyte*>(model.data()));
+        if(env->ExceptionCheck())return 0;
+        const char* chars=env->GetStringUTFChars(path,nullptr);
+        if(!chars)return 0;
+        const std::string dir(chars);
+        env->ReleaseStringUTFChars(path,chars);
+        s->qnn=std::make_unique<QnnSpanSession>(T);
+        const auto init=Clock::now();
+        s->qnn->initialize(dir,std::to_string(soc),T,model);
+        const double compileMs=elapsed(init);
+        s->run();
+        double sum=0;
+        for(int i=0;i<3;i++){auto t=Clock::now();s->run();sum+=elapsed(t);}
+        s->tileMs=sum/3;
+        if(!std::all_of(s->output.begin(),s->output.end(),[](float x){return std::isfinite(x);}))
+            throw std::runtime_error("Nonfinite QNN warmup output");
+        __android_log_print(ANDROID_LOG_INFO,"ElevateSPAN","NPU_READY device=QNN_HTP soc=%d compileMs=%.1f tileMs=%.2f tile=%u",soc,compileMs,s->tileMs,T);
+        return reinterpret_cast<jlong>(s.release());
+    }catch(const std::exception& e){
+        __android_log_print(ANDROID_LOG_WARN,"ElevateSPAN","QNN_INIT_ERROR %s",e.what());
         env->ThrowNew(env->FindClass("java/lang/IllegalStateException"),e.what());return 0;
     }
 }

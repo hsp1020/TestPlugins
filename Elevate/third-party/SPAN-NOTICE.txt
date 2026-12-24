@@ -19,3 +19,17 @@ Packed model SHA-256: af3bd4d608c06adb4321c9d656a0552f22e9bd18cbc41f8421fc8cd7ed
 Adaptation: rearranged original fused convolution weights from OIHW to OHWI
 for NNAPI NHWC, constant 256x256 input tiles; final CRD pixel shuffle and clip
 are performed while packing output RGB. No retraining or synthetic weights.
+
+QNN adaptation: the build reconstructs the same 71-operation graph from the
+packed model, converting the convolution weights back from OHWI to OIHW.
+The ONNX input/output use NCHW; the existing CRD pixel shuffle is unchanged.
+The FP32 converted graph matched the original ONNX exactly on three 256x256
+RGB inputs. Qualcomm HTP performs inference with FP16 relaxation where
+supported; no CPU/GPU neural inference fallback is allowed.
+
+Runtime: Microsoft ONNX Runtime Android QNN 1.29.0 (MIT; source
+https://github.com/microsoft/onnxruntime/tree/v1.29.0) and Qualcomm QNN Runtime
+2.42.0, obtained from Maven Central during the build. Only the HTP v69
+(SM8450/SM8475) runtime and required ARM64 components are embedded. QNN's
+original LICENSE.pdf and NOTICE.txt are preserved inside the runtime bundle.
+No proprietary Qualcomm SDK source or vendor system libraries are copied.
