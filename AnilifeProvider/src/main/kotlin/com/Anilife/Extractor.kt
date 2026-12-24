@@ -359,9 +359,12 @@ class AnilifeExtractor : ExtractorApi() {
             }
 
             val targetUrl = capture.cUrl ?: capture.directM3u8Url ?: return false
+            // Direct media on the episode page has no embedded player origin.
             val playerOrigin = capture.playerOrigin
                 ?: originOf(capture.playerFrameUrl)
-                ?: DEFAULT_PLAYER_ORIGIN
+                ?: if (capture.cUrl == null) {
+                    originOf(episodeUrl) ?: return false
+                } else DEFAULT_PLAYER_ORIGIN
 
             trace("CAPTURE_SELECTED", "${diagnosticUrl(targetUrl)} embed=${capture.cUrl != null}")
             val ok = extractMedia(
