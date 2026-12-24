@@ -217,9 +217,7 @@ internal class UpscalingController(private val application: Application, private
                 ?: sample
             val index = holder.indexOfChild(left) + 1
             val right = holder.getChildAt(index)?.takeIf { it.isFocusable && it.id != View.NO_ID }
-            val labelId = resources.getIdentifier("elevate_upscaling", "string", "com.example")
-            val label = if (labelId != 0) resources.getString(labelId) else "Upscaling"
-            val control = nativeExtraPlayerButton(root.context, sample, label, icon).apply {
+            val control = nativeExtraPlayerButton(root.context, sample, "Upscaling", icon).apply {
                 tag = ELEVATE_UPSCALING_BUTTON_TAG
                 setOnClickListener { showDialog() }
                 nextFocusLeftId = left.id
@@ -248,22 +246,25 @@ internal class UpscalingController(private val application: Application, private
         private fun showDialog() {
             val act = fragment.activity ?: return
             if (dialog?.isShowing == true) return
+            Log.i("ElevateUpscaling", "DIALOG_OPEN method=${effectiveChoice().method}")
             // Every control is inflated from the host's existing speed dialog.
             data class NativeParts(val root: LinearLayout, val label: TextView, val row: LinearLayout,
                                    val buttons: List<MaterialButton>)
             fun nativeParts(count: Int = 3): NativeParts? = runCatching {
-                val body = LayoutInflater.from(act).inflate(R.layout.speed_dialog, null, false) as LinearLayout
+                val body = LayoutInflater.from(act).inflate(R.layout.speed_dialog, LinearLayout(act), false) as LinearLayout
                 val label = body.findViewById<TextView>(R.id.speed_text)
                 val row = body.findViewById<MaterialButton>(R.id.speed_25).parent as LinearLayout
                 val buttons = (0 until row.childCount).mapNotNull { row.getChildAt(it) as? MaterialButton }.toMutableList()
-                if (count > buttons.size) {
+                val nativeCount = buttons.size
+                while (count > buttons.size) {
                     val extraBody = LayoutInflater.from(act).inflate(R.layout.speed_dialog, null, false)
                     val extra = extraBody.findViewById<MaterialButton>(R.id.speed_25)
                     (extra.parent as LinearLayout).removeView(extra)
                     row.addView(extra)
                     buttons += extra
                 }
-                require(buttons.size >= count)
+                require(buttons.size >= count) { "Required $count buttons, got ${buttons.size}" }
+                Log.d("ElevateUpscaling", "DIALOG_NATIVE_ROW original=$nativeCount requested=$count available=${buttons.size}")
                 buttons.drop(count).forEach(row::removeView)
                 body.removeAllViews()
                 NativeParts(body, label, row, buttons.take(count))
@@ -271,11 +272,29 @@ internal class UpscalingController(private val application: Application, private
                 Log.e("ElevateUpscaling", "Native speed layout unavailable", it)
                 null
             }
-            // Wrap on narrow displays rather than compressing labels into each other.
-            val methodGroups = if (act.resources.configuration.screenWidthDp >= 1000)
-                listOf(UpscalingMethod.entries.toList())
-            else listOf(UpscalingMethod.entries.take(4), UpscalingMethod.entries.drop(4))
-            val methodParts = methodGroups.map { nativeParts(it.size) ?: return }
+            // The native popup can be much narrower than the display (including on tablets).
+            // Use its XML width and the original button text/margins, not the display width alone.
+            val methods = UpscalingMethod.entries.toList()
+            val fullRow = nativeParts(methods.size) ?: return
+            val screenWidth = act.resources.displayMetrics.widthPixels
+            val nativeWidth = fullRow.root.layoutParams?.width?.takeIf { it > 0 } ?: screenWidth
+            val rowMargins = fullRow.row.layoutParams as? LinearLayout.LayoutParams
+            val margins = (rowMargins?.marginStart ?: 0) + (rowMargins?.marginEnd ?: 0)
+            val availableWidth = minOf(screenWidth, nativeWidth) - margins -
+                fullRow.root.paddingLeft - fullRow.root.paddingRight -
+                fullRow.row.paddingLeft - fullRow.row.paddingRight
+            val requiredWidth = methods.zip(fullRow.buttons).maxOf { (method, b) ->
+                val lp = b.layoutParams as LinearLayout.LayoutParams
+                maxOf(b.minWidth, b.paint.measureText(method.label).toInt() + 1 +
+                    b.compoundPaddingLeft + b.compoundPaddingRight) + lp.marginStart + lp.marginEnd
+            }
+            val fits = availableWidth / methods.size >= requiredWidth
+            val methodGroups = if (fits) listOf(methods) else listOf(methods.take(4), methods.drop(4))
+            val methodParts = if (fits) listOf(fullRow) else {
+                fullRow.buttons.drop(4).forEach(fullRow.row::removeView)
+                listOf(fullRow.copy(buttons = fullRow.buttons.take(4)), nativeParts(3) ?: return)
+            }
+            Log.i("ElevateUpscaling", "DIALOG_LAYOUT available=$availableWidth requiredPerButton=$requiredWidth rows=${methodGroups.map { it.size }}")
             val modeFirst = nativeParts() ?: return
             val modeSecond = nativeParts() ?: return
             val quality = nativeParts() ?: return
@@ -354,6 +373,7 @@ internal class UpscalingController(private val application: Application, private
             dialogRefresh = ::refresh
             popup.setOnDismissListener { dialogRefresh = null; dialog = null; act.hideSystemUI() }
             popup.show()
+            Log.i("ElevateUpscaling", "DIALOG_SHOWN method=${effectiveChoice().method}")
             methodButtons[effectiveChoice().method]?.requestFocus()
         }
 
