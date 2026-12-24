@@ -650,6 +650,13 @@ internal class ElevateSubtitleController(
                 null
             }
             "onPlayerError" -> {
+                try {
+                    logAnilifeHttpError(args?.getOrNull(0) as? Throwable)
+                } catch (e: Exception) {
+                    android.util.Log.w("AnilifePlaybackTrace", "PLAYER_HTTP_DIAG_FAILED type=${e.javaClass.simpleName}")
+                } catch (e: LinkageError) {
+                    android.util.Log.w("AnilifePlaybackTrace", "PLAYER_HTTP_DIAG_INCOMPATIBLE type=${e.javaClass.simpleName}")
+                }
                 null
             }
             "equals" -> proxy === args?.getOrNull(0)
@@ -658,6 +665,47 @@ internal class ElevateSubtitleController(
             else -> null
         }
     } as Player.Listener
+
+    // Read the actual failed native request; no new network requests or retries.
+    private fun logAnilifeHttpError(error: Throwable?) {
+        val target = fragment ?: return
+        val link = ElevateHostAccess.currentLink(target)?.first ?: return
+        if (!link.name.equals("Anilife", ignoreCase = true)) return
+        val causes = generateSequence(error) { it.cause }.take(12).toList()
+        val http = causes.filterIsInstance<HttpDataSource.InvalidResponseCodeException>().firstOrNull()
+        if (http == null) {
+            android.util.Log.i("AnilifePlaybackTrace",
+                "stage=PLAYER_ERROR causes=${causes.joinToString("/") { it.javaClass.simpleName }}")
+            return
+        }
+        val spec = http.dataSpec
+        val uri = spec.uri
+        val ext = uri.path.orEmpty().substringAfterLast('.', "").lowercase()
+            .takeIf { it in setOf("m3u8", "ts", "m4s", "mp4", "vtt", "srt") } ?: "-"
+        val responseHeaders = http.headerFields
+        fun header(name: String): String = responseHeaders.entries.firstOrNull {
+            it.key.equals(name, ignoreCase = true)
+        }?.value?.joinToString(",")?.take(100) ?: "-"
+        val body = http.responseBody
+        val sample = body.copyOf(minOf(body.size, 4096)).toString(Charsets.UTF_8).lowercase()
+        val hint = when {
+            sample.contains("expired") -> "expired"
+            sample.contains("signature") -> "signature"
+            sample.contains("access denied") || sample.contains("accessdenied") -> "access_denied"
+            sample.contains("forbidden") -> "forbidden"
+            sample.contains("challenge") -> "challenge"
+            sample.contains("unauthorized") -> "unauthorized"
+            sample.isBlank() -> "empty"
+            else -> "other"
+        }
+        android.util.Log.i("AnilifePlaybackTrace", "stage=PLAYER_HTTP_ERROR code=${http.responseCode} " +
+            "host=${uri.host ?: "-"} ext=$ext id=${uri.toString().hashCode().toUInt().toString(16)} " +
+            "position=${spec.position} length=${spec.length} method=${spec.httpMethod} " +
+            "requestHeaderNames=${spec.httpRequestHeaders.keys.sorted().joinToString(",")} " +
+            "responseHeaderNames=${responseHeaders.keys.filterNotNull().sorted().joinToString(",")} " +
+            "server=${header("Server")} contentType=${header("Content-Type")} " +
+            "cache=${header("X-Cache")} bodyBytes=${body.size} bodyHint=$hint")
+    }
 
     // Only the current HTTP subtitle owns a native error subscription.
     // No polling, map of other subtitles or global HTTP interceptor.

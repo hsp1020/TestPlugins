@@ -150,6 +150,20 @@ class AnilifeExtractor : ExtractorApi() {
         private fun headerIgnoreCase(headers: Map<String, String>?, name: String): String? =
             headers?.entries?.firstOrNull { it.key.equals(name, ignoreCase = true) }?.value
 
+        // Diagnostic identifiers omit paths, query values and credentials.
+        private fun diagnosticUrl(value: String?): String {
+            val uri = runCatching { value?.let(::URI) }.getOrNull() ?: return "-"
+            val ext = uri.path.orEmpty().substringAfterLast('.', "").lowercase()
+                .takeIf { it in setOf("html", "m3u8", "ts", "m4s", "mp4", "vtt", "srt") } ?: "-"
+            return "host=${uri.host ?: "-"} ext=$ext id=${value.hashCode().toUInt().toString(16)}"
+        }
+
+        private fun diagnosticHeaders(headers: Map<String, String>?): String =
+            "origin=${runCatching { headerIgnoreCase(headers, "Origin")?.let(::URI)?.host }.getOrNull() ?: "-"} " +
+            "referer=${runCatching { headerIgnoreCase(headers, "Referer")?.let(::URI)?.host }.getOrNull() ?: "-"} " +
+            "cookie=${!headerIgnoreCase(headers, "Cookie").isNullOrBlank()} " +
+            "range=${!headerIgnoreCase(headers, "Range").isNullOrBlank()}"
+
         private fun resolveUrl(baseUri: URI?, baseUrlStr: String, target: String): String {
             if (target.startsWith("http://") || target.startsWith("https://")) return target
             return try {
@@ -309,7 +323,7 @@ class AnilifeExtractor : ExtractorApi() {
             userAgent = DEFAULT_UA,
             sessionKeys = sessionKeys,
             callback = callback,
-            trace = null
+            trace = { stage, detail -> Log.i(PLAYBACK_TRACE, "stage=$stage $detail") }
         )
     }
 
@@ -349,6 +363,7 @@ class AnilifeExtractor : ExtractorApi() {
                 ?: originOf(capture.playerFrameUrl)
                 ?: DEFAULT_PLAYER_ORIGIN
 
+            trace("CAPTURE_SELECTED", "${diagnosticUrl(targetUrl)} embed=${capture.cUrl != null}")
             val ok = extractMedia(
                 targetUrl = targetUrl,
                 playerOrigin = playerOrigin,
@@ -390,13 +405,26 @@ class AnilifeExtractor : ExtractorApi() {
         )
         if (!cookie.isNullOrEmpty()) headers["Cookie"] = cookie
 
+        suspend fun fetchManifest(url: String, kind: String): String {
+            val started = SystemClock.elapsedRealtime()
+            trace?.invoke("MANIFEST_REQUEST", "kind=$kind ${diagnosticUrl(url)} ${diagnosticHeaders(headers)}")
+            val response = app.get(url, headers = headers, timeout = 10L)
+            val body = response.text.trim()
+            trace?.invoke("MANIFEST_RESPONSE", "kind=$kind code=${response.code} " +
+                "ms=${SystemClock.elapsedRealtime() - started} chars=${body.length} " +
+                "hls=${body.startsWith("#EXTM3U")} " +
+                "final=${diagnosticUrl(response.okhttpResponse.request.url.toString())} " +
+                "contentType=${response.headers["Content-Type"]?.substringBefore(';') ?: "-"}")
+            return body
+        }
+
         var requestUrl = targetUrl.substringBefore("#")
-        var content = app.get(requestUrl, headers = headers, timeout = 10L).text.trim()
+        var content = fetchManifest(requestUrl, "initial")
 
         if (!content.startsWith("#EXTM3U")) {
             m3u8InBodyRegex.find(content)?.let { match ->
                 requestUrl = match.value
-                content = app.get(requestUrl, headers = headers, timeout = 10L).text.trim()
+                content = fetchManifest(requestUrl, "referenced")
             }
         }
         if (!content.startsWith("#EXTM3U")) {
@@ -409,7 +437,7 @@ class AnilifeExtractor : ExtractorApi() {
             if (subUrlLine != null) {
                 val baseUri = try { URI(requestUrl) } catch (_: Exception) { null }
                 requestUrl = resolveUrl(baseUri, requestUrl, subUrlLine)
-                content = app.get(requestUrl, headers = headers, timeout = 10L).text.trim()
+                content = fetchManifest(requestUrl, "variant")
             }
         }
 
@@ -419,16 +447,12 @@ class AnilifeExtractor : ExtractorApi() {
             trimmed.startsWith("#EXT-X-KEY") && trimmed.contains("/v/key7")
         }?.trim()
 
-        // A local snapshot is safe for a finished media playlist only.
-        // Keep dynamic/variable manifests on the native path so refresh and substitution still work.
-        val snapshotSupported = playlistLines.any { it.trim() == "#EXT-X-ENDLIST" } &&
-            playlistLines.none {
-                val line = it.trim()
-                line.startsWith("#EXT-X-STREAM-INF") ||
-                    line.startsWith("#EXT-X-DEFINE") || line.contains("{\$")
-            }
-        if (keyLine == null && !snapshotSupported) {
-            trace?.invoke("PLAYLIST_ROUTE", "native_dynamic_or_variable")
+        trace?.invoke("PLAYLIST_INFO", "${diagnosticUrl(requestUrl)} " +
+            "segments=${playlistLines.count { it.isNotBlank() && !it.trimStart().startsWith("#") }} " +
+            "endList=${content.contains("#EXT-X-ENDLIST")} " +
+            "keyTag=${content.contains("#EXT-X-KEY")} localRoute=${keyLine != null}")
+        if (keyLine == null) {
+            trace?.invoke("PLAYER_LINK", "route=native ${diagnosticUrl(requestUrl)} ${diagnosticHeaders(headers)}")
             callback(newExtractorLink(name, name, requestUrl, ExtractorLinkType.M3U8) {
                 this.referer = "$playerOrigin/"
                 this.headers = headers
@@ -436,10 +460,8 @@ class AnilifeExtractor : ExtractorApi() {
             return true
         }
 
-        val ivHex = keyLine?.let { keyIvRegex.find(it)?.groupValues?.get(1) }
-        val parsedIv = if (keyLine == null) {
-            ByteArray(0)
-        } else if (ivHex != null) {
+        val ivHex = keyIvRegex.find(keyLine)?.groupValues?.get(1)
+        val parsedIv = if (ivHex != null) {
             decodeHex(ivHex)
         } else {
             // HLS AES-128: without an explicit IV, the first segment uses its sequence number.
@@ -474,18 +496,12 @@ class AnilifeExtractor : ExtractorApi() {
                         } else {
                             sb.append(trimmed).append("\n")
                         }
-                    } else if (keyLine == null) {
-                        // Resolve standard URI attributes against the original manifest.
-                        // Do not change remote credentials or segment requests.
-                        sb.append(keyUriRegex.replace(trimmed) { match ->
-                            "URI=\"${resolveUrl(baseUri, requestUrl, match.groupValues[1])}\""
-                        }).append("\n")
                     } else {
                         sb.append(trimmed).append("\n")
                     }
                 } else {
                     val absSeg = resolveUrl(baseUri, requestUrl, trimmed)
-                    if (keyLine != null && testSegmentForSession == null) testSegmentForSession = absSeg
+                    if (testSegmentForSession == null) testSegmentForSession = absSeg
                     sb.append(absSeg).append("\n")
                 }
             }
@@ -493,7 +509,7 @@ class AnilifeExtractor : ExtractorApi() {
             proxy.addSession(
                 id = sessionId,
                 playlist = sb.toString(),
-                capturedKeys = if (keyLine != null) sessionKeys else mutableSetOf(),
+                capturedKeys = sessionKeys,
                 headers = headers,
                 iv = parsedIv,
                 keyUrl = keyUrlForSession,
@@ -503,7 +519,7 @@ class AnilifeExtractor : ExtractorApi() {
         }
 
         val (proxy, prefix) = proxyPrefixHolder
-        val session = if (keyLine != null) proxy.getSession(sessionId) else null
+        val session = proxy.getSession(sessionId)
 
         // Pre-verify level-7 key so we can fall back to a top-level player WebView key hook if needed.
         val verified = if (session != null) {
@@ -521,7 +537,7 @@ class AnilifeExtractor : ExtractorApi() {
         }
 
         val finalUrl = "$prefix/$videoId/playlist.m3u8"
-        trace?.invoke("PLAYLIST_ROUTE", if (keyLine == null) "local_standard" else "local_existing")
+        trace?.invoke("PLAYER_LINK", "route=local ${diagnosticUrl(finalUrl)} ${diagnosticHeaders(headers)}")
         callback(newExtractorLink(name, name, finalUrl, ExtractorLinkType.M3U8) {
             this.referer = "$playerOrigin/"
             this.headers = headers
@@ -540,6 +556,7 @@ class AnilifeExtractor : ExtractorApi() {
         val finished = AtomicBoolean(false)
         val embedSeen = AtomicBoolean(false)
         val directM3u8Scheduled = AtomicBoolean(false)
+        val manifestLogged = AtomicBoolean(false)
 
         var webView: WebView? = null
         val detectedCUrl = AtomicReference<String?>(null)
@@ -639,6 +656,7 @@ class AnilifeExtractor : ExtractorApi() {
 
                         if (playerFrameRegex.matches(reqUrl)) {
                             if (detectedPlayerFrameUrl.compareAndSet(null, reqUrl)) {
+                                trace("PLAYER_FRAME", "${diagnosticUrl(reqUrl)} ${diagnosticHeaders(reqHeaders)}")
                                 originOf(reqUrl)?.let { detectedPlayerOrigin.compareAndSet(null, it) }
                             }
                         }
@@ -657,7 +675,7 @@ class AnilifeExtractor : ExtractorApi() {
                                 detectedPlayerOrigin.set(headerOrigin)
                             }
                             if (embedSeen.compareAndSet(false, true)) {
-                                trace("EMBED_REQUEST", "")
+                                trace("EMBED_REQUEST", "${diagnosticUrl(reqUrl)} ${diagnosticHeaders(reqHeaders)}")
                             }
                             if (sessionKeys.isNotEmpty()) {
                                 finish(snapshot())
@@ -665,6 +683,9 @@ class AnilifeExtractor : ExtractorApi() {
                                 handler.postDelayed({ finish(snapshot()) }, EMBED_GRACE_MS)
                             }
                         } else if (m3u8Regex.matches(reqUrl)) {
+                            if (manifestLogged.compareAndSet(false, true)) {
+                                trace("WEB_MANIFEST", "${diagnosticUrl(reqUrl)} ${diagnosticHeaders(reqHeaders)}")
+                            }
                             detectedDirectM3u8.set(reqUrl)
                             if (detectedPlayerFrameUrl.get() == null && directM3u8Scheduled.compareAndSet(false, true)) {
                                 handler.postDelayed({
@@ -676,6 +697,15 @@ class AnilifeExtractor : ExtractorApi() {
                         }
 
                         return super.shouldInterceptRequest(v, request)
+                    }
+
+                    override fun onReceivedHttpError(
+                        view: WebView?, request: WebResourceRequest?, errorResponse: WebResourceResponse?
+                    ) {
+                        val url = request?.url?.toString()
+                        trace("WEB_HTTP_ERROR", "code=${errorResponse?.statusCode ?: 0} " +
+                            "${diagnosticUrl(url)} ${diagnosticHeaders(request?.requestHeaders)}")
+                        super.onReceivedHttpError(view, request, errorResponse)
                     }
 
                     override fun onPageFinished(v: WebView?, url: String?) {

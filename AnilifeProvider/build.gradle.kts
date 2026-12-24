@@ -1,4 +1,4 @@
-version = 12
+version = 13
 
 cloudstream {
     description = "애니메이션 한글 자막 제공"
