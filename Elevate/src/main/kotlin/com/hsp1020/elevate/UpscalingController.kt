@@ -336,6 +336,10 @@ internal class UpscalingController(private val application: Application, private
                 title.text = when {
                     selected.method == UpscalingMethod.NONE -> "Upscaling: None"
                     status == "Active" -> "Upscaling: ${selected.method.label}"
+                    // Keep the detailed bridge states and logs; simplify only the visible label.
+                    status == "Waiting for video" || status == "Processing first frame" ||
+                        status.startsWith("Preparing QuickSRNet ") ||
+                        status.startsWith("Downloading QuickSRNet QNN (") -> "Preparing"
                     else -> status
                 }
                 val hasDescription = selected.method != UpscalingMethod.NONE
