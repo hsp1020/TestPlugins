@@ -264,6 +264,7 @@ internal class Anime4KController(private val application: Application, private v
             val second = nativeParts() ?: return
             val third = nativeParts() ?: return
             val info = nativeParts()?.label ?: return
+            info.setTextSize(TypedValue.COMPLEX_UNIT_PX, first.buttons.first().textSize)
             val body = first.root
             val modeButtons = linkedMapOf<Anime4KMode, MaterialButton>()
             val qualityButtons = linkedMapOf<Anime4KQuality, MaterialButton>()
