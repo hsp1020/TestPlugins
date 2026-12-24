@@ -331,7 +331,7 @@ internal class UpscalingController(private val application: Application, private
             val methodGroups = if (fits) listOf(methods) else listOf(methods.take(4), methods.drop(4))
             val methodParts = if (fits) listOf(fullRow) else {
                 fullRow.buttons.drop(4).forEach(fullRow.row::removeView)
-                listOf(fullRow.copy(buttons = fullRow.buttons.take(4)), nativeParts(3) ?: return)
+                listOf(fullRow.copy(buttons = fullRow.buttons.take(4)), nativeParts(methodGroups.last().size) ?: return)
             }
             Log.i("ElevateUpscaling", "DIALOG_LAYOUT available=$availableWidth requiredPerButton=$requiredWidth rows=${methodGroups.map { it.size }}")
             val modeFirst = nativeParts() ?: return

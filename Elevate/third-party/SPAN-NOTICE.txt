@@ -1,0 +1,21 @@
+Copyright 2025 jcj83429
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+
+Model: 2xLiveActionV1_SPAN_490000.onnx by jcj83429
+Source: https://github.com/jcj83429/upscaling/tree/5d8cdd2e17750b64be39ccab3a8763d91128fe15/2xLiveActionV1_SPAN
+Source ONNX SHA-256: bfa72f3c6347076aed140d0836cee30c27ea434c047beeaf9466469483836ecc
+Packed model SHA-256: af3bd4d608c06adb4321c9d656a0552f22e9bd18cbc41f8421fc8cd7ededa4a2
+Adaptation: rearranged original fused convolution weights from OIHW to OHWI
+for NNAPI NHWC, constant 256x256 input tiles; final CRD pixel shuffle and clip
+are performed while packing output RGB. No retraining or synthetic weights.

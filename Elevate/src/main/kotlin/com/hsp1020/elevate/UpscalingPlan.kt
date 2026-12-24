@@ -22,7 +22,8 @@ internal enum class UpscalingMethod(val label: String, val description: String) 
     EWA("EWA", "Medium · EWA Lanczos Sharp provides natural-looking upscaling for movies and anime."),
     RAVU("RAVU", "Medium · Balanced detail enhancement with reduced halos around edges. Suitable for movies and anime."),
     FSRCNNX("FSRCNNX", "Heavy · High-quality detail reconstruction, particularly suitable for live-action movies."),
-    ANIME4K("Anime4K", "Variable · Restores anime line art and reduces blur and compression artifacts. GPU load varies by mode and quality.")
+    ANIME4K("Anime4K", "Variable · Restores anime line art and reduces blur and compression artifacts. GPU load varies by mode and quality."),
+    SPAN("SPAN", "Experimental · Live-action detail restoration using the device’s NNAPI accelerator. Bypasses on unsupported or slow hardware.")
 }
 internal data class UpscalingChoice(
     val method: UpscalingMethod,
@@ -115,7 +116,7 @@ internal object UpscalingPlan {
 
     fun build(input: UpscalingSize, display: UpscalingSize, choice: UpscalingChoice,
               read: (String) -> String): Plan {
-        if (choice.method == UpscalingMethod.NONE) return Plan(emptyList(), emptyList(), -1, input, input)
+        if (choice.method == UpscalingMethod.NONE || choice.method == UpscalingMethod.SPAN) return Plan(emptyList(), emptyList(), -1, input, input)
         val target = displayTarget(input, display)
         val canUpscale = target.width.toDouble() / input.width > 1.2 &&
             target.height.toDouble() / input.height > 1.2

@@ -29,6 +29,12 @@ internal class UpscalingAssets(private val resources: Resources) {
             Log.i("ElevateUpscaling", "SHADER_ASSET_OK name=$name bytes=${it.length}")
         }
     }
+    fun binary(name: String): ByteArray {
+        require(name in setOf("upscaling_span_model", "upscaling_span_nnapi"))
+        val id = resources.getIdentifier(name, "raw", "com.example")
+        require(id != 0) { "Missing $name" }
+        return resources.openRawResource(id).use { it.readBytes() }
+    }
     fun lut(asset: UpscalingPlan.StaticTexture): ByteBuffer {
         val id = resources.getIdentifier(asset.asset, "raw", "com.example")
         require(id != 0) { "Missing ${asset.asset}" }
@@ -52,7 +58,7 @@ internal class UpscalingEffect(
     override fun toGlShaderProgram(context: Context, useHdr: Boolean): GlShaderProgram {
         Log.i("ElevateUpscaling", "Creating GL shader program: ${choice.method}/${choice.mode}/${choice.quality}")
         return try {
-            Program(assets, choice, display, useHdr, status, onFirstFrame).also {
+            Program(context, assets, choice, display, useHdr, status, onFirstFrame).also {
                 Log.i("ElevateUpscaling", "Created GL shader program")
             }
         } catch (failure: LinkageError) {
@@ -66,6 +72,7 @@ internal class UpscalingEffect(
     override fun isNoOp(inputWidth: Int, inputHeight: Int): Boolean = false
 
     private class Program(
+        private val context: Context,
         private val assets: UpscalingAssets,
         private val choice: UpscalingChoice,
         private val display: () -> UpscalingSize,
@@ -83,6 +90,10 @@ internal class UpscalingEffect(
         private var copy: GlProgram? = null
         private var firstFrame = true
         private var configuredDisplay = UpscalingSize(0, 0)
+        private var span: SpanUpscaler? = null
+        private var spanReadTarget: Target? = null
+        private var spanOutputTexture = 0
+        private var spanOutputSize: UpscalingSize? = null
 
         override fun configure(inputWidth: Int, inputHeight: Int): Size {
             releaseChain()
@@ -99,6 +110,25 @@ internal class UpscalingEffect(
                 if (hdr || !isGles3()) {
                     status(if (hdr) "HDR bypass" else "GLES3 unavailable")
                     return Size(inputWidth, inputHeight)
+                }
+                if (choice.method == UpscalingMethod.SPAN) {
+                    val target = UpscalingPlan.displayTarget(input, configuredDisplay)
+                    if (target.width <= input.width || target.height <= input.height) {
+                        status("No upscale needed")
+                        return Size(inputWidth, inputHeight)
+                    }
+                    // Bound RGB readback/output buffers even on unusually large tracks.
+                    val max = IntArray(1)
+                    GLES20.glGetIntegerv(GLES20.GL_MAX_TEXTURE_SIZE, max, 0)
+                    if (input.width.toLong() * input.height > 1920L * 1080 ||
+                        input.width * 2L > max[0] || input.height * 2L > max[0] ||
+                        target.width > max[0] || target.height > max[0]) {
+                        status("SPAN resolution unsupported")
+                        return Size(inputWidth, inputHeight)
+                    }
+                    spanOutputSize = target
+                    span = SpanUpscaler(context, assets, input, status)
+                    return Size(target.width, target.height)
                 }
                 val candidate = UpscalingPlan.build(input, configuredDisplay, choice, assets::read)
                 Log.i(TAG, "SHADER_PLAN_OK passes=${candidate.passes.size} slots=${candidate.slots.size} result=${candidate.resultSize}")
@@ -199,13 +229,16 @@ internal class UpscalingEffect(
                 }
                 activePass = programs.size
                 val current = plan
-                val result = current?.resultSlot?.takeIf { it >= 0 }?.let { targets[it].texture } ?: inputTexId
-                val size = current?.output ?: input
+                val spanStartedAt = if (span != null) System.nanoTime() else 0L
+                val spanResult = drawSpan(inputTexId)
+                val result = spanResult ?: current?.resultSlot?.takeIf { it >= 0 }?.let { targets[it].texture } ?: inputTexId
+                val size = spanOutputSize ?: current?.output ?: input
                 GlUtil.focusFramebufferUsingCurrentContext(outputFbo[0], size.width, size.height)
                 checkNotNull(copy).apply {
                     use()
                     setSamplerTexIdUniform("uTex", result, 0)
-                    val source = current?.resultSize ?: input
+                    val source = if (spanResult != null) UpscalingSize(input.width * 2, input.height * 2)
+                        else current?.resultSize ?: input
                     setFloatsUniform("uOffset", floatArrayOf(
                         if (source.width > size.width) 0.25f / size.width else 0f,
                         if (source.height > size.height) 0.25f / size.height else 0f))
@@ -213,6 +246,10 @@ internal class UpscalingEffect(
                 }
                 GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
                 GlUtil.checkGlError()
+                if (spanResult != null) {
+                    span?.applied((System.nanoTime() - spanStartedAt) / 1_000_000.0, presentationTimeUs)
+                    if (span?.ready() != true) releaseSpanTextures()
+                }
                 if (firstFrame) {
                     firstFrame = false
                     if (current != null && current.passes.isNotEmpty()) {
@@ -232,11 +269,74 @@ internal class UpscalingEffect(
             }
         }
 
+        private fun drawSpan(inputTexId: Int): Int? {
+            val processor = span ?: return null
+            if (!processor.ready()) return null
+            try {
+                val target = spanReadTarget ?: run {
+                    val texture = GlUtil.createTexture(input.width, input.height, false)
+                    try {
+                        Target(texture, GlUtil.createFboForTexture(texture)).also { spanReadTarget = it }
+                    } catch (e: Exception) {
+                        GlUtil.deleteTexture(texture)
+                        throw e
+                    }
+                }
+                GlUtil.focusFramebufferUsingCurrentContext(target.framebuffer, input.width, input.height)
+                checkNotNull(copy).apply {
+                    use()
+                    setSamplerTexIdUniform("uTex", inputTexId, 0)
+                    setFloatsUniform("uOffset", floatArrayOf(0f, 0f))
+                    bindAttributesAndUniforms()
+                }
+                GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+                val buffer = processor.input().apply { clear() }
+                GLES20.glReadPixels(0, 0, input.width, input.height, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, buffer)
+                GlUtil.checkGlError()
+                if (!processor.process()) {
+                    releaseSpanTextures()
+                    return null
+                }
+                if (spanOutputTexture == 0) spanOutputTexture = GlUtil.createTexture(input.width * 2, input.height * 2, false)
+                GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, spanOutputTexture)
+                GLES20.glTexSubImage2D(GLES20.GL_TEXTURE_2D, 0, 0, 0, input.width * 2, input.height * 2,
+                    GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, processor.output().apply { clear() })
+                GlUtil.checkGlError()
+                return spanOutputTexture
+            } catch (e: Exception) {
+                processor.fail("SPAN NPU processing failed", "GL_TRANSFER_FAILED ${e.javaClass.simpleName}: ${e.message}")
+                releaseSpanTextures()
+                return null
+            } catch (e: OutOfMemoryError) {
+                processor.fail("SPAN memory unavailable", "GL_BUFFER_MEMORY_UNAVAILABLE")
+                releaseSpanTextures()
+                return null
+            } catch (e: LinkageError) {
+                processor.fail("SPAN NPU unavailable", "NATIVE_FRAME_FAILED ${e.javaClass.simpleName}")
+                releaseSpanTextures()
+                return null
+            }
+        }
+
+        private fun releaseSpanTextures() {
+            spanReadTarget?.let {
+                runCatching { GlUtil.deleteFbo(it.framebuffer) }
+                runCatching { GlUtil.deleteTexture(it.texture) }
+            }
+            spanReadTarget = null
+            if (spanOutputTexture != 0) runCatching { GlUtil.deleteTexture(spanOutputTexture) }
+            spanOutputTexture = 0
+        }
+
         private fun setQuad(program: GlProgram) {
             program.setBufferAttribute("aPosition", GlUtil.getNormalizedCoordinateBounds(), GlUtil.HOMOGENEOUS_COORDINATE_VECTOR_SIZE)
         }
 
         private fun releaseChain() {
+            span?.close()
+            span = null
+            spanOutputSize = null
+            releaseSpanTextures()
             plan = null
             programs.forEach { runCatching { it.program.delete() } }
             programs.clear()
