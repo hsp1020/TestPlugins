@@ -20,6 +20,7 @@ import android.util.Log
 import java.net.URI
 import java.net.URLDecoder
 import java.net.URLEncoder
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -39,6 +40,7 @@ class MovieKing : MainAPI() {
         private val domainMutex = Mutex()
         private const val PREFS_NAME = "MovieKing_Domain_Cache"
         private const val PREF_KEY = "current_domain"
+        private val homeWebDiagnosticStarted = AtomicBoolean(false)
 
         fun saveDomain(newDomain: String) {
             currentMainUrl = newDomain
@@ -70,9 +72,106 @@ class MovieKing : MainAPI() {
         Log.i("MovieKingTrace", "stage=$stage $details")
     }
 
+    private fun diagnosticTitle(title: String?): String =
+        title.orEmpty().take(100).replace(Regex("[\\p{Cntrl}]"), " ")
+
+    // One bounded observational WebView load for an empty catalog response.
+    // It does not export page data or authentication state to the HTTP client.
+    private fun startHomeWebDiagnostic(url: String) {
+        val context = CloudStreamApp.context ?: return
+        if (!homeWebDiagnosticStarted.compareAndSet(false, true)) return
+        val targetUrl = url
+        val handler = Handler(Looper.getMainLooper())
+        handler.post {
+            val startedAt = android.os.SystemClock.elapsedRealtime()
+            var webView: WebView? = null
+            var finished = false
+            var errorCount = 0
+            var snapshots = 0
+            val scheduled = mutableListOf<Runnable>()
+
+            fun finish() {
+                if (finished) return
+                finished = true
+                scheduled.forEach { handler.removeCallbacks(it) }
+                trace("WEB_DIAG_END", "host=${traceHost(webView?.url)} elapsedMs=${android.os.SystemClock.elapsedRealtime() - startedAt} snapshots=$snapshots")
+                runCatching { webView?.stopLoading() }
+                runCatching { webView?.destroy() }
+                webView = null
+            }
+
+            fun snapshot(reason: String) {
+                val view = webView ?: return
+                if (finished) return
+                val age = android.os.SystemClock.elapsedRealtime() - startedAt
+                val title = diagnosticTitle(view.title)
+                val host = traceHost(view.url)
+                try {
+                    view.evaluateJavascript(
+                        """(function(){var t=document.body?document.body.innerText:'';return JSON.stringify({ready:document.readyState,cards:document.querySelectorAll('.video-card').length,bodyLength:t.length,checking:/브라우저를 확인|잠시만 기다려|checking your browser|just a moment|please wait/i.test(t)});})()"""
+                    ) { result ->
+                        if (!finished) {
+                            snapshots++
+                            trace("WEB_DIAG_SNAPSHOT", "reason=$reason elapsedMs=$age host=$host title=$title result=${result?.take(250)}")
+                        }
+                    }
+                } catch (e: Exception) {
+                    trace("WEB_DIAG_JS_ERROR", "type=${e.javaClass.simpleName}")
+                }
+            }
+
+            fun later(delay: Long, task: () -> Unit) {
+                val runnable = Runnable { if (!finished) task() }
+                scheduled.add(runnable)
+                handler.postDelayed(runnable, delay)
+            }
+
+            trace("WEB_DIAG_START", "host=${traceHost(url)}")
+            try {
+                webView = WebView(context)
+                webView?.apply {
+                    settings.javaScriptEnabled = true
+                    settings.domStorageEnabled = true
+                    settings.mediaPlaybackRequiresUserGesture = true
+                    webViewClient = object : WebViewClient() {
+                        override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+                            trace("WEB_DIAG_PAGE_START", "host=${traceHost(url)}")
+                            super.onPageStarted(view, url, favicon)
+                        }
+                        override fun onPageFinished(view: WebView?, url: String?) {
+                            trace("WEB_DIAG_PAGE_FINISHED", "host=${traceHost(url)} title=${diagnosticTitle(view?.title)}")
+                            snapshot("page_finished")
+                            super.onPageFinished(view, url)
+                        }
+                        override fun onReceivedError(view: WebView?, request: WebResourceRequest?, error: WebResourceError?) {
+                            if (request?.isForMainFrame == true || errorCount++ < 8) {
+                                trace("WEB_DIAG_ERROR", "host=${traceHost(request?.url?.toString())} mainFrame=${request?.isForMainFrame} code=${error?.errorCode}")
+                            }
+                            super.onReceivedError(view, request, error)
+                        }
+                        override fun onReceivedHttpError(view: WebView?, request: WebResourceRequest?, errorResponse: WebResourceResponse?) {
+                            if (request?.isForMainFrame == true || errorCount++ < 8) {
+                                trace("WEB_DIAG_HTTP_ERROR", "host=${traceHost(request?.url?.toString())} mainFrame=${request?.isForMainFrame} code=${errorResponse?.statusCode}")
+                            }
+                            super.onReceivedHttpError(view, request, errorResponse)
+                        }
+                    }
+                    loadUrl(targetUrl)
+                }
+                listOf(3000L, 8000L, 13000L, 18000L, 24000L).forEach { delay ->
+                    later(delay) { snapshot("timer") }
+                }
+                later(25000L) { finish() }
+            } catch (e: Exception) {
+                trace("WEB_DIAG_CREATE_ERROR", "type=${e.javaClass.simpleName}")
+                finish()
+            }
+        }
+    }
+
     private fun traceResponse(stage: String, url: String, response: NiceResponse, startedAt: Long) {
         trace(stage, "host=${traceHost(url)} finalHost=${traceHost(response.url)} " +
-            "code=${response.code} success=${response.isSuccessful} " +
+            "code=${response.code} success=${response.isSuccessful} contentType=${response.headers["Content-Type"]} setCookie=${response.headers["Set-Cookie"] != null} " +
             "elapsedMs=${android.os.SystemClock.elapsedRealtime() - startedAt}")
     }
 
@@ -421,6 +520,12 @@ class MovieKing : MainAPI() {
             val cards = doc.select(".video-card")
             val list = cards.mapNotNull { it.toSearchResponse(request.name) }
             trace("HOME_RESULT", "page=$page section=${request.name} code=${res.code} cards=${cards.size} items=${list.size}")
+            if (res.isSuccessful && cards.isEmpty()) {
+                val visibleText = doc.body()?.text().orEmpty()
+                val checking = Regex("브라우저를 확인|잠시만 기다려|checking your browser|just a moment|please wait", RegexOption.IGNORE_CASE).containsMatchIn(visibleText)
+                trace("HOME_EMPTY_HTML", "section=${request.name} title=${diagnosticTitle(doc.title())} htmlLength=${res.text.length} bodyLength=${visibleText.length} checking=$checking")
+                startHomeWebDiagnostic(url)
+            }
             newHomePageResponse(request.name, list, hasNext = list.isNotEmpty())
         } catch (e: Exception) {
             if (e is CancellationException) throw e
