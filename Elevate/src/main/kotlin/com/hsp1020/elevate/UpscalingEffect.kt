@@ -94,6 +94,7 @@ internal class UpscalingEffect(
         private var quickSrNetReadTarget: Target? = null
         private var quickSrNetOutputTexture = 0
         private var quickSrNetOutputSize: UpscalingSize? = null
+        private var quickSrNetTimingReported = false
 
         override fun configure(inputWidth: Int, inputHeight: Int): Size {
             releaseChain()
@@ -272,6 +273,8 @@ internal class UpscalingEffect(
         private fun drawQuickSrNet(inputTexId: Int): Int? {
             val processor = quickSrNet ?: return null
             if (!processor.ready()) return null
+            val stageStart = System.nanoTime()
+            val reportTiming = !quickSrNetTimingReported
             try {
                 val target = quickSrNetReadTarget ?: run {
                     val texture = GlUtil.createTexture(input.width, input.height, false)
@@ -291,17 +294,27 @@ internal class UpscalingEffect(
                 }
                 GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
                 val buffer = processor.input().apply { clear() }
+                val readStartedAt = System.nanoTime()
                 GLES20.glReadPixels(0, 0, input.width, input.height, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, buffer)
                 GlUtil.checkGlError()
+                val readMs = (System.nanoTime() - readStartedAt) / 1_000_000.0
+                val nativeStartedAt = System.nanoTime()
                 if (!processor.process()) {
+                    Log.w("ElevateQuickSRNet", "GL_TIMING success=false setupMs=${(readStartedAt - stageStart) / 1_000_000.0} readbackMs=$readMs nativeMs=${(System.nanoTime() - nativeStartedAt) / 1_000_000.0}")
                     releaseQuickSrNetTextures()
                     return null
                 }
+                val nativeMs = (System.nanoTime() - nativeStartedAt) / 1_000_000.0
+                val uploadStartedAt = System.nanoTime()
                 if (quickSrNetOutputTexture == 0) quickSrNetOutputTexture = GlUtil.createTexture(input.width * 2, input.height * 2, false)
                 GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, quickSrNetOutputTexture)
                 GLES20.glTexSubImage2D(GLES20.GL_TEXTURE_2D, 0, 0, 0, input.width * 2, input.height * 2,
                     GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, processor.output().apply { clear() })
                 GlUtil.checkGlError()
+                if (reportTiming) {
+                    quickSrNetTimingReported = true
+                    Log.i("ElevateQuickSRNet", "GL_TIMING success=true setupMs=${(readStartedAt - stageStart) / 1_000_000.0} readbackMs=$readMs nativeMs=$nativeMs uploadMs=${(System.nanoTime() - uploadStartedAt) / 1_000_000.0}")
+                }
                 return quickSrNetOutputTexture
             } catch (e: Exception) {
                 processor.fail("QuickSRNet NPU processing failed", "GL_TRANSFER_FAILED ${e.javaClass.simpleName}: ${e.message}")
@@ -336,6 +349,7 @@ internal class UpscalingEffect(
             quickSrNet?.close()
             quickSrNet = null
             quickSrNetOutputSize = null
+            quickSrNetTimingReported = false
             releaseQuickSrNetTextures()
             plan = null
             programs.forEach { runCatching { it.program.delete() } }

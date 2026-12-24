@@ -206,9 +206,21 @@ internal class QuickSrNetUpscaler(
                 }
                 val estimate = QuickSrNetNative.estimateMs(created, size.width, size.height)
                 Log.i(TAG, "PREFLIGHT model=QuickSRNet-Small backend=$backend input=$size estimatedFrameMs=$estimate budgetMs=32")
+                // Allocate direct RGBA buffers off the GL thread only after preflight passes.
+                // Publish both together with the handle; playback never sees a partial setup.
+                val viable = estimate.isFinite() && estimate <= 32.0
+                val allocationStart = System.nanoTime()
+                if (synchronized(lock) { closed }) return@execute
+                val preparedInput = if (viable) ByteBuffer.allocateDirect(size.width * size.height * 4)
+                    .order(ByteOrder.nativeOrder()) else null
+                val preparedOutput = if (viable) ByteBuffer.allocateDirect(size.width * size.height * 16)
+                    .order(ByteOrder.nativeOrder()) else null
+                if (viable) Log.i(TAG, "BUFFER_READY inputBytes=${preparedInput?.capacity()} outputBytes=${preparedOutput?.capacity()} allocationMs=${(System.nanoTime() - allocationStart) / 1_000_000.0}")
                 synchronized(lock) {
                     if (!closed) {
-                        if (estimate.isFinite() && estimate <= 32.0) {
+                        if (viable) {
+                            inputBuffer = preparedInput
+                            outputBuffer = preparedOutput
                             handle = created
                             created = 0
                             status("Processing first frame")

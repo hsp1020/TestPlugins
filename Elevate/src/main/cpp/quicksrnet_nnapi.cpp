@@ -15,6 +15,7 @@
 #include <string>
 #include <vector>
 #include "quicksrnet_qnn.h"
+#include "quicksrnet_pixels.h"
 
 namespace {
 constexpr unsigned T=512, M=4, CORE=T-2*M;
@@ -30,6 +31,7 @@ struct Session {
     std::vector<uint8_t> input;
     std::vector<uint8_t> output;
     double tileMs=0;
+    uint32_t frames=0;
     std::unique_ptr<QnnImageSession> qnn;
     ~Session(){ if(compilation)ANeuralNetworksCompilation_free(compilation); if(model)ANeuralNetworksModel_free(model); }
     std::vector<uint8_t>& inputBytes(){return qnn?qnn->inputBytes():input;}
@@ -228,42 +230,53 @@ Java_com_hsp1020_elevate_QuickSrNetNative_process(JNIEnv* env,jobject,jlong hand
        env->GetDirectBufferCapacity(srcBuf)<int64_t(w)*h*4||
        env->GetDirectBufferCapacity(dstBuf)<int64_t(w)*h*16)return -1;
     const auto start=Clock::now();
+    const uint32_t frame=++s->frames;
+    double packMs=0,runMs=0,unpackMs=0;
+    unsigned ran=0,completed=0;
+    const bool trace=frame<=3||frame%60==0;
+    auto report=[&](int code,const char* stage){
+        if(trace||code!=0)__android_log_print(code?ANDROID_LOG_WARN:ANDROID_LOG_INFO,"ElevateQuickSRNet",
+            "FRAME_TIMING frame=%u code=%d stage=%s tiles=%u/%u ran=%u packMs=%.2f npuMs=%.2f unpackMs=%.2f totalMs=%.2f",
+            frame,code,stage,completed,tiles(w,h),ran,packMs,runMs,unpackMs,elapsed(start));
+        return code;
+    };
     try{
         auto& pixelsIn=s->inputBytes();
         const auto& pixelsOut=s->outputBytes();
         const bool planar=bool(s->qnn);
         constexpr size_t plane=size_t(T)*T;
         for(int y0=0;y0<h;y0+=CORE)for(int x0=0;x0<w;x0+=CORE){
-            int sx=std::clamp(x0-int(M),0,std::max(0,w-int(T)));
-            int sy=std::clamp(y0-int(M),0,std::max(0,h-int(T)));
-            // glReadPixels and texture upload use bottom-up rows; model uses top-down RGB.
-            // Feed the backend's native layout directly (QNN NCHW, NNAPI NHWC);
-            // no secondary RGB transposes or float conversion.
+            const int sx=std::clamp(x0-int(M),0,std::max(0,w-int(T)));
+            const int sy=std::clamp(y0-int(M),0,std::max(0,h-int(T)));
+            const int columns=std::min(int(T),w-sx),rows=std::min(int(T),h-sy);
+            const auto packStart=Clock::now();
             if(w<int(T)||h<int(T))std::fill(pixelsIn.begin(),pixelsIn.end(),uint8_t(0));
-            for(int y=0;y<int(T)&&sy+y<h;y++)for(int x=0;x<int(T)&&sx+x<w;x++){
-                auto p=src+(size_t(h-1-(sy+y))*w+sx+x)*4;
-                const size_t pixel=size_t(y)*T+x;
-                for(int c=0;c<3;c++)pixelsIn[planar?size_t(c)*plane+pixel:pixel*3+c]=p[c];
+            for(int y=0;y<rows;++y){
+                const auto* rgba=src+(size_t(h-1-(sy+y))*w+sx)*4;
+                quicksrnet_pixels::packRow(rgba,pixelsIn.data(),size_t(y)*T,plane,columns,planar);
             }
-            s->run();
-            if(elapsed(start)>40.)return 1; // Abandon rather than stall the playback queue.
-            for(int y=y0;y<std::min(h,y0+int(CORE));y++)for(int x=x0;x<std::min(w,x0+int(CORE));x++){
-                const size_t pixel=size_t(y-sy)*T+x-sx;
-                // The PyTorch ONNX graph has CRD pixel shuffle: c*4+dy*2+dx.
-                for(int dy=0;dy<2;dy++)for(int dx=0;dx<2;dx++){
-                    auto q=dst+(size_t(2*h-1-(2*y+dy))*2*w+2*x+dx)*4;
-                    for(int c=0;c<3;c++){
-                        const size_t channel=c*4+dy*2+dx;
-                        q[c]=pixelsOut[planar?channel*plane+pixel:pixel*12+channel];
-                    }
-                    q[3]=255;
-                }
+            const double tilePack=elapsed(packStart);packMs+=tilePack;
+            if(elapsed(start)>40.)return report(1,"pack");
+            const auto runStart=Clock::now();
+            s->run();++ran;
+            const double tileRun=elapsed(runStart);runMs+=tileRun;
+            if(elapsed(start)>40.)return report(1,"npu");
+            const auto unpackStart=Clock::now();
+            const int x1=std::min(w,x0+int(CORE)),y1=std::min(h,y0+int(CORE));
+            for(int y=y0;y<y1;++y){
+                auto* top=dst+(size_t(2*h-1-2*y)*2*w+2*x0)*4;
+                auto* bottom=top-size_t(2*w)*4;
+                quicksrnet_pixels::unpackRow(pixelsOut.data(),top,bottom,
+                    size_t(y-sy)*T+x0-sx,plane,x1-x0,planar);
             }
-            if(elapsed(start)>40.)return 1;
+            const double tileUnpack=elapsed(unpackStart);unpackMs+=tileUnpack;++completed;
+            if(frame==1)__android_log_print(ANDROID_LOG_INFO,"ElevateQuickSRNet",
+                "TILE_TIMING index=%u/%u packMs=%.2f npuMs=%.2f unpackMs=%.2f",completed,tiles(w,h),tilePack,tileRun,tileUnpack);
+            if(elapsed(start)>40.)return report(1,"unpack");
         }
-        return 0;
+        return report(0,"complete");
     }catch(const std::exception& e){
-        __android_log_print(ANDROID_LOG_WARN,"ElevateQuickSRNet","INFERENCE_ERROR %s",e.what());return -3;
+        __android_log_print(ANDROID_LOG_WARN,"ElevateQuickSRNet","INFERENCE_ERROR %s",e.what());return report(-3,"exception");
     }
 }
 extern "C" JNIEXPORT void JNICALL

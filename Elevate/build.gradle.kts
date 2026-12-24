@@ -82,6 +82,7 @@ val quickSrNetNativeSource = layout.projectDirectory.file("src/main/cpp/quicksrn
 val compileQuickSrNetNative by tasks.registering(Exec::class) {
     inputs.file(quickSrNetNativeSource)
     inputs.file(layout.projectDirectory.file("src/main/cpp/quicksrnet_qnn.h"))
+    inputs.file(layout.projectDirectory.file("src/main/cpp/quicksrnet_pixels.h"))
     inputs.dir(layout.projectDirectory.dir("src/main/cpp/ort"))
     inputs.property("ndkVersion", quickSrNetNdkVersion)
     val output = quickSrNetNativeRes.map { it.file("raw/upscaling_quicksrnet_nnapi.so") }
