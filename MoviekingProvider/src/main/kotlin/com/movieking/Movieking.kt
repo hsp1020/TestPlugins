@@ -15,9 +15,7 @@ import android.webkit.CookieManager
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.webkit.WebResourceRequest
-import android.webkit.WebResourceResponse
 import android.webkit.WebResourceError
-import android.graphics.Bitmap
 import android.util.Log
 import java.net.URI
 import java.net.URLDecoder
@@ -74,6 +72,22 @@ class MovieKing : MainAPI() {
         data class Success(val page: FetchedPage) : SessionResult()
         object ChallengeStuck : SessionResult()
         object LoadFailed : SessionResult()
+    }
+
+    // evaluateJavascript wraps the JS return value in JSON quotes when the JS
+    // returns a string (e.g. JSON.stringify(...)). If it returns an object,
+    // evaluateJavascript returns the object JSON directly. Handle both.
+    private fun parseJsJsonObject(raw: String?): JSONObject? {
+        if (raw == null) return null
+        return try {
+            when (val parsed = JSONTokener(raw).nextValue()) {
+                is JSONObject -> parsed
+                is String -> JSONObject(parsed)
+                else -> null
+            }
+        } catch (e: Exception) {
+            null
+        }
     }
 
     private inner class WebViewSession {
@@ -163,11 +177,11 @@ class MovieKing : MainAPI() {
                                                     hasContent: hasContent
                                                 });
                                             })()"""
-                                        ) { json ->
+                                        ) { jsonRaw ->
                                             if (completed || !cont.isActive) return@evaluateJavascript
-                                            val obj = try { JSONObject(json) } catch (e: Exception) { null }
+                                            val obj = parseJsJsonObject(jsonRaw)
                                             if (obj == null) {
-                                                trace("WEB_POLL_ERR", "raw=${json?.take(200)}")
+                                                trace("WEB_POLL_ERR", "raw=${jsonRaw?.take(200)}")
                                                 handler.postDelayed(this, 750L)
                                                 return@evaluateJavascript
                                             }
@@ -176,7 +190,7 @@ class MovieKing : MainAPI() {
                                             val bodyLen = obj.optInt("bodyLen")
                                             val cards = obj.optInt("cards")
                                             val hasDetail = obj.optBoolean("hasDetail")
-                                            trace("WEB_POLL", "checking=$checking hasContent=$hasContent cards=$cards hasDetail=$hasDetail bodyLen=$bodyLen")
+                                            trace("WEB_POLL_OK", "checking=$checking hasContent=$hasContent cards=$cards hasDetail=$hasDetail bodyLen=$bodyLen")
                                             if (!checking && hasContent) {
                                                 extractHtmlAndFinish()
                                             } else {
@@ -224,7 +238,6 @@ class MovieKing : MainAPI() {
                         return@withContext result
                     }
 
-                    // 타임아웃 → 폴백: checking이 false면 현재 HTML이라도 회수 시도
                     trace("WEB_TIMEOUT", "host=${traceHost(url)} elapsedMs=$elapsed")
                     val fallback = withTimeoutOrNull(3000L) {
                         suspendCancellableCoroutine<SessionResult> { cont2 ->
@@ -235,10 +248,16 @@ class MovieKing : MainAPI() {
                                         var checking = /브라우저를 확인|잠시만 기다려/i.test(t);
                                         return JSON.stringify({checking: checking, bodyLen: t.length});
                                     })()"""
-                                ) { json ->
+                                ) { jsonRaw ->
                                     if (!cont2.isActive) return@evaluateJavascript
-                                    val obj = try { JSONObject(json) } catch (e: Exception) { null }
-                                    if (obj == null || obj.optBoolean("checking")) {
+                                    val obj = parseJsJsonObject(jsonRaw)
+                                    if (obj == null) {
+                                        trace("WEB_FALLBACK_PARSE_ERR", "raw=${jsonRaw?.take(200)}")
+                                        if (cont2.isActive) cont2.resume(SessionResult.ChallengeStuck)
+                                        return@evaluateJavascript
+                                    }
+                                    if (obj.optBoolean("checking")) {
+                                        trace("WEB_FALLBACK_STILL_CHALLENGE", "bodyLen=${obj.optInt("bodyLen")}")
                                         if (cont2.isActive) cont2.resume(SessionResult.ChallengeStuck)
                                         return@evaluateJavascript
                                     }
@@ -369,7 +388,6 @@ class MovieKing : MainAPI() {
     }
 
     private val titleRegex = Regex("""\s*\(\d{4}\).*""")
-    private val tagCleanRegex = Regex("""\s*(한국|해외)?영화\s*\(?\d{4}\)?.*""")
 
     override val mainPage = mainPageOf(
         "/video/%EC%98%81%ED%99%94" to "영화",
