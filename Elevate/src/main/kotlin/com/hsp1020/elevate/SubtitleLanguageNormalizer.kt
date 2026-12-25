@@ -776,7 +776,9 @@ internal class SubtitleLanguageNormalizer(private val application: Application,
                         val rank = subtitlePriority(rankRows[index], ranks)
                         SubtitleDiagnostics.log("DL_SORT_INPUT", "index=$originalIndex rank=$rank localized=${picker.enabled} label=[${SubtitleDiagnostics.dlText(language)}] ${SubtitleDiagnostics.dlRow(sub)}")
                         val detail = externalDetail(context, sub)
-                        val title = "$language ${number + 1}" +
+                        val title = if (localImportDetail(context, sub) != null && detail == language)
+                            "${number + 1}($detail)"
+                        else "$language ${number + 1}" +
                             (detail?.takeIf { it.isNotBlank() }?.let { "(${displayName(it)})" } ?: "")
                         add(SubtitleChoice(sub, title, originalIndex))
                     }
@@ -805,7 +807,22 @@ internal class SubtitleLanguageNormalizer(private val application: Application,
         private val numberedDownloadedDetail = Regex("""^\d+\s*\((.*)\)$""")
         private val descriptionStart = Regex("""\s+(?=\(|\[)|\s+[—–-]\s+|\s+\|\s+""")
 
+        private fun localImportDetail(context: Context, sub: SubtitleData): String? {
+            ElevateSubtitleCacheHook.localPackLabel(context, sub.url)?.let { return displayName(it) }
+            // A local import can still play without a verified episode ID.
+            // Its temporary cache URI is not the filename the user selected.
+            if (sub.origin == SubtitleOrigin.DOWNLOADED_FILE && sub.url.startsWith("file://")) {
+                val path = Uri.parse(sub.url).path?.let { java.io.File(it) }
+                if (path != null && path.parentFile == java.io.File(context.cacheDir, LocalSubtitleImport.CACHE_DIRECTORY) &&
+                    LocalSubtitleImport.payloadExtension(path.name) != null) {
+                    return displayName(sub.originalName)
+                }
+            }
+            return null
+        }
+
         internal fun externalDetail(context: Context, sub: SubtitleData): String? {
+            localImportDetail(context, sub)?.let { return it }
             val cachedProvider = ElevateSubtitleCacheHook.onlineInfo(context, sub.url)?.detail()
                 ?: stremioDetailCache()?.get(sub.url)?.takeIf { it.isNotBlank() }
             val raw = displayName(sub.originalName).trim()
@@ -944,19 +961,20 @@ internal class SubtitleLanguageNormalizer(private val application: Application,
         @Suppress("UNCHECKED_CAST")
         val source = (options.getTag(R.id.sort_subtitles_options) as? ArrayAdapter<Spanned>)
             ?: (options.adapter as? ArrayAdapter<Spanned>) ?: return
-        val detail = if (item.origin == SubtitleOrigin.URL)
+        val localDetail = localImportDetail(dialog.context, item)
+        val detail = localDetail ?: if (item.origin == SubtitleOrigin.URL)
             stremioSubtitleDetail(item.url)?.takeIf { it.isNotBlank() } else null
         val text = if (item.origin == SubtitleOrigin.EMBEDDED_IN_VIDEO) {
             embeddedOptionLabel(dialog, item, 1)
         } else {
-            val label = item.nameSuffix.ifBlank { "1" }
+            val label = if (localDetail != null) "1" else item.nameSuffix.ifBlank { "1" }
             if (detail != null) "$label($detail)" else label
         }
         if (source.count != 1 || source.getItem(0) !== singleOptionItem ||
             singleOptionItem.toString() != text) {
             clearSingleOption()
             if (source.count != 0) return
-            val entry = text.html()
+            val entry = (if (localDetail != null) android.text.TextUtils.htmlEncode(text) else text).html()
             source.add(entry)
             singleOptionAdapter = source
             singleOptionItem = entry
@@ -988,7 +1006,8 @@ internal class SubtitleLanguageNormalizer(private val application: Application,
         // StremioC decorates its reordered native option rows; avoid editing that adapter twice.
         if (ElevateHostAccess.isStremio(model?.state?.generatorState?.response?.apiName)) return
         val ordered = nativeOptions(group)
-        if (ordered.size < 2 || group.none { it.origin == SubtitleOrigin.EMBEDDED_IN_VIDEO }) return
+        if (ordered.size < 2 || group.none { it.origin == SubtitleOrigin.EMBEDDED_IN_VIDEO ||
+                ElevateSubtitleCacheHook.isLocalPack(it.url) }) return
         @Suppress("UNCHECKED_CAST")
         val source = (options.getTag(R.id.sort_subtitles_options) as? ArrayAdapter<Spanned>)
             ?: (options.adapter as? ArrayAdapter<Spanned>) ?: return
@@ -999,7 +1018,11 @@ internal class SubtitleLanguageNormalizer(private val application: Application,
             labels.add(when (sub.origin) {
                 SubtitleOrigin.EMBEDDED_IN_VIDEO -> embeddedOptionLabel(dialog, sub, index + 1).html()
                 // Preserve native online detail; StremioC decorates its own URL rows.
-                SubtitleOrigin.URL -> existing
+                SubtitleOrigin.URL -> if (ElevateSubtitleCacheHook.isLocalPack(sub.url))
+                    externalDetail(dialog.context, sub)?.let {
+                        "${index + 1}(${android.text.TextUtils.htmlEncode(it)})".html()
+                    } ?: existing
+                    else existing
                 else -> existing
             })
         }

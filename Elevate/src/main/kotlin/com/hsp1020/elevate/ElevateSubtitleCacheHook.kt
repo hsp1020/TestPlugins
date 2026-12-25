@@ -366,6 +366,16 @@ internal object ElevateSubtitleCacheHook {
     private fun localPackFile(ctx: Context, meta: JSONObject): File? =
         LocalSubtitleImport.cachedFile(File(ctx.cacheDir, LocalSubtitleImport.CACHE_DIRECTORY), meta.optString("file"))
 
+    // The original filename is already stored in the shared episode index.
+    // Do not derive it from the content-addressed payload or numbered UI row.
+    fun localPackLabel(ctx: Context, url: String): String? {
+        if (!isLocalPack(url)) return null
+        return runCatching {
+            index(ctx).getString(url.removePrefix(LOCAL), null)?.let { JSONObject(it).optString("target") }
+                ?.takeIf { it.isNotBlank() }
+        }.getOrNull()
+    }
+
     fun localPackExtension(ctx: Context, url: String): String? =
         if (isLocalPack(url)) localTrack(ctx, url)?.url?.let { Uri.parse(it).lastPathSegment }
             ?.let(LocalSubtitleImport::payloadExtension) else null

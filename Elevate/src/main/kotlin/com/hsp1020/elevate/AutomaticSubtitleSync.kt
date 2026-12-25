@@ -4,6 +4,12 @@ import kotlin.math.abs
 import kotlin.math.roundToLong
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import java.security.MessageDigest
+import java.nio.ByteBuffer
 
 /** Match dialogue onsets only. A split or merged line can skip either side without
  * changing the alignment of subsequent lines. Times are always source milliseconds. */
@@ -16,6 +22,53 @@ internal object AutomaticSubtitleSync {
 
     class Fit(val rate: Double, val score: Double, val shifts: LongArray) {
         fun time(t: Long, index: Int) = (t * rate).roundToLong() + shifts[index]
+    }
+
+    // Version the fitting algorithm, not the subtitle URL. Identical cue
+    // timestamps and reference tracks fully determine the same fit.
+    internal fun cacheKey(raw: LongArray, refs: List<ElevateHostAccess.SyncTrack>): String {
+        val hash = MessageDigest.getInstance("SHA-256")
+        val buffer = ByteBuffer.allocate(8)
+        fun add(value: Long) {
+            buffer.clear()
+            buffer.putLong(value)
+            hash.update(buffer.array())
+        }
+        fun times(values: LongArray) {
+            add(values.size.toLong())
+            values.forEach(::add)
+        }
+        add(1L)
+        times(raw)
+        add(refs.size.toLong())
+        for (ref in refs) {
+            add(ref.id.toLong())
+            add(if (ref.info.sdh) 1 else 0)
+            add(if (ref.info.forced) 1 else 0)
+            times(ref.starts)
+        }
+        return hash.digest().joinToString("") { "%02x".format(it.toInt() and 0xff) }
+    }
+
+    internal fun encodeFit(track: ElevateHostAccess.SyncTrack, fit: Fit): String =
+        listOf(track.id, fit.rate, fit.score, fit.shifts.joinToString(",")).joinToString("\n")
+
+    internal fun decodeFit(body: String, raw: LongArray, refs: List<ElevateHostAccess.SyncTrack>):
+        Pair<ElevateHostAccess.SyncTrack, Fit>? {
+        val lines = body.split('\n')
+        if (lines.size != 4) return null
+        val id = lines[0].toIntOrNull() ?: return null
+        val ref = refs.singleOrNull { it.id == id } ?: return null
+        val rate = lines[1].toDoubleOrNull()?.takeIf { value -> rates.any { it == value } } ?: return null
+        val score = lines[2].toDoubleOrNull()?.takeIf { it.isFinite() && it in 0.0..3.0 } ?: return null
+        val parts = lines[3].split(',')
+        if (parts.size != raw.size) return null
+        val shifts = LongArray(parts.size) { i ->
+            parts[i].toLongOrNull()?.takeIf { it in -2L * RANGE..2L * RANGE } ?: return null
+        }
+        val fit = Fit(rate, score, shifts)
+        if ((1 until raw.size).any { fit.time(raw[it], it) < fit.time(raw[it - 1], it - 1) }) return null
+        return ref to fit
     }
 
     // Ignore stacked typesetting/karaoke when voting, then map every styled cue.
@@ -133,22 +186,38 @@ internal object AutomaticSubtitleSync {
         for (tier in 0..2) {
             val candidates = groups.filter { it.tier == tier && it.track.id !in rejected }
             val fits = mutableListOf<Pair<Candidate, Fit>>()
-            for ((index, candidate) in candidates.withIndex()) {
-                context.ensureActive()
-                val track = candidate.track
-                val fit = alignPrepared(raw, target, track.onsets) { reason ->
-                    trace("track=${track.id} rejected=$reason")
-                } ?: continue
-                trace("track=${track.id} tier=$tier sdh=${track.info.sdh} score=${fit.score} rate=${fit.rate}")
-                fits += candidate to fit
-                // Only skip remaining comparisons when their onsets corroborate a strong fit.
-                // Cheaply confirm the mapped target against every untested source first.
-                if (fit.score >= .90 && index < candidates.lastIndex && !track.info.sdh) {
-                    val mapped = onsets(LongArray(raw.size) { fit.time(raw[it], it) })
-                    if ((index + 1..candidates.lastIndex).all { i ->
-                            context.ensureActive()
-                            sameSource(mapped, candidates[i].track.onsets)
-                        }) break
+            // Every fit owns its scratch arrays. Keep ranking and early-exit
+            // decisions in original candidate order, independent of job completion order.
+            val cpu = Runtime.getRuntime().availableProcessors().coerceAtLeast(1)
+            val parallelism = (cpu - 1).coerceAtLeast(1).coerceAtMost(candidates.size.coerceAtLeast(1))
+            trace("tier=$tier candidates=${candidates.size} cpu=$cpu parallelism=$parallelism")
+            scan@ for (batch in candidates.indices.chunked(parallelism)) {
+                val results = coroutineScope {
+                    batch.map { index ->
+                        async(Dispatchers.Default) {
+                            val candidate = candidates[index]
+                            val track = candidate.track
+                            alignPrepared(raw, target, track.onsets) { reason ->
+                                trace("track=${track.id} rejected=$reason")
+                            }
+                        }
+                    }.awaitAll()
+                }
+                for ((index, fit) in batch.zip(results)) {
+                    context.ensureActive()
+                    if (fit == null) continue
+                    val candidate = candidates[index]
+                    val track = candidate.track
+                    trace("track=${track.id} tier=$tier sdh=${track.info.sdh} score=${fit.score} rate=${fit.rate}")
+                    fits += candidate to fit
+                    // Same confidence/consensus rule as the sequential implementation.
+                    if (fit.score >= .90 && index < candidates.lastIndex && !track.info.sdh) {
+                        val mapped = onsets(LongArray(raw.size) { fit.time(raw[it], it) })
+                        if ((index + 1..candidates.lastIndex).all { i ->
+                                context.ensureActive()
+                                sameSource(mapped, candidates[i].track.onsets)
+                            }) break@scan
+                    }
                 }
             }
             if (fits.isEmpty()) continue

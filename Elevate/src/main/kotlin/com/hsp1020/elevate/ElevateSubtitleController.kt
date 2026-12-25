@@ -478,7 +478,24 @@ internal class ElevateSubtitleController(
                 val starts = LongArray(raw.cues.size) { raw.cues[it].startTimeMs }
                 suspend fun choose(candidates: List<ElevateHostAccess.SyncTrack>) =
                     kotlinx.coroutines.withContext(Dispatchers.Default) {
-                        AutomaticSubtitleSync.choose(starts, candidates) { trace("TRACK", it) }
+                        if (candidates.isEmpty()) return@withContext null
+                        val cacheKey = AutomaticSubtitleSync.cacheKey(starts, candidates)
+                        val savedFit = ElevateMetadataDiskCache.read("subtitle_sync", cacheKey)
+                            ?.let { AutomaticSubtitleSync.decodeFit(it.body, starts, candidates) }
+                        if (savedFit != null) {
+                            trace("CACHE_HIT", "track=${savedFit.first.id} score=${savedFit.second.score}")
+                            savedFit
+                        } else {
+                            trace("CACHE_MISS", "tracks=${candidates.size}")
+                            AutomaticSubtitleSync.choose(starts, candidates) { trace("TRACK", it) }?.also { (ref, fit) ->
+                                val body = AutomaticSubtitleSync.encodeFit(ref, fit)
+                                ElevateMetadataDiskCache.write("subtitle_sync", cacheKey, body,
+                                    ElevateSubtitleTranslation.CACHE_TTL_MS)
+                                val saved = ElevateMetadataDiskCache.read("subtitle_sync", cacheKey)?.body == body
+                                trace(if (saved) "CACHE_SAVE" else "CACHE_SAVE_FAILED",
+                                    "track=${ref.id} score=${fit.score}")
+                            }
+                        }
                     }
                 var match = if (refs.isNotEmpty()) choose(refs) else null
                 // TTML sample times identify documents, not actual dialogue. Read
