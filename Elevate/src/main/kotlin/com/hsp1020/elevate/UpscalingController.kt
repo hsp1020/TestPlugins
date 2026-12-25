@@ -292,296 +292,229 @@ internal class UpscalingController(private val application: Application, private
             // Every control is inflated from the host's existing speed dialog.
             data class NativeParts(val root: LinearLayout, val label: TextView, val row: LinearLayout,
                                    val buttons: List<MaterialButton>)
-            fun nativeParts(count: Int = 3): NativeParts? = runCatching {
+            fun nativeParts(): NativeParts? = runCatching {
                 val body = LayoutInflater.from(act).inflate(R.layout.speed_dialog, LinearLayout(act), false) as LinearLayout
                 val label = body.findViewById<TextView>(R.id.speed_text)
                 val row = body.findViewById<MaterialButton>(R.id.speed_25).parent as LinearLayout
-                val buttons = (0 until row.childCount).mapNotNull { row.getChildAt(it) as? MaterialButton }.toMutableList()
-                val nativeCount = buttons.size
-                while (count > buttons.size) {
-                    val extraBody = LayoutInflater.from(act).inflate(R.layout.speed_dialog, null, false)
-                    val extra = extraBody.findViewById<MaterialButton>(R.id.speed_25)
-                    (extra.parent as LinearLayout).removeView(extra)
-                    row.addView(extra)
-                    buttons += extra
-                }
-                require(buttons.size >= count) { "Required $count buttons, got ${buttons.size}" }
-                Log.d("ElevateUpscaling", "DIALOG_NATIVE_ROW original=$nativeCount requested=$count available=${buttons.size}")
-                buttons.drop(count).forEach(row::removeView)
+                val buttons = (0 until row.childCount).mapNotNull { row.getChildAt(it) as? MaterialButton }
+                require(buttons.size >= 3) { "Native speed row needs three buttons" }
+                buttons.drop(3).forEach(row::removeView)
                 body.removeAllViews()
-                NativeParts(body, label, row, buttons.take(count))
+                NativeParts(body, label, row, buttons.take(3))
             }.getOrElse {
                 Log.e("ElevateUpscaling", "Native speed layout unavailable", it)
                 null
             }
-            data class DialogContent(
-                val body: LinearLayout,
-                val methodButtons: Map<UpscalingMethod, MaterialButton>,
-                val buttonRows: List<List<MaterialButton>>,
-                val methodRowSizes: List<Int>,
-                val modeRowSizes: List<Int>,
-                val refresh: () -> Unit,
-                val expandedHeight: (Int, Int) -> Int
-            )
-            var refreshPopup: () -> Unit = {}
-            fun buildContent(compact: Boolean, measurement: Boolean = false): DialogContent? {
-                val methodGroups = UpscalingMethod.entries.toList().chunked(if (compact) 5 else 3)
-                val methodParts = methodGroups.map { nativeParts(it.size) ?: return null }
-                val modeGroups = Anime4KMode.entries.toList().chunked(if (compact) 6 else 3)
-                val modeParts = modeGroups.map { nativeParts(it.size) ?: return null }
-                val modeFirst = modeParts.first()
-                val quality = nativeParts() ?: return null
-                val methodInfo = nativeParts()?.label ?: return null
-                val modeInfo = nativeParts()?.label ?: return null
-                methodInfo.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-                modeInfo.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-                val body = methodParts.first().root
-                val title = methodParts.first().label
-                val titleBottomMargin = (title.layoutParams as LinearLayout.LayoutParams).bottomMargin
-                val methodButtons = linkedMapOf<UpscalingMethod, MaterialButton>()
-                val animeViews = listOf(modeFirst.label, modeInfo) + modeParts.map { it.row } + listOf(quality.row)
-                var probeMode = Anime4KMode.A
-                fun refresh() {
-                    val selected = if (measurement)
-                        UpscalingChoice(UpscalingMethod.ANIME4K, probeMode, Anime4KQuality.BALANCED)
-                    else effectiveChoice()
-                    val status = if (measurement) "Active" else bridge?.status ?: fallbackReason ?: "Reopen video to apply"
-                    title.text = when {
-                        selected.method == UpscalingMethod.NONE -> "Upscaling: None"
-                        status == "Active" -> "Upscaling: ${selected.method.label}"
-                        // Keep the detailed bridge states and logs; simplify only the visible label.
-                        status == "Waiting for video" || status == "Processing first frame" ||
-                            status.startsWith("Preparing QuickSRNet ") ||
-                            status.startsWith("Downloading QuickSRNet QNN (") -> "Preparing"
-                        else -> status
+            // One set of native controls. Reflow the same buttons, never swap two dialog trees.
+            val methodParts = (0..2).map { nativeParts() ?: return }
+            val modeParts = (0..1).map { nativeParts() ?: return }
+            val quality = nativeParts() ?: return
+            val body = methodParts.first().root
+            val title = methodParts.first().label
+            val methodInfo = methodParts[1].label
+            val modeInfo = methodParts[2].label
+            val modeTitle = modeParts.first().label
+            val titleBottomMargin = (title.layoutParams as LinearLayout.LayoutParams).bottomMargin
+            val methodRows = methodParts.map { it.row }
+            val modeRows = modeParts.map { it.row }
+            val rows = methodRows + modeRows + quality.row
+            val methods = methodParts.flatMap { it.buttons }
+            val modes = modeParts.flatMap { it.buttons }
+            val allButtons = methods + modes + quality.buttons
+            val buttonParams = allButtons.associateWith { LinearLayout.LayoutParams(it.layoutParams as LinearLayout.LayoutParams) }
+            val rowParams = rows.associateWith { LinearLayout.LayoutParams(it.layoutParams as LinearLayout.LayoutParams) }
+            val methodButtons = UpscalingMethod.entries.zip(methods).toMap()
+
+            fun label(view: TextView, info: Boolean = false) {
+                view.id = View.generateViewId()
+                if (info) view.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                val params = LinearLayout.LayoutParams(view.layoutParams as LinearLayout.LayoutParams)
+                params.topMargin = 0
+                params.bottomMargin = 0
+                body.addView(view, params)
+            }
+            body.addView(title)
+            label(methodInfo, true)
+            methodRows.forEach { body.addView(it) }
+            label(modeTitle)
+            label(modeInfo, true)
+            modeRows.forEach { body.addView(it) }
+            body.addView(quality.row)
+
+            fun arrange(compact: Boolean) {
+                fun pack(groupRows: List<LinearLayout>, buttons: List<MaterialButton>, columns: Int) {
+                    groupRows.forEach { it.removeAllViews() }
+                    buttons.chunked(columns).forEachIndexed { index, group ->
+                        group.forEach { button -> groupRows[index].addView(button, LinearLayout.LayoutParams(buttonParams.getValue(button))) }
                     }
-                    val hasDescription = selected.method != UpscalingMethod.NONE
-                    methodInfo.text = if (hasDescription) selected.method.description else ""
-                    methodInfo.visibility = if (hasDescription) View.VISIBLE else View.GONE
-                    val titleParams = title.layoutParams as LinearLayout.LayoutParams
-                    val bottomMargin = if (hasDescription) 0 else titleBottomMargin
-                    if (titleParams.bottomMargin != bottomMargin) {
-                        titleParams.bottomMargin = bottomMargin
-                        title.layoutParams = titleParams
+                }
+                pack(methodRows, methods, if (compact) 5 else 3)
+                pack(modeRows, modes, if (compact) 6 else 3)
+                rows.forEach { it.layoutParams = LinearLayout.LayoutParams(rowParams.getValue(it)) }
+            }
+
+            fun render(selected: UpscalingChoice, status: String, setFocus: Boolean) {
+                title.text = when {
+                    selected.method == UpscalingMethod.NONE -> "Upscaling: None"
+                    status == "Active" -> "Upscaling: ${selected.method.label}"
+                    status == "Waiting for video" || status == "Processing first frame" ||
+                        status.startsWith("Preparing QuickSRNet ") ||
+                        status.startsWith("Downloading QuickSRNet QNN (") -> "Preparing"
+                    else -> status
+                }
+                val hasDescription = selected.method != UpscalingMethod.NONE
+                methodInfo.text = if (hasDescription) selected.method.description else ""
+                methodInfo.visibility = if (hasDescription) View.VISIBLE else View.GONE
+                val titleParams = title.layoutParams as LinearLayout.LayoutParams
+                val margin = if (hasDescription) 0 else titleBottomMargin
+                if (titleParams.bottomMargin != margin) {
+                    titleParams.bottomMargin = margin
+                    title.layoutParams = titleParams
+                }
+                modeTitle.text = "Mode: ${selected.mode.label} / Quality: ${selected.quality.label}"
+                modeInfo.text = selected.mode.description
+                val anime = selected.method == UpscalingMethod.ANIME4K
+                modeTitle.visibility = if (anime) View.VISIBLE else View.GONE
+                modeInfo.visibility = if (anime) View.VISIBLE else View.GONE
+                rows.forEach { row ->
+                    row.visibility = if (row.childCount > 0 && (row in methodRows || anime)) View.VISIBLE else View.GONE
+                }
+                if (setFocus) {
+                    val visible = rows.filter { it.visibility == View.VISIBLE }.map { row ->
+                        (0 until row.childCount).map { row.getChildAt(it) as MaterialButton }
                     }
-                    modeFirst.label.text = "Mode: ${selected.mode.label} / Quality: ${selected.quality.label}"
-                    modeInfo.text = selected.mode.description
-                    val anime = selected.method == UpscalingMethod.ANIME4K
-                    animeViews.forEach { it.visibility = if (anime) View.VISIBLE else View.GONE }
-                    val rows = methodParts.map { it.buttons } +
-                        if (anime) modeParts.map { it.buttons } + listOf(quality.buttons) else emptyList()
-                    rows.forEachIndexed { rowIndex, row ->
-                        row.forEachIndexed { column, b ->
-                            b.nextFocusLeftId = row[(column - 1).coerceAtLeast(0)].id
-                            b.nextFocusRightId = row[(column + 1).coerceAtMost(row.lastIndex)].id
-                            fun nearest(target: List<MaterialButton>) = target[((2 * column + 1) * target.size / (2 * row.size)).coerceAtMost(target.lastIndex)].id
-                            b.nextFocusUpId = nearest(rows[(rowIndex - 1).coerceAtLeast(0)])
-                            b.nextFocusDownId = nearest(rows[(rowIndex + 1).coerceAtMost(rows.lastIndex)])
+                    visible.forEachIndexed { index, buttons ->
+                        buttons.forEachIndexed { column, button ->
+                            button.nextFocusLeftId = buttons[(column - 1).coerceAtLeast(0)].id
+                            button.nextFocusRightId = buttons[(column + 1).coerceAtMost(buttons.lastIndex)].id
+                            fun nearest(target: List<MaterialButton>) =
+                                target[((2 * column + 1) * target.size / (2 * buttons.size)).coerceAtMost(target.lastIndex)].id
+                            button.nextFocusUpId = nearest(visible[(index - 1).coerceAtLeast(0)])
+                            button.nextFocusDownId = nearest(visible[(index + 1).coerceAtMost(visible.lastIndex)])
                         }
                     }
                 }
-                fun preset(view: MaterialButton, label: String, click: () -> Unit) {
-                    view.id = View.generateViewId()
-                    view.text = label
-                    if (!measurement) view.setOnClickListener { click(); refreshPopup() }
-                }
-                fun addCompactLabel(label: TextView) {
-                    label.id = View.generateViewId()
-                    val params = LinearLayout.LayoutParams(label.layoutParams as LinearLayout.LayoutParams)
-                    params.topMargin = 0
-                    params.bottomMargin = 0
-                    body.addView(label, params)
-                }
-                body.addView(title)
-                addCompactLabel(methodInfo)
-                methodGroups.zip(methodParts).forEach { (methods, parts) ->
-                    methods.zip(parts.buttons).forEach { (method, button) ->
-                        preset(button, method.label) { selectMethod(method) }
-                        methodButtons[method] = button
-                    }
-                    body.addView(parts.row)
-                }
-                addCompactLabel(modeFirst.label)
-                addCompactLabel(modeInfo)
-                modeGroups.zip(modeParts).forEach { (modes, parts) ->
-                    modes.zip(parts.buttons).forEach { (mode, button) ->
-                        preset(button, mode.label) { select(choice().copy(mode = mode)) }
-                    }
-                    body.addView(parts.row)
-                }
-                Anime4KQuality.entries.zip(quality.buttons).forEach { (q, button) ->
-                    preset(button, q.label) { select(choice().copy(quality = q)) }
-                }
-                body.addView(quality.row)
-                refresh()
-                return DialogContent(body, methodButtons,
-                    methodParts.map { it.buttons } + modeParts.map { it.buttons } + listOf(quality.buttons),
-                    methodGroups.map { it.size }, modeGroups.map { it.size }, ::refresh,
-                    { widthSpec, heightSpec ->
-                        Anime4KMode.entries.maxOf { mode ->
-                            probeMode = mode
-                            refresh()
-                            body.measure(widthSpec, heightSpec)
-                            body.measuredHeight
-                        }
-                    })
             }
-            // Measure both arrangements at the dialog's actual inner width. Keep the native
-            // 3-column layout whenever its content fits; only compact when height is limited.
-            val standard = buildContent(false) ?: return
-            val compact = buildContent(true)
-            // Detached probes measure the complete Anime4K layout independently of the
-            // selected method. Lock the arrangement to the available viewport, not which
-            // rows happen to be visible when a different method is chosen.
-            val standardProbe = buildContent(false, measurement = true) ?: standard
-            val compactProbe = compact?.let { buildContent(true, measurement = true) }
-            var probeWidth = -1
-            var probeFontScale = -1f
-            var standardExpandedHeight = 0
-            var compactExpandedHeight = Int.MAX_VALUE
-            var compactFitsWidth = false
-            var layoutWindowHeight = -1
-            var layoutWidth = -1
-            var layoutFontScale = -1f
-            var layoutBudgetHeight = 0
-            var compactPreferred = false
-            refreshPopup = {
-                standard.refresh()
-                compact?.refresh?.invoke()
+
+            fun refresh() = render(effectiveChoice(), bridge?.status ?: fallbackReason ?: "Reopen video to apply", true)
+            fun preset(button: MaterialButton, text: String, action: () -> Unit) {
+                button.id = View.generateViewId()
+                button.text = text
+                button.setOnClickListener { action(); refresh() }
             }
-            // Preserve native button sizes and horizontal spacing. Only the compact variant
-            // may reclaim the original row margins when the actual viewport needs it.
-            data class RowSpacing(val row: View, val top: Int, val bottom: Int)
-            val compactSpacing = compact?.buttonRows.orEmpty().mapNotNull { buttons ->
-                val row = buttons.firstOrNull()?.parent as? View ?: return@mapNotNull null
-                val params = row.layoutParams as? LinearLayout.LayoutParams ?: return@mapNotNull null
-                RowSpacing(row, params.topMargin, params.bottomMargin)
+            methodButtons.forEach { (method, button) -> preset(button, method.label) { selectMethod(method) } }
+            Anime4KMode.entries.zip(modes).forEach { (mode, button) -> preset(button, mode.label) { select(choice().copy(mode = mode)) } }
+            Anime4KQuality.entries.zip(quality.buttons).forEach { (q, button) -> preset(button, q.label) { select(choice().copy(quality = q)) } }
+
+            // Always use the entire player viewport, never the height of the currently open
+            // popup. A measurement of the largest possible contents decides the arrangement.
+            fun expandedHeight(widthSpec: Int): Int = Anime4KMode.entries.maxOf { mode ->
+                render(UpscalingChoice(UpscalingMethod.ANIME4K, mode, Anime4KQuality.BALANCED), "Active", false)
+                body.measure(widthSpec, View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED))
+                body.measuredHeight
             }
-            val minRowMargin = (4f * act.resources.displayMetrics.density + 0.5f).toInt()
-            fun fitCompactSpacing(content: DialogContent, availableHeight: Int, widthSpec: Int, heightSpec: Int): Boolean {
-                val visible = compactSpacing.filter { it.row.visibility == View.VISIBLE }
-                // Reconstruct the height at native margins, also on a later remeasure.
-                val nativeMarginHeight = visible.sumOf { it.top + it.bottom }
-                val currentMarginHeight = visible.sumOf {
-                    val params = it.row.layoutParams as LinearLayout.LayoutParams
-                    params.topMargin + params.bottomMargin
+            fun buttonsFit() = allButtons.all { button ->
+                val text = button.transformationMethod?.getTransformation(button.text, button) ?: button.text
+                android.text.Layout.getDesiredWidth(text, button.paint) <=
+                    button.measuredWidth - button.compoundPaddingLeft - button.compoundPaddingRight
+            }
+            fun fitMargins(excess: Int) {
+                val visible = rows.filter { it.visibility == View.VISIBLE }
+                val minimum = (4 * act.resources.displayMetrics.density + .5f).toInt()
+                fun capacity(value: Int) = (value - minimum).coerceAtLeast(0)
+                var room = visible.sumOf { rowParams.getValue(it).let { p -> capacity(p.topMargin) + capacity(p.bottomMargin) } }
+                var cut = excess.coerceIn(0, room)
+                fun shrink(value: Int): Int {
+                    val space = capacity(value)
+                    val n = if (room == 0) 0 else (cut.toLong() * space / room).toInt()
+                    cut -= n
+                    room -= space
+                    return value - n
                 }
-                val nativeHeight = content.body.measuredHeight + nativeMarginHeight - currentMarginHeight
-                fun capacity(original: Int) = (original - minRowMargin).coerceAtLeast(0)
-                var remainingCapacity = visible.sumOf { capacity(it.top) + capacity(it.bottom) }
-                var remainingCut = (nativeHeight - availableHeight).coerceIn(0, remainingCapacity)
-                // Distribute the necessary reduction proportionally, preserving a gap between rows.
-                fun fittedMargin(original: Int): Int {
-                    val cap = capacity(original)
-                    val cut = if (remainingCapacity == 0) 0
-                        else (remainingCut.toLong() * cap / remainingCapacity).toInt()
-                    remainingCut -= cut
-                    remainingCapacity -= cap
-                    return original - cut
-                }
-                var changed = false
-                visible.forEach { spacing ->
-                    val params = spacing.row.layoutParams as LinearLayout.LayoutParams
-                    val top = fittedMargin(spacing.top)
-                    val bottom = fittedMargin(spacing.bottom)
-                    if (params.topMargin != top || params.bottomMargin != bottom) {
-                        params.topMargin = top
-                        params.bottomMargin = bottom
-                        spacing.row.layoutParams = params
-                        changed = true
+                visible.forEach { row ->
+                    row.layoutParams = LinearLayout.LayoutParams(rowParams.getValue(row)).apply {
+                        topMargin = shrink(topMargin)
+                        bottomMargin = shrink(bottomMargin)
                     }
                 }
-                if (changed) content.body.measure(widthSpec, heightSpec)
-                return changed
             }
-            var activeContent = standard
+            var lastGeometry: Triple<Int, Int, Float>? = null
+            var compact = false
+            var standardHeight = 0
+            var expanded = 0
             var lastLayoutLog: String? = null
-            val bodyFrame = FrameLayout(act)
-            val originalParams = standard.body.layoutParams
-            bodyFrame.addView(standard.body, FrameLayout.LayoutParams(-1, -2))
-            compact?.body?.let {
-                it.visibility = View.GONE
-                bodyFrame.addView(it, FrameLayout.LayoutParams(-1, -2))
-            }
+            val originalParams = body.layoutParams
+            refresh()
             val scroll = object : ScrollView(act) {
                 override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
-                    super.onMeasure(widthMeasureSpec, heightMeasureSpec)
-                    if (View.MeasureSpec.getMode(heightMeasureSpec) == View.MeasureSpec.UNSPECIFIED) return
-                    val availableWidth = measuredWidth - paddingLeft - paddingRight
-                    val availableHeight = View.MeasureSpec.getSize(heightMeasureSpec) - paddingTop - paddingBottom
-                    if (availableWidth <= 0 || availableHeight <= 0) return
-                    val widthSpec = View.MeasureSpec.makeMeasureSpec(availableWidth, View.MeasureSpec.EXACTLY)
-                    val heightSpec = View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)
-                    val fontScale = act.resources.configuration.fontScale
-                    if (probeWidth != availableWidth || probeFontScale != fontScale) {
-                        probeWidth = availableWidth
-                        probeFontScale = fontScale
-                        standardExpandedHeight = standardProbe.expandedHeight(widthSpec, heightSpec)
-                        compactExpandedHeight = compactProbe?.expandedHeight?.invoke(widthSpec, heightSpec) ?: Int.MAX_VALUE
-                        // Probe all controls, even when Anime4K is not currently selected.
-                        compactFitsWidth = compactProbe?.buttonRows?.flatten()?.all { button ->
-                            val label = button.transformationMethod?.getTransformation(button.text, button)
-                                ?: button.text
-                            android.text.Layout.getDesiredWidth(label, button.paint) <=
-                                button.measuredWidth - button.compoundPaddingLeft - button.compoundPaddingRight
-                        } == true
-                    }
-                    val standardHeight = standardExpandedHeight
-                    val windowHeight = act.window.decorView.height
-                    if (layoutWidth != availableWidth || layoutWindowHeight != windowHeight || layoutFontScale != fontScale) {
-                        layoutWidth = availableWidth
-                        layoutWindowHeight = windowHeight
-                        layoutFontScale = fontScale
-                        layoutBudgetHeight = availableHeight
-                        compactPreferred = standardHeight > layoutBudgetHeight && compactFitsWidth &&
-                            compactExpandedHeight < standardHeight
-                    }
-                    var next = standard
-                    var compactSpacingChanged = false
-                    if (compactPreferred && compact != null) {
-                        next = compact
-                        compact.body.measure(widthSpec, heightSpec)
-                        compactSpacingChanged = fitCompactSpacing(compact, availableHeight, widthSpec, heightSpec)
-                    }
-                    if (activeContent !== next) {
-                        val focusedLabel = (activeContent.body.findFocus() as? MaterialButton)?.text?.toString()
-                        activeContent.body.visibility = View.GONE
-                        activeContent = next
-                        next.body.visibility = View.VISIBLE
-                        super.onMeasure(widthMeasureSpec, heightMeasureSpec)
-                        if (focusedLabel != null) {
-                            post {
-                                if (activeContent === next && isShown) {
-                                    next.buttonRows.flatten().firstOrNull { it.text.toString() == focusedLabel }
-                                        ?.takeIf { it.isShown }?.requestFocus()
-                                }
+                    val width = View.MeasureSpec.getSize(widthMeasureSpec) - paddingLeft - paddingRight
+                    val visible = android.graphics.Rect().also { root.getWindowVisibleDisplayFrame(it) }.height()
+                    val host = root.height.takeIf { it > 0 } ?: act.window.decorView.height
+                    val decor = dialog?.window?.decorView
+                    val budget = minOf(host, visible.takeIf { it > 0 } ?: host) -
+                        (decor?.paddingTop ?: 0) - (decor?.paddingBottom ?: 0) - paddingTop - paddingBottom
+                    val geometry = Triple(width, budget, act.resources.configuration.fontScale)
+                    if (width > 0 && budget > 0 && View.MeasureSpec.getMode(widthMeasureSpec) != View.MeasureSpec.UNSPECIFIED &&
+                        geometry != lastGeometry) {
+                        lastGeometry = geometry
+                        val focused = body.findFocus() as? MaterialButton
+                        val widthSpec = View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY)
+                        arrange(false)
+                        standardHeight = expandedHeight(widthSpec)
+                        compact = false
+                        expanded = standardHeight
+                        if (standardHeight > budget) {
+                            arrange(true)
+                            val reduced = expandedHeight(widthSpec)
+                            if (buttonsFit() && reduced < standardHeight) {
+                                compact = true
+                                if (reduced > budget) {
+                                    fitMargins(reduced - budget)
+                                    expanded = expandedHeight(widthSpec)
+                                } else expanded = reduced
+                            } else {
+                                arrange(false)
                             }
                         }
-                    } else if (next === compact && compactSpacingChanged) {
-                        super.onMeasure(widthMeasureSpec, heightMeasureSpec)
+                        refresh()
+                        if (focused != null && focused.visibility == View.VISIBLE) post {
+                            if (focused.isShown && isShown) focused.requestFocus()
+                        }
                     }
-                    val detail = "rows=${next.methodRowSizes} modeRows=${next.modeRowSizes} " +
-                        "available=${availableWidth}x$availableHeight layoutBudget=$layoutBudgetHeight standardHeight=$standardHeight " +
-                        "compactExpandedHeight=$compactExpandedHeight contentHeight=${next.body.measuredHeight} compact=${next !== standard} " +
-                        "viewportHeight=${measuredHeight - paddingTop - paddingBottom} " +
-                        "scrollNeeded=${next.body.measuredHeight > measuredHeight - paddingTop - paddingBottom}"
+                    // Measure only after the arrangement and actual visible sections are set.
+                    // WRAP_CONTENT is preserved even when all Anime4K controls are hidden.
+                    super.onMeasure(widthMeasureSpec, heightMeasureSpec)
+                    val detail = "rows=" + methodRows.filter { it.childCount > 0 }.map { it.childCount } +
+                        " modeRows=" + modeRows.filter { it.childCount > 0 }.map { it.childCount } +
+                        " available=$width x $budget standardHeight=$standardHeight expandedHeight=$expanded compact=$compact" +
+                        " contentHeight=${body.measuredHeight} viewportHeight=${measuredHeight - paddingTop - paddingBottom}"
                     if (lastLayoutLog != detail) {
                         lastLayoutLog = detail
                         Log.i("ElevateUpscaling", "DIALOG_LAYOUT $detail")
                     }
                 }
             }.apply {
-                layoutParams = originalParams
+                layoutParams = LinearLayout.LayoutParams(originalParams as LinearLayout.LayoutParams).apply { height = -2 }
+                isFillViewport = false
                 isVerticalScrollBarEnabled = false
-                addView(bodyFrame, FrameLayout.LayoutParams(-1, -2))
+                addView(body, FrameLayout.LayoutParams(-1, -2))
             }
             val popup = AlertDialog.Builder(act, R.style.AlertDialogCustom).setView(scroll).create()
             dialog = popup
-            dialogRefresh = refreshPopup
+            dialogRefresh = ::refresh
             popup.setOnDismissListener { dialogRefresh = null; dialog = null; act.hideSystemUI() }
             popup.show()
+            // AlertController installs custom views with MATCH_PARENT height; use natural content height.
+            scroll.layoutParams = scroll.layoutParams.apply { height = android.view.ViewGroup.LayoutParams.WRAP_CONTENT }
+            popup.window?.let { window ->
+                val params = window.attributes
+                if (params.height != android.view.ViewGroup.LayoutParams.WRAP_CONTENT) {
+                    params.height = android.view.ViewGroup.LayoutParams.WRAP_CONTENT
+                    window.attributes = params
+                }
+            }
             Log.i("ElevateUpscaling", "DIALOG_SHOWN method=${effectiveChoice().method}")
-            activeContent.methodButtons[effectiveChoice().method]?.requestFocus()
+            methodButtons[effectiveChoice().method]?.requestFocus()
         }
 
         private fun removeButton() {
