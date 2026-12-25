@@ -100,7 +100,7 @@ internal enum class ElevateFeature(
     AI_SUMMARY("Playback & Subtitles", "AI Summary",
         "Summarize previous episodes or a selected playback range with the configured AI engine. Runs only on demand."),
     UPSCALING("Playback & Subtitles", "Video Upscaling",
-        "Enhance video with real-time GPU upscaling. Select the method in the player. Reopen the video after toggling."),
+        "Enhance video with real-time GPU or NPU upscaling. Select the method in the player. Reopen the video after toggling."),
     SOURCE_ORDERING("Playback & Subtitles", "Source Ordering",
         "Apply CloudStream quality profiles to download, external player and Chromecast source lists."),
     COMPACT_PLAYER_CONTROLS("Playback & Subtitles", "Compact Player Controls",
@@ -404,17 +404,14 @@ class ElevateSettingsFragment(private val host: FragmentActivity,
         val keyInputs = mutableMapOf<String, MutableList<EditText>>()
         val pendingKeys = mutableMapOf<String, String>()
         var updatingKeys = false
-        val credentialStores = mutableMapOf<String,android.content.SharedPreferences>()
-        fun apiKeyField(keyPreference: String, label: String,
-            storage: android.content.SharedPreferences=preferences): View {
-            credentialStores[keyPreference]=storage
+        fun apiKeyField(keyPreference: String, label: String): View {
             val keyInput = EditText(ctx).apply {
                 hint = label
                 inputType = android.text.InputType.TYPE_CLASS_TEXT or
                     android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
                 isSingleLine = true
                 applyElevateSettingsField()
-                setText(storage.getString(keyPreference, "").orEmpty())
+                setText(preferences.getString(keyPreference, "").orEmpty())
             }
             keyInputs.getOrPut(keyPreference) { mutableListOf() }.add(keyInput)
             keyInput.addTextChangedListener(object : TextWatcher {
@@ -892,9 +889,6 @@ class ElevateSettingsFragment(private val host: FragmentActivity,
                         addView(selectorRow)
                     }
                 } else null
-                val onlineControls = if (feature==ElevateFeature.ONLINE_SUBTITLES_ENHANCED)
-                    apiKeyField(OnlineSubtitleResolver.SUBSOURCE_KEY,"SubSource API Key (optional)",
-                        ctx.getSharedPreferences(OnlineSubtitleResolver.AUTH_PREFS,Context.MODE_PRIVATE)) else null
                 row.addView(SwitchCompat(ctx).apply {
                     isChecked = ElevateFeaturePrefs.enabled(ctx, feature)
                     contentDescription = feature.label
@@ -902,7 +896,6 @@ class ElevateSettingsFragment(private val host: FragmentActivity,
                         phoneHeroSwitch = this
                         updatePhoneHeroAvailability()
                     }
-                    onlineControls?.visibility = if (isChecked) View.VISIBLE else View.GONE
                     posterControls?.visibility = if (isChecked) android.view.View.VISIBLE else android.view.View.GONE
                     skipControls?.visibility = if (isChecked) android.view.View.VISIBLE else android.view.View.GONE
                     externalControls?.visibility = if (isChecked) android.view.View.VISIBLE else android.view.View.GONE
@@ -913,7 +906,6 @@ class ElevateSettingsFragment(private val host: FragmentActivity,
                     setOnCheckedChangeListener { _, checked ->
                         preferences.edit().putBoolean(feature.name, checked).apply()
                         if (feature == ElevateFeature.HERO_CAROUSEL) updatePhoneHeroAvailability()
-                        onlineControls?.visibility = if (checked) View.VISIBLE else View.GONE
                         posterControls?.visibility =
                             if (checked) android.view.View.VISIBLE else android.view.View.GONE
                         skipControls?.visibility =
@@ -928,7 +920,6 @@ class ElevateSettingsFragment(private val host: FragmentActivity,
                 }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginStart = dp(12) })
                 content.addView(row)
-                onlineControls?.let { content.addView(it) }
                 progressControls?.let { content.addView(it) }
                 metadataControls?.let { content.addView(it) }
                 translationControls?.let { content.addView(it) }
@@ -1048,9 +1039,7 @@ class ElevateSettingsFragment(private val host: FragmentActivity,
             .setView(scroll)
             .setPositiveButton("Save") { _, _ ->
                 savePosterSettings?.invoke()
-                pendingKeys.entries.groupBy { credentialStores[it.key] ?: preferences }.forEach { (storage, entries) ->
-                    storage.edit().apply { entries.forEach { putString(it.key,it.value) } }.apply()
-                }
+                preferences.edit().apply { pendingKeys.forEach { (key, value) -> putString(key, value) } }.apply()
             }
             .create().also { alert ->
                 alert.setOnShowListener { refreshAntigravityQuota() }

@@ -3,6 +3,9 @@ package com.hsp1020.elevate
 import android.content.Context
 import android.graphics.*
 import android.graphics.drawable.Drawable
+import android.text.SpannableStringBuilder
+import android.text.Spanned
+import android.text.style.ImageSpan
 import android.widget.ImageView
 import android.widget.TextView
 import androidx.core.content.ContextCompat
@@ -38,10 +41,10 @@ internal object OnlineSubtitleIcons {
         override fun setColorFilter(filter:ColorFilter?){paint.colorFilter=filter;ear?.colorFilter=filter}
         @Deprecated("Deprecated in Android") override fun getOpacity()=PixelFormat.TRANSLUCENT
     }
-    private fun icon(ctx:Context,sdh:Boolean,ai:Boolean,color:Int):Drawable? {
+    private fun icon(ctx:Context,sdh:Boolean,ai:Boolean,color:Int, size:Int?=null):Drawable? {
         if(!sdh&&!ai)return null
         val ear=if(sdh)ContextCompat.getDrawable(ctx,R.drawable.ic_baseline_hearing_24)?.mutate()?.apply{setTint(color)}else null
-        val unit=(24*ctx.resources.displayMetrics.density+.5f).toInt()
+        val unit=size ?: (24*ctx.resources.displayMetrics.density+.5f).toInt()
         return Flags(ear,ai,color,unit).apply { setBounds(0,0,intrinsicWidth,intrinsicHeight) }
     }
     fun bind(view:ImageView,sdh:Boolean,ai:Boolean,color:Int) {
@@ -53,8 +56,14 @@ internal object OnlineSubtitleIcons {
         view.contentDescription=listOfNotNull("SDH".takeIf{sdh},"AI translated".takeIf{ai}).joinToString(", ")
     }
     fun bind(view:TextView,item:OnlineSubtitleResolver.Candidate?) {
-        val flags=icon(view.context,item?.sdh==true,item?.ai==true,view.currentTextColor)
         val prior=view.compoundDrawablesRelative
-        if (flags!=null || prior[2] is Flags) view.setCompoundDrawablesRelative(prior[0],prior[1],flags,prior[3])
+        if (prior[2] is Flags) view.setCompoundDrawablesRelative(prior[0],prior[1],null,prior[3])
+        val flags=icon(view.context,item?.sdh==true,item?.ai==true,view.currentTextColor,
+            (view.textSize*1.15f).toInt().coerceAtLeast(1)) ?: return
+        val label=SpannableStringBuilder(view.text)
+        label.append(" \uFFFC")
+        label.setSpan(ImageSpan(flags, ImageSpan.ALIGN_BASELINE),label.length-1,label.length,
+            Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        view.text=label
     }
 }

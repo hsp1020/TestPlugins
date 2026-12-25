@@ -1496,6 +1496,9 @@ internal class ElevateSubtitleController(
     private suspend fun loadExternal(target: GeneratorPlayer, sub: SubtitleData,
         entry: ElevateSubtitleLoader.Entry): ElevateSubtitleLoader.Prepared {
         return when {
+            // Online aliases resolve through the existing subtitle loader.
+            ElevateSubtitleCacheHook.isOnline(sub.url) ->
+                ElevateSubtitleLoader.refresh(entry, sourcePageReferer(target))
             ElevateSubtitleCacheHook.isLocal(sub.url) -> {
                 val context = target.context ?: error("Player detached")
                 val local = ElevateSubtitleCacheHook.localTrack(context, sub.url)
@@ -1576,6 +1579,7 @@ internal class ElevateSubtitleController(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
+                SubtitleDiagnostics.log("EXTERNAL_OUTPUT_FAILED", "id=${SubtitleDiagnostics.key(sub.url)} type=${e.javaClass.simpleName} current=${current()}")
                 AnissiaTrace.track(sub.url)?.failure("PLAYER_OUTPUT_FAILED", e, "current=${current()}")
                 if (current()) {
                     releaseOverlaySelection()
@@ -1584,6 +1588,7 @@ internal class ElevateSubtitleController(
                     }
                 }
             } catch (e: LinkageError) {
+                SubtitleDiagnostics.log("EXTERNAL_OUTPUT_FAILED", "id=${SubtitleDiagnostics.key(sub.url)} type=${e.javaClass.simpleName} current=${current()}")
                 AnissiaTrace.track(sub.url)?.failure("PLAYER_OUTPUT_FAILED", e, "current=${current()}")
                 if (current()) {
                     releaseOverlaySelection()

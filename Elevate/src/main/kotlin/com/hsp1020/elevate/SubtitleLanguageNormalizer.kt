@@ -14,6 +14,7 @@ import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.async
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import com.lagradost.cloudstream3.ui.player.RepoLinkGenerator
@@ -376,12 +377,17 @@ internal class SubtitleLanguageNormalizer(private val application: Application,
             }
         }
 
-        /** Keep native indices for selection and preserve native order on ties. */
+        // Match native label sorting and numeric options on ties; URL is the final
+        // stable tie breaker when providers return otherwise identical rows.
+        private val subtitleTieOrder = compareBy<SubtitleData> { it.nameSuffix.toIntOrNull() ?: 0 }
+            .thenBy { it.originalName }.thenBy { it.nameSuffix }.thenBy { it.url }
+
         internal fun subtitleOptionOrder(
             items: List<SubtitleData>, index: Map<String, Pair<Tracks.Group, Int>>, ranks: Map<*, *>?
         ): List<Int> {
             val priorities = LongArray(items.size) { subtitlePriority(items[it], ranks, index) }
-            return items.indices.sortedBy { priorities[it] }
+            return items.indices.sortedWith(compareBy<Int> { priorities[it] }
+                .thenComparator { a, b -> subtitleTieOrder.compare(items[a], items[b]) })
         }
 
         private val trackLanguageWord = Regex("""[\p{L}\p{M}]+""")
@@ -486,11 +492,13 @@ internal class SubtitleLanguageNormalizer(private val application: Application,
         internal fun automaticSubtitle(
             candidates: Sequence<SubtitleData>, preferred: String, ranks: Map<*, *>?,
             tracks: Map<String, Pair<Tracks.Group, Int>>
-        ): SubtitleData? = candidates.filter { sub ->
-            matchesPreference(sub, preferred) &&
-                !(CloudStreamApp.context?.let { ctx -> ElevateSubtitleCacheHook.onlineInfo(ctx,sub.url)?.ai } ?: false)
+        ): SubtitleData? {
+            val eligible = candidates.filter { sub ->
+                matchesPreference(sub, preferred) &&
+                    !(CloudStreamApp.context?.let { ctx -> ElevateSubtitleCacheHook.onlineInfo(ctx,sub.url)?.ai } ?: false)
+            }.toList()
+            return subtitleOptionOrder(eligible, tracks, ranks).firstOrNull()?.let(eligible::get)
         }
-            .minByOrNull { subtitlePriority(it, ranks, tracks) }
 
         // Build only unambiguous variants advertised by CloudStream. A country
         // on its own is not a general-purpose language detector.
@@ -702,7 +710,6 @@ internal class SubtitleLanguageNormalizer(private val application: Application,
             context: Context, subs: List<SubtitleData>, includeUnclassified: Boolean = false
         ): List<SubtitleChoice> {
             val ranks = stremioRanks()
-            val details = stremioDetailCache()
             val picker = PickerLanguages(context)
             val unclassified = mutableListOf<SubtitleChoice>()
             val indices = subs.indices.filter { index ->
@@ -739,9 +746,7 @@ internal class SubtitleLanguageNormalizer(private val application: Application,
                         val sub = subs[originalIndex]
                         val rank = subtitlePriority(rankRows[index], ranks)
                         SubtitleDiagnostics.log("DL_SORT_INPUT", "index=$originalIndex rank=$rank localized=${picker.enabled} label=[${SubtitleDiagnostics.dlText(language)}] ${SubtitleDiagnostics.dlRow(sub)}")
-                        val detail = ElevateSubtitleCacheHook.onlineInfo(context,sub.url)?.detail()
-                            ?: details?.get(sub.url)?.takeIf { it.isNotBlank() }
-                            ?: displayName(sub.nameSuffix).takeIf { it.isNotBlank() && it.toIntOrNull() == null }
+                        val detail = externalDetail(context, sub)
                         val title = "$language ${number + 1}" +
                             (detail?.takeIf { it.isNotBlank() }?.let { "(${displayName(it)})" } ?: "")
                         add(SubtitleChoice(sub, title, originalIndex))
@@ -765,6 +770,44 @@ internal class SubtitleLanguageNormalizer(private val application: Application,
         }
         internal fun isSelectable(sub: SubtitleData): Boolean = isSelectableLabel(sub.originalName)
 
+        // Keep original descriptions when localization or native numbering replaces the label.
+        // The bounded cache is shared by playback and download presentation.
+        private val externalDetails = LruCache<String, String>(1024)
+        private val numberedDownloadedDetail = Regex("""^\d+\s*\((.*)\)$""")
+        private val descriptionStart = Regex("""\s+(?=\(|\[)|\s+[—–-]\s+|\s+\|\s+""")
+
+        internal fun externalDetail(context: Context, sub: SubtitleData): String? {
+            val cachedProvider = ElevateSubtitleCacheHook.onlineInfo(context, sub.url)?.detail()
+                ?: stremioDetailCache()?.get(sub.url)?.takeIf { it.isNotBlank() }
+            val raw = displayName(sub.originalName).trim()
+            val explicit = raw.substringAfter(" · ", "").takeIf { it.isNotBlank() }
+            val split = descriptionStart.find(raw)
+            val parsed = split?.let { match ->
+                val prefix = raw.substring(0, match.range.first).trim()
+                val prefixTag = codeLanguageTag(prefix) ?: SubtitleHelper.fromLanguageToTagIETF(prefix)
+                val tag = languageTag(sub)
+                if (prefixTag == null || tag == null ||
+                    !baseLanguage(prefixTag).equals(baseLanguage(tag), true)) null
+                else {
+                    val tail = raw.substring(match.range.last + 1).trim()
+                    // Region-only names already have their own language group.
+                    if (variant(raw) != null && Regex("""^\([^()]*\)$""").matches(tail)) null
+                    else tail.removePrefix("(").let { text ->
+                        if (Regex("""^\([^()]*\)$""").matches(tail)) text.dropLast(1) else tail
+                    }.takeIf { it.isNotBlank() }
+                }
+            }
+            val direct = cachedProvider ?: explicit ?: parsed
+            if (direct != null) externalDetails.put(sub.url, direct)
+            val suffix = displayName(sub.nameSuffix).trim()
+            val fallback = if (sub.origin == SubtitleOrigin.DOWNLOADED_FILE)
+                numberedDownloadedDetail.matchEntire(suffix)?.groupValues?.get(1)
+                    ?: suffix.takeIf { it.isNotBlank() && it.toIntOrNull() == null }
+            else suffix.takeIf { it.isNotBlank() && it.toIntOrNull() == null }
+            return direct ?: externalDetails.get(sub.url)
+                ?: fallback?.also { externalDetails.put(sub.url, it) }
+        }
+
         /** Shared with the integrated player panel; details are indexed by subtitle URL. */
         @Suppress("UNCHECKED_CAST")
         internal fun stremioDetailCache(): MutableMap<String, String>? =
@@ -785,6 +828,7 @@ internal class SubtitleLanguageNormalizer(private val application: Application,
         if (displayed == sub.originalName && code == sub.languageCode) return sub
 
         // Native right-hand options keep the original track label when it held detail.
+        // The shared cache retains the original label without changing the native index.
         val details = sourceName.substringAfter(" · ", "").ifBlank { sub.nameSuffix }
         return sub.copy(originalName = displayed, nameSuffix = details, languageCode = tag)
     }
@@ -1158,15 +1202,13 @@ internal class SubtitleLanguageNormalizer(private val application: Application,
         val vm=model ?: return
         val f=fragment ?: return
         val language=getAutoSelectLanguageTagIETF().trim().replace('_','-')
-        if (!OnlineSubtitleResolver.enabled(application) || language.isBlank() || language.equals("und",true)) {
+        if (!OnlineSubtitleResolver.enabled(application)) {
             onlineLookup?.cancel(); onlineLookup=null; onlineInstance=null
-            if (!OnlineSubtitleResolver.enabled(application)) {
-                ElevateSubtitleCacheHook.pruneOnline(application,false)
-                if (!ElevateFeaturePrefs.enabled(application,ElevateFeature.PLAYER_PANEL)) releaseLateGuard(f)
-                vm.modifyState {
+            ElevateSubtitleCacheHook.pruneOnline(application,false)
+            if (!ElevateFeaturePrefs.enabled(application,ElevateFeature.PLAYER_PANEL)) releaseLateGuard(f)
+            vm.modifyState {
                 val kept=subtitles.filterNot { ElevateSubtitleCacheHook.isOnline(it.url) }
                 if (kept.size==subtitles.size) this else set(kept)
-                }
             }
             return
         }
@@ -1175,22 +1217,25 @@ internal class SubtitleLanguageNormalizer(private val application: Application,
         val key=ElevateSubtitleCacheHook.mediaKey(application,vm) ?: return
         val media=SubtitleMediaResolver.resolve(vm,presentation,application) ?: return
         if (!media.movie && media.episode==null) return
-        val signature=language+"|"+media.english+"|"+media.ids.imdb+"|"+media.ids.tmdb
+        val signature=language+"|"+key+"|"+media.english+"|"+media.ids.imdb+"|"+media.ids.tmdb
         if (onlineInstance==(instance to signature)) return
         onlineLookup?.cancel()
         onlineInstance=instance to signature
         onlineLookup=f.viewLifecycleOwner.lifecycleScope.launch {
             try {
                 val availableNetwork=subtitleNetworkAvailable(application)
-                val restored=withContext(Dispatchers.IO) { ElevateSubtitleCacheHook.registeredOnline(application,key)
-                    .filter { row -> matchesPreference(row,language) && (availableNetwork ||
-                        ElevateSubtitleCacheHook.onlineInfo(application,row.url)?.let { OnlineSubtitleResolver.cached(application,it) }==true) } }
+                val year=vm.state.generatorState?.response?.year
+                val preferredEnabled = language.isNotBlank() && !language.equals("und",true)
+                val restored=withContext(Dispatchers.IO) { ElevateSubtitleCacheHook.registeredOnline(application,key,media.packScope(year))
+                    .filter { row -> availableNetwork ||
+                        ElevateSubtitleCacheHook.onlineInfo(application,row.url)?.let { OnlineSubtitleResolver.cached(application,it) }==true } }
                 fun current() = fragment===f && model===vm && vm.state.instance==instance &&
-                    OnlineSubtitleResolver.enabled(application) && getAutoSelectLanguageTagIETF().trim().replace('_','-')==language
+                    OnlineSubtitleResolver.enabled(application) && ElevateSubtitleCacheHook.mediaKey(application,vm)==key &&
+                    getAutoSelectLanguageTagIETF().trim().replace('_','-')==language
                 fun publish(rows: List<SubtitleData>) {
                     if(!current() || rows.isEmpty()) return
                     // The shared scorer owns late selection (including explicit Off and AI exclusions).
-                    guardLateSelection(f,instance)
+                    if (preferredEnabled) guardLateSelection(f,instance)
                     vm.modifyState {
                         if(this.instance!=instance) this else {
                             val fresh=rows.filter { row -> subtitles.none { it.url==row.url } }
@@ -1199,19 +1244,21 @@ internal class SubtitleLanguageNormalizer(private val application: Application,
                     }
                     scheduleOnlineSelection(vm,f)
                 }
-                val found=if(subtitleNetworkAvailable(application)) withContext(Dispatchers.IO) {
-                    OnlineSubtitleResolver.search(media.resolvedQuery(language,vm.state.generatorState?.response?.year))
-                } else emptyList()
+                val found=async(Dispatchers.IO) {
+                    if (preferredEnabled && availableNetwork)
+                        OnlineSubtitleResolver.search(media.resolvedQuery(language,year))
+                    else emptyList()
+                }
                 // Search overlaps video startup, but don't suppress native initial track selection.
                 while(current() && (vm.state.loading !is Resource.Success ||
                     f.playerView?.player?.playbackState != androidx.media3.common.Player.STATE_READY)) {
-                    if(vm.state.loading is Resource.Failure) return@launch
+                    if(vm.state.loading is Resource.Failure) { found.cancel(); return@launch }
                     delay(250)
                 }
-                if(current()) {
-                    publish(restored)
-                    publish(OnlineSubtitleResolver.register(application,key,found))
-                }
+                if(!current()) { found.cancel(); return@launch }
+                publish(restored)
+                val searched=found.await()
+                if(current()) publish(OnlineSubtitleResolver.register(application,key,searched))
             } catch(e: CancellationException) { throw e }
             catch(e: Exception) { SubtitleDiagnostics.log("ONLINE_AUTO_ERROR","type=${e.javaClass.simpleName}") }
         }
@@ -1220,7 +1267,7 @@ internal class SubtitleLanguageNormalizer(private val application: Application,
     private var onlineSelection: Job? = null
 
     // Native selection can run before the full set arrives and keeps the first
-    // language match. Only upgrade an automatic choice, never a tie or an import.
+    // language match. Upgrade automatic choices by the shared visible order, never manual imports.
     private fun scheduleOnlineSelection(vm: PlayerGeneratorViewModel, f: GeneratorPlayer) {
         onlineSelection?.cancel()
         if (vm.state.loading !is Resource.Success) return
@@ -1266,11 +1313,17 @@ internal class SubtitleLanguageNormalizer(private val application: Application,
                         (vm.generator is DownloadFileGenerator && sub.origin == SubtitleOrigin.DOWNLOADED_FILE)
                 }
                 val best = automaticSubtitle(candidates, preferred, ranks, tracks)
-                trace?.event("AUTO_RANK", "winner=${SubtitleDiagnostics.key(best?.url)} priority=${best?.let { subtitlePriority(it, ranks, tracks) }} currentPriority=${current?.let { subtitlePriority(it, ranks, tracks) }}")
+                val rankMessage = "winner=${SubtitleDiagnostics.key(best?.url)} priority=${best?.let { subtitlePriority(it, ranks, tracks) }} currentPriority=${current?.let { subtitlePriority(it, ranks, tracks) }}"
+                trace?.event("AUTO_RANK", rankMessage)
+                if (online) SubtitleDiagnostics.changed("ONLINE_AUTO_RANK", "instance=$instance", rankMessage)
                 if (best == null) return@launch skip("no_matching_track")
-                // A late candidate can replace only a lower-ranked automatic URL selection.
-                if (current != null && (current.url == best.url || subtitlePriority(current, ranks, tracks) <=
-                        subtitlePriority(best, ranks, tracks))) return@launch skip("existing_priority")
+                // Keep automatic selections consistent with the visible order even on ties.
+                val currentRow = current?.let { active ->
+                    vm.state.subtitles.firstOrNull { it.url == active.url } ?: active
+                }
+                if (currentRow != null && (currentRow.url == best.url ||
+                        subtitleOptionOrder(listOf(currentRow, best), tracks, ranks).firstOrNull() == 0))
+                    return@launch skip("existing_priority")
                 // EmbeddedSubtitleController owns the actual Media3 override.
                 val fromAnissia = isAnissiaDownloadedSubtitle(application, best)
                 val fromOnline = ElevateSubtitleCacheHook.isOnline(best.url)
@@ -1485,6 +1538,7 @@ internal class SubtitleLanguageNormalizer(private val application: Application,
             if (instance != state.instance || subtitles.isEmpty()) return@modifyState this
             val before = subtitles
             val normalized = before.map { sub ->
+                if (sub.origin == SubtitleOrigin.URL) externalDetail(application, sub)
                 // Do not collapse region hints to the base language before grouping.
                 val localized = if (picker.enabled && sub.origin == SubtitleOrigin.URL) {
                     val label = picker.label(sub)

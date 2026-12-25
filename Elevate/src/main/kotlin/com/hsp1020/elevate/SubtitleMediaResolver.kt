@@ -22,6 +22,18 @@ internal object SubtitleMediaResolver {
     ) {
         val english get() = sync["metadata_swap_english_title"]?.takeIf(String::isNotBlank) ?: title
         val original get() = sync["metadata_swap_original_title"]?.takeIf(String::isNotBlank)
+        // A season-level identity stays stable across source changes and episode IDs.
+        fun packScope(year: Int?): OnlineSubtitleResolver.PackScope? {
+            if (movie || episode == null) return null
+            val localSeason = season ?: sourceSeason ?: if (ids.animeIds) 1 else return null
+            val work = listOf("kitsu" to ids.kitsu, "anilist" to ids.anilist, "mal" to ids.mal,
+                "tmdb" to ids.tmdb, "imdb" to ids.imdb).firstOrNull { !it.second.isNullOrBlank() }
+                ?.let { "${it.first}:${it.second}" }
+                ?: year?.let { "title:${english.trim().lowercase(java.util.Locale.ROOT)}:$it" }
+                ?: return null
+            val key = SubtitleArchiveResolver.digest("$work|$localSeason|${sourceSeason ?: localSeason}".toByteArray())
+            return OnlineSubtitleResolver.PackScope(key,episode,localSeason)
+        }
         fun query(language: String?, year: Int?) = SubtitleSearch(query = english, lang = language,
             imdbId = ids.imdb, tmdbId = ids.tmdb?.toIntOrNull(), malId = ids.mal?.toIntOrNull(),
             aniListId = ids.anilist?.toIntOrNull(),
@@ -29,8 +41,9 @@ internal object SubtitleMediaResolver {
             epNumber = if (movie) null else ids.imdbEpisode ?: episode, year = year)
         suspend fun resolvedQuery(language: String?, year: Int?): OnlineSubtitleResolver.Query {
             val base = query(language,year)
+            val scope = packScope(year)
             if (!ids.animeIds || (base.imdbId != null && (movie || ids.imdbEpisode != null)))
-                return OnlineSubtitleResolver.Query(base,original,season,episode)
+                return OnlineSubtitleResolver.Query(base,original,season,episode,scope)
             val candidates = listOf("kitsu" to ids.kitsu,"anilist" to ids.anilist,"mal" to ids.mal)
             var resolvedMapping: ElevateAnimeIdResolver.Mapping? = ElevateMediaIdentity.seasonMapping(sync,ids,sourceSeason)
             for ((source,id) in candidates) {
@@ -40,10 +53,10 @@ internal object SubtitleMediaResolver {
                 if(resolvedMapping!=null) break
             }
             val mapping=resolvedMapping
-            if (mapping==null) return OnlineSubtitleResolver.Query(base,original,season,episode)
+            if (mapping==null) return OnlineSubtitleResolver.Query(base,original,season,episode,scope)
             if(movie) return OnlineSubtitleResolver.Query(base.copy(imdbId=base.imdbId ?: mapping.episodeImdb,
                 tmdbId=base.tmdbId ?: mapping.tmdb?.toIntOrNull()),original)
-            val local = episode ?: return OnlineSubtitleResolver.Query(base,original)
+            val local = episode ?: return OnlineSubtitleResolver.Query(base,original,scope=scope)
             val imdbCompatible=base.imdbId==null || base.imdbId==mapping.episodeImdb
             val imdbEpisode = ids.imdbEpisode ?: if(imdbCompatible)
                 mapping.imdbFromEpisode?.let { it+local-1 } ?: local else base.epNumber ?: local
@@ -60,7 +73,7 @@ internal object SubtitleMediaResolver {
                 seasonNumber=ids.imdbSeason ?: mapping.imdbSeason?.takeIf { imdbCompatible } ?: base.seasonNumber,
                 epNumber=imdbEpisode)
             return OnlineSubtitleResolver.Query(resolved, original,
-                if(tmdbCompatible) tmdbRange?.season ?: mapping.tmdbSeason ?: season else season,tmdbEpisode)
+                if(tmdbCompatible) tmdbRange?.season ?: mapping.tmdbSeason ?: season else season,tmdbEpisode,scope)
         }
     }
     fun resolve(vm: PlayerGeneratorViewModel, presentation: (LoadResponse) -> ElevateMetadataSwap.PlayerPresentation?,

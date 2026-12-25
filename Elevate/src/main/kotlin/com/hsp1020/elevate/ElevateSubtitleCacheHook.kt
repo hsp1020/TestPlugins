@@ -160,11 +160,15 @@ internal object ElevateSubtitleCacheHook {
                             val response = SourcePickerPresentationHook.responseForDownload(ep)
                             val media = SubtitleMediaResolver.resolve(ep,null,response,null,ctx)
                             if (media != null) {
-                                val langs = OnlineSubtitleResolver.downloadLanguages()
-                                val found = langs.flatMap { lang ->
-                                    OnlineSubtitleResolver.search(media.resolvedQuery(lang, response?.year))
+                                val restored = registeredOnline(ctx,key,media.packScope(response?.year))
+                                publish(restored)
+                                if (subtitleNetworkAvailable(ctx)) {
+                                    val langs = OnlineSubtitleResolver.downloadLanguages()
+                                    val found = langs.flatMap { lang ->
+                                        OnlineSubtitleResolver.search(media.resolvedQuery(lang, response?.year))
+                                    }
+                                    publish(OnlineSubtitleResolver.register(ctx,key,found))
                                 }
-                                publish(OnlineSubtitleResolver.register(ctx,key,found))
                             }
                         }
                         // ResultViewModel uses a page-less temporary generator for native
@@ -268,13 +272,31 @@ internal object ElevateSubtitleCacheHook {
         val caches=synchronized(RepoLinkGenerator.cache) { RepoLinkGenerator.cache.values.toList() }
         caches.forEach { cache ->
             synchronized(cache) { cache.subtitleCache.removeAll { row ->
-                isOnline(row.url) && (!include || onlineInfo(ctx,row.url)==null)
+                isOnline(row.url) && (!include || onlineInfo(ctx,row.url)?.let(OnlineSubtitleResolver::available)!=true)
             } }
         }
     }
 
-    fun registeredOnline(ctx: Context,key: Pair<String,Int>): List<SubtitleData> =
-        if (!OnlineSubtitleResolver.enabled(ctx)) emptyList() else registered(ctx,key,onlyOnline=true)
+    fun registeredOnline(ctx: Context,key: Pair<String,Int>,
+                         scope: OnlineSubtitleResolver.PackScope? = null): List<SubtitleData> {
+        if (!OnlineSubtitleResolver.enabled(ctx)) return emptyList()
+        val direct = registered(ctx,key,onlyOnline=true)
+        if (scope == null) return direct
+        // Work from the same persistent alias index; do not re-fetch the pack or
+        // guess other episode IDs. Only verified files are bound to this episode.
+        val candidates = index(ctx).all.values.asSequence().mapNotNull { raw ->
+            val meta = runCatching { JSONObject(raw as String) }.getOrNull() ?: return@mapNotNull null
+            if (System.currentTimeMillis()-meta.optLong("at") !in 0 until ElevateSubtitleTranslation.CACHE_TTL_MS)
+                return@mapNotNull null
+            meta.optJSONObject("online")?.let(OnlineSubtitleResolver.Candidate::parse)
+                ?.takeIf { it.scopeId == scope.id }
+        }.distinctBy { listOf(it.provider,it.data,it.lang,it.season,
+            it.episode?.let { ep -> it.localEpisode?.let { local -> ep-local } }) }
+            .mapNotNull { OnlineSubtitleResolver.cachedSibling(ctx,it,scope) }.toList()
+        val rows = candidates.map { bindOnline(ctx,key,it) }
+        SubtitleDiagnostics.log("ONLINE_PACK_RESTORE","episode=${scope.episode} matches=${rows.size}")
+        return (direct+rows).distinctBy { it.url }
+    }
 
     private fun onlineRow(ctx: Context,name: String,meta: JSONObject): SubtitleData? {
         if (System.currentTimeMillis()-meta.optLong("at") !in 0 until ElevateSubtitleTranslation.CACHE_TTL_MS) return null

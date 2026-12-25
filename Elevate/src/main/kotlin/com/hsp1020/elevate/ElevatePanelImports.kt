@@ -47,7 +47,8 @@ internal class ElevatePanelImports(
         val current = media()
         val request = if(current!=null && query.query==initial.query)
             current.resolvedQuery(query.lang,query.year)
-        else OnlineSubtitleResolver.Query(query.copy(imdbId=null,tmdbId=null,malId=null,aniListId=null))
+        else OnlineSubtitleResolver.Query(query.copy(imdbId=null,tmdbId=null,malId=null,aniListId=null),
+            scope=current?.packScope(vm.state.generatorState?.response?.year))
         return OnlineSubtitleResolver.search(request)
     }
 

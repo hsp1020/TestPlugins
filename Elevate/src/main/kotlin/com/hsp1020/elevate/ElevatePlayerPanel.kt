@@ -215,11 +215,6 @@ internal class ElevatePlayerPanel(
         ))
     }
     private val rows = ArrayList<Row>()
-    // Preserve displayed descriptions if StremioC's plugin-local metadata cache is reloaded.
-    private val subtitleDetails = object : LinkedHashMap<String, String>(48, 0.75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, String>?) =
-            size > 160
-    }
     private var pendingRefreshRebindUrl: String? = null
     private var refreshRebindPosted = false
     private var pendingSubtitleUrl: String? = null
@@ -258,8 +253,11 @@ internal class ElevatePlayerPanel(
                 hook?.syncPanelRefreshButton(url, button)
                 val label = row.getChildAt(1) as? TextView
                 val original = label?.tag as? CharSequence
-                if (label != null && original != null)
+                if (label != null && original != null) {
                     label.text = hook?.extractionLabel(url, original) ?: original
+                    OnlineSubtitleIcons.bind(label, url.takeIf { OnlineSubtitleResolver.enabled(ctx) }
+                        ?.let { ElevateSubtitleCacheHook.onlineInfo(ctx, it) })
+                }
             }
         }
     }
@@ -405,7 +403,6 @@ internal class ElevatePlayerPanel(
         }
     }
     private var subtitleGroups = emptyList<Pair<String, List<SubtitleData>>>()
-    private val numberedDownloadedDetail = Regex("""^\d+\s*\((.*)$""")
     private var selectedGroup = 0
     private var browsingSubtitleGroup = false
     private val languageList = ListView(ctx).apply {
@@ -517,7 +514,6 @@ internal class ElevatePlayerPanel(
         if (importInstance == vm.state.instance) return
         importInstance = vm.state.instance
         cancelImports()
-        subtitleDetails.clear()
     }
     private fun importAction(label: Int, action: () -> Unit) = importAction(ctx.getString(label), action)
     private fun importAction(label: String, action: () -> Unit) = LanguageRow(label) {
@@ -1227,7 +1223,6 @@ internal class ElevatePlayerPanel(
         vm.currentSubtitles.removeObserver(subtitlesChanged)
         cancelImports()
         importInstance = -1
-        subtitleDetails.clear()
         pendingRefreshRebindUrl = null
         refreshRebindPosted = false
         ElevateSubtitleHook.active()?.setPanelListener(null)
@@ -1698,7 +1693,8 @@ internal class ElevatePlayerPanel(
         val current = visibleSubtitleUrl()
         val selected = subtitleGroups.getOrNull(selectedGroup - 1)
         val group = selected?.second.orEmpty()
-        val detailCache = SubtitleLanguageNormalizer.stremioDetailCache()
+        val ranks = SubtitleLanguageNormalizer.activeStremioRanks(vm)
+        val tracks = SubtitleLanguageNormalizer.textTracks(fragment.playerView?.player?.currentTracks)
         replaceRows(group.mapIndexed { index, sub ->
             val number = index + 1 // Visual option index, not nameSuffix (native picker behavior).
             val label = if (sub.origin == SubtitleOrigin.EMBEDDED_IN_VIDEO) {
@@ -1711,16 +1707,7 @@ internal class ElevatePlayerPanel(
                     .distinct().joinToString(" · ")
                 "$number ($embedded" + if (detail.isNotEmpty()) " · $detail)" else ")"
             } else {
-                val suffix = sub.nameSuffix.trim()
-                val freshDetail = ElevateSubtitleCacheHook.onlineInfo(ctx,sub.url)?.detail()
-                    ?: detailCache?.get(sub.url)?.takeIf { it.isNotBlank() }
-                    ?: sub.originalName.substringAfter(" · ", "").takeIf { it.isNotBlank() }
-                if (freshDetail != null) subtitleDetails[sub.url] = freshDetail
-                val detail = freshDetail ?: subtitleDetails[sub.url]
-                    ?: if (sub.origin == SubtitleOrigin.DOWNLOADED_FILE)
-                        numberedDownloadedDetail.matchEntire(suffix)?.groupValues?.get(1)?.removeSuffix(")")
-                            ?: suffix.takeIf { it.isNotBlank() && it.toIntOrNull() == null }
-                    else suffix.takeIf { it.isNotBlank() && it.toIntOrNull() == null }
+                val detail = SubtitleLanguageNormalizer.externalDetail(ctx, sub)
                 "$number" + (detail?.takeIf { it.isNotBlank() }?.let { "($it)" } ?: "")
             }
             val selected = sub.url == current
@@ -1731,7 +1718,9 @@ internal class ElevatePlayerPanel(
             SubtitleDiagnostics.changed("PANEL_OPTION", "${System.identityHashCode(fragment)}:${SubtitleDiagnostics.key(sub.url)}",
                 SubtitleDiagnostics.sub(sub) + " position=$number selected=$selected group=$selectedGroup " +
                     "visibleSelection=${SubtitleDiagnostics.key(current)} preferred=${SubtitleDiagnostics.key(fragment.player.getCurrentPreferredSubtitle()?.url)} " +
-                    "pending=${SubtitleDiagnostics.key(pendingSubtitleUrl)} hook=${refreshHook != null} entry=${entry != null} refreshable=$refreshable")
+                    "pending=${SubtitleDiagnostics.key(pendingSubtitleUrl)} hook=${refreshHook != null} entry=${entry != null} refreshable=$refreshable" +
+                    " provider=${ElevateSubtitleCacheHook.onlineInfo(ctx, sub.url)?.provider ?: "-"}" +
+                    " rank=${SubtitleLanguageNormalizer.subtitlePriority(sub, ranks, tracks)}")
             Row(label, { setSubtitle(sub) },
                 if (refreshable) ({ button: ImageButton ->
                     val accepted = ElevateSubtitleHook.active()?.refreshSelected(retranslate = false, button = button, expectedUrl = sub.url)

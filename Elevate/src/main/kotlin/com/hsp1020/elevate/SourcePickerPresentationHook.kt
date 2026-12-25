@@ -399,8 +399,9 @@ internal class SourcePickerPresentationHook(private val app: Application,
                     val onlineLangs = OnlineSubtitleResolver.downloadLanguages(manual=true).filter { lang ->
                         existingOnline.none { SubtitleLanguageNormalizer.matchesPreference(it,lang) }
                     }
+                    val packScope = onlineMedia?.packScope(response?.year)
                     val needOnline = onlineMedia!=null && (onlineMedia.movie || onlineMedia.episode!=null) &&
-                        onlineLangs.isNotEmpty()
+                        (onlineLangs.isNotEmpty() || packScope!=null)
                     if ((request != null && (request.movie || request.episode != null)) || needOnline) {
                         // A saturated native cache bypasses its provider. Resolve through the
                         // same shared loader before showing the existing picker, not a new dialog.
@@ -411,10 +412,13 @@ internal class SourcePickerPresentationHook(private val app: Application,
                                 kotlinx.coroutines.supervisorScope {
                                     val native = async(Dispatchers.IO) {
                                         if (needOnline && onlineMedia!=null) {
-                                            val rows = onlineLangs.flatMap { lang ->
+                                            val restored = ElevateSubtitleCacheHook.registeredOnline(ctx,key,packScope)
+                                            val rows = if (subtitleNetworkAvailable(ctx)) onlineLangs.filter { lang ->
+                                                restored.none { SubtitleLanguageNormalizer.matchesPreference(it,lang) }
+                                            }.flatMap { lang ->
                                                 OnlineSubtitleResolver.search(onlineMedia.resolvedQuery(lang,response?.year))
-                                            }
-                                            OnlineSubtitleResolver.register(ctx,key,rows)
+                                            } else emptyList()
+                                            (restored+OnlineSubtitleResolver.register(ctx,key,rows)).distinctBy { it.url }
                                         } else emptyList()
                                     }
                                     val anime = if (request != null) AnissiaDownloadLookup.load(ctx,key,request,
