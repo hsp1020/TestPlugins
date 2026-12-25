@@ -23,6 +23,7 @@ import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.AbsListView
 import android.widget.ArrayAdapter
+import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ListView
 import android.widget.TextView
@@ -1307,12 +1308,19 @@ internal class ElevateAnissiaPicker(
                 setText(R.string.loading)
                 gravity = android.view.Gravity.CENTER
                 setTextColor(android.graphics.Color.WHITE)
+                setBackgroundColor(android.graphics.Color.BLACK)
             }
             val view = LinearLayout(window.context).apply {
                 orientation = LinearLayout.VERTICAL
-                addView(progress, LinearLayout.LayoutParams(-1, -2))
-                addView(status, LinearLayout.LayoutParams(-1, -2))
-                addView(web, LinearLayout.LayoutParams(-1, 0, 1f))
+                // Loading and retry UI overlays the browser instead of resizing its viewport.
+                addView(FrameLayout(window.context).apply {
+                    addView(web, FrameLayout.LayoutParams(-1, -1))
+                    addView(LinearLayout(window.context).apply {
+                        orientation = LinearLayout.VERTICAL
+                        addView(progress, LinearLayout.LayoutParams(-1, -2))
+                        addView(status, LinearLayout.LayoutParams(-1, -2))
+                    }, FrameLayout.LayoutParams(-1, -2, android.view.Gravity.TOP))
+                }, LinearLayout.LayoutParams(-1, 0, 1f))
                 addView(MaterialButton(ContextThemeWrapper(window.context, R.style.BlackButton)).apply {
                     setText(R.string.sort_cancel)
                     setOnClickListener { window.dismiss() }
