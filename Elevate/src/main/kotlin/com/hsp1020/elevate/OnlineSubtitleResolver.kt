@@ -26,7 +26,7 @@ internal object OnlineSubtitleResolver {
     private const val SOURCE = "https://api.subsource.net/v1"
     private const val SUBDL = "https://api.subdl.com/api/v1/subtitles"
     private const val OPEN = "https://api.opensubtitles.com/api/v1/subtitles"
-    private val ids = listOf("opensubtitles", "subdl", "subsource")
+    private val ids = listOf("subdl", "subsource", "opensubtitles")
     fun enabled(ctx: Context) = ElevateFeaturePrefs.enabled(ctx, ElevateFeature.ONLINE_SUBTITLES_ENHANCED)
     fun supported(repo: SubtitleRepo) = repo.idPrefix in ids
     fun downloadLanguages(manual: Boolean=false): List<String> =
