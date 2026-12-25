@@ -338,7 +338,7 @@ internal class UpscalingController(private val application: Application, private
                 val title = methodParts.first().label
                 val titleBottomMargin = (title.layoutParams as LinearLayout.LayoutParams).bottomMargin
                 val methodButtons = linkedMapOf<UpscalingMethod, MaterialButton>()
-                val animeViews = listOf(modeFirst.label, modeInfo) + modeParts.map { it.row } + listOf(quality.label, quality.row)
+                val animeViews = listOf(modeFirst.label, modeInfo) + modeParts.map { it.row } + listOf(quality.row)
                 fun refresh() {
                     val selected = effectiveChoice()
                     val status = bridge?.status ?: fallbackReason ?: "Reopen video to apply"
@@ -360,9 +360,8 @@ internal class UpscalingController(private val application: Application, private
                         titleParams.bottomMargin = bottomMargin
                         title.layoutParams = titleParams
                     }
-                    modeFirst.label.text = "Mode: ${selected.mode.label}"
+                    modeFirst.label.text = "Mode: ${selected.mode.label} / Quality: ${selected.quality.label}"
                     modeInfo.text = selected.mode.description
-                    quality.label.text = "Quality: ${selected.quality.label}"
                     val anime = selected.method == UpscalingMethod.ANIME4K
                     animeViews.forEach { it.visibility = if (anime) View.VISIBLE else View.GONE }
                     val rows = methodParts.map { it.buttons } +
@@ -406,7 +405,6 @@ internal class UpscalingController(private val application: Application, private
                     }
                     body.addView(parts.row)
                 }
-                addCompactLabel(quality.label)
                 Anime4KQuality.entries.zip(quality.buttons).forEach { (q, button) ->
                     preset(button, q.label) { select(choice().copy(quality = q)) }
                 }
@@ -423,6 +421,51 @@ internal class UpscalingController(private val application: Application, private
             refreshPopup = {
                 standard.refresh()
                 compact?.refresh?.invoke()
+            }
+            // Preserve native button sizes and horizontal spacing. Only the compact variant
+            // may reclaim the original row margins when the actual viewport needs it.
+            data class RowSpacing(val row: View, val top: Int, val bottom: Int)
+            val compactSpacing = compact?.buttonRows.orEmpty().mapNotNull { buttons ->
+                val row = buttons.firstOrNull()?.parent as? View ?: return@mapNotNull null
+                val params = row.layoutParams as? LinearLayout.LayoutParams ?: return@mapNotNull null
+                RowSpacing(row, params.topMargin, params.bottomMargin)
+            }
+            val minRowMargin = (4f * act.resources.displayMetrics.density + 0.5f).toInt()
+            fun fitCompactSpacing(content: DialogContent, availableHeight: Int, widthSpec: Int, heightSpec: Int): Boolean {
+                val visible = compactSpacing.filter { it.row.visibility == View.VISIBLE }
+                // Reconstruct the height at native margins, also on a later remeasure.
+                val nativeMarginHeight = visible.sumOf { it.top + it.bottom }
+                val currentMarginHeight = visible.sumOf {
+                    val params = it.row.layoutParams as LinearLayout.LayoutParams
+                    params.topMargin + params.bottomMargin
+                }
+                val nativeHeight = content.body.measuredHeight + nativeMarginHeight - currentMarginHeight
+                fun capacity(original: Int) = (original - minRowMargin).coerceAtLeast(0)
+                var remainingCapacity = visible.sumOf { capacity(it.top) + capacity(it.bottom) }
+                var remainingCut = (nativeHeight - availableHeight).coerceIn(0, remainingCapacity)
+                // Distribute the necessary reduction proportionally, preserving a gap between rows.
+                fun fittedMargin(original: Int): Int {
+                    val cap = capacity(original)
+                    val cut = if (remainingCapacity == 0) 0
+                        else (remainingCut.toLong() * cap / remainingCapacity).toInt()
+                    remainingCut -= cut
+                    remainingCapacity -= cap
+                    return original - cut
+                }
+                var changed = false
+                visible.forEach { spacing ->
+                    val params = spacing.row.layoutParams as LinearLayout.LayoutParams
+                    val top = fittedMargin(spacing.top)
+                    val bottom = fittedMargin(spacing.bottom)
+                    if (params.topMargin != top || params.bottomMargin != bottom) {
+                        params.topMargin = top
+                        params.bottomMargin = bottom
+                        spacing.row.layoutParams = params
+                        changed = true
+                    }
+                }
+                if (changed) content.body.measure(widthSpec, heightSpec)
+                return changed
             }
             var activeContent = standard
             var lastLayoutLog: String? = null
@@ -445,6 +488,7 @@ internal class UpscalingController(private val application: Application, private
                     standard.body.measure(widthSpec, heightSpec)
                     val standardHeight = standard.body.measuredHeight
                     var next = standard
+                    var compactSpacingChanged = false
                     if (standardHeight > availableHeight && compact != null) {
                         compact.body.measure(widthSpec, heightSpec)
                         // Large fonts or narrow windows must not clip button text.
@@ -456,7 +500,10 @@ internal class UpscalingController(private val application: Application, private
                             android.text.Layout.getDesiredWidth(label, button.paint) <=
                                 button.measuredWidth - button.compoundPaddingLeft - button.compoundPaddingRight
                         }
-                        if (fitsWidth && compact.body.measuredHeight < standardHeight) next = compact
+                        if (fitsWidth) {
+                            compactSpacingChanged = fitCompactSpacing(compact, availableHeight, widthSpec, heightSpec)
+                            if (compact.body.measuredHeight < standardHeight) next = compact
+                        }
                     }
                     if (activeContent !== next) {
                         val focusedLabel = (activeContent.body.findFocus() as? MaterialButton)?.text?.toString()
@@ -472,10 +519,14 @@ internal class UpscalingController(private val application: Application, private
                                 }
                             }
                         }
+                    } else if (next === compact && compactSpacingChanged) {
+                        super.onMeasure(widthMeasureSpec, heightMeasureSpec)
                     }
                     val detail = "rows=${next.methodRowSizes} modeRows=${next.modeRowSizes} " +
                         "available=${availableWidth}x$availableHeight standardHeight=$standardHeight " +
-                        "contentHeight=${next.body.measuredHeight} compact=${next !== standard}"
+                        "contentHeight=${next.body.measuredHeight} compact=${next !== standard} " +
+                        "viewportHeight=${measuredHeight - paddingTop - paddingBottom} " +
+                        "scrollNeeded=${next.body.measuredHeight > measuredHeight - paddingTop - paddingBottom}"
                     if (lastLayoutLog != detail) {
                         lastLayoutLog = detail
                         Log.i("ElevateUpscaling", "DIALOG_LAYOUT $detail")
