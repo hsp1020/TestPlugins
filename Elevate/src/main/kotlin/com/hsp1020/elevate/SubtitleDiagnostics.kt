@@ -30,6 +30,7 @@ internal object SubtitleDiagnostics {
         sub(s) + " source=" + when {
             ElevateSubtitleCacheHook.isEmbedded(s.url) -> "embedded"
             ElevateSubtitleCacheHook.isAnissia(s.url) -> "anissia"
+            ElevateSubtitleCacheHook.isLocalPack(s.url) -> "local_pack"
             ElevateSubtitleCacheHook.isLocal(s.url) -> "translation"
             else -> "other"
         } + " name=[" + dlText(s.originalName) + "] suffix=[" + dlText(s.nameSuffix) + "]"

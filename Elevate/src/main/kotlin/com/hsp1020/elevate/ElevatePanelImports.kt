@@ -2,6 +2,7 @@ package com.hsp1020.elevate
 
 import android.app.Dialog
 import android.content.Intent
+import android.content.Context
 import android.net.Uri
 import android.provider.OpenableColumns
 import android.view.LayoutInflater
@@ -12,6 +13,10 @@ import androidx.activity.result.ActivityResultLauncher
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.widget.SearchView
 import androidx.lifecycle.lifecycleScope
+import com.google.android.material.button.MaterialButton
+import com.lagradost.cloudstream3.isMovieType
+import com.lagradost.cloudstream3.ui.player.ExtractorUri
+import com.lagradost.cloudstream3.ui.result.ResultEpisode
 import com.lagradost.cloudstream3.CommonActivity
 import com.lagradost.cloudstream3.R
 import com.lagradost.cloudstream3.subtitles.AbstractSubtitleEntities.SubtitleEntity
@@ -29,6 +34,20 @@ import com.lagradost.cloudstream3.utils.UIHelper.fixSystemBarsPadding
 import kotlinx.coroutines.*
 import java.io.File
 import kotlin.coroutines.resume
+
+/** A native-styled extra action in the existing subtitle picker footer. */
+internal fun subtitlePickerAction(context: Context, root: View, label: String): MaterialButton {
+    val footer = root.findViewById<LinearLayout>(R.id.apply_btt_holder)
+    val apply = root.findViewById<MaterialButton>(R.id.apply_btt)
+    val template = LayoutInflater.from(context).inflate(R.layout.dialog_online_subtitles, null, false)
+    val action = template.findViewById<MaterialButton>(R.id.apply_btt)
+    val params = LinearLayout.LayoutParams(apply.layoutParams as LinearLayout.LayoutParams)
+    (action.parent as ViewGroup).removeView(action)
+    action.id = View.generateViewId()
+    action.text = label
+    footer.addView(action, 0, params)
+    return action
+}
 
 /** Host pickers call addAndSelectSubtitles internally. Take ownership before that reload. */
 internal class ElevatePanelImports(
@@ -77,10 +96,12 @@ internal class ElevatePanelImports(
         return d to root
     }
 
+    private data class LocalChoice(val entry: SubtitleArchiveResolver.ArchiveEntry?, val all: Boolean)
+
     private suspend fun chooseLocal(
         entries: List<SubtitleArchiveResolver.ArchiveEntry>
-    ): SubtitleArchiveResolver.ArchiveEntry? {
-        if (entries.size <= 1) return entries.firstOrNull()
+    ): LocalChoice? {
+        if (entries.size <= 1) return entries.firstOrNull()?.let { LocalChoice(it, false) }
         var choice: Dialog? = null
         try {
             return suspendCancellableCoroutine { continuation ->
@@ -98,7 +119,12 @@ internal class ElevatePanelImports(
                 list.setOnItemClickListener { _, _, _, _ -> apply.isEnabled = true }
                 apply.setOnClickListener {
                     val selected = entries.getOrNull(list.checkedItemPosition) ?: return@setOnClickListener
-                    if (active() && continuation.isActive) continuation.resume(selected)
+                    if (active() && continuation.isActive) continuation.resume(LocalChoice(selected, false))
+                    d.dismiss()
+                }
+                subtitlePickerAction(d.context, root, "Apply All").setOnClickListener {
+                    if (active() && continuation.isActive)
+                        continuation.resume(LocalChoice(entries.getOrNull(list.checkedItemPosition), true))
                     d.dismiss()
                 }
                 root.findViewById<View>(R.id.cancel_btt).setOnClickListener { d.dismiss() }
@@ -114,6 +140,90 @@ internal class ElevatePanelImports(
         }
     }
 
+    private fun localTargets(): Triple<LocalSubtitleImport.Target, List<LocalSubtitleImport.Target>, Boolean>? {
+        val state = vm.state.generatorState ?: return null
+        val key = ElevateSubtitleCacheHook.mediaKey(ctx, vm) ?: return null
+        return when (val current = state.meta) {
+            is ResultEpisode -> {
+                val target = LocalSubtitleImport.Target(key, current.episode)
+                val rows = state.allMeta.orEmpty().filterIsInstance<ResultEpisode>().filter {
+                    it.apiName == current.apiName && it.parentId == current.parentId &&
+                        it.season == current.season && it.seasonIndex == current.seasonIndex
+                }.map { LocalSubtitleImport.Target(it.apiName to it.id, it.episode) }
+                Triple(target, rows + target, current.tvType.isMovieType())
+            }
+            is ExtractorUri -> {
+                val parent = current.parentId ?: return null
+                val target = LocalSubtitleImport.Target(key, current.episode ?: 0)
+                val rows = state.allMeta.orEmpty().filterIsInstance<ExtractorUri>().mapNotNull {
+                    if (it.parentId != parent || it.season != current.season) return@mapNotNull null
+                    val id = it.id ?: return@mapNotNull null
+                    val episode = it.episode ?: return@mapNotNull null
+                    LocalSubtitleImport.Target(key.first to id, episode)
+                }
+                Triple(target, rows + target, current.tvType?.isMovieType() == true)
+            }
+            else -> null
+        }
+    }
+
+    private suspend fun applyLocalPack(entries: List<SubtitleArchiveResolver.ArchiveEntry>,
+                                       selected: SubtitleArchiveResolver.ArchiveEntry?,
+                                       folder: File, protected: Set<String>) {
+        val (current, targets, movie) = localTargets() ?: run {
+            if (active()) CommonActivity.showToast(player.activity,
+                LocalSubtitleImport.summary(0, 0, entries.map { LocalSubtitleImport.Skipped(it, "episode identity unavailable") }),
+                Toast.LENGTH_LONG)
+            return
+        }
+        val resolved = media()
+        val nativeSeason = when (val row = vm.state.generatorState?.meta) {
+            is ResultEpisode -> row.season
+            is ExtractorUri -> row.season
+            else -> null
+        }
+        val season = nativeSeason ?: resolved?.season ?: resolved?.sourceSeason
+            ?: resolved?.packScope(vm.state.generatorState?.response?.year)?.season
+        val plan = LocalSubtitleImport.plan(entries, targets, current, season, movie)
+        val bindings = plan.bindings
+        if (bindings.isEmpty()) {
+            if (active()) CommonActivity.showToast(player.activity,
+                LocalSubtitleImport.summary(0, 0, plan.skipped), Toast.LENGTH_LONG)
+            return
+        }
+        val sourceNames = anissiaVideoSourceNames(player)
+        val prepared = withContext(Dispatchers.IO) {
+            bindings.map { binding ->
+                ensureActive()
+                binding to LocalSubtitleImport.keep(binding.entry, folder)
+            }.also { files -> LocalSubtitleImport.prune(folder, protected + files.map { it.second.name }) }
+        }
+        if (!active()) return
+        val registered = withContext(Dispatchers.IO) {
+            prepared.mapNotNull { (binding, file) ->
+                val track = SubtitleData(binding.entry.name, "", Uri.fromFile(file).toString(),
+                    SubtitleOrigin.DOWNLOADED_FILE, file.name.toSubtitleMimeType(), emptyMap(), null)
+                ElevateSubtitleCacheHook.bindLocalPack(ctx, binding.target.key, binding.entry.path, track)
+                    ?.let { binding to it }
+            }
+        }
+        if (!active()) return
+        val here = registered.filter { it.first.target.key == current.key }
+        if (here.isNotEmpty()) {
+            val chosen = here.indexOfFirst { it.first.entry == selected }.takeIf { it >= 0 }
+                ?: SubtitleVariantResolver.preferredIndex(here.map { it.first.entry.name }, sourceNames)
+            val rows = (listOf(here[chosen].second) + here.map { it.second }).distinctBy { it.url }
+            deliver(rows)
+        }
+        val episodes = registered.map { it.first.target.key }.distinct().size
+        val successful = registered.map { it.first }.toSet()
+        val skipped = plan.skipped + bindings.filterNot { it in successful }.map {
+            LocalSubtitleImport.Skipped(it.entry, "cache registration failed")
+        }
+        CommonActivity.showToast(player.activity,
+            LocalSubtitleImport.summary(registered.size, episodes, skipped), Toast.LENGTH_LONG)
+    }
+
     fun local() {
         val registry = player.requireActivity().activityResultRegistry
         picker = registry.register("elevate-sub-${java.util.UUID.randomUUID()}", ActivityResultContracts.OpenDocument()) { uri ->
@@ -121,7 +231,7 @@ internal class ElevatePanelImports(
             picker = null
             if (uri == null || !active()) return@register
             job = scope.launch {
-                val folder = File(ctx.cacheDir, "elevate-local-subtitles")
+                val folder = File(ctx.cacheDir, LocalSubtitleImport.CACHE_DIRECTORY)
                 var staging: File? = null
                 try {
                     val (name, result) = withContext(Dispatchers.IO) {
@@ -149,11 +259,18 @@ internal class ElevatePanelImports(
                             name, "", uri.toString(), SubtitleOrigin.DOWNLOADED_FILE,
                             ".${result.extension}".toSubtitleMimeType(), emptyMap(), null)))
                         is LocalSubtitleImport.Result.Extracted -> {
-                            val entry = chooseLocal(result.entries) ?: return@launch
+                            val selection = chooseLocal(result.entries) ?: return@launch
                             if (!active()) return@launch
                             val protected = vm.state.subtitles.mapNotNull { row ->
-                                row.url.takeIf { it.startsWith("file://") }?.let { Uri.parse(it).lastPathSegment }
+                                val local = if (ElevateSubtitleCacheHook.isLocalPack(row.url))
+                                    ElevateSubtitleCacheHook.localTrack(ctx, row.url)?.url else row.url
+                                local?.takeIf { it.startsWith("file://") }?.let { Uri.parse(it).lastPathSegment }
                             }.toSet()
+                            if (selection.all) {
+                                applyLocalPack(result.entries, selection.entry, folder, protected)
+                                return@launch
+                            }
+                            val entry = selection.entry ?: return@launch
                             val file = withContext(Dispatchers.IO) {
                                 LocalSubtitleImport.keep(entry, folder).also {
                                     LocalSubtitleImport.prune(folder, protected + it.name)

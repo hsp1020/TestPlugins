@@ -92,6 +92,8 @@ internal object ElevateSubtitleTranslation {
             return ElevateSubtitleCacheHook.anissiaEnabled(context)
         if (ElevateSubtitleCacheHook.isOnline(sub.url))
             return OnlineSubtitleResolver.enabled(context)
+        if (ElevateSubtitleCacheHook.isLocalPack(sub.url))
+            return ElevateSubtitleCacheHook.localPackEnabled(context)
         if (ElevateSubtitleCacheHook.isLocal(sub.url)) return false
         if (isLocalResult(context, sub)) return false
         return isSubtitleRequestUrl(sub.url)

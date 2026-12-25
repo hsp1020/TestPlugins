@@ -286,6 +286,7 @@ class ElevatePlugin : Plugin() {
         // Other features need the controller for their own work, but only the panel
         // enables projecting a new subtitle instead of reloading the media source.
         val panel = enabled(ElevateFeature.PLAYER_PANEL)
+        if (!panel && subtitleHook != null) ElevateSubtitleCacheHook.pruneLocalPack(application, include = false)
         if (panel || manageEmbedded || enabled(ElevateFeature.AUTOMATIC_SUBTITLE_SYNC) ||
             enabled(ElevateFeature.SUBTITLE_RETRY) || enabled(ElevateFeature.ANISSIA_SUBTITLES) ||
             enabled(ElevateFeature.ONLINE_SUBTITLES_ENHANCED) ||

@@ -1070,7 +1070,10 @@ internal class SubtitleLanguageNormalizer(private val application: Application,
                 syncNativeSubtitleLanguage(candidate,event.instance)
                 syncAnissia()
                 syncOnlineSubtitles()
-                if (event.value is Resource.Success) scheduleOnlineSelection(vm, candidate)
+                if (event.value is Resource.Success) {
+                    restoreOfflineLocalPack(vm, candidate)
+                    scheduleOnlineSelection(vm, candidate)
+                }
             }
         }
         vm.currentSubtitles.observe(owner, observer)
@@ -1106,6 +1109,9 @@ internal class SubtitleLanguageNormalizer(private val application: Application,
         onlineLookup?.cancel()
         onlineLookup = null
         onlineInstance = null
+        localPackRestore?.cancel()
+        localPackRestore = null
+        localPackInstance = null
         removeObserver?.invoke()
         removeObserver = null
         fragment?.let { restoreAutomatic(it) }
@@ -1135,7 +1141,46 @@ internal class SubtitleLanguageNormalizer(private val application: Application,
     }
 
     fun syncPanel(enabled: Boolean) {
-        if (!enabled) fragment?.let { releaseLateGuard(it) }
+        if (!enabled) {
+            fragment?.let { releaseLateGuard(it) }
+            localPackRestore?.cancel()
+            localPackRestore = null
+            localPackInstance = null
+        } else {
+            val vm = model ?: return
+            val f = fragment ?: return
+            restoreOfflineLocalPack(vm, f)
+        }
+    }
+
+    // Offline generators do not enter RepoLinkGenerator's shared cache wrapper.
+    // Restore their already-bound local packs from the same index, using the
+    // existing loading observer, with no additional listeners or polling.
+    private var localPackRestore: Job? = null
+    private var localPackInstance: Pair<Int, Pair<String, Int>>? = null
+    private fun restoreOfflineLocalPack(vm: PlayerGeneratorViewModel, f: GeneratorPlayer) {
+        if (vm.generator !is DownloadFileGenerator || vm.state.loading !is Resource.Success ||
+            !ElevateSubtitleCacheHook.localPackEnabled(application)) return
+        val key = ElevateSubtitleCacheHook.mediaKey(application, vm) ?: return
+        val instance = vm.state.instance
+        if (localPackInstance == (instance to key)) return
+        localPackRestore?.cancel()
+        localPackInstance = instance to key
+        localPackRestore = f.viewLifecycleOwner.lifecycleScope.launch {
+            try {
+                val rows = withContext(Dispatchers.IO) { ElevateSubtitleCacheHook.registeredLocalPack(application, key) }
+                if (fragment !== f || model !== vm || vm.state.instance != instance ||
+                    !ElevateSubtitleCacheHook.localPackEnabled(application) || rows.isEmpty()) return@launch
+                vm.modifyState {
+                    if (this.instance != instance) this
+                    else add(rows.filter { row -> subtitles.none { it.url == row.url } })
+                }
+                scheduleOnlineSelection(vm, f)
+            } catch (e: CancellationException) { throw e }
+            catch (e: Exception) {
+                SubtitleDiagnostics.log("LOCAL_PACK_RESTORE_ERROR", "type=${e.javaClass.simpleName}")
+            }
+        }
     }
 
     fun syncAnissia() {
@@ -1310,7 +1355,8 @@ internal class SubtitleLanguageNormalizer(private val application: Application,
         val anissia = ElevateFeaturePrefs.enabled(application, ElevateFeature.ANISSIA_SUBTITLES) &&
             vm.state.subtitles.any { isAnissiaDownloadedSubtitle(application, it) }
         val online = OnlineSubtitleResolver.enabled(application) && vm.state.subtitles.any { ElevateSubtitleCacheHook.isOnline(it.url) }
-        if (vm.generator !is RepoLinkGenerator && !(vm.generator is DownloadFileGenerator && (anissia || online))) return
+        val localPack = panel && vm.state.subtitles.any { ElevateSubtitleCacheHook.isLocalPack(it.url) }
+        if (vm.generator !is RepoLinkGenerator && !(vm.generator is DownloadFileGenerator && (anissia || online || localPack))) return
         if (!anissia && !panel && !online) return
         val instance = vm.state.instance
         onlineSelection = f.viewLifecycleOwner.lifecycleScope.launch {
@@ -1343,6 +1389,7 @@ internal class SubtitleLanguageNormalizer(private val application: Application,
                 val tracks = textTracks(media.currentTracks)
                 val candidates = vm.state.subtitles.asSequence().filter { sub ->
                     if (ElevateSubtitleCacheHook.isOnline(sub.url)) online && sub.url !in failedOnline
+                    else if (ElevateSubtitleCacheHook.isLocalPack(sub.url)) localPack
                     else if (isAnissiaDownloadedSubtitle(application, sub)) anissia
                     else sub.origin == SubtitleOrigin.URL || supportedEmbedded(sub, tracks) ||
                         (vm.generator is DownloadFileGenerator && sub.origin == SubtitleOrigin.DOWNLOADED_FILE)

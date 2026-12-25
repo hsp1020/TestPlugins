@@ -230,7 +230,8 @@ internal class SourcePickerPresentationHook(private val app: Application,
                     ?: (model.episodes.value as? Resource.Success)?.value?.singleOrNull()
                 val supplements = if (episode != null)
                     (ElevateSubtitleCacheHook.registeredAnissia(ctx,episode.apiName to episode.id) +
-                     ElevateSubtitleCacheHook.registeredOnline(ctx,episode.apiName to episode.id) + supplemental)
+                     ElevateSubtitleCacheHook.registeredOnline(ctx,episode.apiName to episode.id) +
+                     ElevateSubtitleCacheHook.registeredLocalPack(ctx,episode.apiName to episode.id) + supplemental)
                         .distinctBy { it.url }
                 else emptyList()
                 val subs = baseSubs?.let { rows -> rows + supplements.filter { extra -> rows.none { it.url == extra.url } } }
@@ -268,8 +269,9 @@ internal class SourcePickerPresentationHook(private val app: Application,
                     val valid = subs.indices.filter { index ->
                         val row = subs[index]
                         if (ElevateSubtitleCacheHook.isOnline(row.url)) online
-                        else !ElevateSubtitleCacheHook.isAnissia(row.url) ||
+                        else if (ElevateSubtitleCacheHook.isAnissia(row.url) || ElevateSubtitleCacheHook.isLocalPack(row.url))
                             ElevateSubtitleCacheHook.localTrack(ctx, row.url) != null
+                        else true
                     }
                     val fileChoices = if (external || panel || anissia || online)
                         SubtitleLanguageNormalizer.subtitleChoices(ctx, valid.map { subs[it] }, includeUnclassified = true)

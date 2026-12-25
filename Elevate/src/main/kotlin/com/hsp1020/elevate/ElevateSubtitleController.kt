@@ -950,6 +950,7 @@ internal class ElevateSubtitleController(
         return when {
             ElevateSubtitleCacheHook.isEmbedded(sub.url) -> ElevateSubtitleCacheHook.embeddedEnabled(ctx)
             ElevateSubtitleCacheHook.isAnissia(sub.url) -> ElevateSubtitleCacheHook.anissiaEnabled(ctx)
+            ElevateSubtitleCacheHook.isLocalPack(sub.url) -> ElevateSubtitleCacheHook.localPackEnabled(ctx)
             else -> true
         }
     }
@@ -1759,7 +1760,7 @@ internal class ElevateSubtitleController(
                 if (epoch != embedded.generation) return@launch
                 task.extractionStarted = true
                 val original = if (internalTrack) embedded.translationSource(target, vm, sub)
-                    else if (embeddedAlias || ElevateSubtitleCacheHook.isAnissia(sub.url))
+                    else if (embeddedAlias || ElevateSubtitleCacheHook.isAnissia(sub.url) || ElevateSubtitleCacheHook.isLocalPack(sub.url))
                         ElevateSubtitleCacheHook.localTrack(context, sub.url) ?: error("Original subtitle expired")
                     else sub
                 if (!current()) return@launch

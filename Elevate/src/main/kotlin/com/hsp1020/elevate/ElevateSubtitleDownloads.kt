@@ -31,7 +31,8 @@ internal object ElevateSubtitleDownloads {
             val file = OnlineSubtitleResolver.resolve(ctx,item)
             return withContext(Dispatchers.IO) { file.readBytes() }
         }
-        if (ElevateSubtitleCacheHook.isEmbedded(url) || ElevateSubtitleCacheHook.isAnissia(url)) return withContext(Dispatchers.IO) {
+        if (ElevateSubtitleCacheHook.isEmbedded(url) || ElevateSubtitleCacheHook.isAnissia(url) ||
+            ElevateSubtitleCacheHook.isLocalPack(url)) return withContext(Dispatchers.IO) {
             val track = ElevateSubtitleCacheHook.localTrack(ctx, url)
             SubtitleDiagnostics.log("DL_BYTES", "alias=${SubtitleDiagnostics.key(url)} resolved=${track != null} ${SubtitleDiagnostics.dlRow(track)}")
             if (track == null) throw IOException("Original subtitle expired")

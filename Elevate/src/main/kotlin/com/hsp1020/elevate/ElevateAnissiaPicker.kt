@@ -836,17 +836,7 @@ internal class ElevateAnissiaPicker(
         val cancel = root.findViewById<MaterialButton>(R.id.cancel_btt)
         val yearButton = root.findViewById<MaterialButton>(R.id.year_btt)
         val filter = root.findViewById<View>(R.id.search_filter)
-        val footer = root.findViewById<LinearLayout>(R.id.apply_btt_holder)
-        // Inflate the host's actual Apply button, retaining its XML style, theme, padding,
-        // font, text colors, background, min size and layout params.
-        val buttonTemplate = LayoutInflater.from(picker.context)
-            .inflate(R.layout.dialog_online_subtitles, null, false)
-        val manual = buttonTemplate.findViewById<MaterialButton>(R.id.apply_btt)
-        val manualParams = LinearLayout.LayoutParams(apply.layoutParams as LinearLayout.LayoutParams)
-        (manual.parent as ViewGroup).removeView(manual)
-        manual.id = View.generateViewId()
-        manual.text = "Manual Search"
-        footer.addView(manual, 0, manualParams)
+        val manual = subtitlePickerAction(picker.context, root, "Manual Search")
         manualTarget = manual
         val korean = fromTagToLanguageName("ko", getCurrentLocale(ctx).replace('_', '-')) ?: "Korean"
         var selected: AnissiaFiles.Choice? = null
