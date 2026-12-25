@@ -167,6 +167,14 @@ internal class ElevatePanelImports(
         }
     }
 
+    private fun localArchiveTrack(entry: SubtitleArchiveResolver.ArchiveEntry, file: File) =
+        SubtitleData(entry.name, "", Uri.fromFile(file).toString(), SubtitleOrigin.DOWNLOADED_FILE,
+            file.name.toSubtitleMimeType(), emptyMap(), null)
+
+    private fun registerLocalArchiveTrack(key: Pair<String, Int>, entry: SubtitleArchiveResolver.ArchiveEntry,
+                                          track: SubtitleData): SubtitleData? =
+        ElevateSubtitleCacheHook.bindLocalPack(ctx, key, entry.path, track)
+
     private suspend fun applyLocalPack(entries: List<SubtitleArchiveResolver.ArchiveEntry>,
                                        selected: SubtitleArchiveResolver.ArchiveEntry?,
                                        folder: File, protected: Set<String>) {
@@ -201,9 +209,7 @@ internal class ElevatePanelImports(
         if (!active()) return
         val registered = withContext(Dispatchers.IO) {
             prepared.mapNotNull { (binding, file) ->
-                val track = SubtitleData(binding.entry.name, "", Uri.fromFile(file).toString(),
-                    SubtitleOrigin.DOWNLOADED_FILE, file.name.toSubtitleMimeType(), emptyMap(), null)
-                ElevateSubtitleCacheHook.bindLocalPack(ctx, binding.target.key, binding.entry.path, track)
+                registerLocalArchiveTrack(binding.target.key, binding.entry, localArchiveTrack(binding.entry, file))
                     ?.let { binding to it }
             }
         }
@@ -271,14 +277,21 @@ internal class ElevatePanelImports(
                                 return@launch
                             }
                             val entry = selection.entry ?: return@launch
-                            val file = withContext(Dispatchers.IO) {
-                                LocalSubtitleImport.keep(entry, folder).also {
-                                    LocalSubtitleImport.prune(folder, protected + it.name)
-                                }
+                            // Explicit single Apply always binds to the episode being
+                            // watched, even when the chosen filename is unnumbered.
+                            val key = ElevateSubtitleCacheHook.mediaKey(ctx, vm)
+                            val (track, registered) = withContext(Dispatchers.IO) {
+                                val file = LocalSubtitleImport.keep(entry, folder)
+                                LocalSubtitleImport.prune(folder, protected + file.name)
+                                val raw = localArchiveTrack(entry, file)
+                                val cached = key?.let { registerLocalArchiveTrack(it, entry, raw) }
+                                (cached ?: raw) to (cached != null)
                             }
-                            if (active()) deliver(listOf(SubtitleData(
-                                entry.name, "", Uri.fromFile(file).toString(), SubtitleOrigin.DOWNLOADED_FILE,
-                                file.name.toSubtitleMimeType(), emptyMap(), null)))
+                            if (active()) {
+                                deliver(listOf(track))
+                                if (!registered && active()) CommonActivity.showToast(player.activity,
+                                    "Applied · episode cache unavailable", Toast.LENGTH_SHORT)
+                            }
                         }
                         null -> empty()
                     }
