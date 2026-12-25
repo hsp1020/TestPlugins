@@ -229,7 +229,7 @@ internal fun isAnissiaDownloadedSubtitle(context: Context, subtitle: SubtitleDat
 
 internal fun freshAnissiaFile(context: Context, name: String): File? {
     if (name.isBlank() || File(name).name != name || name.startsWith(".") ||
-        name.substringAfterLast('.').lowercase(Locale.ROOT) !in setOf("srt", "ssa", "ass", "vtt", "smi", "sami")) return null
+        !supportsSubtitleExtension(name.substringAfterLast('.').lowercase(Locale.ROOT))) return null
     val directory = File(context.cacheDir, ANISSIA_CACHE_DIRECTORY)
     val file = File(directory, name)
     return runCatching { file.takeIf {

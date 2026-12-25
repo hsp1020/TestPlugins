@@ -48,8 +48,7 @@ internal object LocalSubtitleImport {
                 "${it.entry.path}: ${it.reason}"
             }.orEmpty()
 
-    fun supportedExtension(ext: String) = SubtitleArchiveResolver.supportsSubtitleExtension(ext) ||
-        ext == "ttml" || ext == "xml"
+    fun supportedExtension(ext: String) = SubtitleArchiveResolver.supportsSubtitleExtension(ext)
     private val payloadName = Regex("payload-[a-f0-9]{64}\\.[a-z]+")
     fun payloadExtension(name: String): String? = name.substringAfterLast('.', "").takeIf {
         payloadName.matches(name) && supportedExtension(it)

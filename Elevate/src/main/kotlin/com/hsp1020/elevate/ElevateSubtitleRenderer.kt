@@ -15,12 +15,14 @@ import androidx.media3.common.text.Cue
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.ui.SubtitleView
 import androidx.media3.extractor.text.SubtitleParser
+import androidx.media3.extractor.text.ttml.TtmlParser
 import androidx.annotation.OptIn
 import androidx.fragment.app.FragmentActivity
 import com.lagradost.cloudstream3.app
 import com.lagradost.cloudstream3.ui.player.CustomDecoder
 import com.lagradost.cloudstream3.ui.player.GeneratorPlayer
 import com.lagradost.cloudstream3.ui.subtitles.SubtitlesFragment
+import com.lagradost.cloudstream3.ui.subtitles.SubtitlesFragment.Companion.applyStyle
 import com.lagradost.cloudstream3.ui.subtitles.SaveCaptionStyle
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.CoroutineScope
@@ -86,12 +88,14 @@ internal object ElevateSubtitleLoader {
         fun matchesDrawingPolicy() = !preserveAssLayout || drawingFixEnabled == AssDrawingFix.enabled
     }
 
-    data class Entry(val originalUrl: String, val headers: Map<String, String>, val embedded: Boolean)
+    data class Entry(val originalUrl: String, val headers: Map<String, String>, val embedded: Boolean,
+                     val ttml: Boolean = false)
 
     fun entryFor(subtitle: SubtitleData): Entry? {
         val embedded = subtitle.origin == SubtitleOrigin.EMBEDDED_IN_VIDEO
         if (!embedded && !isSubtitleRequestUrl(subtitle.url)) return null
-        return Entry(subtitle.url, subtitle.headers.orEmpty(), embedded)
+        return Entry(subtitle.url, subtitle.headers.orEmpty(), embedded,
+            subtitle.mimeType == MimeTypes.APPLICATION_TTML)
     }
 
     private var refreshBaseClient: OkHttpClient? = null
@@ -349,13 +353,15 @@ internal object ElevateSubtitleLoader {
                         afterForbidden: Boolean = false): Prepared = withContext(Dispatchers.IO) {
         val bytes = readBytes(entry.originalUrl, entry.headers, MAX_SUB_BYTES, sourceReferer, afterForbidden)
         check(bytes.isNotEmpty()) { "Empty subtitle" }
-        val decoded = decode(bytes, entry.embedded)
+        val decoded = decode(bytes, entry.embedded, entry.ttml)
         decoded.copy(sourceBytes = bytes.takeIf { it.size <= 1024 * 1024 }, sourceEntry = entry)
     }
 
     suspend fun fromTranslation(fileUrl: String): Prepared = withContext(Dispatchers.IO) {
         val bytes = readBytes(fileUrl, emptyMap(), MAX_SUB_BYTES)
-        decode(bytes).copy(sourceEntry = Entry(fileUrl, emptyMap(), false))
+        val ttml = Uri.parse(fileUrl).lastPathSegment?.substringAfterLast('.')?.lowercase(Locale.ROOT) in
+            setOf("ttml", "xml")
+        decode(bytes, ttmlHint = ttml).copy(sourceEntry = Entry(fileUrl, emptyMap(), false, ttml))
     }
 
     suspend fun reparse(prepared: Prepared): Prepared? {
@@ -363,7 +369,7 @@ internal object ElevateSubtitleLoader {
         // Preserve the original sourceBytes contract. A translated display file
         // must not become the original-language input of a later Gemini request.
         val bytes = prepared.sourceBytes ?: readBytes(entry.originalUrl, entry.headers, MAX_SUB_BYTES)
-        return decode(bytes, entry.embedded).copy(sourceBytes = prepared.sourceBytes, sourceEntry = entry)
+        return decode(bytes, entry.embedded, entry.ttml).copy(sourceBytes = prepared.sourceBytes, sourceEntry = entry)
     }
 
     suspend fun preview(text: String): Prepared = withContext(Dispatchers.Default) {
@@ -393,12 +399,14 @@ internal object ElevateSubtitleLoader {
         else constructor.newInstance(format, null)
     }
 
-    private suspend fun decode(input: ByteArray, utf8: Boolean = false): Prepared = try {
+    private suspend fun decode(input: ByteArray, utf8: Boolean = false, ttmlHint: Boolean = false): Prepared = try {
         val bytes = if (ElevateSami.enabled) withContext(Dispatchers.Default) { ElevateSami.convert(input) ?: input } else input
         val preview = bytes.copyOfRange(0, minOf(bytes.size, 256)).toString(Charsets.UTF_8)
         check(!preview.contains("<html", true)) { "Unexpected HTML" }
-        val type = ElevateSubtitleTranslation.subtitleMime(bytes)
+        val detected = ElevateSubtitleTranslation.subtitleMime(bytes)
+        val type = if (ttmlHint && detected == MimeTypes.APPLICATION_SUBRIP) MimeTypes.APPLICATION_TTML else detected
         val isAss = type == MimeTypes.TEXT_SSA
+        val isTtml = type == MimeTypes.APPLICATION_TTML
         val script = if (isAss && ElevateLibassOverlay.available()) withContext(Dispatchers.Default) {
             if (utf8) bytes else CloudStreamApp.context?.let { context ->
                 runCatching { ElevateSubtitleTranslation.readSourceText(context, bytes, false)
@@ -409,17 +417,23 @@ internal object ElevateSubtitleLoader {
         do {
             prepared = withContext(Dispatchers.Default) {
                 val fix = AssDrawingFix.enabled
-                val decoder = createDecoder(Format.Builder().setSampleMimeType(type).build())
+                // TTML is XML: the host CustomDecoder rewrites the entire document
+                // for text case/caption settings, which can corrupt XML tags and
+                // embedded images. Use its same Media3 parser on original bytes.
+                val decoder = if (isTtml) null else createDecoder(Format.Builder().setSampleMimeType(type).build())
+                val parser: SubtitleParser = decoder ?: TtmlParser()
                 val parsed = ArrayList<TimedCues>()
                 val displayBytes = if (isAss && fix)
                     AssDrawingFilter.filter(bytes, 0, bytes.size) ?: bytes else bytes
-                decoder.parse(displayBytes, 0, displayBytes.size, SubtitleParser.OutputOptions.allCues()) { output ->
+                parser.parse(displayBytes, 0, displayBytes.size, SubtitleParser.OutputOptions.allCues()) { output ->
                     // CustomDecoder records unshifted timing before invoking this callback.
                     // Keep Media3's styled cues, without changing its global subtitle offset.
-                    val timing = decoder.currentSubtitleCues.lastOrNull()
-                    if (timing != null && timing.durationMs > 0 &&
-                        output.cues.any { !it.text.isNullOrBlank() }) {
-                        parsed.add(TimedCues(timing.startTimeMs, timing.endTimeMs, output.cues.toList()))
+                    val timing = decoder?.currentSubtitleCues?.lastOrNull()
+                    val start = if (isTtml) output.startTimeUs / 1000 else timing?.startTimeMs
+                    val duration = if (isTtml) output.durationUs / 1000 else timing?.durationMs
+                    if (start != null && duration != null && duration > 0 && (!isTtml || (start >= 0 && duration <= Long.MAX_VALUE - start)) &&
+                        output.cues.any { !it.text.isNullOrBlank() || (isTtml && it.bitmap != null) }) {
+                        parsed.add(TimedCues(start, if (isTtml) start + duration else timing!!.endTimeMs, output.cues.toList()))
                     }
                 }
                 ensureActive()
@@ -460,6 +474,7 @@ internal class ElevateSubtitleOverlay {
     private var cues: List<ElevateSubtitleLoader.TimedCues> = emptyList()
     private var timeline: SubtitleTimeline? = null
     private var preserveAssLayout = false
+    private var preserveTtmlLayout = false
     private var rendered: List<Int>? = null
     private var lastOffset = Long.MIN_VALUE
     private val tick = Runnable { synchronize() }
@@ -564,6 +579,7 @@ internal class ElevateSubtitleOverlay {
         cues = prepared.cues
         timeline = prepared.timeline
         preserveAssLayout = prepared.preserveAssLayout
+        preserveTtmlLayout = prepared.mimeType == MimeTypes.APPLICATION_TTML
         rendered = null
         val bridge = nativeAss
         val script = prepared.assScript
@@ -657,7 +673,7 @@ internal class ElevateSubtitleOverlay {
         if (indexes != rendered) {
             val style = SubtitlesFragment.getCurrentSavedStyle()
             val active = indexes.flatMap { index -> cues[index].cues }
-            val visible = if (!preserveAssLayout && active.size > 1 &&
+            val visible = if (!preserveAssLayout && !preserveTtmlLayout && active.size > 1 &&
                 active.all { !it.text.isNullOrBlank() && it.bitmap == null }) {
                 // SRT has no ASS layout coordinates: stack overlapping dialogue in one cue.
                 val text = SpannableStringBuilder()
@@ -669,8 +685,12 @@ internal class ElevateSubtitleOverlay {
                     .applyOverlayStyle(style).build())
             } else {
                 active.map { cue ->
-                    cue.buildUpon().applyOverlayStyle(style).apply {
-                        if (preserveAssLayout) {
+                    // Apply the existing caption style only to TTML text; XML
+                    // markup and image cues must never be rewritten.
+                    if (preserveTtmlLayout && cue.bitmap != null) cue else
+                    (if (preserveTtmlLayout) cue.buildUpon().applyStyle(style)
+                     else cue.buildUpon().applyOverlayStyle(style)).apply {
+                        if (preserveAssLayout || preserveTtmlLayout) {
                             setLine(cue.line, cue.lineType)
                             setLineAnchor(cue.lineAnchor)
                             setPosition(cue.position)
@@ -729,6 +749,7 @@ internal class ElevateSubtitleOverlay {
         cues = emptyList()
         timeline = null
         preserveAssLayout = false
+        preserveTtmlLayout = false
         rendered = null
         lastOffset = Long.MIN_VALUE
     }

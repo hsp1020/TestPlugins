@@ -934,7 +934,7 @@ internal class ElevateSubtitleController(
 
     private fun externalText(sub: SubtitleData): Boolean =
         sub.origin != SubtitleOrigin.EMBEDDED_IN_VIDEO && isSubtitleRequestUrl(sub.url) &&
-            sub.mimeType in setOf("application/x-subrip", "text/vtt", "text/x-ssa", "application/x-ssa")
+            sub.mimeType in setOf("application/x-subrip", "text/vtt", "text/x-ssa", "application/x-ssa", "application/ttml+xml")
 
     fun enableNoReload(enabled: Boolean) {
         noReloadEnabled = enabled

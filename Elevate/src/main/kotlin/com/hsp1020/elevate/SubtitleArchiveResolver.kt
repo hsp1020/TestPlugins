@@ -82,7 +82,7 @@ internal object SubtitleZipNames {
 
 internal object SubtitleArchiveResolver {
     fun supportsSubtitleExtension(ext: String): Boolean = when (ext) {
-        "ass", "ssa", "srt", "vtt", "smi", "sami" -> true
+        "ass", "ssa", "srt", "vtt", "smi", "sami", "ttml", "xml" -> true
         else -> false
     }
 
@@ -136,6 +136,9 @@ internal object SubtitleArchiveResolver {
     }
 
     fun textSubtitle(bytes: ByteArray): Pair<String, ByteArray>? {
+        // Keep the original encoding/XML declaration and image payload intact.
+        if (ElevateSubtitleTranslation.subtitleMime(bytes) == "application/ttml+xml")
+            return "ttml" to bytes
         val text = ElevateSami.decodeText(bytes) ?: return null
         if (text.trimStart().startsWith("<SAMI", true)) {
             return ElevateSami.toSrt(text)?.let { "srt" to it }

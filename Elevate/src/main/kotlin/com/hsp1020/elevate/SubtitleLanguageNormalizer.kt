@@ -1522,23 +1522,24 @@ internal class SubtitleLanguageNormalizer(private val application: Application,
         }
     }
 
-    /** The host's offline extension list omits SAMI. Never modify its shared deletion rules. */
-    private fun scanExternalOfflineSubtitles(vm: PlayerGeneratorViewModel) {
+    /** Supplement the host's offline discovery with supported missing formats. */
+    private fun scanOfflineSubtitles(vm: PlayerGeneratorViewModel) {
         if (vm.generator !is DownloadFileGenerator) return
         val sami = ElevateSami.enabled
         val external = ElevateFeaturePrefs.enabled(application, ElevateFeature.EXTERNAL_DOWNLOADS)
+        val panel = ElevateFeaturePrefs.enabled(application, ElevateFeature.PLAYER_PANEL)
         val meta = vm.state.generatorState?.meta as? ExtractorUri ?: return
         val display = meta.displayName ?: return
         val relative = meta.relativePath ?: return
         val id = meta.id
         val shortPrefix = if (id != null && "[CS-$id]" in display)
             display.substringBefore("[CS-$id").trimEnd() + " [CS-$id] " else null
-        if (!sami && (!external || shortPrefix == null)) return
+        if (!sami && !panel && (!external || shortPrefix == null)) return
         val stem = display.substringBeforeLast('.').trim()
         if (stem.isEmpty()) return
         val numberedSubtitle = Regex("""^(.+?)\s+(\d+)(?:\s*\(.*)?$""")
         val instance = vm.state.instance
-        val key = "$instance:$id:$display:$sami:$external"
+        val key = "$instance:$id:$display:$sami:$external:$panel"
         if (key == scannedOfflineKey) return
         scannedOfflineKey = key
         val playerFragment = fragment ?: return
@@ -1557,17 +1558,21 @@ internal class SubtitleLanguageNormalizer(private val application: Application,
                         val ext = name.substringAfterLast('.', "").lowercase(Locale.ROOT)
                         val samiFormat = ext == "smi" || ext == "sami"
                         val isSami = sami && samiFormat
+                        // Native discovery already handles SRT/VTT/ASS/TTML.
+                        // SSA and XML are supported by its MIME mapper but omitted
+                        // from its filename allowlist, so reuse this one scan.
+                        val missingNativeFormat = panel && ext in setOf("ssa", "xml")
                         val base = name.substringBeforeLast('.')
                         val prefix = when {
-                            isSami && (base.equals(stem, true) || base.startsWith("$stem ", true) ||
+                            (isSami || missingNativeFormat) && (base.equals(stem, true) || base.startsWith("$stem ", true) ||
                                 base.startsWith("$stem.", true)) -> stem
                             shortPrefix != null && name.startsWith(shortPrefix) && (isSami ||
-                                (external && !samiFormat && LocalSubtitleImport.supportedExtension(ext))) ->
+                                (external && !samiFormat && SubtitleArchiveResolver.supportsSubtitleExtension(ext))) ->
                                 shortPrefix
                             else -> return@mapNotNull null
                         }
                         val label = base.drop(prefix.length).trimStart(' ', '.').trimEnd()
-                            .ifBlank { if (isSami) "SAMI" else "" }
+                            .ifBlank { if (isSami) "SAMI" else if (missingNativeFormat) application.getString(R.string.default_subtitles) else "" }
                         val match = numberedSubtitle.matchEntire(label)
                         val language = match?.groupValues?.get(1)?.trim() ?: label
                         if (!isSelectableLabel(language)) return@mapNotNull null
@@ -1580,7 +1585,8 @@ internal class SubtitleLanguageNormalizer(private val application: Application,
             }
             if (found.isNotEmpty() && fragment === playerFragment && vm.state.instance == instance &&
                 sami == ElevateSami.enabled &&
-                external == ElevateFeaturePrefs.enabled(application, ElevateFeature.EXTERNAL_DOWNLOADS)) {
+                external == ElevateFeaturePrefs.enabled(application, ElevateFeature.EXTERNAL_DOWNLOADS) &&
+                panel == ElevateFeaturePrefs.enabled(application, ElevateFeature.PLAYER_PANEL)) {
                 val existing = vm.state.subtitles.map { it.url }.toSet()
                 val fresh = found.filter { it.url !in existing }
                 if (fresh.isNotEmpty()) {
@@ -1605,7 +1611,7 @@ internal class SubtitleLanguageNormalizer(private val application: Application,
         val state = vm.state
         syncOnlineSubtitles()
         scheduleOnlineSelection(vm, f)
-        scanExternalOfflineSubtitles(vm)
+        scanOfflineSubtitles(vm)
         val panel = ElevateFeaturePrefs.enabled(application, ElevateFeature.PLAYER_PANEL)
         val localize = ElevateFeaturePrefs.enabled(application, ElevateFeature.SUBTITLE_LANGUAGE_NAMES)
         if ((!panel && !localize) || state.subtitles.isEmpty()) return

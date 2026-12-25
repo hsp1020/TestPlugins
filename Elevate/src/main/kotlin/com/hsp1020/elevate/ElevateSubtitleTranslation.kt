@@ -238,9 +238,18 @@ internal object ElevateSubtitleTranslation {
 
     private fun name(lang: String) = SubtitleHelper.fromTagToEnglishLanguageName(lang) ?: lang
     // Inspect payloads, never use the cache filename to determine the MIME type.
+    private val ttmlRoot = Regex("""(?s)^(?:<\?xml\b[^?]*\?>\s*|<!--.*?-->\s*)*<(?:[\w.-]+:)?tt(?=\s|/?>)""")
     internal fun subtitleMime(bytes: ByteArray): String {
-        val head = bytes.copyOfRange(0, minOf(bytes.size, 2048)).toString(Charsets.UTF_8)
-        val trimmed = head.trimStart('\uFEFF', ' ', '\r', '\n', '\t')
+        val prefix = bytes.copyOfRange(0, minOf(bytes.size, 2048))
+        val head = when {
+            prefix.size >= 2 && prefix[0] == 0xff.toByte() && prefix[1] == 0xfe.toByte() ->
+                prefix.toString(Charsets.UTF_16LE)
+            prefix.size >= 2 && prefix[0] == 0xfe.toByte() && prefix[1] == 0xff.toByte() ->
+                prefix.toString(Charsets.UTF_16BE)
+            else -> prefix.toString(Charsets.UTF_8)
+        }
+        if (ttmlRoot.containsMatchIn(head.trimStart('\uFEFF', ' ', '\r', '\n', '\t'))) return "application/ttml+xml"
+        val trimmed = prefix.toString(Charsets.UTF_8).trimStart('\uFEFF', ' ', '\r', '\n', '\t')
         return when {
             trimmed.startsWith("WEBVTT", true) -> "text/vtt"
             trimmed.startsWith("Title:", true) || trimmed.lineSequence().any {
