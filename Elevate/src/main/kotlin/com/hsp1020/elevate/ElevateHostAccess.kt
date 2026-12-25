@@ -443,19 +443,19 @@ internal object ElevateHostAccess {
     }
 
     // Capture the user's playback intent, not isPlaying (false while buffering).
-    // The native HTTP/file subtitle reload attaches and prepares a new player
+    // The native reload attaches and prepares a new player
     // synchronously; setting its intent now avoids a late Play overriding a pause.
-    class SubtitlePlayback internal constructor(
+    class PlaybackIntent internal constructor(
         val player: Player, val root: android.view.View, val playWhenReady: Boolean
     )
 
-    fun captureSubtitlePlayback(target: GeneratorPlayer): SubtitlePlayback? {
+    fun capturePlaybackIntent(target: GeneratorPlayer): PlaybackIntent? {
         val player = target.playerView?.player ?: return null
         val root = target.view ?: return null
-        return SubtitlePlayback(player, root, player.playWhenReady)
+        return PlaybackIntent(player, root, player.playWhenReady)
     }
 
-    fun restoreSubtitlePlayback(target: GeneratorPlayer, before: SubtitlePlayback?) {
+    fun restorePlaybackIntent(target: GeneratorPlayer, before: PlaybackIntent?) {
         if (before == null || target.view !== before.root) return
         val player = target.playerView?.player ?: return
         if (player === before.player || player.playWhenReady == before.playWhenReady) return
@@ -463,7 +463,7 @@ internal object ElevateHostAccess {
             player.playWhenReady = before.playWhenReady
             SubtitleDiagnostics.log("RELOAD_PLAYBACK_RESTORED", "playWhenReady=${before.playWhenReady} state=${player.playbackState}")
         }.onFailure {
-            android.util.Log.w("ElevateSubtitleReload", "Playback intent restore failed", it)
+            android.util.Log.w("ElevatePlayback", "Playback intent restore failed", it)
         }
     }
 

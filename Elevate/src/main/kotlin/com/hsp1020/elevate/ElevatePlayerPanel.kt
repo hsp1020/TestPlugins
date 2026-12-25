@@ -489,7 +489,7 @@ internal class ElevatePlayerPanel(
     private fun importRows(rows: List<SubtitleData>): Boolean {
         val sub = rows.firstOrNull() ?: return false
         if (!fragment.isAdded || vm.state.instance != importInstance) return false
-        val before = ElevateHostAccess.captureSubtitlePlayback(fragment)
+        val before = ElevateHostAccess.capturePlaybackIntent(fragment)
         val projected = ElevateSubtitleHook.tryImport(fragment, rows)
         SubtitleDiagnostics.log("PANEL_IMPORT", "instance=$importInstance id=${SubtitleDiagnostics.key(sub.url)} count=${rows.size} handled=$projected")
         val imported = projected || run {
@@ -497,7 +497,7 @@ internal class ElevatePlayerPanel(
             onManualSubtitle(importInstance, sub)
             runCatching {
                 importNativeSubtitles(fragment, rows)
-                ElevateHostAccess.restoreSubtitlePlayback(fragment, before)
+                ElevateHostAccess.restorePlaybackIntent(fragment, before)
             }.onFailure { android.util.Log.w("ElevatePanel", "Native subtitle import failed", it) }.isSuccess
         }
         browsingSubtitleGroup = false
@@ -1627,7 +1627,7 @@ internal class ElevatePlayerPanel(
             if (tab == Tab.SUBTITLES && !inSync) renderSubtitles()
             return
         }
-        val before = ElevateHostAccess.captureSubtitlePlayback(fragment)
+        val before = ElevateHostAccess.capturePlaybackIntent(fragment)
         SubtitleDiagnostics.log("PANEL_SELECT", "instance=${vm.state.instance} " + SubtitleDiagnostics.sub(sub) +
             " previous=${SubtitleDiagnostics.key(fragment.player.getCurrentPreferredSubtitle()?.url)}")
         onManualSubtitle(vm.state.instance, sub)
@@ -1640,7 +1640,7 @@ internal class ElevatePlayerPanel(
             if (requiresReload) {
                 currentLink()?.let { link ->
                     ElevateHostAccess.loadLink.invoke(fragment, link, true)
-                    ElevateHostAccess.restoreSubtitlePlayback(fragment, before)
+                    ElevateHostAccess.restorePlaybackIntent(fragment, before)
                     // Native reload replaces Media3 Player; transfer our existing listener.
                     observeCuePlayer(tab == Tab.SUBTITLES)
                 }

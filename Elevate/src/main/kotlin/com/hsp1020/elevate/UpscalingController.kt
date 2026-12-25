@@ -233,6 +233,7 @@ internal class UpscalingController(private val application: Application, private
 
         private fun fallbackToNative(reason: String, error: Throwable?, onReloadFailure: () -> Unit = {}) {
             if (nativeFallback) return
+            val failedPlayer = currentPlayer
             nativeFallback = true
             fallbackReason = reason
             bridge?.stop()
@@ -242,15 +243,19 @@ internal class UpscalingController(private val application: Application, private
             Log.w("ElevateUpscaling", "Returning to native playback once: $reason", error)
             dialogRefresh?.invoke()
             root.post {
-                if (fragment.isAdded && fragment.view === root) {
-                    try {
-                        Log.i("ElevateUpscaling", "NATIVE_RELOAD_START")
-                        fragment.player.reloadPlayer(fragment.requireContext())
-                        Log.i("ElevateUpscaling", "NATIVE_RELOAD_REQUESTED")
-                    } catch (failure: Exception) {
-                        Log.e("ElevateUpscaling", "Native reload failed", failure)
-                        onReloadFailure()
-                    }
+                // The user may have already switched to another source while
+                // this recovery was posted. Never reload that replacement.
+                if (!fragment.isAdded || fragment.view !== root ||
+                    failedPlayer == null || fragment.playerView?.player !== failedPlayer) return@post
+                try {
+                    val intent = ElevateHostAccess.capturePlaybackIntent(fragment)
+                    Log.i("ElevateUpscaling", "NATIVE_RELOAD_START playWhenReady=${intent?.playWhenReady}")
+                    fragment.player.reloadPlayer(fragment.requireContext())
+                    ElevateHostAccess.restorePlaybackIntent(fragment, intent)
+                    Log.i("ElevateUpscaling", "NATIVE_RELOAD_REQUESTED playWhenReady=${fragment.playerView?.player?.playWhenReady}")
+                } catch (failure: Exception) {
+                    Log.e("ElevateUpscaling", "Native reload failed", failure)
+                    onReloadFailure()
                 }
             }
         }

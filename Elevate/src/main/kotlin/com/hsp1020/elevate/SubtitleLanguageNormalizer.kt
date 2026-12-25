@@ -121,11 +121,11 @@ internal class SubtitleLanguageNormalizer(private val application: Application,
                         onlineNativeImports?.close()
                         val imports=ElevatePanelImports(f,vm,{ SubtitleMediaResolver.resolve(vm,presentation,application) }) { rows ->
                             if(fragment===f && vm.state.instance==instance && rows.isNotEmpty()) {
-                                val before=ElevateHostAccess.captureSubtitlePlayback(f)
+                                val before=ElevateHostAccess.capturePlaybackIntent(f)
                                 if(!ElevateSubtitleHook.tryImport(f,rows)) {
                                     markManualSubtitle(f,instance,rows.first())
                                     importNativeSubtitles(f,rows)
-                                    ElevateHostAccess.restoreSubtitlePlayback(f,before)
+                                    ElevateHostAccess.restorePlaybackIntent(f,before)
                                 }
                             }
                         }
@@ -165,10 +165,10 @@ internal class SubtitleLanguageNormalizer(private val application: Application,
             anissiaPicker?.close()
             anissiaPicker = ElevateAnissiaPicker(f, request, trace,
                 { fragment === f && vm.state.instance == instance }) { subtitle ->
-                val before = ElevateHostAccess.captureSubtitlePlayback(f)
+                val before = ElevateHostAccess.capturePlaybackIntent(f)
                 runCatching { importNativeSubtitles(f, listOf(subtitle)) }.onSuccess {
                     markManualSubtitle(f, instance, subtitle)
-                    ElevateHostAccess.restoreSubtitlePlayback(f, before)
+                    ElevateHostAccess.restorePlaybackIntent(f, before)
                 }.onFailure { android.util.Log.w("ElevateAnissia", "Native subtitle import failed", it) }.isSuccess
             }.also { it.open() }
         }
@@ -1462,13 +1462,13 @@ internal class SubtitleLanguageNormalizer(private val application: Application,
                         restoreAutomatic(f)
                         ElevateSubtitleHook.active()?.onSelection(f, instance, best)
                     }
-                    val before = ElevateHostAccess.captureSubtitlePlayback(f)
+                    val before = ElevateHostAccess.capturePlaybackIntent(f)
                     val reload = ElevateSubtitleHook.needsReload(f, best, "auto")
                     manualChoice(f, instance)?.takeIf { it.subtitle?.url == best.url }?.automatic = true
                     if (reload == true) {
                         f.player.saveData()
                         f.player.reloadPlayer(ctx)
-                        ElevateHostAccess.restoreSubtitlePlayback(f, before)
+                        ElevateHostAccess.restorePlaybackIntent(f, before)
                     }
                     if (fromAnissia) AnissiaTrace.track(best.url)?.event("AUTO_SELECT", "instance=$instance reload=$reload")
                 }.onFailure {
@@ -1525,7 +1525,7 @@ internal class SubtitleLanguageNormalizer(private val application: Application,
             }, 250L)
             return
         }
-        val before = ElevateHostAccess.captureSubtitlePlayback(playerFragment)
+        val before = ElevateHostAccess.capturePlaybackIntent(playerFragment)
         val reload = runCatching {
             ElevateSubtitleHook.needsReload(playerFragment, chosen, "picker")
         }.getOrNull() ?: return
@@ -1533,7 +1533,7 @@ internal class SubtitleLanguageNormalizer(private val application: Application,
             val player = playerFragment.player
             player.saveData()
             player.reloadPlayer(playerFragment.requireContext())
-            ElevateHostAccess.restoreSubtitlePlayback(playerFragment, before)
+            ElevateHostAccess.restorePlaybackIntent(playerFragment, before)
         } else if (attempts > 0 &&
             playerFragment.player.getCurrentPreferredSubtitle() == null) {
             playerFragment.view?.postDelayed({

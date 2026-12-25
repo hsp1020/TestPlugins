@@ -1499,14 +1499,14 @@ internal class ElevateSubtitleController(
 
     private fun reloadExternal(target: GeneratorPlayer) {
         SubtitleDiagnostics.log("EXTERNAL_RELOAD_FALLBACK", "id=${SubtitleDiagnostics.key(selected(target))}")
-        val before = ElevateHostAccess.captureSubtitlePlayback(target)
+        val before = ElevateHostAccess.capturePlaybackIntent(target)
         val link = ElevateHostAccess.currentLink(target)
         if (link != null) ElevateHostAccess.loadLink.invoke(target, link, true)
         else {
             target.player.saveData()
             target.player.reloadPlayer(target.requireContext())
         }
-        ElevateHostAccess.restoreSubtitlePlayback(target, before)
+        ElevateHostAccess.restorePlaybackIntent(target, before)
     }
 
     // Shared by the integrated panel and the native popup after Apply. Keep
@@ -1638,14 +1638,14 @@ internal class ElevateSubtitleController(
         // but use the existing renderer if the new file is not a native track.
         target.player.setActiveSubtitles(vm.state.subtitles)
         checkNotNull(target.playerView?.player)
-        val before = ElevateHostAccess.captureSubtitlePlayback(target)
+        val before = ElevateHostAccess.capturePlaybackIntent(target)
         val reload = ElevateSubtitleHook.needsReload(target, selected, "translation", prepared)
         if (reload == true) {
             // Reflection/renderer mismatch or no prepared cues: native fallback.
             releaseOverlaySelection()
             target.player.saveData()
             target.player.reloadPlayer(target.requireContext())
-            ElevateHostAccess.restoreSubtitlePlayback(target, before)
+            ElevateHostAccess.restorePlaybackIntent(target, before)
         } else if (reload == false && prepared != null) {
             // Native and projected tracks share the same translated cue cache.
             showResult(target, selected.url, prepared)
