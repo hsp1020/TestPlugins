@@ -73,6 +73,11 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.InputStream
 import java.io.IOException
+import java.io.RandomAccessFile
+import java.io.OutputStream
+import org.apache.commons.compress.archivers.sevenz.SevenZFile
+import com.github.junrar.Archive
+import com.github.junrar.ArchiveOptions
 import java.net.HttpURLConnection
 import java.net.URI
 import java.net.URL
@@ -285,45 +290,60 @@ internal fun importNativeSubtitles(fragment: GeneratorPlayer, rows: List<Subtitl
 internal object AnissiaZipNames {
     data class Name(val value: String, val size: Long, val crc: Long)
 
-    fun read(bytes: ByteArray, entryCount: Int): Map<Int, Name> {
-        val b = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
-        fun u16(i: Int) = b.getShort(i).toInt() and 0xffff
-        fun u32(i: Int) = b.getInt(i).toLong() and 0xffffffffL
-        val end = (bytes.size - 22 downTo maxOf(0, bytes.size - 22 - 65535)).firstOrNull { p ->
-            u32(p) == 0x06054b50L && p + 22 + u16(p + 20) == bytes.size
+    fun read(bytes: ByteArray, entryCount: Int): Map<Int, Name> =
+        read(bytes.size.toLong(), entryCount) { pos, length ->
+            bytes.copyOfRange(pos.toInt(), pos.toInt() + length)
+        }
+
+    fun read(file: File, entryCount: Int): Map<Int, Name> =
+        RandomAccessFile(file, "r").use { stream ->
+            read(stream.length(), entryCount) { pos, length ->
+                ByteArray(length).also { stream.seek(pos); stream.readFully(it) }
+            }
+        }
+
+    private fun read(size: Long, entryCount: Int, chunk: (Long, Int) -> ByteArray): Map<Int, Name> {
+        if (size < 22) return emptyMap()
+        val tailLength = minOf(size, 65557L).toInt()
+        val tail = ByteBuffer.wrap(chunk(size - tailLength, tailLength)).order(ByteOrder.LITTLE_ENDIAN)
+        fun u16(b: ByteBuffer, i: Int) = b.getShort(i).toInt() and 0xffff
+        fun u32(b: ByteBuffer, i: Int) = b.getInt(i).toLong() and 0xffffffffL
+        val end = (tailLength - 22 downTo 0).firstOrNull { i ->
+            u32(tail,i) == 0x06054b50L && i + 22 + u16(tail,i+20) == tailLength
         } ?: return emptyMap()
-        // Unsupported ZIP64/multidisk directories keep the platform's normal names.
-        if (u16(end + 4) != 0 || u16(end + 6) != 0 || u16(end + 8) != entryCount ||
-            u16(end + 10) != entryCount) return emptyMap()
-        val start = u32(end + 16)
-        val limit = start + u32(end + 12)
-        if (limit > end) return emptyMap()
-        var position = start.toInt()
+        // ZIP64/multidisk retain the platform names, as before.
+        if (u16(tail,end+4) != 0 || u16(tail,end+6) != 0 ||
+            u16(tail,end+8) != entryCount || u16(tail,end+10) != entryCount) return emptyMap()
+        var position = u32(tail,end+16)
+        val limit = position + u32(tail,end+12)
+        if (limit > size - tailLength + end) return emptyMap()
         val names = mutableMapOf<Int, Name>()
         for (index in 0 until entryCount) {
-            if (position + 46 > limit || u32(position) != 0x02014b50L) return emptyMap()
-            val rawStart = position + 46
-            val nameLength = u16(position + 28)
-            var extra = rawStart + nameLength
-            val extraEnd = extra + u16(position + 30)
-            val next = extraEnd + u16(position + 32)
+            if (position + 46 > limit) return emptyMap()
+            val header = ByteBuffer.wrap(chunk(position,46)).order(ByteOrder.LITTLE_ENDIAN)
+            if (u32(header,0) != 0x02014b50L) return emptyMap()
+            val nameLength = u16(header,28)
+            val extraLength = u16(header,30)
+            val next = position + 46 + nameLength + extraLength + u16(header,32)
             if (next > limit) return emptyMap()
-            while (extra + 4 <= extraEnd) {
-                val id = u16(extra)
-                val length = u16(extra + 2)
-                val data = extra + 4
-                if (data + length > extraEnd) break
-                if (id == 0x7075 && length > 5 && bytes[data] == 1.toByte() &&
-                    CRC32().apply { update(bytes, rawStart, nameLength) }.value == u32(data + 1)) {
+            val data = chunk(position+46,nameLength+extraLength)
+            val b = ByteBuffer.wrap(data).order(ByteOrder.LITTLE_ENDIAN)
+            var extra = nameLength
+            while (extra + 4 <= data.size) {
+                val id = u16(b,extra)
+                val length = u16(b,extra+2)
+                val at = extra + 4
+                if (at + length > data.size) break
+                if (id == 0x7075 && length > 5 && data[at] == 1.toByte() &&
+                    CRC32().apply { update(data,0,nameLength) }.value == u32(b,at+1)) {
                     val name = try {
-                        Charsets.UTF_8.newDecoder()
-                            .decode(ByteBuffer.wrap(bytes, data + 5, length - 5)).toString()
+                        Charsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(data,at+5,length-5)).toString()
                     } catch (_: CharacterCodingException) { null }
                     if (!name.isNullOrBlank() && name.none(Char::isISOControl))
-                        names[index] = Name(name, u32(position + 24), u32(position + 16))
+                        names[index] = Name(name,u32(header,24),u32(header,16))
                     break
                 }
-                extra = data + length
+                extra = at + length
             }
             position = next
         }
@@ -333,17 +353,45 @@ internal object AnissiaZipNames {
 
 /** Only downloaded, validated subtitle payloads are given to the native player. */
 private object AnissiaFiles {
-    private const val MAX_BYTES = 20 * 1024 * 1024
-    private const val MAX_EXPANDED = 40 * 1024 * 1024
     private const val TTL = ElevateSubtitleTranslation.CACHE_TTL_MS
-    private const val MAX_ZIP_ENTRIES = 256
 
     fun supportsSubtitleExtension(ext: String): Boolean = when (ext) {
         "ass", "ssa", "srt", "vtt", "smi", "sami" -> true
         else -> false
     }
 
-    private class SizeLimit : IOException("Subtitle too large")
+    fun supportsArchiveExtension(ext: String) = ext in setOf("zip", "7z", "rar")
+    private class SizeLimit : IOException("Insufficient storage or memory for subtitle")
+    private fun heapAvailable(): Long = Runtime.getRuntime().let {
+        (it.maxMemory() - it.totalMemory() + it.freeMemory()).coerceAtLeast(0L)
+    }
+    private fun entryLimit(): Int = (heapAvailable()/16).coerceIn(0L, Int.MAX_VALUE.toLong()).toInt()
+    private fun reserve(folder: File) = folder.usableSpace / 10
+    private fun budget(folder: File) = (folder.usableSpace - reserve(folder)).coerceAtLeast(0L)
+    private suspend fun copyDownload(input: InputStream, file: File, maximum: Long, reserved: Long): Long {
+        var size = 0L
+        val buffer = ByteArray(8192)
+        file.outputStream().use { out ->
+            while (true) {
+                currentCoroutineContext().ensureActive()
+                val n = input.read(buffer)
+                if (n < 0) break
+                if (n > maximum-size || file.parentFile!!.usableSpace < reserved+n) throw SizeLimit()
+                out.write(buffer,0,n); size += n
+            }
+        }
+        return size
+    }
+    private fun digest(file: File): String = file.inputStream().use { input ->
+        val md = MessageDigest.getInstance("SHA-256")
+        val buffer = ByteArray(8192)
+        while (true) {
+            val n = input.read(buffer)
+            if (n < 0) break
+            md.update(buffer,0,n)
+        }
+        md.digest().joinToString("") { "%02x".format(it.toInt() and 0xff) }
+    }
 
     private fun digest(bytes: ByteArray) = MessageDigest.getInstance("SHA-256").digest(bytes)
         .joinToString("") { "%02x".format(it.toInt() and 0xff) }
@@ -383,96 +431,163 @@ private object AnissiaFiles {
         val reason: String = "no_unique_valid_subtitle"
     ) : Exception()
 
-    private fun isArchive(bytes: ByteArray) = bytes.size >= 4 &&
-        bytes[0] == 'P'.code.toByte() && bytes[1] == 'K'.code.toByte()
+    private fun archiveKind(file: File): String? {
+        val bytes = ByteArray(8)
+        val n = file.inputStream().use { it.read(bytes) }
+        fun matches(vararg magic: Int) = n >= magic.size && magic.indices.all { (bytes[it].toInt() and 255) == magic[it] }
+        return when {
+            matches(0x50,0x4b) -> "zip"
+            matches(0x37,0x7a,0xbc,0xaf,0x27,0x1c) -> "7z"
+            matches(0x52,0x61,0x72,0x21,0x1a,0x07,0x00) ||
+                matches(0x52,0x61,0x72,0x21,0x1a,0x07,0x01,0x00) -> "rar"
+            else -> null
+        }
+    }
 
-    data class Entry(val name: String, val content: Pair<String, ByteArray>,
+    data class Entry(val name: String, val content: Pair<String, File>,
         val evidence: List<AnissiaEpisodeEvidence.Span>) {
         val singleEpisode get() = evidence.singleOrNull()?.takeUnless { it.multiple }
     }
     data class Bundle(val entries: List<Entry>, val archive: Boolean, val creator: String, val source: String)
     data class Pending(val bundle: Bundle, val entry: Entry)
 
+    private fun safePath(path: String): String? {
+        val value = path.replace('\\','/')
+        if (value.startsWith("/") || Regex("^[A-Za-z]:").containsMatchIn(value) ||
+            value.any(Char::isISOControl) || value.split('/').any { it == ".." }) return null
+        return value.takeIf { it.isNotBlank() }
+    }
+
+    private fun stage(ctx: Context, content: Pair<String, ByteArray>): Pair<String, File> {
+        val folder = dir(ctx)
+        val file = File(folder, "payload-${digest(content.second)}.${content.first}")
+        synchronized(this) { write(file, content.second) }
+        return content.first to file
+    }
+
     private suspend fun unpack(
-        bytes: ByteArray, ctx: Context, request: ElevateAnissiaSearch.Request, creator: String,
+        file: File, ctx: Context, request: ElevateAnissiaSearch.Request, creator: String,
         source: String, filename: String, trace: AnissiaTrace
     ): Bundle? {
-        val archive = isArchive(bytes)
+        val kind = archiveKind(file)
+        val parent = safePath(filename)?.substringBeforeLast('/', "").orEmpty()
         fun entry(path: String, content: Pair<String, ByteArray>) = Entry(
-            path.substringAfterLast('/').substringAfterLast('\\'), content,
+            path.substringAfterLast('/').substringAfterLast('\\'), stage(ctx, content),
             AnissiaEpisodeEvidence.fileSpans(path))
-        trace.event("SUBTITLE_EXTRACT_START", "bytes=${bytes.size} season=${request.season} episode=${request.episode} archive=$archive")
-        if (!archive) return textSubtitle(bytes)?.let { content ->
-            Bundle(listOf(entry(filename, content)), false, creator, source)
-        }.also { trace.event("SUBTITLE_EXTRACT_RESULT", "archive=false valid=${it != null}") }
+        trace.event("SUBTITLE_EXTRACT_START", "bytes=${file.length()} season=${request.season} episode=${request.episode} archive=$kind")
+        if (kind == null) {
+            val parsed = file.inputStream().use { bounded(it, entryLimit()) }
+            return textSubtitle(parsed)?.let { content ->
+                Bundle(listOf(entry(filename, content)), false, creator, source)
+            }.also { trace.event("SUBTITLE_EXTRACT_RESULT", "archive=false valid=${it != null}") }
+        }
         val candidates = mutableListOf<Entry>()
-        var expanded = 0
+        val names = HashSet<String>()
+        val context = currentCoroutineContext()
+        val maxExpanded = budget(dir(ctx))
+        val maxMetadata = heapAvailable()/8
+        var metadata = 0L
+        var expanded = 0L
         var count = 0
-        var temp: File? = null
-        try {
-            val archive = File.createTempFile("elevate-anissia-", ".zip", ctx.cacheDir)
-            temp = archive
-            archive.writeBytes(bytes)
-            val reader = try { ZipFile(archive) } catch (e: ZipException) {
-                if (Build.VERSION.SDK_INT < 24) throw e
-                ZipFile(archive, Charsets.ISO_8859_1)
+        fun validate(path: String, size: Long, directory: Boolean, solid: Boolean = false): String? {
+            context.ensureActive()
+            count++
+            metadata += path.length.toLong()*2 + 256
+            if (metadata > maxMetadata) throw SizeLimit()
+            if (solid && !directory) {
+                if (size < 0L || size > maxExpanded-expanded) throw SizeLimit()
+                expanded += size
             }
-            reader.use { zip ->
-                if (zip.size() > MAX_ZIP_ENTRIES)
-                    throw RejectedArchive("Too many entries in this ZIP", "entry_limit")
-                val entries = zip.entries()
-                val unicodeNames = AnissiaZipNames.read(bytes, zip.size())
-                val names = HashSet<String>()
-                while (entries.hasMoreElements()) {
-                    currentCoroutineContext().ensureActive()
-                    val entry = entries.nextElement()
-                    val ext = entry.name.substringAfterLast('.', "").lowercase(Locale.ROOT)
-                    val path = unicodeNames[count]?.takeIf {
-                        it.crc == entry.crc && it.size == entry.size &&
-                            it.value.substringAfterLast('.', "").equals(ext, ignoreCase = true)
-                    }?.value ?: entry.name
-                    trace.event("ZIP_ENTRY", "index=${++count} key=${AnissiaTrace.titleKey(path)} unicode=${path != entry.name} directory=${entry.isDirectory} size=${entry.size} compressed=${entry.compressedSize}")
-                    if (entry.isDirectory) continue
-                    if (!supportsSubtitleExtension(ext)) {
-                        val kind = when (ext) {
-                            "exe", "msi", "apk" -> "installer"
-                            "otf", "ttf", "woff", "woff2" -> "font"
-                            else -> "unsupported"
-                        }
-                        trace.event("ZIP_ENTRY_SKIP", "index=$count reason=$kind opened=false")
-                        continue
+            val normalized = safePath(path) ?: throw RejectedArchive("Unsafe path in subtitle archive", "unsafe_path")
+            if (directory || !supportsSubtitleExtension(normalized.substringAfterLast('.', "").lowercase(Locale.ROOT))) return null
+            if (!names.add(normalized)) throw RejectedArchive("Duplicate subtitle filename in archive", "duplicate_entry")
+            if (size < 0L || size > entryLimit() || (!solid && size > maxExpanded-expanded)) throw SizeLimit()
+            return if (parent.isEmpty()) normalized else "$parent/$normalized"
+        }
+        fun accept(path: String, payload: ByteArray, expected: Long, crc: Long? = null, solid: Boolean = false) {
+            if (expected != payload.size.toLong() || (crc != null && CRC32().apply { update(payload) }.value != crc))
+                throw RejectedArchive("A subtitle entry is damaged", "entry_integrity")
+            if (!solid) expanded += payload.size
+            textSubtitle(payload)?.let { subtitle ->
+                val parsed = entry(path, subtitle)
+                trace.event("ZIP_ENTRY_VALID", "index=$count evidence=${parsed.evidence.take(6)} bytes=${payload.size} output=${subtitle.first}")
+                candidates += parsed
+            } ?: trace.event("ZIP_ENTRY_SKIP", "index=$count reason=invalid_subtitle")
+        }
+        try {
+            when (kind) {
+                "zip" -> {
+                    val reader = try { ZipFile(file) } catch (e: ZipException) {
+                        if (Build.VERSION.SDK_INT < 24) throw e
+                        try { ZipFile(file, java.nio.charset.Charset.forName("MS949")) }
+                        catch (_: Exception) { ZipFile(file, Charsets.ISO_8859_1) }
                     }
-                    if (!names.add(entry.name))
-                        throw RejectedArchive("Duplicate subtitle filename in this ZIP", "duplicate_entry")
-                    // Use metadata only for early rejection; still cap bytes actually read.
-                    val remaining = MAX_EXPANDED - expanded
-                    if (entry.size > remaining.toLong()) throw SizeLimit()
-                    val payload = zip.getInputStream(entry).use { bounded(it, remaining) }
-                    if (entry.size != payload.size.toLong() ||
-                        CRC32().apply { update(payload) }.value != entry.crc)
-                        throw RejectedArchive("A subtitle entry in this ZIP is damaged", "entry_integrity")
-                    expanded += payload.size
-                    val subtitle = textSubtitle(payload)
-                    if (subtitle != null) {
-                        val parsed = entry(path, subtitle)
-                        trace.event("ZIP_ENTRY_VALID", "index=$count evidence=${parsed.evidence.take(6)} bytes=${payload.size} input=$ext output=${subtitle.first}")
-                        candidates += parsed
-                    } else trace.event("ZIP_ENTRY_SKIP", "index=$count reason=invalid_subtitle format=$ext")
+                    reader.use { zip ->
+                        if (zip.size().toLong()*256 > maxMetadata) throw SizeLimit()
+                        val unicodeNames = AnissiaZipNames.read(file, zip.size())
+                        val entries = zip.entries()
+                        while (entries.hasMoreElements()) {
+                            val item = entries.nextElement()
+                            val ext = item.name.substringAfterLast('.', "")
+                            val path = unicodeNames[count]?.takeIf {
+                                it.crc == item.crc && it.size == item.size &&
+                                    it.value.substringAfterLast('.', "").equals(ext, true)
+                            }?.value ?: item.name
+                            trace.event("ZIP_ENTRY", "index=${count+1} key=${AnissiaTrace.titleKey(path)} unicode=${path != item.name} directory=${item.isDirectory} size=${item.size} compressed=${item.compressedSize}")
+                            val safe = validate(path,item.size,item.isDirectory) ?: continue
+                            val payload = zip.getInputStream(item).use { bounded(it, minOf(entryLimit().toLong(), maxExpanded-expanded).toInt()) }
+                            accept(safe,payload,item.size,item.crc)
+                        }
+                    }
+                }
+                "7z" -> {
+                    if (Build.VERSION.SDK_INT < 26) throw RejectedArchive("7z requires Android 8 or newer", "android_version")
+                    SevenZFile.builder().setFile(file).setMaxMemoryLimitKb((heapAvailable()/4096).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()).get().use { archive ->
+                        while (true) {
+                            val item = archive.nextEntry ?: break
+                            val safe = validate(item.name,item.size,item.isDirectory,true) ?: continue
+                            if (item.isAntiItem || !item.hasStream()) continue
+                            val input = object : InputStream() {
+                                override fun read(): Int = archive.read()
+                                override fun read(b: ByteArray, off: Int, len: Int): Int = archive.read(b,off,len)
+                            }
+                            val payload = bounded(input, entryLimit())
+                            accept(safe,payload,item.size,item.crcValue.takeIf { item.hasCrc },true)
+                        }
+                    }
+                }
+                "rar" -> {
+                    if (Build.VERSION.SDK_INT < 26) throw RejectedArchive("RAR requires Android 8 or newer", "android_version")
+                    Archive(file, ArchiveOptions.builder().maxDictionarySize(heapAvailable()/4).build()).use { archive ->
+                        for (item in archive.fileHeaders) {
+                            val safe = validate(item.fileName,item.fullUnpackSize,item.isDirectory,true) ?: continue
+                            if (item.isEncrypted || item.isSplitBefore || item.isSplitAfter || item.isUnpSizeUnknown)
+                                throw RejectedArchive("Encrypted or split RAR is not supported", "unsupported_entry")
+                            val out = ByteArrayOutputStream()
+                            val limit = entryLimit()
+                            archive.extractFile(item, object : OutputStream() {
+                                override fun write(b: Int) { context.ensureActive(); if (out.size() >= limit) throw SizeLimit(); out.write(b) }
+                                override fun write(b: ByteArray, off: Int, len: Int) {
+                                    context.ensureActive()
+                                    if (len > limit-out.size()) throw SizeLimit()
+                                    out.write(b,off,len)
+                                }
+                            })
+                            accept(safe,out.toByteArray(),item.fullUnpackSize,solid=true)
+                        }
+                    }
                 }
             }
-        } catch (_: SizeLimit) {
-            throw RejectedArchive("Subtitle entries in this ZIP exceed 40 MiB", "expanded_limit")
-        } catch (e: IOException) {
+        } catch (e: CancellationException) { throw e }
+        catch (e: RejectedArchive) { throw e }
+        catch (_: SizeLimit) { throw RejectedArchive("Subtitle archive exceeds available resources", "resource_limit") }
+        catch (e: Exception) {
+            context.ensureActive()
             trace.failure("ZIP_READ_FAILED", e)
-            throw RejectedArchive("Could not read the subtitle ZIP", "unreadable_archive")
-        } catch (e: IllegalArgumentException) {
-            trace.failure("ZIP_READ_FAILED", e)
-            throw RejectedArchive("Could not read the subtitle ZIP", "unreadable_archive")
-        } finally {
-            temp?.let { if (!it.delete()) trace.event("ZIP_TEMP_CLEANUP_FAILED") }
+            throw RejectedArchive("Could not read the subtitle archive", "unreadable_archive")
         }
-        trace.event("SUBTITLE_ARCHIVE", "entries=$count expanded=$expanded candidates=${candidates.size}")
-        if (candidates.isEmpty()) throw RejectedArchive()
+        trace.event("SUBTITLE_ARCHIVE", "kind=$kind entries=$count expanded=$expanded candidates=${candidates.size}")
+        if (candidates.isEmpty()) throw RejectedArchive("No valid subtitles in this archive")
         return Bundle(candidates, true, creator, source)
     }
 
@@ -516,9 +631,9 @@ private object AnissiaFiles {
                 val hash = digest(entry.content.second)
                 val key = episodePrefix(request, target) + hash
                 if (!seen.add(key) && entry !== selected) continue
-                val file = if (entry === selected) selectedFile else File(folder, "$key.${entry.content.first}")
+                val file = if (entry === selected) selectedFile else entry.content.second
                 synchronized(this) {
-                    if (entry !== selected) write(file, entry.content.second)
+                    if (entry !== selected) file.setLastModified(System.currentTimeMillis())
                     val info = org.json.JSONObject().put("creator", bundle.creator)
                         .put("label", entry.name).put("source", bundle.source)
                         .put("zipOrder", if (includeBundle) order else -1)
@@ -528,7 +643,7 @@ private object AnissiaFiles {
                     write(marker, info.toString().toByteArray(Charsets.UTF_8))
                     marker.setLastModified(file.lastModified())
                 }
-                trace.event("ZIP_CACHE_ENTRY", "episode=$target bytes=${entry.content.second.size} key=${AnissiaTrace.titleKey(entry.name)}")
+                trace.event("ZIP_CACHE_ENTRY", "episode=$target bytes=${entry.content.second.length()} key=${AnissiaTrace.titleKey(entry.name)}")
                 saved++
             }
             trace.event("ZIP_CACHE_STORE", "episode=$episode saved=$saved")
@@ -604,7 +719,7 @@ private object AnissiaFiles {
                     val file = File(folder, name)
                     if (!fresh(file)) return@mapNotNull null
                     val hash = marker.name.removePrefix(prefix).substringBefore('.')
-                    if (info.has("file") && (file.length() > MAX_EXPANDED || digest(file.readBytes()) != hash))
+                    if (info.has("file") && (digest(file) != hash))
                         return@mapNotNull null
                     Choice(info.getString("label"), info.getString("creator"), file = file,
                         source = info.optString("source"), hash = hash,
@@ -619,9 +734,10 @@ private object AnissiaFiles {
     }
 
     private fun write(file: File, bytes: ByteArray) {
-        if (!file.isFile || !file.readBytes().contentEquals(bytes)) {
+        if (!file.isFile || file.length() != bytes.size.toLong() || digest(file) != digest(bytes)) {
             val tmp = File.createTempFile("anissia_", ".tmp", file.parentFile)
             try {
+                if (tmp.parentFile!!.usableSpace - reserve(tmp.parentFile!!) < bytes.size) throw SizeLimit()
                 tmp.writeBytes(bytes)
                 check(tmp.renameTo(file)) { "Cannot save subtitle" }
             } finally { tmp.delete() }
@@ -629,7 +745,22 @@ private object AnissiaFiles {
         file.setLastModified(System.currentTimeMillis())
     }
 
-    private fun store(ctx: Context, content: Pair<String, ByteArray>, key: String, creator: String,
+    private fun write(file: File, source: File) {
+        if (file == source) return
+        if (!file.isFile || file.length() != source.length() || digest(file) != digest(source)) {
+            val tmp = File.createTempFile("anissia_", ".tmp", file.parentFile)
+            try {
+                if (source.length() > budget(tmp.parentFile!!)) throw SizeLimit()
+                source.inputStream().use { input -> tmp.outputStream().use { input.copyTo(it) } }
+                check(tmp.length() == source.length() && digest(tmp) == digest(source) && tmp.renameTo(file)) {
+                    "Cannot save subtitle"
+                }
+            } finally { tmp.delete() }
+        }
+        file.setLastModified(System.currentTimeMillis())
+    }
+
+    private fun store(ctx: Context, content: Pair<String, File>, key: String, creator: String,
         request: ElevateAnissiaSearch.Request, hit: ElevateAnissiaSearch.Hit?, trace: AnissiaTrace,
         indexEpisode: Boolean = true, displayEpisode: Int? = null): SubtitleData {
         val folder = dir(ctx)
@@ -678,7 +809,7 @@ private object AnissiaFiles {
                     ?: hit.previousWebsite?.let { cached(ctx, cacheKey(it, request)) }
                 trace.event("CACHE_LOOKUP", "hit=${file != null} browser=${hit.browser} link=${SubtitleDiagnostics.key(hit.url)}")
                 if (file == null) return@mapNotNull Choice(hit.label, hit.creator, hit = hit)
-                val hash = runCatching { digest(file.readBytes()) }.getOrNull()
+                val hash = runCatching { digest(file) }.getOrNull()
                     ?: return@mapNotNull Choice(hit.label, hit.creator, hit = hit)
                 if (!known.add(hash)) return@mapNotNull null
                 indexFile(file, hash, request, hit.creator, hit, trace)
@@ -688,21 +819,58 @@ private object AnissiaFiles {
     private suspend fun downloadDirect(ctx: Context, hit: ElevateAnissiaSearch.Hit,
         request: ElevateAnissiaSearch.Request, trace: AnissiaTrace): Bundle? = withContext(Dispatchers.IO) {
         val url = hit.url ?: run { trace.event("DOWNLOAD_RESULT", "mode=direct reason=missing_url"); return@withContext null }
-        // Google Drive's public file-view links are HTML. Use its documented web download link.
-        val uri = Uri.parse(url)
-        val resolved = if (uri.host == "drive.google.com" && uri.pathSegments.firstOrNull() == "file" &&
-            uri.pathSegments.getOrNull(1) == "d") uri.pathSegments.getOrNull(2)?.let {
-            Uri.parse("https://drive.google.com/uc").buildUpon().appendQueryParameter("export", "download")
-                .appendQueryParameter("id", it).build().toString()
-        } ?: url else url
-        trace.event("DOWNLOAD_START", "mode=direct link=${SubtitleDiagnostics.key(url)} resolved=${SubtitleDiagnostics.key(resolved)} host=${AnissiaTrace.host(resolved)}")
-        val payload = ElevateSubtitleLoader.readBytes(resolved, mapOf("Referer" to hit.page),
-            MAX_BYTES, hit.page, trace = trace)
-        trace.event("DOWNLOAD_RESULT", "mode=direct bytes=${payload.size}")
-        val filename = uri.lastPathSegment?.takeIf { supportsSubtitleExtension(it.substringAfterLast('.', "")) }
-            ?: hit.label
-        unpack(payload, ctx, request, hit.creator, sourceKey(hit, request), filename, trace)
+        val folder = dir(ctx)
+        val source = sourceKey(hit, request)
+        synchronized(this@AnissiaFiles) {
+            val cutoff = System.currentTimeMillis()-TTL
+            folder.listFiles()?.filter { it.lastModified() < cutoff }?.forEach { it.delete() }
+        }
+        suspend fun fetch(address: String, filename: String): Bundle? {
+            val uri = Uri.parse(address)
+            val resolved = if (uri.host == "drive.google.com" && uri.pathSegments.firstOrNull() == "file" &&
+                uri.pathSegments.getOrNull(1) == "d") uri.pathSegments.getOrNull(2)?.let {
+                Uri.parse("https://drive.google.com/uc").buildUpon().appendQueryParameter("export", "download")
+                    .appendQueryParameter("id", it).apply {
+                        uri.getQueryParameter("resourcekey")?.let { key -> appendQueryParameter("resourcekey", key) }
+                    }.build().toString()
+            } ?: address else address
+            trace.event("DOWNLOAD_START", "mode=direct link=${SubtitleDiagnostics.key(address)} resolved=${SubtitleDiagnostics.key(resolved)} host=${AnissiaTrace.host(resolved)}")
+            val temp = File.createTempFile("anissia_download_", ".tmp", folder)
+            try {
+                val reserved = reserve(folder)
+                val payload = ElevateSubtitleLoader.readToFile(resolved, mapOf("Referer" to hit.page),
+                    temp, (folder.usableSpace-reserved).coerceAtLeast(0L), reserved, hit.page, trace)
+                trace.event("DOWNLOAD_RESULT", "mode=direct bytes=$payload")
+                return unpack(temp, ctx, request, hit.creator, source, filename, trace)
+            } finally { temp.delete() }
+        }
+        if (hit.driveFiles.isNotEmpty()) {
+            val entries = mutableListOf<Entry>()
+            for (item in hit.driveFiles) {
+                currentCoroutineContext().ensureActive()
+                try {
+                    fetch(item.url,item.name)?.entries?.let { entries.addAll(it) }
+                } catch (e: CancellationException) { throw e }
+                catch (e: Exception) { trace.failure("DRIVE_FILE_FAILED", e) }
+            }
+            return@withContext entries.takeIf { it.isNotEmpty() }?.let {
+                Bundle(it.distinctBy { (name, content, evidence) -> Triple(name, content.second.name, evidence) },
+                    true, hit.creator, source)
+            }
+        }
+        val filename = Uri.parse(url).lastPathSegment?.takeIf {
+            val ext = it.substringAfterLast('.', "").lowercase(Locale.ROOT)
+            supportsSubtitleExtension(ext) || supportsArchiveExtension(ext)
+        } ?: hit.label
+        fetch(url,filename)
     }
+
+    suspend fun browserDownloadedFile(ctx: Context, file: File, filename: String, creator: String,
+        request: ElevateAnissiaSearch.Request, hit: ElevateAnissiaSearch.Hit?, trace: AnissiaTrace): Bundle? =
+        withContext(Dispatchers.IO) {
+            unpack(file, ctx, request, creator, hit?.let { sourceKey(it, request) }
+                ?: digest(filename.toByteArray()), filename, trace)
+        }
 
     suspend fun directManual(ctx: Context, hit: ElevateAnissiaSearch.Hit, request: ElevateAnissiaSearch.Request,
         trace: AnissiaTrace): Bundle? = downloadDirect(ctx, hit, request, trace)
@@ -719,7 +887,7 @@ private object AnissiaFiles {
             indexEpisode = false, displayEpisode = selected.singleEpisode?.first)
         val file = File(dir(ctx), "$key.${selected.content.first}")
         indexBundle(ctx, bundle, selected, file, request, trace)
-        trace.event("CACHE_STORE", "format=${selected.content.first} bytes=${selected.content.second.size}")
+        trace.event("CACHE_STORE", "format=${selected.content.first} bytes=${selected.content.second.length()}")
         subtitle
     }
 
@@ -816,16 +984,20 @@ private object AnissiaFiles {
                         next = ElevateAnissiaSearch.webUrl(target) ?: run { trace.event("DOWNLOAD_RESULT", "reason=invalid_redirect"); return@withContext null }
                     } else {
                         if (code !in 200..299) { trace.event("DOWNLOAD_RESULT", "reason=http status=$code"); return@withContext null }
-                        val bytes = try {
-                            if (conn.contentLength > MAX_BYTES) throw SizeLimit()
-                            conn.inputStream.use { bounded(it, MAX_BYTES) }
+                        val folder = dir(ctx)
+                        val temp = File.createTempFile("anissia_download_", ".tmp", folder)
+                        try {
+                            val reserved = reserve(folder)
+                            val maximum = (folder.usableSpace-reserved).coerceAtLeast(0L)
+                            if (conn.contentLength.toLong() > maximum) throw SizeLimit()
+                            val size = conn.inputStream.use { copyDownload(it,temp,maximum,reserved) }
+                            trace.event("DOWNLOAD_RESULT", "mode=browser bytes=$size")
+                            return@withContext unpack(temp, ctx, request, creator,
+                                hit?.let { sourceKey(it, request) } ?: digest(url.toByteArray()), filename, trace)
                         } catch (_: SizeLimit) {
-                            trace.event("DOWNLOAD_RESULT", "reason=size_limit")
-                            throw RejectedArchive("Subtitle download exceeds 20 MiB", "download_limit")
-                        }
-                        trace.event("DOWNLOAD_RESULT", "mode=browser bytes=${bytes.size}")
-                        return@withContext unpack(bytes, ctx, request, creator,
-                            hit?.let { sourceKey(it, request) } ?: digest(url.toByteArray()), filename, trace)
+                            trace.event("DOWNLOAD_RESULT", "reason=resource_limit")
+                            throw RejectedArchive("Subtitle download exceeds available storage", "download_limit")
+                        } finally { temp.delete() }
                     }
                 } finally { conn.disconnect() }
             }
@@ -1219,6 +1391,7 @@ internal class ElevateAnissiaPicker(
         var retryRequested = false
         var rendererGone = false
         var visibleCreatorPage: String? = null
+        var lastWebGesture = 0L
         fun cleanup() {
             if (cleaned) return
             cleaned = true
@@ -1543,6 +1716,7 @@ internal class ElevateAnissiaPicker(
                     if (cleaned || !active() || !actualPage(url)) return
                     pageStarts++
                     visibleCreatorPage = null
+                    lastWebGesture = 0L
                     watchNavigation()
                     pageFailed = false
                     clearRetry()
@@ -1624,15 +1798,28 @@ internal class ElevateAnissiaPicker(
             webEvent("WEB_CLIENT_READY")
             stage = "DOWNLOAD_LISTENER"
             webEvent("WEB_STAGE", "stage=$stage")
+            web.setOnTouchListener { _, event ->
+                if (event.actionMasked == MotionEvent.ACTION_UP) lastWebGesture = SystemClock.elapsedRealtime()
+                false
+            }
+            web.setOnKeyListener { _, code, event ->
+                if (event.action == KeyEvent.ACTION_UP &&
+                    code in setOf(KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER))
+                    lastWebGesture = SystemClock.elapsedRealtime()
+                false
+            }
             web.setDownloadListener { downloadUrl, userAgent, disposition, mime, _ ->
                 if (cleaned || !window.isShowing) return@setDownloadListener
                 webEvent("WEB_DOWNLOAD", "active=${active()} busy=${browserJob?.isActive} host=${AnissiaTrace.host(downloadUrl)}")
                 if (!active() || browserJob?.isActive == true) { webEvent("DOWNLOAD_ABORT", "reason=inactive_or_busy"); return@setDownloadListener }
                 val fileName = URLUtil.guessFileName(downloadUrl, disposition, mime)
                 val ext = fileName.substringAfterLast('.').lowercase(Locale.ROOT)
-                // A downloaded item must be a subtitle or ZIP. Never install or open other files.
-                if (ext != "zip" && !AnissiaFiles.supportsSubtitleExtension(ext) &&
-                    mime?.substringBefore(';') !in setOf("application/zip", "application/octet-stream", "text/plain")) {
+                val blob = downloadUrl.startsWith("blob:")
+                // A downloaded item must be a subtitle or supported archive. Blob downloads
+                // are separately validated against the public WinPNG viewer and page context.
+                if (!blob && !AnissiaFiles.supportsArchiveExtension(ext) && !AnissiaFiles.supportsSubtitleExtension(ext) &&
+                    mime?.substringBefore(';') !in setOf("application/zip", "application/x-7z-compressed",
+                        "application/vnd.rar", "application/x-rar-compressed", "application/octet-stream", "text/plain")) {
                     webEvent("DOWNLOAD_ABORT", "reason=unsupported_type"); toast(); return@setDownloadListener
                 }
                 val agent = userAgent ?: web.settings.userAgentString
@@ -1641,9 +1828,33 @@ internal class ElevateAnissiaPicker(
                 val creator = if (pageKey != null && webCreators.containsKey(pageKey)) webCreators[pageKey]
                     else verifiedHit?.creator?.takeUnless { it.isBlank() || it.equals("Anissia", true) }
                 webEvent("WEB_CREATOR", "matched=${creator != null}")
+                val currentRenderUrl = web.url
                 browserJob = scope.launch {
                     try {
-                        val bundle = AnissiaFiles.browser(ctx, downloadUrl, agent,
+                        val bundle = if (blob) {
+                            val now = SystemClock.elapsedRealtime()
+                            if (lastWebGesture <= 0L || now - lastWebGesture > 10_000L ||
+                                currentRenderUrl == null || pageKey == null ||
+                                pageKey != anissiaCreatorPageKey(currentRenderUrl) ||
+                                (verifiedHit == null && !webCreators.containsKey(pageKey))) {
+                                webEvent("WINPNG_BLOB", "rejected=gesture_or_page")
+                                null
+                            } else {
+                                val fallback = fileName.takeIf { it.endsWith(".zip", true) &&
+                                    disposition?.let { d -> Regex("""(?i)\bfilename\*?\s*=""").containsMatchIn(d) } == true }
+                                val downloaded = AnissiaWinPng.download(ctx, web, downloadUrl, currentRenderUrl, fallback,
+                                    { !cleaned && active() && window.isShowing && !pageFailed },
+                                    { webEvent("WINPNG_BLOB", it) })
+                                try {
+                                    downloaded?.let {
+                                        val sourceHit = verifiedHit ?: ElevateAnissiaSearch.Hit(it.name,
+                                            creator ?: "Unknown", currentRenderUrl, null, true)
+                                        AnissiaFiles.browserDownloadedFile(ctx, it.file, it.name, creator ?: "Unknown",
+                                            request, sourceHit, trace.child("web-$session-winpng"))
+                                    }
+                                } finally { downloaded?.file?.delete() }
+                            }
+                        } else AnissiaFiles.browser(ctx, downloadUrl, agent,
                             creator ?: "Unknown", request, verifiedHit, trace.child("web-$session-download"),
                             browserCookies, fileName)
                         if (!active() || !window.isShowing) { webEvent("DOWNLOAD_ABORT", "reason=inactive_or_closed"); return@launch }
@@ -1725,3 +1936,4 @@ internal class ElevateAnissiaPicker(
         }
     }
 }
+

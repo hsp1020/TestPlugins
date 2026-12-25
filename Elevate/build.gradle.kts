@@ -40,6 +40,47 @@ tasks.named<CompileDexTask>("compileDex") {
     input.from(webkitDexInput)
 }
 
+// Anissia archive readers are Java-only. Explicitly include their required runtime
+// jars because the CloudStream packager only dexes module output.
+val anissiaArchiveLibraries = listOf(
+    "org.apache.commons:commons-compress:1.28.0",
+    "commons-io:commons-io:2.20.0",
+    "commons-codec:commons-codec:1.19.0",
+    "org.apache.commons:commons-lang3:3.18.0",
+    "org.tukaani:xz:1.10",
+    "com.github.junrar:junrar:8.1.2",
+    "org.slf4j:slf4j-api:2.0.17"
+)
+val embeddedAnissiaArchives by configurations.creating {
+    isCanBeConsumed = false
+    isTransitive = false
+}
+val anissiaArchiveDexInput = layout.buildDirectory.dir("intermediates/anissiaArchiveDexInput")
+val prepareAnissiaArchiveDex by tasks.registering(Sync::class) {
+    from(embeddedAnissiaArchives.elements.map { files ->
+        files.map { zipTree(it.asFile).matching { include("**/*.class"); exclude("META-INF/**", "module-info.class") } }
+    })
+    into(anissiaArchiveDexInput)
+}
+tasks.named<CompileDexTask>("compileDex") {
+    dependsOn(prepareAnissiaArchiveDex)
+    input.from(anissiaArchiveDexInput)
+}
+tasks.named<Zip>("make") {
+    from(layout.projectDirectory.file("third-party/Junrar-LICENSE.txt")) { into("META-INF/archive-licenses/junrar") }
+    // Separate each archive's license and notice even when the source names match.
+    anissiaArchiveLibraries.forEach { coordinate ->
+        val artifact = coordinate.split(':')[1]
+        from(embeddedAnissiaArchives.elements.map { files ->
+            val jar = files.single { it.asFile.name.startsWith("$artifact-") }
+            zipTree(jar.asFile).matching { include("META-INF/LICENSE*", "META-INF/NOTICE*", "META-INF/COPYING*", "LICENSE*", "NOTICE*", "COPYING*") }
+        }) {
+            into("META-INF/archive-licenses/$artifact")
+            includeEmptyDirs = false
+        }
+    }
+}
+
 // Only the missing effect package is bundled. Host Media3 classes stay compileOnly.
 val effectVersion = "1.11.1"
 val embeddedUpscalingEffect by configurations.creating {
@@ -139,6 +180,10 @@ tasks.named<Zip>("make") {
 }
 
 dependencies {
+    anissiaArchiveLibraries.forEach { coordinate ->
+        compileOnly(coordinate)
+        add(embeddedAnissiaArchives.name, "$coordinate@jar")
+    }
     // Compile against only the effect class jar; do not alter the host SDK/Media3 dependencies.
     compileOnly(effectCompileJar)
     add(embeddedUpscalingEffect.name, "androidx.media3:media3-effect:$effectVersion@aar")
@@ -157,3 +202,4 @@ dependencies {
     compileOnly("androidx.constraintlayout:constraintlayout:2.0.1")
     compileOnly("org.jetbrains.kotlinx:kotlinx-collections-immutable-jvm:0.4.0")
 }
+

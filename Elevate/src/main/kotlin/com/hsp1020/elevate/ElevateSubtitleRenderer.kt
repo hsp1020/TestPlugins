@@ -170,7 +170,8 @@ internal object ElevateSubtitleLoader {
         val download = synchronized(downloads) {
             downloads.getOrPut(key) {
                 Download(downloadScope.async(start = CoroutineStart.LAZY) {
-                    fetchWithReferers(client, request, max, referers, afterForbidden, trace)
+                    fetchWithReferers(request, referers, afterForbidden,
+                        { fetchBytes(client, it, max, trace) }, { it.size.toLong() })
                 })
             }.also { it.users++ }
         }
@@ -187,16 +188,41 @@ internal object ElevateSubtitleLoader {
         }
     }
 
-    private suspend fun fetchWithReferers(client: OkHttpClient, request: Request, max: Int,
-                                          referers: List<String>, afterForbidden: Boolean, trace: AnissiaTrace?): ByteArray {
+    /** Archive-only streaming transport. Keep the same host client, headers, 403-only
+     * Referer retry and cancellation rules as ordinary subtitle requests. The caller owns
+     * the private temporary file, including cleanup on cancellation. */
+    internal suspend fun readToFile(url: String, headers: Map<String, String>,
+        target: java.io.File, max: Long, reserveBytes: Long, sourceReferer: String?,
+        trace: AnissiaTrace? = null): Long {
+        val requestUrl = subtitleRequestUrl(url)
+        require(requestUrl.startsWith("https://", true) || requestUrl.startsWith("http://", true))
+        val request = Request.Builder().url(requestUrl).cacheControl(cacheControl).apply {
+            app.defaultHeaders.forEach { (name, value) -> header(name, value) }
+            headers.forEach { (name, value) -> header(name, value) }
+        }.build()
+        val client = noCacheClient()
+        val page = sourceReferer?.toHttpUrlOrNull()?.newBuilder()
+            ?.username("")?.password("")?.query(null)?.fragment(null)?.build()?.toString()
+        val origin = request.url.newBuilder().username("").password("")
+            .encodedPath("/").query(null).fragment(null).build().toString()
+        val initial = request.header("Referer")?.toHttpUrlOrNull()?.toString()
+        val referers = if (retryEnabled()) listOfNotNull(page, origin).distinct().filter { it != initial }
+            else emptyList()
+        return fetchWithReferers(request, referers, false,
+            { fetchFile(client, it, target, max, reserveBytes, trace) }, { it })
+    }
+
+    private suspend fun <T> fetchWithReferers(request: Request,
+        referers: List<String>, afterForbidden: Boolean, download: suspend (Request) -> T,
+        length: (T) -> Long): T {
         var failure: IOException = HttpFailure(403)
         if (!afterForbidden) {
             try {
                 return try {
-                    fetchBytes(client, request, max, trace)
+                    download(request)
                 } catch (_: SocketTimeoutException) {
                     currentCoroutineContext().ensureActive()
-                    fetchBytes(client, request, max, trace)
+                    download(request)
                 }
             } catch (e: HttpFailure) {
                 if (e.status != 403) throw if (referers.isNotEmpty()) InitialDownloadFailure(e) else e
@@ -215,9 +241,9 @@ internal object ElevateSubtitleLoader {
             val started = android.os.SystemClock.elapsedRealtime()
             val host = referer.toHttpUrlOrNull()?.host
             try {
-                val bytes = fetchBytes(client, request.newBuilder().header("Referer", referer).build(), max, trace)
+                val bytes = download(request.newBuilder().header("Referer", referer).build())
                 SubtitleDiagnostics.log("REFERER_RETRY_RESULT",
-                    "id=$id attempt=${index + 1} host=$host result=success bytes=${bytes.size} ms=${android.os.SystemClock.elapsedRealtime() - started}")
+                    "id=$id attempt=${index + 1} host=$host result=success bytes=${length(bytes)} ms=${android.os.SystemClock.elapsedRealtime() - started}")
                 return bytes
             } catch (e: IOException) {
                 currentCoroutineContext().ensureActive()
@@ -261,6 +287,51 @@ internal object ElevateSubtitleLoader {
                         }
                         continuation.resume(bytes)
                     } catch (e: Exception) {
+                        continuation.resumeWithException(e)
+                    }
+                }
+            })
+        }
+
+    private suspend fun fetchFile(client: OkHttpClient, request: Request, target: java.io.File,
+        max: Long, reserveBytes: Long, trace: AnissiaTrace?): Long =
+        suspendCancellableCoroutine { continuation ->
+            trace?.event("DOWNLOAD_ATTEMPT", "host=${request.url.host} referer=${request.header("Referer") != null}")
+            val call = client.newCall(request)
+            continuation.invokeOnCancellation { call.cancel() }
+            call.enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    trace?.failure("DOWNLOAD_ERROR", e)
+                    continuation.resumeWithException(e)
+                }
+                override fun onResponse(call: Call, response: Response) {
+                    try {
+                        val bytes = response.use {
+                            trace?.event("DOWNLOAD_HTTP", "mode=direct status=${response.code} host=${response.request.url.host} redirected=${response.priorResponse != null} bytes=${response.body?.contentLength()}")
+                            if (!response.isSuccessful) throw HttpFailure(response.code)
+                            val body = response.body ?: throw IOException("Empty subtitle response")
+                            if (max <= 0L || body.contentLength() > max) throw IOException("Subtitle storage budget exhausted")
+                            if (!continuation.isActive) throw IOException("Cancelled")
+                            var total = 0L
+                            body.byteStream().use { stream ->
+                                target.outputStream().use { out ->
+                                    val buffer = ByteArray(8192)
+                                    while (true) {
+                                        if (!continuation.isActive) throw IOException("Cancelled")
+                                        val count = stream.read(buffer)
+                                        if (count < 0) break
+                                        if (count > max - total || target.parentFile!!.usableSpace < reserveBytes + count)
+                                            throw IOException("Subtitle storage budget exhausted")
+                                        out.write(buffer, 0, count)
+                                        total += count
+                                    }
+                                }
+                            }
+                            total
+                        }
+                        continuation.resume(bytes)
+                    } catch (e: Exception) {
+                        target.delete()
                         continuation.resumeWithException(e)
                     }
                 }
@@ -697,3 +768,4 @@ internal class SubtitleTimeline(private val starts: LongArray, private val ends:
         return boundaries.getOrNull(low)
     }
 }
+

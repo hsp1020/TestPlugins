@@ -320,10 +320,11 @@ internal class UpscalingController(private val application: Application, private
                 val buttonRows: List<List<MaterialButton>>,
                 val methodRowSizes: List<Int>,
                 val modeRowSizes: List<Int>,
-                val refresh: () -> Unit
+                val refresh: () -> Unit,
+                val expandedHeight: (Int, Int) -> Int
             )
             var refreshPopup: () -> Unit = {}
-            fun buildContent(compact: Boolean): DialogContent? {
+            fun buildContent(compact: Boolean, measurement: Boolean = false): DialogContent? {
                 val methodGroups = UpscalingMethod.entries.toList().chunked(if (compact) 5 else 3)
                 val methodParts = methodGroups.map { nativeParts(it.size) ?: return null }
                 val modeGroups = Anime4KMode.entries.toList().chunked(if (compact) 6 else 3)
@@ -339,9 +340,12 @@ internal class UpscalingController(private val application: Application, private
                 val titleBottomMargin = (title.layoutParams as LinearLayout.LayoutParams).bottomMargin
                 val methodButtons = linkedMapOf<UpscalingMethod, MaterialButton>()
                 val animeViews = listOf(modeFirst.label, modeInfo) + modeParts.map { it.row } + listOf(quality.row)
+                var probeMode = Anime4KMode.A
                 fun refresh() {
-                    val selected = effectiveChoice()
-                    val status = bridge?.status ?: fallbackReason ?: "Reopen video to apply"
+                    val selected = if (measurement)
+                        UpscalingChoice(UpscalingMethod.ANIME4K, probeMode, Anime4KQuality.BALANCED)
+                    else effectiveChoice()
+                    val status = if (measurement) "Active" else bridge?.status ?: fallbackReason ?: "Reopen video to apply"
                     title.text = when {
                         selected.method == UpscalingMethod.NONE -> "Upscaling: None"
                         status == "Active" -> "Upscaling: ${selected.method.label}"
@@ -379,7 +383,7 @@ internal class UpscalingController(private val application: Application, private
                 fun preset(view: MaterialButton, label: String, click: () -> Unit) {
                     view.id = View.generateViewId()
                     view.text = label
-                    view.setOnClickListener { click(); refreshPopup() }
+                    if (!measurement) view.setOnClickListener { click(); refreshPopup() }
                 }
                 fun addCompactLabel(label: TextView) {
                     label.id = View.generateViewId()
@@ -412,12 +416,35 @@ internal class UpscalingController(private val application: Application, private
                 refresh()
                 return DialogContent(body, methodButtons,
                     methodParts.map { it.buttons } + modeParts.map { it.buttons } + listOf(quality.buttons),
-                    methodGroups.map { it.size }, modeGroups.map { it.size }, ::refresh)
+                    methodGroups.map { it.size }, modeGroups.map { it.size }, ::refresh,
+                    { widthSpec, heightSpec ->
+                        Anime4KMode.entries.maxOf { mode ->
+                            probeMode = mode
+                            refresh()
+                            body.measure(widthSpec, heightSpec)
+                            body.measuredHeight
+                        }
+                    })
             }
             // Measure both arrangements at the dialog's actual inner width. Keep the native
             // 3-column layout whenever its content fits; only compact when height is limited.
             val standard = buildContent(false) ?: return
             val compact = buildContent(true)
+            // Detached probes measure the complete Anime4K layout independently of the
+            // selected method. Lock the arrangement to the available viewport, not which
+            // rows happen to be visible when a different method is chosen.
+            val standardProbe = buildContent(false, measurement = true) ?: standard
+            val compactProbe = compact?.let { buildContent(true, measurement = true) }
+            var probeWidth = -1
+            var probeFontScale = -1f
+            var standardExpandedHeight = 0
+            var compactExpandedHeight = Int.MAX_VALUE
+            var compactFitsWidth = false
+            var layoutWindowHeight = -1
+            var layoutWidth = -1
+            var layoutFontScale = -1f
+            var layoutBudgetHeight = 0
+            var compactPreferred = false
             refreshPopup = {
                 standard.refresh()
                 compact?.refresh?.invoke()
@@ -485,25 +512,36 @@ internal class UpscalingController(private val application: Application, private
                     if (availableWidth <= 0 || availableHeight <= 0) return
                     val widthSpec = View.MeasureSpec.makeMeasureSpec(availableWidth, View.MeasureSpec.EXACTLY)
                     val heightSpec = View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)
-                    standard.body.measure(widthSpec, heightSpec)
-                    val standardHeight = standard.body.measuredHeight
-                    var next = standard
-                    var compactSpacingChanged = false
-                    if (standardHeight > availableHeight && compact != null) {
-                        compact.body.measure(widthSpec, heightSpec)
-                        // Large fonts or narrow windows must not clip button text.
-                        val fitsWidth = compact.buttonRows.filter { row ->
-                            (row.firstOrNull()?.parent as? View)?.visibility == View.VISIBLE
-                        }.flatten().all { button ->
+                    val fontScale = act.resources.configuration.fontScale
+                    if (probeWidth != availableWidth || probeFontScale != fontScale) {
+                        probeWidth = availableWidth
+                        probeFontScale = fontScale
+                        standardExpandedHeight = standardProbe.expandedHeight(widthSpec, heightSpec)
+                        compactExpandedHeight = compactProbe?.expandedHeight?.invoke(widthSpec, heightSpec) ?: Int.MAX_VALUE
+                        // Probe all controls, even when Anime4K is not currently selected.
+                        compactFitsWidth = compactProbe?.buttonRows?.flatten()?.all { button ->
                             val label = button.transformationMethod?.getTransformation(button.text, button)
                                 ?: button.text
                             android.text.Layout.getDesiredWidth(label, button.paint) <=
                                 button.measuredWidth - button.compoundPaddingLeft - button.compoundPaddingRight
-                        }
-                        if (fitsWidth) {
-                            compactSpacingChanged = fitCompactSpacing(compact, availableHeight, widthSpec, heightSpec)
-                            if (compact.body.measuredHeight < standardHeight) next = compact
-                        }
+                        } == true
+                    }
+                    val standardHeight = standardExpandedHeight
+                    val windowHeight = act.window.decorView.height
+                    if (layoutWidth != availableWidth || layoutWindowHeight != windowHeight || layoutFontScale != fontScale) {
+                        layoutWidth = availableWidth
+                        layoutWindowHeight = windowHeight
+                        layoutFontScale = fontScale
+                        layoutBudgetHeight = availableHeight
+                        compactPreferred = standardHeight > layoutBudgetHeight && compactFitsWidth &&
+                            compactExpandedHeight < standardHeight
+                    }
+                    var next = standard
+                    var compactSpacingChanged = false
+                    if (compactPreferred && compact != null) {
+                        next = compact
+                        compact.body.measure(widthSpec, heightSpec)
+                        compactSpacingChanged = fitCompactSpacing(compact, availableHeight, widthSpec, heightSpec)
                     }
                     if (activeContent !== next) {
                         val focusedLabel = (activeContent.body.findFocus() as? MaterialButton)?.text?.toString()
@@ -523,8 +561,8 @@ internal class UpscalingController(private val application: Application, private
                         super.onMeasure(widthMeasureSpec, heightMeasureSpec)
                     }
                     val detail = "rows=${next.methodRowSizes} modeRows=${next.modeRowSizes} " +
-                        "available=${availableWidth}x$availableHeight standardHeight=$standardHeight " +
-                        "contentHeight=${next.body.measuredHeight} compact=${next !== standard} " +
+                        "available=${availableWidth}x$availableHeight layoutBudget=$layoutBudgetHeight standardHeight=$standardHeight " +
+                        "compactExpandedHeight=$compactExpandedHeight contentHeight=${next.body.measuredHeight} compact=${next !== standard} " +
                         "viewportHeight=${measuredHeight - paddingTop - paddingBottom} " +
                         "scrollNeeded=${next.body.measuredHeight > measuredHeight - paddingTop - paddingBottom}"
                     if (lastLayoutLog != detail) {

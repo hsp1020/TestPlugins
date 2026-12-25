@@ -164,9 +164,9 @@ internal object ElevateAnissiaSearch {
     // Tistory redirects the mobile search path to a page that returns 404.
     private const val TISTORY_SEARCH_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
     private const val MAX_HTML = 2 * 1024 * 1024
-    private val linkExt = Regex("""(?i)\.(ass|ssa|srt|vtt|smi|sami|zip)(?:[?#]|$)""")
+    private val linkExt = Regex("""(?i)\.(ass|ssa|srt|vtt|smi|sami|zip|7z|rar)(?:[?#]|$)""")
     private val attachment = Regex("""(?i)(?:encodedAttachFileUrl|attachFileUrl)["']?\s*[:=]\s*["']([^"']+)["']""")
-    private val directLink = Regex("""(?i)https?://[^\s"'<>\\]+?\.(?:ass|ssa|srt|vtt|smi|sami|zip)(?![\w.])(?:\?[^\s"'<>\\]*)?""")
+    private val directLink = Regex("""(?i)https?://[^\s"'<>\\]+?\.(?:ass|ssa|srt|vtt|smi|sami|zip|7z|rar)(?![\w.])(?:\?[^\s"'<>\\]*)?""")
     private val drive = Regex("""(?i)https?://(?:drive\.google\.com|drive\.usercontent\.google\.com)/[^\s"'<>\\]+""")
     data class Request(val title: String, val season: Int?, val episode: Int?, val year: Int?,
         val tmdb: String?, val movie: Boolean, val explicitYear: Boolean = false,
@@ -178,7 +178,7 @@ internal object ElevateAnissiaSearch {
         val sourceNames: List<String> = emptyList())
     data class Hit(val label: String, val creator: String, val page: String,
         val url: String?, val browser: Boolean, val previousWebsite: Hit? = null,
-        val verifiedPageEpisode: Int? = null)
+        val verifiedPageEpisode: Int? = null, val driveFiles: List<DriveFile> = emptyList())
     private data class Work(val id: Long, val title: String, val original: String, val year: Int?)
     private data class Maker(val name: String, val site: String, val latest: Int?)
     private fun enc(value: String) = URLEncoder.encode(value, "UTF-8")
@@ -478,11 +478,142 @@ internal object ElevateAnissiaSearch {
         }.distinctBy { it.site.trimEnd('/') to it.name }.take(8).also { trace.event("MAKERS_FILTER", "registered=${captions.size} accepted=${it.size} episode=$episode") }
     }
 
+
+    data class DriveFile(val url: String, val name: String)
+    private data class DriveRef(val id: String, val folder: Boolean, val resourceKey: String?) {
+        fun url(): String = "https://drive.google.com/" + (if (folder) "drive/folders/$id" else "file/d/$id/view") +
+            (resourceKey?.let { "?resourcekey=$it" } ?: "")
+        fun listing(): String = "https://drive.google.com/embeddedfolderview?id=$id" +
+            (resourceKey?.let { "&resourcekey=$it" } ?: "")
+    }
+    private val driveId = Regex("[A-Za-z0-9_-]+")
+    private val archiveExt = setOf("zip", "7z", "rar")
+    private val folderFileExt = setOf("ass", "ssa", "srt", "vtt", "smi", "sami") + archiveExt
+    private fun driveRef(value: String): DriveRef? = bestEffort {
+        val u = URI(value)
+        if (u.scheme !in setOf("https", "http") || u.host != "drive.google.com" || u.userInfo != null ||
+            u.port !in setOf(-1, 443, 80)) return@bestEffort null
+        val path = u.path.orEmpty()
+        val uri = Uri.parse(value)
+        val folder = Regex("""^/drive/(?:u/\d+/)?folders/([A-Za-z0-9_-]+)/?$""").matchEntire(path)
+            ?.groupValues?.get(1)
+            ?: if (path == "/folderview" || path == "/embeddedfolderview") uri.getQueryParameter("id") else null
+        val file = Regex("""^/file/(?:u/\d+/)?d/([A-Za-z0-9_-]+)(?:/view|/edit|/preview)?/?$""").matchEntire(path)
+            ?.groupValues?.get(1)
+            ?: if (path == "/uc" || path == "/open") uri.getQueryParameter("id") else null
+        val id = (folder ?: file)?.takeIf(driveId::matches) ?: return@bestEffort null
+        val key = uri.getQueryParameter("resourcekey")?.takeIf(driveId::matches)
+        DriveRef(id, folder != null, key)
+    }
+    private fun isDriveFolder(url: String): Boolean = driveRef(url)?.folder == true
+    private fun safeDriveName(value: String): String? = value.trim().takeIf {
+        it.isNotEmpty() && it != "." && it != ".." && it.none { c -> c == '/' || c == '\\' || c.isISOControl() }
+    }
+    private fun neutralDriveName(value: String): Boolean = Regex(
+        """(?i)^(?:subtitles?|subs?|자막(?:파일)?|자막\s*모음|all|complete|완결|전체|(?:season|s|part|cour|p|시즌|파트)\s*[-_. ]*\d+|\d+\s*(?:기|화|회|쿨|부)?|(?:ep?|episode)\s*\d+|\d{3,4}p|bd(?:rip)?|web(?:-?dl)?|bluray|[0-9]+(?:\s*[-~_]\s*[0-9]+)+)$"""
+    ).matches(value.trim())
+    private fun numberedDriveStem(value: String): Boolean =
+        Regex("""(?i)^(?:s\d{1,2}[._ -]*)?(?:e(?:p(?:isode)?)?[._ -]*|제\s*)?\d{1,4}(?:v\d+)?(?:화|회)?(?:\s*[-~_.,+]\s*\d{1,4}(?:화|회)?)*(?:[\s._-]+\p{L}[\p{L}\p{N}\s._-]*)?$""").matches(value.trim())
+    private data class DriveRow(val ref: DriveRef, val name: String)
+    private fun driveRows(doc: Document): List<DriveRow> = doc.select("div.flip-entry").mapNotNull { el ->
+        val link = el.select("a[href]").firstOrNull { it.closest(".flip-entry") == el } ?: return@mapNotNull null
+        val title = el.select(".flip-entry-title").firstOrNull { it.closest(".flip-entry") == el } ?: return@mapNotNull null
+        val ref = absolute("https://drive.google.com/", link.attr("href"))?.let(::driveRef) ?: return@mapNotNull null
+        val name = safeDriveName(title.text()) ?: return@mapNotNull null
+        DriveRow(ref, name)
+    }
+    private data class DriveTreeFile(val ref: DriveRef, val path: List<String>)
+    private suspend fun driveTree(root: DriveRef, deadline: Long, trace: AnissiaTrace): List<DriveTreeFile> {
+        val queue = ArrayDeque<Pair<DriveRef, List<String>>>()
+        queue.add(root to emptyList())
+        val folders = hashSetOf<String>()
+        val files = mutableListOf<DriveTreeFile>()
+        var failed = 0
+        while (queue.isNotEmpty()) {
+            currentCoroutineContext().ensureActive()
+            val leftMs = (deadline - System.nanoTime()) / 1_000_000L
+            if (leftMs <= 0) break
+            val (ref, suppliedPath) = queue.removeFirst()
+            if (!folders.add(ref.id)) continue
+            val doc = bestEffort {
+                val response = Jsoup.connect(ref.listing()).userAgent(TISTORY_SEARCH_UA)
+                    .referrer(ref.url()).timeout(minOf(8000L, maxOf(1L, leftMs)).toInt())
+                    .maxBodySize(MAX_HTML).followRedirects(false).ignoreHttpErrors(true).execute()
+                val bytes = response.bodyAsBytes().size
+                if (response.statusCode() != 200 || response.url().host != "drive.google.com" || bytes >= MAX_HTML) {
+                    trace.event("DRIVE_FOLDER_HTTP", "status=${response.statusCode()} bytes=$bytes result=rejected")
+                    return@bestEffort null
+                }
+                response.parse()
+            }
+            if (doc == null) { failed++; continue }
+            val rootName = if (suppliedPath.isEmpty()) safeDriveName(
+                doc.title().replace(Regex("""(?i)\s*[-–]\s*Google Drive$"""), "").trim())
+                ?.takeUnless { it.equals("Google Drive", true) || it.equals("Embedded folder view", true) }
+                else null
+            val path = suppliedPath + listOfNotNull(rootName)
+            val rows = driveRows(doc)
+            trace.event("DRIVE_FOLDER_LIST", "folders=${folders.size} entries=${rows.size}")
+            for (row in rows) {
+                currentCoroutineContext().ensureActive()
+                if (System.nanoTime() >= deadline) break
+                val next = path + row.name
+                if (row.ref.folder) {
+                    if (row.ref.id !in folders) queue.add(row.ref to next)
+                } else if (row.name.substringAfterLast('.', "").lowercase(Locale.ROOT) in folderFileExt) {
+                    files += DriveTreeFile(row.ref, next)
+                }
+            }
+        }
+        trace.event("DRIVE_FOLDER_RESULT", "folders=${folders.size} files=${files.size} errors=$failed remaining=${queue.size} deadline=${System.nanoTime() >= deadline}")
+        return files
+    }
+    private suspend fun driveFolderHit(root: DriveRef, label: String, page: String, creator: String,
+        work: Work, episode: Int?, season: Int?, titleOk: (String) -> Boolean, registered: Boolean,
+        parentTitle: String?, deadline: Long, trace: AnissiaTrace): Hit? {
+        val context = listOfNotNull(label.takeIf(titleOk), parentTitle?.takeIf(titleOk), work.title.takeIf { registered })
+        if (context.isEmpty()) return null
+        val expectedSeasons = listOf(work.title, work.original).flatMap { AnissiaEpisodeEvidence.seasons(it) }.toSet()
+        val wantedSeason = season ?: expectedSeasons.singleOrNull()
+        val wantedPart = listOf(work.title, work.original).flatMap { AnissiaEpisodeEvidence.parts(it) }.toSet().singleOrNull()
+        val selected = linkedMapOf<String, DriveFile>()
+        var possible = false
+        for (file in driveTree(root, deadline, trace)) {
+            currentCoroutineContext().ensureActive()
+            val path = file.path
+            val leaf = path.last()
+            val stem = leaf.substringBeforeLast('.')
+            val archive = leaf.substringAfterLast('.').lowercase(Locale.ROOT) in archiveExt
+            val folders = path.dropLast(1)
+            val seasonSets = (path + context).map { AnissiaEpisodeEvidence.seasons(it) }.filter { it.isNotEmpty() }
+            val partSets = (path + context).map { AnissiaEpisodeEvidence.parts(it) }.filter { it.isNotEmpty() }
+            if (wantedSeason == null && seasonSets.isNotEmpty()) continue
+            if (wantedSeason != null && seasonSets.any { wantedSeason !in it }) continue
+            if (wantedSeason != null && seasonSets.any { it.size > 1 } && seasonSets.none { it == setOf(wantedSeason) }) continue
+            if (wantedSeason != null && wantedSeason > 1 && seasonSets.none { it == setOf(wantedSeason) }) continue
+            if (wantedPart == null && partSets.isNotEmpty()) continue
+            if (wantedPart != null && (partSets.any { wantedPart !in it } || partSets.none { it == setOf(wantedPart) })) continue
+            val titleIndex = folders.indexOfLast(titleOk)
+            val inherited = (titleIndex >= 0 && folders.drop(titleIndex + 1).all(::neutralDriveName)) ||
+                (context.isNotEmpty() && folders.all(::neutralDriveName))
+            if (!titleOk(stem) && !(inherited && (numberedDriveStem(stem) || (archive && neutralDriveName(stem))))) continue
+            val name = if (wantedSeason != null && seasonSets.any { it == setOf(wantedSeason) })
+                "Season $wantedSeason/$leaf" else path.joinToString("/")
+            val spans = AnissiaEpisodeEvidence.fileSpans(name)
+            if (!archive && episode != null && !AnissiaEpisodeEvidence.single(spans, null, wantedSeason)) continue
+            selected.putIfAbsent(file.ref.id, DriveFile(file.ref.url(), name))
+            if (episode == null || (archive && spans.isEmpty()) || AnissiaEpisodeEvidence.match(spans, episode, wantedSeason)) possible = true
+        }
+        trace.event("DRIVE_FOLDER_MATCH", "accepted=${selected.size} target=$possible season=$wantedSeason part=$wantedPart")
+        if (!possible || selected.isEmpty()) return null
+        return Hit(work.title + " · Drive folder", creator, page, root.url(), false, driveFiles = selected.values.toList())
+    }
+
     private fun filename(url: String): String = bestEffort {
         URLDecoder.decode(URI(url).rawPath.substringAfterLast('/'), "UTF-8")
     }.orEmpty()
     private fun isDrive(url: String): Boolean = URI(url).host in setOf("drive.google.com", "drive.usercontent.google.com") &&
-        !URI(url).path.orEmpty().contains("/folders/")
+        !URI(url).path.orEmpty().contains("/folders/") && !isDriveFolder(url)
     private fun isFile(url: String): Boolean = linkExt.containsMatchIn(url) || isDrive(url) ||
         URI(url).path.orEmpty().contains("/attachment/") ||
         URI(url).host.orEmpty().let { it == "blogattach.naver.com" || it == "download.blog.naver.com" }
@@ -593,8 +724,16 @@ internal object ElevateAnissiaSearch {
         var matchingVerifiedEpisode: Int? = null
         var failedPages = 0
         val deadline = System.nanoTime() + 32_000_000_000L
+        val expandedDrive = hashSetOf<String>()
+        val directFolder = driveRef(maker.site)?.takeIf { it.folder }
+        if (directFolder != null) {
+            val website = Hit(work.title + " · Website", maker.name, maker.site, null, true)
+            val hit = driveFolderHit(directFolder, work.title, maker.site, maker.name, work,
+                episode, season, ::titleOk, true, null, deadline, trace)
+            return listOf(hit?.copy(previousWebsite = website) ?: website)
+        }
         fun enqueue(url: String, label: String, forced: Int = 0) {
-            if (!sameSite(maker.site, url) || isFile(url)) return
+            if (!sameSite(maker.site, url) || isFile(url) || isDriveFolder(url)) return
             val score = maxOf(grade(label), forced)
             if (score <= 0) return
             val key = naverPost(url)
@@ -666,7 +805,8 @@ internal object ElevateAnissiaSearch {
                 }
                 if (episode != null && evidence.isNotEmpty() && !matches) { wrongEpisode++; decision("wrongEpisode"); return }
                 // A range/list in a ZIP is useful, but a combined ASS/SRT cannot be split by episode.
-                val archive = file.endsWith(".zip", true) || label.endsWith(".zip", true)
+                val archive = file.substringBefore('?').substringAfterLast('.', "").lowercase(Locale.ROOT) in archiveExt ||
+                    label.substringAfterLast('.', "").lowercase(Locale.ROOT) in archiveExt
                 val fileMatches = AnissiaEpisodeEvidence.single(evidence, episode, season) ||
                     (archive && evidence.isNotEmpty() && matches)
                 if (episode != null && AnissiaEpisodeEvidence.bundled(evidence) && !archive) { combined++; decision("combined"); return }
@@ -680,6 +820,14 @@ internal object ElevateAnissiaSearch {
                 result.putIfAbsent(url, Hit(name, maker.name, page, if (browser) null else url, browser,
                     verifiedPageEpisode = verifiedPageEpisode))
             }
+            // A public WinPNG viewer is a manual website download, not an image attachment.
+            if (pageMatches && Uri.parse(page).host.equals("harne1.tistory.com", true) &&
+                doc.select("#content img[src], #content img[data-src]").isNotEmpty() &&
+                doc.select("#winPNG, #viewFileList, script[src*=WinPNG], script[src*=winpng]").isNotEmpty()) {
+                val label = work.title + (verifiedPageEpisode?.let { " · E$it" } ?: "") + " · WinPNG"
+                result.putIfAbsent(page, Hit(label, maker.name, page, null, true, verifiedPageEpisode = verifiedPageEpisode))
+                trace.event("WINPNG_VIEWER", "matched=true")
+            }
             // This identifies a site-provided download control, not a downloadable URL.
             // For verification/token-based buttons the user completes the site's normal flow in WebView.
             doc.select("button[data-file-url], [role=button][data-file-url]").forEach { el ->
@@ -691,7 +839,16 @@ internal object ElevateAnissiaSearch {
             doc.select("a[href]").forEach { a ->
                 val url = absolute(page, a.absUrl("href").ifBlank { a.attr("href") }) ?: return@forEach
                 val text = a.text().ifBlank { a.selectFirst("img[alt]")?.attr("alt").orEmpty() }
-                if (isFile(url)) offer(url, text, inPost = verifiedBody != null &&
+                val folder = driveRef(url)?.takeIf { it.folder }
+                if (folder != null) {
+                    val inside = article != null && a.parents().contains(article) &&
+                        a.closest("aside, nav, footer, .comments, .comment") == null
+                    val parentTitle = articleTitle?.takeIf { inside && titleOk(it) }
+                    if ((titleOk(text) || parentTitle != null) && expandedDrive.add(folder.id)) {
+                        driveFolderHit(folder, text, page, maker.name, work, episode, season, ::titleOk,
+                            false, parentTitle, deadline, trace)?.let { result.putIfAbsent(folder.url(), it) }
+                    }
+                } else if (isFile(url)) offer(url, text, inPost = verifiedBody != null &&
                     a.parents().contains(verifiedBody) && a.closest("aside, nav, footer, .comments, .comment") == null)
                 else if (sameSite(maker.site, url)) {
                     // A category/search link can lead to the episode even when the caption points to the newest one.
