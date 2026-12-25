@@ -171,7 +171,12 @@ internal class UpscalingController(private val application: Application, private
                     if (method.name == "playerError" && !nativeFallback && bridge?.attached == true) {
                         val error = args?.getOrNull(0) as? Throwable
                         if (error != null && UpscalingBridge.ownFailure(error)) {
-                            fallbackToNative(bridge?.status?.takeUnless { it == "Active" } ?: "Native playback fallback", error) {
+                            val reason = UpscalingBridge.unsupportedFailureReason(error)
+                                ?: bridge?.status?.takeUnless {
+                                    it == "Active" || it == "Waiting for video" || it == "Processing first frame" ||
+                                        it.startsWith("Preparing") || it.startsWith("Downloading")
+                                } ?: "Frame processing failed"
+                            fallbackToNative(reason, error) {
                                 ElevatePlayerCallbacks.forward(delegate, method, args)
                             }
                             return@intercept null
@@ -220,7 +225,7 @@ internal class UpscalingController(private val application: Application, private
         private fun fallbackToNative(reason: String, error: Throwable?, onReloadFailure: () -> Unit = {}) {
             if (nativeFallback) return
             nativeFallback = true
-            fallbackReason = "Not applied · Reopen video to retry"
+            fallbackReason = reason
             bridge?.stop()
             bridge = null
             hasNativeDimensions = false

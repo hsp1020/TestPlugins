@@ -61,8 +61,12 @@ internal class UpscalingBridge(
             val playback = error as? PlaybackException
             return playback?.errorCode == PlaybackException.ERROR_CODE_VIDEO_FRAME_PROCESSOR_INIT_FAILED ||
                 playback?.errorCode == PlaybackException.ERROR_CODE_VIDEO_FRAME_PROCESSING_FAILED ||
-                generateSequence(error) { cause -> cause.cause?.takeUnless { it === cause } }.take(12).any { it is UnsupportedVideo }
+                unsupportedFailureReason(error) != null
         }
+
+        fun unsupportedFailureReason(error: Throwable): String? =
+            generateSequence(error) { cause -> cause.cause?.takeUnless { it === cause } }
+                .take(12).filterIsInstance<UnsupportedVideo>().firstOrNull()?.reason
 
         private fun unsupported(format: Format): Boolean {
             val codec = format.codecs.orEmpty().lowercase()
@@ -92,7 +96,7 @@ internal class UpscalingBridge(
         }
     }
 
-    private class UnsupportedVideo : IllegalStateException("Elevate Upscaling: HDR, Dolby Vision, DRM or high bit depth")
+    private class UnsupportedVideo(val reason: String) : IllegalStateException(reason)
     private val requested = AtomicReference(choice)
     private val outputSize = AtomicReference(display)
     private val state = AtomicReference("Preparing")
@@ -250,9 +254,10 @@ internal class UpscalingBridge(
                         "initialize", "onInputStreamChanged" -> {
                             val format = args?.firstOrNull { it is Format } as? Format
                             if (format != null && unsupported(format)) {
-                                val failure = UnsupportedVideo()
-                                Log.w(TAG, "FORMAT_UNSUPPORTED mime=${format.sampleMimeType} color=${format.colorInfo}")
-                                updateStatus("Unsupported video; using native playback")
+                                val reason = "FORMAT_UNSUPPORTED mime=${format.sampleMimeType} color=${format.colorInfo}"
+                                val failure = UnsupportedVideo(reason)
+                                Log.w(TAG, reason)
+                                updateStatus(reason)
                                 if (method.name == "initialize") throw VideoSink.VideoSinkException(failure, format)
                                 throw failure
                             }
