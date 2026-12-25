@@ -34,6 +34,7 @@ class KKTVProvider : MainAPI() {
     private val userAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
 
     private val playerReferer = "https://player.fkwdsvop.com/"
+    private val cdnHost = "scdn.mkoitr.com"
     private val matchDateFormat = DateTimeFormatter.ofPattern("uuuu-MM-dd HH:mm")
         .withResolverStyle(ResolverStyle.STRICT)
     private val matchZone = ZoneId.of("Asia/Seoul")
@@ -46,7 +47,7 @@ class KKTVProvider : MainAPI() {
         }
 
     private suspend fun selectStream(path: String): String? = coroutineScope {
-        val candidates = listOf("wcdn", "scdn", "kcdn").map { "https://$it.krelxo.com$path" }
+        val candidates = listOf("https://$cdnHost$path")
         val results = Channel<String?>(candidates.size)
         val jobs = candidates.map { url ->
             launch {
@@ -283,7 +284,7 @@ class KKTVProvider : MainAPI() {
                         val timestamp = matchTimestamp(match.get("date")?.asText().orEmpty())
                         if (!channelId.matches(Regex("""\d+""")) ||
                             !seq.matches(Regex("""\d+""")) || timestamp == null) return@forEach
-                        val m3u8Url = "https://wcdn.krelxo.com/bigwinsoft/$channelId/playlist.m3u8?t=$timestamp&ds=$seq"
+                        val m3u8Url = "https://$cdnHost/bigwinsoft/$channelId/playlist.m3u8?t=$timestamp&ds=$seq"
 
                         val encodedTitle = URLEncoder.encode(displayTitle, "UTF-8")
                         val encodedPoster = URLEncoder.encode(posterUrlFromJson, "UTF-8")
@@ -349,7 +350,7 @@ class KKTVProvider : MainAPI() {
         callback: (ExtractorLink) -> Unit
     ): Boolean {
         // Old cached CDN links with match parameters can be migrated to the current endpoints.
-        val match = Regex("""^https://[ksw]cdn\.(?:krelxo|ehfkdowl)\.com/bigwinsoft/(\d+)/(?:playlist|chunklist)\.m3u8\?t=(\d+)&ds=(\d+)$""")
+        val match = Regex("""^https://[ksw]cdn\.(?:krelxo|ehfkdowl|mkoitr)\.com/bigwinsoft/(\d+)/(?:playlist|chunklist)\.m3u8\?t=(\d+)&ds=(\d+)$""")
             .matchEntire(data) ?: return false
         val (channel, timestamp, seq) = match.destructured
         val streamUrl = selectStream("/bigwinsoft/$channel/playlist.m3u8?t=$timestamp&ds=$seq") ?: return false
