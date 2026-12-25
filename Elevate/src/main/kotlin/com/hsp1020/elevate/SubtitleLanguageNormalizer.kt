@@ -1235,24 +1235,14 @@ internal class SubtitleLanguageNormalizer(private val application: Application,
             autoTrace = trace
             trace.event("AUTO_TRIGGER", "loading=${vm.state.loading.javaClass.simpleName} instance=$instance")
             try {
-                val request = anissiaRequest(vm, presentation, context = application, trace = trace)
-                    ?.copy(sourceNames = anissiaVideoSourceNames(f)) ?: run {
-                    // A later native links event may provide the missing metadata.
-                    anissiaInstance = null
-                    return@launch
-                }
-                if (!request.movie && request.episode == null) {
-                    anissiaInstance = null
-                    return@launch
-                }
-                trace.event("AUTO_START", "season=${request.season} episode=${request.episode} online=$online")
+                val mediaKey = ElevateSubtitleCacheHook.mediaKey(application, vm)
                 fun current() = fragment === f && model === vm && vm.state.instance == instance &&
                     vm.state.generatorState?.id == episodeId &&
                     ElevateFeaturePrefs.enabled(application, ElevateFeature.ANISSIA_SUBTITLES)
-                val originalTitles = (listOf(request.title) + request.preferredTitles)
-                    .map(AnissiaTitle::norm).filter(String::isNotBlank).toSet()
-                suspend fun awaitUpdatedRequest(): ElevateAnissiaSearch.Request? =
+                suspend fun awaitUpdatedRequest(request: ElevateAnissiaSearch.Request): ElevateAnissiaSearch.Request? =
                     withContext(Dispatchers.Main.immediate) {
+                        val originalTitles = (listOf(request.title) + request.preferredTitles)
+                            .map(AnissiaTitle::norm).filter(String::isNotBlank).toSet()
                         fun refreshed(): ElevateAnissiaSearch.Request? {
                             if (!current()) throw CancellationException("Anissia playback changed")
                             return anissiaRequest(vm, presentation, context = application)?.takeIf { next ->
@@ -1270,13 +1260,17 @@ internal class SubtitleLanguageNormalizer(private val application: Application,
                             next
                         }
                     }
-                loadAutomaticAnissia(application, request, online, trace, ::awaitUpdatedRequest,
+                val searched = loadAutomaticAnissia(application, {
+                    if (!current()) throw CancellationException("Anissia playback changed")
+                    anissiaRequest(vm, presentation, context = application, trace = trace)
+                        ?.copy(sourceNames = anissiaVideoSourceNames(f))
+                }, online, trace, ::awaitUpdatedRequest,
                     currentSourceNames = {
                         withContext(Dispatchers.Main.immediate) {
                             if (!current()) throw CancellationException("Anissia playback changed")
                             anissiaVideoSourceNames(f)
                         }
-                    }, mediaKey = ElevateSubtitleCacheHook.mediaKey(application, vm)) { tracks ->
+                    }, mediaKey = mediaKey) { tracks ->
                     withContext(Dispatchers.Main.immediate) {
                         if (!current())
                             throw CancellationException("Anissia playback changed")
@@ -1291,6 +1285,9 @@ internal class SubtitleLanguageNormalizer(private val application: Application,
                         trace.event("AUTO_REGISTER", "added=$added candidates=${tracks.size}")
                     }
                 }
+                // Missing metadata should permit the existing loading event to retry
+                // discovery. Restored rows stay in the same player state.
+                if (!searched && current()) anissiaInstance = null
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) { trace.failure("AUTO_FAILED", e) }
         }

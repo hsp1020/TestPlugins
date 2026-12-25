@@ -233,7 +233,7 @@ internal fun freshAnissiaFile(context: Context, name: String): File? {
     val directory = File(context.cacheDir, ANISSIA_CACHE_DIRECTORY)
     val file = File(directory, name)
     return runCatching { file.takeIf {
-        it.isFile && it.length() > 0 && it.length() <= 40L * 1024 * 1024 &&
+        it.isFile && it.length() > 0 &&
             it.canonicalFile.parentFile == directory.canonicalFile &&
             System.currentTimeMillis() - it.lastModified() in 0 until ElevateSubtitleTranslation.CACHE_TTL_MS
     } }.getOrNull()
@@ -376,8 +376,8 @@ private object AnissiaFiles {
     )
 
     private fun cached(ctx: Context, key: String): File? =
-        dir(ctx).listFiles()?.firstOrNull {
-            it.name.substringBeforeLast('.') == key && fresh(it)
+        dir(ctx).listFiles()?.firstNotNullOfOrNull {
+            if (it.name.substringBeforeLast('.') == key) freshAnissiaFile(ctx, it.name) else null
         }
 
     private fun episodePrefix(request: ElevateAnissiaSearch.Request, episode: Int): String {
@@ -407,8 +407,7 @@ private object AnissiaFiles {
                     // Original ZIP markers point at a sibling with the same basename.
                     val name = info.optString("file", marker.name.removeSuffix(".json"))
                     if (File(name).name != name) return@mapNotNull null
-                    val file = File(folder, name)
-                    if (!fresh(file)) return@mapNotNull null
+                    val file = freshAnissiaFile(ctx, name) ?: return@mapNotNull null
                     val hash = marker.name.removePrefix(prefix).substringBefore('.')
                     if (info.has("file") && (digest(file) != hash))
                         return@mapNotNull null
@@ -420,8 +419,8 @@ private object AnissiaFiles {
             }.distinctBy { it.hash }.sortedBy { it.label }
         }
 
-    suspend fun cachedChoiceTrack(choice: Choice): SubtitleData? = withContext(Dispatchers.IO) {
-        choice.file?.takeIf(::fresh)?.let { track(it, choice.creator, choice.detectedEpisode) }
+    suspend fun cachedChoiceTrack(ctx: Context, choice: Choice): SubtitleData? = withContext(Dispatchers.IO) {
+        choice.file?.let { freshAnissiaFile(ctx, it.name) }?.let { track(it, choice.creator, choice.detectedEpisode) }
     }
 
     private fun store(ctx: Context, content: Pair<String, File>, key: String, creator: String,
@@ -585,7 +584,7 @@ private object AnissiaFiles {
             ordered[SubtitleVariantResolver.preferredIndex(ordered.map { it.label }, sourceNames)]
         }
         val local = indexed.filter { it.zipOrder < 0 || preferred[it.source]?.file == it.file }.mapNotNull { choice ->
-            val sub = cachedChoiceTrack(choice) ?: return@mapNotNull null
+            val sub = cachedChoiceTrack(ctx, choice) ?: return@mapNotNull null
             sources.add(choice.source)
             seen.add(choice.hash)
             sub
@@ -600,7 +599,7 @@ private object AnissiaFiles {
             if (!ElevateFeaturePrefs.enabled(ctx, ElevateFeature.ANISSIA_SUBTITLES)) break
             val hit = choice.hit
             if (hit == null) {
-                val sub = cachedChoiceTrack(choice) ?: continue
+                val sub = cachedChoiceTrack(ctx, choice) ?: continue
                 if (seen.add(choice.hash)) publish(listOf(sub))
                 continue
             }
@@ -686,24 +685,38 @@ private object AnissiaFiles {
         }
 }
 
-internal suspend fun loadAutomaticAnissia(ctx: Context, request: ElevateAnissiaSearch.Request,
-    online: Boolean, trace: AnissiaTrace, updatedRequest: suspend () -> ElevateAnissiaSearch.Request?,
-    currentSourceNames: suspend () -> List<String> = { request.sourceNames },
+internal suspend fun loadAutomaticAnissia(ctx: Context,
+    request: suspend () -> ElevateAnissiaSearch.Request?,
+    online: Boolean, trace: AnissiaTrace,
+    updatedRequest: suspend (ElevateAnissiaSearch.Request) -> ElevateAnissiaSearch.Request?,
+    currentSourceNames: suspend () -> List<String> = { emptyList() },
     mediaKey: Pair<String, Int>? = null,
-    publish: suspend (List<SubtitleData>) -> Unit) {
+    publish: suspend (List<SubtitleData>) -> Unit): Boolean {
     val seen = hashSetOf<String>()
+    fun enabled() = ElevateFeaturePrefs.enabled(ctx, ElevateFeature.ANISSIA_SUBTITLES)
     suspend fun emit(rows: List<SubtitleData>) {
-        if (!ElevateFeaturePrefs.enabled(ctx, ElevateFeature.ANISSIA_SUBTITLES)) return
-        val available = withContext(Dispatchers.IO) {
+        if (!enabled()) return
+        val bound = withContext(Dispatchers.IO) {
             rows.map { row -> mediaKey?.let { ElevateSubtitleCacheHook.bindAnissia(ctx, it, row) } ?: row }
-        }.filter { seen.add(it.url) }
-        if (available.isNotEmpty()) publish(available)
+        }
+        val available = bound.filter { seen.add(it.url) }
+        if (available.isNotEmpty() && enabled()) publish(available)
     }
-    // Same confirmed episode bindings survive locale changes and source mirrors.
-    mediaKey?.let { key -> emit(withContext(Dispatchers.IO) {
-        ElevateSubtitleCacheHook.registeredAnissia(ctx, key)
-    }) }
-    AnissiaFiles.automatic(ctx, request, online, trace, updatedRequest, currentSourceNames, ::emit)
+    // Resolve the persistent episode index BEFORE any title, season or anime
+    // lookup. Even offline or incomplete metadata can restore known bindings.
+    if (!enabled()) return false
+    mediaKey?.let { key ->
+        val restored = withContext(Dispatchers.IO) { ElevateSubtitleCacheHook.registeredAnissia(ctx, key) }
+        trace.event("BOUND_CACHE_RESTORE", "episode=${key.second} hits=${restored.size}")
+        emit(restored)
+    }
+    if (!enabled()) return false
+    val resolved = request() ?: return false
+    if (!resolved.movie && resolved.episode == null) return false
+    trace.event("AUTO_START", "season=${resolved.season} episode=${resolved.episode} online=$online")
+    AnissiaFiles.automatic(ctx, resolved, online, trace, { updatedRequest(resolved) },
+        { currentSourceNames().ifEmpty { resolved.sourceNames } }) { emit(it) }
+    return true
 }
 
 /** The result downloader and player share the same validated files and search engine. */
@@ -723,7 +736,7 @@ internal object AnissiaDownloadLookup {
         val existing = withContext(Dispatchers.IO) { ElevateSubtitleCacheHook.registeredAnissia(ctx, key) }
         if (existing.isNotEmpty()) { publish(existing); return existing }
         val result = LinkedHashMap<String, SubtitleData>()
-        loadAutomaticAnissia(ctx, request, subtitleNetworkAvailable(ctx), trace, updated,
+        loadAutomaticAnissia(ctx, { request }, subtitleNetworkAvailable(ctx), trace, { updated() },
             mediaKey = key) { rows ->
             val fresh = rows.filter { result.putIfAbsent(it.url, it) == null }
             if (fresh.isNotEmpty()) publish(fresh)
@@ -784,10 +797,13 @@ internal class ElevateAnissiaPicker(
     private fun toast(message: String = ctx.getString(R.string.no_subtitles)) {
         if (active()) showToast(message, Toast.LENGTH_SHORT)
     }
-    private fun finish(subtitle: SubtitleData, verified: Boolean = true): Boolean {
+    private fun finish(subtitle: SubtitleData): Boolean {
         if (!active()) { trace.event("SUBTITLE_APPLY_ABORT", "reason=inactive"); close(); return false }
-        val key = if (verified) ElevateSubtitleCacheHook.mediaKey(ctx,
-            ViewModelProvider(fragment)[PlayerGeneratorViewModel::class.java]) else null
+        // Explicit Apply binds to the episode actually being watched, even
+        // when the selected file has no usable episode number. Roll back a
+        // new binding if the selection fails; sibling indexing still verifies.
+        val key = ElevateSubtitleCacheHook.mediaKey(ctx,
+            ViewModelProvider(fragment)[PlayerGeneratorViewModel::class.java])
         val previous = key?.let { ElevateSubtitleCacheHook.registeredAnissia(ctx, it).map { row -> row.url }.toSet() }.orEmpty()
         val published = key?.let { ElevateSubtitleCacheHook.bindAnissia(ctx, it, subtitle) } ?: subtitle
         val newBinding = key != null && ElevateSubtitleCacheHook.isAnissia(published.url) && published.url !in previous
@@ -991,12 +1007,12 @@ internal class ElevateAnissiaPicker(
                     val pending = choice.pending
                     if (pending != null) {
                         val (subtitle, file) = AnissiaFiles.prepareManual(ctx, pending)
-                        if (active() && id == serial && finish(subtitle, AnissiaFiles.manualNotice(pending, request) == null))
+                        if (active() && id == serial && finish(subtitle))
                             AnissiaFiles.cacheManual(ctx, pending, file, request, trace)
                         return@launch
                     }
                     if (hit == null) {
-                        val local = AnissiaFiles.cachedChoiceTrack(choice)
+                        val local = AnissiaFiles.cachedChoiceTrack(ctx, choice)
                         if (active() && id == serial) {
                             if (local != null) finish(local) else toast()
                         }
