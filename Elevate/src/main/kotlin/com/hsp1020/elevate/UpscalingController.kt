@@ -367,7 +367,7 @@ internal class UpscalingController(private val application: Application, private
                 rows.forEach { it.layoutParams = LinearLayout.LayoutParams(rowParams.getValue(it)) }
             }
 
-            fun render(selected: UpscalingChoice, status: String, setFocus: Boolean) {
+            fun render(selected: UpscalingChoice, status: String, setFocus: Boolean, canAdjustAnime4K: Boolean = true) {
                 title.text = when {
                     selected.method == UpscalingMethod.NONE -> "Upscaling: None"
                     status == "Active" -> "Upscaling: ${selected.method.label}"
@@ -387,7 +387,7 @@ internal class UpscalingController(private val application: Application, private
                 }
                 modeTitle.text = "Mode: ${selected.mode.label} / Quality: ${selected.quality.label}"
                 modeInfo.text = selected.mode.description
-                val anime = selected.method == UpscalingMethod.ANIME4K
+                val anime = selected.method == UpscalingMethod.ANIME4K && canAdjustAnime4K
                 modeTitle.visibility = if (anime) View.VISIBLE else View.GONE
                 modeInfo.visibility = if (anime) View.VISIBLE else View.GONE
                 rows.forEach { row ->
@@ -410,7 +410,14 @@ internal class UpscalingController(private val application: Application, private
                 }
             }
 
-            fun refresh() = render(effectiveChoice(), bridge?.status ?: fallbackReason ?: "Reopen video to apply", true)
+            fun refresh() {
+                val current = bridge
+                val status = current?.status ?: fallbackReason ?: "Reopen video to apply"
+                val canAdjustAnime4K = !nativeFallback && current != null &&
+                    (current.attached || status == "Preparing") &&
+                    !status.startsWith("FORMAT_UNSUPPORTED") && status != "HDR bypass" && status != "GLES3 unavailable"
+                render(effectiveChoice(), status, true, canAdjustAnime4K)
+            }
             fun preset(button: MaterialButton, text: String, action: () -> Unit) {
                 button.id = View.generateViewId()
                 button.text = text
