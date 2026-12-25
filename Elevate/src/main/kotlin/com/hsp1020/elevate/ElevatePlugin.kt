@@ -279,6 +279,8 @@ class ElevatePlugin : Plugin() {
     private fun syncSubtitleHook(application: Application) {
         val manageEmbedded = enabled(ElevateFeature.EMBEDDED_SUBTITLES)
         if (!manageEmbedded && subtitleHook != null) ElevateSubtitleCacheHook.pruneEmbedded(application, include = false)
+        if (!enabled(ElevateFeature.ONLINE_SUBTITLES_ENHANCED) && subtitleHook != null)
+            ElevateSubtitleCacheHook.pruneOnline(application,false)
         if (!enabled(ElevateFeature.ANISSIA_SUBTITLES) && subtitleHook != null)
             ElevateSubtitleCacheHook.pruneAnissia(application, include = false)
         // Other features need the controller for their own work, but only the panel
@@ -286,6 +288,7 @@ class ElevatePlugin : Plugin() {
         val panel = enabled(ElevateFeature.PLAYER_PANEL)
         if (panel || manageEmbedded || enabled(ElevateFeature.AUTOMATIC_SUBTITLE_SYNC) ||
             enabled(ElevateFeature.SUBTITLE_RETRY) || enabled(ElevateFeature.ANISSIA_SUBTITLES) ||
+            enabled(ElevateFeature.ONLINE_SUBTITLES_ENHANCED) ||
             ElevateSubtitleTranslation.translationEnabled(application)) {
             val existing = subtitleHook
             val hook = existing ?: ElevateSubtitleHook(application,
@@ -356,7 +359,7 @@ class ElevatePlugin : Plugin() {
             enhancedRatings = null
         }
         if (enabled(ElevateFeature.AUDIO_TRACKS) || enabled(ElevateFeature.SKIP) ||
-            enabled(ElevateFeature.ANISSIA_SUBTITLES) || progressSyncEnabled || autoMarkEnabled) {
+            (enabled(ElevateFeature.ANISSIA_SUBTITLES) || enabled(ElevateFeature.ONLINE_SUBTITLES_ENHANCED)) || progressSyncEnabled || autoMarkEnabled) {
             if (downloadMetadataCapture == null) {
                 downloadMetadataCapture = ElevateDownloadMetadataCapture(application)
                     .also { it.start() }
@@ -380,7 +383,7 @@ class ElevatePlugin : Plugin() {
         }
         if (enabled(ElevateFeature.SOURCE_ORDERING) || enabled(ElevateFeature.SUBTITLE_LANGUAGE_NAMES) ||
             enabled(ElevateFeature.PLAYER_PANEL) || enabled(ElevateFeature.EXTERNAL_DOWNLOADS) ||
-            enabled(ElevateFeature.ANISSIA_SUBTITLES)) {
+            (enabled(ElevateFeature.ANISSIA_SUBTITLES) || enabled(ElevateFeature.ONLINE_SUBTITLES_ENHANCED))) {
             if (sourcePickerPresentation == null)
                 sourcePickerPresentation = SourcePickerPresentationHook(application, ::playerPresentation).also { it.start() }
         } else {
@@ -602,12 +605,14 @@ class ElevatePlugin : Plugin() {
             skipController = null
         }
         if (enabled(ElevateFeature.SUBTITLE_LANGUAGE_NAMES) || panelEnabled || sami ||
-            enabled(ElevateFeature.EXTERNAL_DOWNLOADS) || enabled(ElevateFeature.ANISSIA_SUBTITLES)) {
+            enabled(ElevateFeature.EXTERNAL_DOWNLOADS) || enabled(ElevateFeature.ANISSIA_SUBTITLES) ||
+            enabled(ElevateFeature.ONLINE_SUBTITLES_ENHANCED)) {
             if (subtitleLanguageNormalizer == null) {
                 subtitleLanguageNormalizer = SubtitleLanguageNormalizer(application, ::playerPresentation).also { it.start() }
             }
             subtitleLanguageNormalizer?.syncPanel(panelEnabled)
             subtitleLanguageNormalizer?.syncAnissia()
+            subtitleLanguageNormalizer?.syncOnlineSubtitles()
         } else {
             subtitleLanguageNormalizer?.stop()
             subtitleLanguageNormalizer = null

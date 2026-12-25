@@ -26,6 +26,11 @@ internal object ElevateSubtitleDownloads {
     fun handles(url: String) = ElevateSubtitleCacheHook.isLocal(url)
     suspend fun bytes(ctx: Context, url: String): ByteArray {
         check(context != null && handles(url)) { "Subtitle download unavailable" }
+        if (ElevateSubtitleCacheHook.isOnline(url)) {
+            val item = ElevateSubtitleCacheHook.onlineInfo(ctx,url) ?: throw IOException("Online subtitle unavailable")
+            val file = OnlineSubtitleResolver.resolve(ctx,item)
+            return withContext(Dispatchers.IO) { file.readBytes() }
+        }
         if (ElevateSubtitleCacheHook.isEmbedded(url) || ElevateSubtitleCacheHook.isAnissia(url)) return withContext(Dispatchers.IO) {
             val track = ElevateSubtitleCacheHook.localTrack(ctx, url)
             SubtitleDiagnostics.log("DL_BYTES", "alias=${SubtitleDiagnostics.key(url)} resolved=${track != null} ${SubtitleDiagnostics.dlRow(track)}")

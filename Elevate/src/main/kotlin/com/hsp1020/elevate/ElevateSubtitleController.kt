@@ -942,8 +942,10 @@ internal class ElevateSubtitleController(
     }
 
     private fun externalEnabled(target: GeneratorPlayer, sub: SubtitleData): Boolean {
-        if (!noReloadEnabled || !externalText(sub)) return false
+        if (!externalText(sub)) return false
         val ctx = target.context ?: return false
+        if (ElevateSubtitleCacheHook.isOnline(sub.url)) return OnlineSubtitleResolver.enabled(ctx)
+        if (!noReloadEnabled) return false
         // A disabled embedded cache cannot supply its synthetic URL.
         return when {
             ElevateSubtitleCacheHook.isEmbedded(sub.url) -> ElevateSubtitleCacheHook.embeddedEnabled(ctx)

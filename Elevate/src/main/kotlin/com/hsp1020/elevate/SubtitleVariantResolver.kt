@@ -4,7 +4,7 @@ import java.text.Normalizer
 import java.util.Locale
 
 /** Break a same-episode tie from local source labels; the caller validates episode identity. */
-internal object AnissiaSubtitleVariant {
+internal object SubtitleVariantResolver {
     private val trailing = Regex("""(?i)[0-9](?:v[0-9]+)?\s*[_-]\s*(.+)$""")
     private val leadingBracket = Regex("""^\s*\[([^\[\]]+)\]""")
     private val trailingBracket = Regex("""[0-9](?:v[0-9]+)?\s*\[([^\[\]]+)\]\s*$""", RegexOption.IGNORE_CASE)

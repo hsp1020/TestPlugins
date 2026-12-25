@@ -62,7 +62,7 @@ internal object ElevateSubtitleCacheHook {
     }
 
     fun stop() {
-        context?.let { pruneEmbedded(it, include = false); pruneAnissia(it, include = false) }
+        context?.let { pruneEmbedded(it, include = false); pruneAnissia(it, include = false); pruneOnline(it,false) }
         context = null
         MainActivity.afterPluginsLoadedEvent -= plugins
         APIHolder.allProviders.withLock {
@@ -155,7 +155,18 @@ internal object ElevateSubtitleCacheHook {
                     if (!isCasting) {
                         val rows = registered(ctx, key)
                         SubtitleDiagnostics.log("DL_RESTORE", "episode=$key rows=${rows.size} embedded=${rows.count { isEmbedded(it.url) }} captured=${captured != null} output=${output != null}")
-                        publish(rows)
+                        publish(if(gen.page==null) rows else rows.filterNot { isOnline(it.url) })
+                        if (gen.page == null && OnlineSubtitleResolver.enabled(ctx)) {
+                            val response = SourcePickerPresentationHook.responseForDownload(ep)
+                            val media = SubtitleMediaResolver.resolve(ep,null,response,null,ctx)
+                            if (media != null) {
+                                val langs = OnlineSubtitleResolver.downloadLanguages()
+                                val found = langs.flatMap { lang ->
+                                    OnlineSubtitleResolver.search(media.resolvedQuery(lang, response?.year))
+                                }
+                                publish(OnlineSubtitleResolver.register(ctx,key,found))
+                            }
+                        }
                         // ResultViewModel uses a page-less temporary generator for native
                         // download requests. Playback already uses the same auto search
                         // through its model observer, so do not start a second player job.
@@ -210,6 +221,8 @@ internal object ElevateSubtitleCacheHook {
     private const val LOCAL = "https://elevate-subtitles.invalid/"
     private const val EMBEDDED = "embedded/"
     private const val ANISSIA = "anissia/"
+    private const val ONLINE = "online/"
+    fun isOnline(url: String) = url.startsWith(LOCAL + ONLINE)
     fun isLocal(url: String) = url.startsWith(LOCAL)
     fun isEmbedded(url: String) = url.startsWith(LOCAL + EMBEDDED)
     fun isAnissia(url: String) = url.startsWith(LOCAL + ANISSIA)
@@ -230,6 +243,46 @@ internal object ElevateSubtitleCacheHook {
     fun aliasForUrl(url: String) = LOCAL + url.substringAfterLast('/')
     fun aliasFor(track: SubtitleData) = aliasForUrl(track.url)
     fun isProtectedAlias(name: String, urls: Set<String>) = LOCAL + name in urls
+
+    fun onlineInfo(ctx: Context, url: String): OnlineSubtitleResolver.Candidate? {
+        if (!isOnline(url)) return null
+        val name = url.removePrefix(LOCAL)
+        return runCatching { JSONObject(index(ctx).getString(name, null) ?: return null)
+            .optJSONObject("online")?.let(OnlineSubtitleResolver.Candidate::parse) }.getOrNull()
+    }
+
+    @Synchronized
+    fun bindOnline(ctx: Context, key: Pair<String,Int>, item: OnlineSubtitleResolver.Candidate): SubtitleData {
+        val hash = SubtitleArchiveResolver.digest((key.toString() + "|" + item.provider + "|" + item.data +
+            "|" + item.season + "|" + item.episode + "|" + item.lang).toByteArray())
+        val name = ONLINE + hash + ".srt"
+        val row = SubtitleData(com.lagradost.cloudstream3.utils.SubtitleHelper.fromTagToEnglishLanguageName(item.lang)
+            ?: item.lang, item.detail(), LOCAL + name, SubtitleOrigin.URL, "application/x-subrip", emptyMap(), item.lang)
+        val meta = runCatching { JSONObject(index(ctx).getString(name,null) ?: "{}") }.getOrDefault(JSONObject())
+        meta.put("online",item.json()).put("at",System.currentTimeMillis())
+        return bindCached(ctx,key,name,row,meta)
+    }
+
+    fun pruneOnline(ctx:Context,include:Boolean=OnlineSubtitleResolver.enabled(ctx)) {
+        // Expired lazy aliases cannot compete with real provider results.
+        val caches=synchronized(RepoLinkGenerator.cache) { RepoLinkGenerator.cache.values.toList() }
+        caches.forEach { cache ->
+            synchronized(cache) { cache.subtitleCache.removeAll { row ->
+                isOnline(row.url) && (!include || onlineInfo(ctx,row.url)==null)
+            } }
+        }
+    }
+
+    fun registeredOnline(ctx: Context,key: Pair<String,Int>): List<SubtitleData> =
+        if (!OnlineSubtitleResolver.enabled(ctx)) emptyList() else registered(ctx,key,onlyOnline=true)
+
+    private fun onlineRow(ctx: Context,name: String,meta: JSONObject): SubtitleData? {
+        if (System.currentTimeMillis()-meta.optLong("at") !in 0 until ElevateSubtitleTranslation.CACHE_TTL_MS) return null
+        val item = meta.optJSONObject("online")?.let(OnlineSubtitleResolver.Candidate::parse) ?: return null
+        if(!OnlineSubtitleResolver.available(item)) return null
+        return SubtitleData(com.lagradost.cloudstream3.utils.SubtitleHelper.fromTagToEnglishLanguageName(item.lang)
+            ?: item.lang,item.detail(),LOCAL+name,SubtitleOrigin.URL,"application/x-subrip",emptyMap(),item.lang)
+    }
     private fun index(ctx: Context) = ctx.getSharedPreferences("ElevateSubtitleIndex", Context.MODE_PRIVATE)
 
     fun forgetTranslation(ctx: Context, name: String) = index(ctx).edit().remove(name).apply()
@@ -378,15 +431,18 @@ internal object ElevateSubtitleCacheHook {
         }
     }
 
-    private fun registered(ctx: Context, key: Pair<String, Int>, onlyAnissia: Boolean = false): List<SubtitleData> {
+    private fun registered(ctx: Context, key: Pair<String, Int>, onlyAnissia: Boolean = false, onlyOnline: Boolean = false): List<SubtitleData> {
         val original = embeddedEnabled(ctx)
         val translate = ElevateSubtitleTranslation.translationEnabled(ctx)
         val anissia = anissiaEnabled(ctx)
-        if (!original && !translate && !anissia) return emptyList()
+        val online = OnlineSubtitleResolver.enabled(ctx)
+        if (!original && !translate && !anissia && !online) return emptyList()
         return index(ctx).all.mapNotNull { (name, raw) ->
             if (onlyAnissia && !name.startsWith(ANISSIA)) return@mapNotNull null
+            if (onlyOnline && !name.startsWith(ONLINE)) return@mapNotNull null
             val meta = runCatching { JSONObject(raw as String) }.getOrNull() ?: return@mapNotNull null
             if (!meta.optBoolean(key.toString())) return@mapNotNull null
+            if (name.startsWith(ONLINE)) return@mapNotNull if (online) onlineRow(ctx,name,meta) else null
             if (name.startsWith(EMBEDDED)) {
                 if (!original) return@mapNotNull null
             } else if (name.startsWith(ANISSIA)) {

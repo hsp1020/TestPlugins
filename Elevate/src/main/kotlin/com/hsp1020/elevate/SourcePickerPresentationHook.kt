@@ -24,6 +24,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.async
 import kotlinx.coroutines.withContext
 import com.lagradost.cloudstream3.mvvm.Resource
 import com.lagradost.cloudstream3.sortUrls
@@ -207,15 +208,17 @@ internal class SourcePickerPresentationHook(private val app: Application,
                 val external = ElevateFeaturePrefs.enabled(ctx, ElevateFeature.EXTERNAL_DOWNLOADS) &&
                     ExternalDownloads.selected(ctx) != null
                 val anissia = ElevateSubtitleCacheHook.anissiaEnabled(ctx)
-                if (!external && !panel && !localize && !anissia) return null
+                val online = OnlineSubtitleResolver.enabled(ctx)
+                if (!external && !panel && !localize && !anissia && !online) return null
                 val captured = capturedResult(popup.callback)?.subs
                 val baseSubs = captured?.takeIf { rows -> rows.size == popup.options.size &&
                     rows.indices.all { rows[it].name == popup.options[it].asString(ctx) } }
                 val episode = capturedEpisode(popup.callback)
                     ?: (model.movie.value as? Resource.Success)?.value?.second
                     ?: (model.episodes.value as? Resource.Success)?.value?.singleOrNull()
-                val supplements = if (anissia && episode != null)
-                    (ElevateSubtitleCacheHook.registeredAnissia(ctx, episode.apiName to episode.id) + supplemental)
+                val supplements = if (episode != null)
+                    (ElevateSubtitleCacheHook.registeredAnissia(ctx,episode.apiName to episode.id) +
+                     ElevateSubtitleCacheHook.registeredOnline(ctx,episode.apiName to episode.id) + supplemental)
                         .distinctBy { it.url }
                 else emptyList()
                 val subs = baseSubs?.let { rows -> rows + supplements.filter { extra -> rows.none { it.url == extra.url } } }
@@ -252,14 +255,15 @@ internal class SourcePickerPresentationHook(private val app: Application,
                 } else {
                     val valid = subs.indices.filter { index ->
                         val row = subs[index]
-                        !ElevateSubtitleCacheHook.isAnissia(row.url) ||
+                        if (ElevateSubtitleCacheHook.isOnline(row.url)) online
+                        else !ElevateSubtitleCacheHook.isAnissia(row.url) ||
                             ElevateSubtitleCacheHook.localTrack(ctx, row.url) != null
                     }
-                    val fileChoices = if (external || panel || anissia)
+                    val fileChoices = if (external || panel || anissia || online)
                         SubtitleLanguageNormalizer.subtitleChoices(ctx, valid.map { subs[it] }, includeUnclassified = true)
                             .map { it.copy(originalIndex = valid[it.originalIndex]) }
                     else emptyList()
-                    val options = if (panel || anissia) fileChoices.map { txt(it.title) to it.originalIndex }
+                    val options = if (panel || anissia || online) fileChoices.map { txt(it.title) to it.originalIndex }
                     else valid.map { index ->
                         val sub = subs[index]
                         val label = if (localize) SubtitleLanguageNormalizer.localized(sub).name else null
@@ -373,7 +377,8 @@ internal class SourcePickerPresentationHook(private val app: Application,
             pending?.cancel()
             deferredPopup = null
             val ctx = fragment.context
-            if (ctx != null && mutable != null && ElevateSubtitleCacheHook.anissiaEnabled(ctx) &&
+            if (ctx != null && mutable != null && (ElevateSubtitleCacheHook.anissiaEnabled(ctx) ||
+                    OnlineSubtitleResolver.enabled(ctx)) &&
                 popup.getTitle(ctx) == ctx.getString(R.string.episode_action_download_subtitle)) {
                 val episode = capturedEpisode(popup.callback)
                     ?: (model.movie.value as? Resource.Success)?.value?.second
@@ -387,16 +392,37 @@ internal class SourcePickerPresentationHook(private val app: Application,
                     }
                     val request = if (!already && existing.isEmpty() && !AnissiaDownloadLookup.recentlyCompleted(key))
                         requestFor(episode, model) else null
-                    if (request != null && (request.movie || request.episode != null)) {
+                    val response = loadedResponse(episode,model)
+                    val onlineMedia = if (OnlineSubtitleResolver.enabled(ctx))
+                        SubtitleMediaResolver.resolve(episode,null,response,response?.let(presentation),ctx) else null
+                    val existingOnline=ElevateSubtitleCacheHook.registeredOnline(ctx,key)
+                    val onlineLangs = OnlineSubtitleResolver.downloadLanguages(manual=true).filter { lang ->
+                        existingOnline.none { SubtitleLanguageNormalizer.matchesPreference(it,lang) }
+                    }
+                    val needOnline = onlineMedia!=null && (onlineMedia.movie || onlineMedia.episode!=null) &&
+                        onlineLangs.isNotEmpty()
+                    if ((request != null && (request.movie || request.episode != null)) || needOnline) {
                         // A saturated native cache bypasses its provider. Resolve through the
                         // same shared loader before showing the existing picker, not a new dialog.
                         deferredPopup = popup
                         mutable.value = null
                         pending = fragment.lifecycleScope.launch {
                             val extra = try {
-                                AnissiaDownloadLookup.load(ctx, key, request, AnissiaTrace().child("download-popup-${episode.id}"),
-                                    updated = { requestFor(episode, model)
-                                        ?.takeIf { it.title != request.title || it.preferredTitles != request.preferredTitles } })
+                                kotlinx.coroutines.supervisorScope {
+                                    val native = async(Dispatchers.IO) {
+                                        if (needOnline && onlineMedia!=null) {
+                                            val rows = onlineLangs.flatMap { lang ->
+                                                OnlineSubtitleResolver.search(onlineMedia.resolvedQuery(lang,response?.year))
+                                            }
+                                            OnlineSubtitleResolver.register(ctx,key,rows)
+                                        } else emptyList()
+                                    }
+                                    val anime = if (request != null) AnissiaDownloadLookup.load(ctx,key,request,
+                                        AnissiaTrace().child("download-popup-${episode.id}"),updated={ requestFor(episode,model)
+                                            ?.takeIf { it.title!=request.title || it.preferredTitles!=request.preferredTitles } })
+                                        else emptyList()
+                                    anime+native.await()
+                                }
                             } catch (e: CancellationException) { throw e }
                             catch (e: Exception) {
                                 android.util.Log.w("ElevateAnissia", "Download subtitle search failed", e)

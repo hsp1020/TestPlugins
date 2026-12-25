@@ -127,6 +127,13 @@ internal object ElevateSubtitleLoader {
     internal suspend fun readBytes(url: String, headers: Map<String, String>, max: Int,
                                    sourceReferer: String? = null, afterForbidden: Boolean = false,
                                    trace: AnissiaTrace? = null): ByteArray {
+        if (ElevateSubtitleCacheHook.isOnline(url)) {
+            val ctx = CloudStreamApp.context ?: error("Subtitle context unavailable")
+            val item = ElevateSubtitleCacheHook.onlineInfo(ctx,url) ?: error("Online subtitle unavailable")
+            val file = OnlineSubtitleResolver.resolve(ctx,item)
+            check(file.length() <= max) { "Subtitle exceeds limit" }
+            return withContext(Dispatchers.IO) { file.readBytes() }
+        }
         val requestUrl = subtitleRequestUrl(url)
         if (requestUrl.startsWith("content://", true) || requestUrl.startsWith("file://", true)) {
             return withContext(Dispatchers.IO) {

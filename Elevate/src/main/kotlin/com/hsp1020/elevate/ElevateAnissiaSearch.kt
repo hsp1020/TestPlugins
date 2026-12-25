@@ -37,7 +37,7 @@ internal object AnissiaTitle {
         while (true) {
             val cleaned = edition.replace(base, "").trim()
             if (cleaned != base && cleaned.isNotBlank()) { base = cleaned; continue }
-            val suffix = AnissiaEpisodeEvidence.suffix(base) ?: break
+            val suffix = SubtitleEpisodeEvidence.suffix(base) ?: break
             suffix.part?.let { n ->
                 if (cour != null && cour != n) conflict = true
                 cour = cour ?: n
@@ -120,8 +120,8 @@ internal object AnissiaTitle {
         val seasons = setOfNotNull(b.season, c.season)
         val parts = setOfNotNull(b.cour, c.cour)
         if (a.conflict || b.conflict || c.conflict || seasons.size > 1 || parts.size > 1 ||
-            AnissiaEpisodeEvidence.seasons(title).size > 1 || AnissiaEpisodeEvidence.seasons(original).size > 1 ||
-            AnissiaEpisodeEvidence.parts(title).size > 1 || AnissiaEpisodeEvidence.parts(original).size > 1 ||
+            SubtitleEpisodeEvidence.seasons(title).size > 1 || SubtitleEpisodeEvidence.seasons(original).size > 1 ||
+            SubtitleEpisodeEvidence.parts(title).size > 1 || SubtitleEpisodeEvidence.parts(original).size > 1 ||
             (wanted != null && seasons.isNotEmpty() && wanted !in seasons) ||
             (a.cour != null && parts.isNotEmpty() && a.cour !in parts)) return reject("season_or_part_conflict")
         val claimed = seasons.singleOrNull()
@@ -138,14 +138,14 @@ internal object AnissiaTitle {
     fun episodeLabel(label: String): Int? = explicitEpisode(label)
 
     fun episodeRange(name: String): IntRange? =
-        AnissiaEpisodeEvidence.spans(name).singleOrNull()?.takeIf { it.multiple }?.let { it.first..it.last }
+        SubtitleEpisodeEvidence.spans(name).singleOrNull()?.takeIf { it.multiple }?.let { it.first..it.last }
 
     fun explicitEpisode(name: String): Int? =
-        AnissiaEpisodeEvidence.spans(name).singleOrNull()?.takeUnless { it.multiple }?.first
+        SubtitleEpisodeEvidence.spans(name).singleOrNull()?.takeUnless { it.multiple }?.first
 
     fun episodeMatch(name: String, episode: Int?, season: Int? = null): Boolean =
-        AnissiaEpisodeEvidence.matchesSeason(name, season) &&
-            AnissiaEpisodeEvidence.match(AnissiaEpisodeEvidence.spans(name), episode, season)
+        SubtitleEpisodeEvidence.matchesSeason(name, season) &&
+            SubtitleEpisodeEvidence.match(SubtitleEpisodeEvidence.spans(name), episode, season)
 
     fun sameTitle(a: String, b: String): Boolean {
         val x = split(a).base
@@ -573,9 +573,9 @@ internal object ElevateAnissiaSearch {
         parentTitle: String?, deadline: Long, trace: AnissiaTrace): Hit? {
         val context = listOfNotNull(label.takeIf(titleOk), parentTitle?.takeIf(titleOk), work.title.takeIf { registered })
         if (context.isEmpty()) return null
-        val expectedSeasons = listOf(work.title, work.original).flatMap { AnissiaEpisodeEvidence.seasons(it) }.toSet()
+        val expectedSeasons = listOf(work.title, work.original).flatMap { SubtitleEpisodeEvidence.seasons(it) }.toSet()
         val wantedSeason = season ?: expectedSeasons.singleOrNull()
-        val wantedPart = listOf(work.title, work.original).flatMap { AnissiaEpisodeEvidence.parts(it) }.toSet().singleOrNull()
+        val wantedPart = listOf(work.title, work.original).flatMap { SubtitleEpisodeEvidence.parts(it) }.toSet().singleOrNull()
         val selected = linkedMapOf<String, DriveFile>()
         var possible = false
         for (file in driveTree(root, deadline, trace)) {
@@ -585,8 +585,8 @@ internal object ElevateAnissiaSearch {
             val stem = leaf.substringBeforeLast('.')
             val archive = leaf.substringAfterLast('.').lowercase(Locale.ROOT) in archiveExt
             val folders = path.dropLast(1)
-            val seasonSets = (path + context).map { AnissiaEpisodeEvidence.seasons(it) }.filter { it.isNotEmpty() }
-            val partSets = (path + context).map { AnissiaEpisodeEvidence.parts(it) }.filter { it.isNotEmpty() }
+            val seasonSets = (path + context).map { SubtitleEpisodeEvidence.seasons(it) }.filter { it.isNotEmpty() }
+            val partSets = (path + context).map { SubtitleEpisodeEvidence.parts(it) }.filter { it.isNotEmpty() }
             if (wantedSeason == null && seasonSets.isNotEmpty()) continue
             if (wantedSeason != null && seasonSets.any { wantedSeason !in it }) continue
             if (wantedSeason != null && seasonSets.any { it.size > 1 } && seasonSets.none { it == setOf(wantedSeason) }) continue
@@ -599,10 +599,10 @@ internal object ElevateAnissiaSearch {
             if (!titleOk(stem) && !(inherited && (numberedDriveStem(stem) || (archive && neutralDriveName(stem))))) continue
             val name = if (wantedSeason != null && seasonSets.any { it == setOf(wantedSeason) })
                 "Season $wantedSeason/$leaf" else path.joinToString("/")
-            val spans = AnissiaEpisodeEvidence.fileSpans(name)
-            if (!archive && episode != null && !AnissiaEpisodeEvidence.single(spans, null, wantedSeason)) continue
+            val spans = SubtitleEpisodeEvidence.fileSpans(name)
+            if (!archive && episode != null && !SubtitleEpisodeEvidence.single(spans, null, wantedSeason)) continue
             selected.putIfAbsent(file.ref.id, DriveFile(file.ref.url(), name))
-            if (episode == null || (archive && spans.isEmpty()) || AnissiaEpisodeEvidence.match(spans, episode, wantedSeason)) possible = true
+            if (episode == null || (archive && spans.isEmpty()) || SubtitleEpisodeEvidence.match(spans, episode, wantedSeason)) possible = true
         }
         trace.event("DRIVE_FOLDER_MATCH", "accepted=${selected.size} target=$possible season=$wantedSeason part=$wantedPart")
         if (!possible || selected.isEmpty()) return null
@@ -701,9 +701,9 @@ internal object ElevateAnissiaSearch {
         trace.event("MAKER_START", "host=${AnissiaTrace.host(maker.site)} creator=${maker.name.filter { it.isLetterOrDigit() || it in " _-." }.take(60)} episode=$episode latest=${maker.latest}")
         val titles = listOf(work.title, work.original).filter { it.isNotBlank() }
         fun titleOk(text: String): Boolean {
-            if (!AnissiaEpisodeEvidence.matchesSeason(text, season)) return false
-            val candidate = AnissiaTitle.split(AnissiaEpisodeEvidence.titleWithoutEpisode(text))
-            val declaredParts = AnissiaEpisodeEvidence.parts(text)
+            if (!SubtitleEpisodeEvidence.matchesSeason(text, season)) return false
+            val candidate = AnissiaTitle.split(SubtitleEpisodeEvidence.titleWithoutEpisode(text))
+            val declaredParts = SubtitleEpisodeEvidence.parts(text)
             return titles.any {
                 val expected = AnissiaTitle.split(it)
                 (expected.season == null || candidate.season == null || expected.season == candidate.season) &&
@@ -765,13 +765,13 @@ internal object ElevateAnissiaSearch {
             val postTitle = postTitles.firstOrNull { AnissiaTitle.episodeMatch(it, episode, season) }
                 ?: postTitles.firstOrNull().orEmpty()
             val pageMatches = postTitles.any { AnissiaTitle.episodeMatch(it, episode, season) }
-            val bundled = postTitles.any { AnissiaEpisodeEvidence.bundled(AnissiaEpisodeEvidence.spans(it)) }
+            val bundled = postTitles.any { SubtitleEpisodeEvidence.bundled(SubtitleEpisodeEvidence.spans(it)) }
             trace.event("PAGE_TITLE", "page=${seen.size} final=${SubtitleDiagnostics.key(page)} heading=${AnissiaTrace.titleKey(heading)} " +
                 "document=${AnissiaTrace.titleKey(doc.title())} matches=${postTitles.map { AnissiaTrace.titleKey(it) }} episode=$pageMatches")
-            val pageEvidence = postTitles.map { AnissiaEpisodeEvidence.spans(it) }.filter { it.isNotEmpty() }
+            val pageEvidence = postTitles.map { SubtitleEpisodeEvidence.spans(it) }.filter { it.isNotEmpty() }
             val verifiedPageEpisode = episode?.takeIf {
                 pageMatches && pageEvidence.isNotEmpty() &&
-                    pageEvidence.all { spans -> AnissiaEpisodeEvidence.single(spans, it, season) }
+                    pageEvidence.all { spans -> SubtitleEpisodeEvidence.single(spans, it, season) }
             }
             if (pageMatches && matchingPage == null) {
                 matchingPage = page
@@ -782,7 +782,7 @@ internal object ElevateAnissiaSearch {
             val article = doc.select("article").singleOrNull()
             val articleTitle = article?.select(".post-title, .entry-title, [itemprop=headline], h1")?.singleOrNull()?.text()
             val verifiedBody = if (episode != null && !articleTitle.isNullOrBlank() &&
-                titleOk(articleTitle) && AnissiaEpisodeEvidence.spans(articleTitle).isEmpty()) {
+                titleOk(articleTitle) && SubtitleEpisodeEvidence.spans(articleTitle).isEmpty()) {
                 article?.select(".post-body, .entry-content, [itemprop=articleBody]")?.singleOrNull()
             } else null
             var offered = 0
@@ -797,8 +797,8 @@ internal object ElevateAnissiaSearch {
                 if (browser) protectedOffered++
                 val file = filename(url)
                 val name = file.takeIf { linkExt.containsMatchIn(it) } ?: label.ifBlank { file.ifBlank { work.title } }
-                val evidence = AnissiaEpisodeEvidence.spans(file).ifEmpty { AnissiaEpisodeEvidence.spans(label) }
-                val matches = AnissiaEpisodeEvidence.match(evidence, episode, season)
+                val evidence = SubtitleEpisodeEvidence.spans(file).ifEmpty { SubtitleEpisodeEvidence.spans(label) }
+                val matches = SubtitleEpisodeEvidence.match(evidence, episode, season)
                 fun decision(reason: String) {
                     trace.event("PAGE_LINK", "page=${seen.size} index=$offered key=${SubtitleDiagnostics.key(url)} host=${AnissiaTrace.host(url)} " +
                         "label=${AnissiaTrace.titleKey(label)} protected=$browser evidence=${evidence.take(6)} matches=$matches decision=$reason")
@@ -807,13 +807,13 @@ internal object ElevateAnissiaSearch {
                 // A range/list in a ZIP is useful, but a combined ASS/SRT cannot be split by episode.
                 val archive = file.substringBefore('?').substringAfterLast('.', "").lowercase(Locale.ROOT) in archiveExt ||
                     label.substringAfterLast('.', "").lowercase(Locale.ROOT) in archiveExt
-                val fileMatches = AnissiaEpisodeEvidence.single(evidence, episode, season) ||
+                val fileMatches = SubtitleEpisodeEvidence.single(evidence, episode, season) ||
                     (archive && evidence.isNotEmpty() && matches)
-                if (episode != null && AnissiaEpisodeEvidence.bundled(evidence) && !archive) { combined++; decision("combined"); return }
+                if (episode != null && SubtitleEpisodeEvidence.bundled(evidence) && !archive) { combined++; decision("combined"); return }
                 if (bundled && episode != null && !fileMatches) { ambiguousBundle++; decision("ambiguousBundle"); return }
                 val samePost = inPost && episode != null && fileMatches &&
-                    AnissiaEpisodeEvidence.episodeOnly(label, episode, season) &&
-                    AnissiaEpisodeEvidence.matchesSeason(label, season)
+                    SubtitleEpisodeEvidence.episodeOnly(label, episode, season) &&
+                    SubtitleEpisodeEvidence.matchesSeason(label, season)
                 val verified = pageMatches || samePost || (titleOk("$name $file") && (episode == null || fileMatches))
                 if (!verified) { unverified++; decision("unverified"); return }
                 decision(if (url in result) "duplicate" else if (browser) "browser" else if (samePost) "article_episode" else "direct")

@@ -331,6 +331,8 @@ internal class ElevatePlayerPanel(
             tag = label
             text = refreshUrl?.let { ElevateSubtitleHook.active()?.extractionLabel(it, label) } ?: label
             styleRow(this, checked, highlighted = highlighted)
+            OnlineSubtitleIcons.bind(this,refreshUrl?.takeIf { OnlineSubtitleResolver.enabled(ctx) }
+                ?.let { ElevateSubtitleCacheHook.onlineInfo(ctx,it) })
             maxLines = if (compact) 2 else Int.MAX_VALUE
             ellipsize = if (compact) TextUtils.TruncateAt.END else null
             // ListView handles selection; detached recycled child views cannot post clicks.
@@ -508,7 +510,7 @@ internal class ElevatePlayerPanel(
         return imported
     }
 
-    private fun newImports() = ElevatePanelImports(fragment, vm) { importRows(it) }.also { imports = it }
+    private fun newImports() = ElevatePanelImports(fragment, vm, { SubtitleMediaResolver.resolve(vm,presentation,ctx) }) { importRows(it) }.also { imports = it }
     private var importInstance = -1
 
     private fun syncImportInstance() {
@@ -1332,7 +1334,7 @@ internal class ElevatePlayerPanel(
                         ElevateFeaturePrefs.enabled(ctx, ElevateFeature.ANISSIA_SUBTITLES) &&
                             anissiaRequest(vm, presentation, context = ctx) != null
                     },
-                    firstImport.takeIf { providers && !query.isNullOrBlank() }
+                    firstImport.takeIf { providers && !query.isNullOrBlank() && !OnlineSubtitleResolver.enabled(ctx) }
                 )
                 renderSubtitles()
             }
@@ -1710,7 +1712,8 @@ internal class ElevatePlayerPanel(
                 "$number ($embedded" + if (detail.isNotEmpty()) " · $detail)" else ")"
             } else {
                 val suffix = sub.nameSuffix.trim()
-                val freshDetail = detailCache?.get(sub.url)?.takeIf { it.isNotBlank() }
+                val freshDetail = ElevateSubtitleCacheHook.onlineInfo(ctx,sub.url)?.detail()
+                    ?: detailCache?.get(sub.url)?.takeIf { it.isNotBlank() }
                     ?: sub.originalName.substringAfter(" · ", "").takeIf { it.isNotBlank() }
                 if (freshDetail != null) subtitleDetails[sub.url] = freshDetail
                 val detail = freshDetail ?: subtitleDetails[sub.url]

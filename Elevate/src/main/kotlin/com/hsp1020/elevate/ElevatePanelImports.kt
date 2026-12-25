@@ -31,6 +31,7 @@ import kotlinx.coroutines.*
 internal class ElevatePanelImports(
     private val player: GeneratorPlayer,
     private val vm: PlayerGeneratorViewModel,
+    private val media: () -> SubtitleMediaResolver.Media? = { null },
     private val deliver: (List<SubtitleData>) -> Unit
 ) {
     private val instance = vm.state.instance
@@ -40,6 +41,16 @@ internal class ElevatePanelImports(
     private var dialog: Dialog? = null
     private var job: Job? = null
     private var closed = false
+    private val enhanced = mutableMapOf<SubtitleEntity,OnlineSubtitleResolver.Candidate>()
+
+    private suspend fun searchEnhanced(query: SubtitleSearch, initial: SubtitleSearch): List<OnlineSubtitleResolver.Candidate> {
+        val current = media()
+        val request = if(current!=null && query.query==initial.query)
+            current.resolvedQuery(query.lang,query.year)
+        else OnlineSubtitleResolver.Query(query.copy(imdbId=null,tmdbId=null,malId=null,aniListId=null))
+        return OnlineSubtitleResolver.search(request)
+    }
+
     private fun active() = !closed && player.isAdded && player.view != null && vm.state.instance == instance
     private fun empty() {
         if (active()) CommonActivity.showToast(player.activity, R.string.no_subtitles, Toast.LENGTH_SHORT)
@@ -85,6 +96,15 @@ internal class ElevatePanelImports(
 
     private suspend fun resolve(provider: SubtitleRepo, entry: SubtitleEntity): List<SubtitleData> =
         withContext(Dispatchers.IO) {
+            val item = enhanced[entry]
+            if(item!=null && OnlineSubtitleResolver.enabled(ctx)) {
+                val key=ElevateSubtitleCacheHook.mediaKey(ctx,vm) ?: return@withContext emptyList()
+                try {
+                    OnlineSubtitleResolver.resolve(ctx,item)
+                    return@withContext OnlineSubtitleResolver.register(ctx,key,listOf(item))
+                } catch(e: CancellationException) { throw e }
+                catch(e: Exception) { SubtitleDiagnostics.log("ONLINE_MANUAL_ERROR","type=${e.javaClass.simpleName}");return@withContext emptyList() }
+            }
             val resource = provider.resource(entry).getOrNull() ?: return@withContext emptyList()
             resource.getSubtitles().map {
                 SubtitleData(it.name ?: player.getName(entry, true), "", it.url, it.origin,
@@ -95,9 +115,22 @@ internal class ElevatePanelImports(
     fun first(query: SubtitleSearch) {
         job = scope.launch {
             var selected = false
+            if(OnlineSubtitleResolver.enabled(ctx)) {
+                val candidates = searchEnhanced(query,query).filterNot { it.ai }.sortedBy { it.rank }
+                for (item in candidates) {
+                    if(!active()) return@launch
+                    val entry=item.entity()
+                    enhanced[entry]=item
+                    val provider=GeneratorPlayer.subsProviders.firstOrNull { it.idPrefix==item.provider } ?: continue
+                    val rows=resolve(provider,entry)
+                    if(active() && rows.isNotEmpty()) { deliver(rows);return@launch }
+                }
+            }
             // Provider requests race on IO. Only the main thread can claim a result.
             coroutineScope {
-                GeneratorPlayer.subsProviders.toList().forEach { provider ->
+                GeneratorPlayer.subsProviders.toList().filterNot {
+                    OnlineSubtitleResolver.enabled(ctx) && OnlineSubtitleResolver.supported(it)
+                }.forEach { provider ->
                     launch {
                         val entries = withContext(Dispatchers.IO) { provider.search(query).getOrNull().orEmpty() }
                         for (entry in entries) {
@@ -137,8 +170,11 @@ internal class ElevatePanelImports(
                 v.findViewById<TextView>(R.id.main_text).text = player.getName(item, false)
                 val suffix = if (providers.size > 1) " · ${item.source}" else ""
                 v.findViewById<TextView>(R.id.secondary_text).text = (fromTagToLanguageName(item.lang) ?: item.lang) + suffix
-                v.findViewById<ImageView>(R.id.drawable_end)?.setImageResource(
-                    if (item.isHearingImpaired) R.drawable.ic_baseline_hearing_24 else 0)
+                v.findViewById<ImageView>(R.id.drawable_end)?.let { view ->
+                    if (OnlineSubtitleResolver.enabled(ctx)) OnlineSubtitleIcons.bind(view,item.isHearingImpaired,
+                        enhanced[item]?.ai==true,v.findViewById<TextView>(R.id.main_text)?.currentTextColor ?: android.graphics.Color.WHITE)
+                    else view.setImageResource(if(item.isHearingImpaired) R.drawable.ic_baseline_hearing_24 else 0)
+                }
                 return v
             }
         }
@@ -156,11 +192,17 @@ internal class ElevatePanelImports(
             busy(true)
             val query = initial.copy(query = text, lang = lang, year = selectedYear)
             job = scope.launch {
-                val groups = providers.map { repo ->
+                val useEnhanced = OnlineSubtitleResolver.enabled(ctx)
+                val search = if(useEnhanced) async(Dispatchers.IO) { searchEnhanced(query,initial) } else null
+                val groups = providers.filterNot { useEnhanced && OnlineSubtitleResolver.supported(it) }.map { repo ->
                     async(Dispatchers.IO) { repo.search(query).getOrNull().orEmpty() }
                 }.awaitAll()
+                val found=search?.await().orEmpty()
                 if (!active()) return@launch
-                val rows = (0 until (groups.maxOfOrNull { it.size } ?: 0)).flatMap { i -> groups.mapNotNull { it.getOrNull(i) } }
+                enhanced.clear()
+                val rows = if(useEnhanced) (found.map { c ->
+                    c.entity().also { enhanced[it]=c }
+                } + groups.flatten()).sortedBy { enhanced[it]?.rank ?: (1L shl 33) } else (0 until (groups.maxOfOrNull { it.size } ?: 0)).flatMap { i -> groups.mapNotNull { it.getOrNull(i) } }
                 adapter.addAll(rows)
                 busy(false)
                 if (rows.isEmpty()) empty()

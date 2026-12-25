@@ -3,7 +3,7 @@ package com.hsp1020.elevate
 import java.text.Normalizer
 
 /** Compact, season-scoped episode evidence shared by posts, attachments and archive entries. */
-internal object AnissiaEpisodeEvidence {
+internal object SubtitleEpisodeEvidence {
     data class Span(val season: Int?, val first: Int, val last: Int = first) {
         fun contains(episode: Int, expectedSeason: Int?) =
             (season == null || expectedSeason == null || season == expectedSeason) && episode in first..last
@@ -289,6 +289,11 @@ internal object AnissiaEpisodeEvidence {
         val text = normalized(label).trim()
         return (term.matches(text) || coordinate.matches(text)) && single(spans(text), episode, season)
     }
+
+    /** Shared season-pack index: only unambiguous entries can be reused across episodes. */
+    fun verifiedEpisode(spans: List<Span>,season: Int?): Int? =
+        spans.singleOrNull()?.takeIf { !it.multiple && it.first>0 &&
+            (it.season==null || season==null || it.season==season) }?.first
 
     fun single(spans: List<Span>, episode: Int?, season: Int? = null): Boolean =
         spans.singleOrNull()?.let { !it.multiple && (episode == null || it.contains(episode, season)) } == true

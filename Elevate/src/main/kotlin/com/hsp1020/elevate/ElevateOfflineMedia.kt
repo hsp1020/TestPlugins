@@ -257,7 +257,8 @@ internal class ElevateDownloadMetadataCapture(private val application: Applicati
     private suspend fun capture(item: DownloadObjects.DownloadQueueItem) {
         val needAudio = ElevateFeaturePrefs.enabled(application, ElevateFeature.AUDIO_TRACKS)
         val needSkip = ElevateFeaturePrefs.enabled(application, ElevateFeature.SKIP)
-        val needAnissia = ElevateFeaturePrefs.enabled(application, ElevateFeature.ANISSIA_SUBTITLES)
+        val needAnissia = ElevateFeaturePrefs.enabled(application, ElevateFeature.ANISSIA_SUBTITLES) ||
+            ElevateFeaturePrefs.enabled(application, ElevateFeature.ONLINE_SUBTITLES_ENHANCED)
         val needAnime = needSkip || needAnissia
         val needRuntime = ElevateFeaturePrefs.enabled(application, ElevateFeature.WATCH_PROGRESS_SYNC) ||
             ElevateFeaturePrefs.enabled(application, ElevateFeature.AUTO_MARK_WATCHED)
