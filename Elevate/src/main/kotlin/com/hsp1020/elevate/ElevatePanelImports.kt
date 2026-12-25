@@ -11,7 +11,6 @@ import android.widget.*
 import androidx.activity.result.ActivityResultLauncher
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.widget.SearchView
-import androidx.appcompat.app.AlertDialog
 import androidx.lifecycle.lifecycleScope
 import com.lagradost.cloudstream3.CommonActivity
 import com.lagradost.cloudstream3.R
@@ -70,22 +69,39 @@ internal class ElevatePanelImports(
         dialog = null
     }
 
+    private fun subtitleDialog(): Pair<Dialog, View> {
+        val d = Dialog(ctx, R.style.DialogFullscreenPlayer)
+        val root = LayoutInflater.from(d.context).inflate(R.layout.dialog_online_subtitles, null, false)
+        d.setContentView(root)
+        fixSystemBarsPadding(root)
+        return d to root
+    }
+
     private suspend fun chooseLocal(
         entries: List<SubtitleArchiveResolver.ArchiveEntry>
     ): SubtitleArchiveResolver.ArchiveEntry? {
         if (entries.size <= 1) return entries.firstOrNull()
-        var choice: AlertDialog? = null
+        var choice: Dialog? = null
         try {
             return suspendCancellableCoroutine { continuation ->
-                val d = AlertDialog.Builder(ctx)
-                    .setTitle(R.string.player_load_subtitles)
-                    .setItems(entries.map { it.path }.toTypedArray()) { _, index ->
-                        if (continuation.isActive) continuation.resume(entries[index])
-                    }
-                    .setNegativeButton(android.R.string.cancel, null)
-                    .create()
+                val (d, root) = subtitleDialog()
                 choice = d
                 dialog = d
+                // The stock search header contains the search box, year and language filter.
+                (root.findViewById<SearchView>(R.id.subtitles_search).parent?.parent as? View)?.visibility = View.GONE
+                val list = root.findViewById<ListView>(R.id.subtitle_adapter)
+                val apply = root.findViewById<View>(R.id.apply_btt)
+                list.choiceMode = AbsListView.CHOICE_MODE_SINGLE
+                list.adapter = ArrayAdapter(d.context, R.layout.sort_bottom_single_choice,
+                    android.R.id.text1, entries.map { it.path })
+                apply.isEnabled = false
+                list.setOnItemClickListener { _, _, _, _ -> apply.isEnabled = true }
+                apply.setOnClickListener {
+                    val selected = entries.getOrNull(list.checkedItemPosition) ?: return@setOnClickListener
+                    if (active() && continuation.isActive) continuation.resume(selected)
+                    d.dismiss()
+                }
+                root.findViewById<View>(R.id.cancel_btt).setOnClickListener { d.dismiss() }
                 d.setOnDismissListener {
                     if (dialog === d) dialog = null
                     if (continuation.isActive) continuation.resume(null)
@@ -232,11 +248,8 @@ internal class ElevatePanelImports(
 
     fun online(initial: SubtitleSearch) {
         val providers = GeneratorPlayer.subsProviders.toList()
-        val d = Dialog(ctx, R.style.DialogFullscreenPlayer)
+        val (d, root) = subtitleDialog()
         dialog = d
-        val root = LayoutInflater.from(d.context).inflate(R.layout.dialog_online_subtitles, null, false)
-        d.setContentView(root)
-        fixSystemBarsPadding(root)
         val list = root.findViewById<ListView>(R.id.subtitle_adapter)
         val search = root.findViewById<SearchView>(R.id.subtitles_search)
         val progress = root.findViewById<View>(R.id.search_loading_bar)
