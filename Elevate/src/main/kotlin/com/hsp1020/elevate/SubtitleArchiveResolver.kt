@@ -94,7 +94,7 @@ internal object SubtitleArchiveResolver {
     fun entryLimit(): Int = (heapAvailable()/16).coerceIn(0L, Int.MAX_VALUE.toLong()).toInt()
     fun reserve(folder: File) = folder.usableSpace / 10
     fun budget(folder: File) = (folder.usableSpace - reserve(folder)).coerceAtLeast(0L)
-    suspend fun copyDownload(input: InputStream, file: File, maximum: Long, reserved: Long): Long {
+    suspend fun copyInput(input: InputStream, file: File, maximum: Long, reserved: Long): Long {
         var size = 0L
         val buffer = ByteArray(8192)
         file.outputStream().use { out ->
@@ -157,9 +157,17 @@ internal object SubtitleArchiveResolver {
         val reason: String = "no_unique_valid_subtitle"
     ) : Exception()
 
-    fun archiveKind(file: File): String? {
+    fun archiveKind(file: File): String? = file.inputStream().use { archiveKind(it) }
+
+    // Also used for local documents before copying them to disk.
+    fun archiveKind(input: InputStream): String? {
         val bytes = ByteArray(8)
-        val n = file.inputStream().use { it.read(bytes) }
+        var n = 0
+        while (n < bytes.size) {
+            val count = input.read(bytes, n, bytes.size - n)
+            if (count <= 0) break
+            n += count
+        }
         fun matches(vararg magic: Int) = n >= magic.size && magic.indices.all { (bytes[it].toInt() and 255) == magic[it] }
         return when {
             matches(0x50,0x4b) -> "zip"
@@ -262,7 +270,8 @@ internal object SubtitleArchiveResolver {
                 }
                 "7z" -> {
                     if (Build.VERSION.SDK_INT < 26) throw RejectedArchive("7z requires Android 8 or newer", "android_version")
-                    SevenZFile.builder().setFile(file).setMaxMemoryLimitKb((heapAvailable()/4096).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()).get().use { archive ->
+                    // Commons Compress 1.28 setMaxMemoryLimitKb divides its argument again.
+                    SevenZFile.builder().setFile(file).setMaxMemoryLimitKiB((heapAvailable()/4096).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()).get().use { archive ->
                         while (true) {
                             val item = archive.nextEntry ?: break
                             val safe = validate(item.name,item.size,item.isDirectory,true) ?: continue

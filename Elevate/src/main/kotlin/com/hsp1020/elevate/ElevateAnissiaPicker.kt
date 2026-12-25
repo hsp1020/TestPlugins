@@ -5,7 +5,7 @@ import com.hsp1020.elevate.SubtitleArchiveResolver.supportsArchiveExtension
 import com.hsp1020.elevate.SubtitleArchiveResolver.SizeLimit
 import com.hsp1020.elevate.SubtitleArchiveResolver.reserve
 import com.hsp1020.elevate.SubtitleArchiveResolver.budget
-import com.hsp1020.elevate.SubtitleArchiveResolver.copyDownload
+import com.hsp1020.elevate.SubtitleArchiveResolver.copyInput
 import com.hsp1020.elevate.SubtitleArchiveResolver.digest
 import com.hsp1020.elevate.SubtitleArchiveResolver.RejectedArchive
 import com.hsp1020.elevate.SubtitleArchiveResolver.write
@@ -670,7 +670,7 @@ private object AnissiaFiles {
                             val reserved = reserve(folder)
                             val maximum = (folder.usableSpace-reserved).coerceAtLeast(0L)
                             if (conn.contentLength.toLong() > maximum) throw SizeLimit()
-                            val size = conn.inputStream.use { copyDownload(it,temp,maximum,reserved) }
+                            val size = conn.inputStream.use { copyInput(it,temp,maximum,reserved) }
                             trace.event("DOWNLOAD_RESULT", "mode=browser bytes=$size")
                             return@withContext unpack(temp, ctx, request, creator,
                                 hit?.let { sourceKey(it, request) } ?: digest(url.toByteArray()), filename, trace)

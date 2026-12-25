@@ -2,6 +2,7 @@ package com.hsp1020.elevate
 
 import android.app.Dialog
 import android.content.Intent
+import android.net.Uri
 import android.provider.OpenableColumns
 import android.view.LayoutInflater
 import android.view.View
@@ -10,6 +11,7 @@ import android.widget.*
 import androidx.activity.result.ActivityResultLauncher
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.widget.SearchView
+import androidx.appcompat.app.AlertDialog
 import androidx.lifecycle.lifecycleScope
 import com.lagradost.cloudstream3.CommonActivity
 import com.lagradost.cloudstream3.R
@@ -26,6 +28,8 @@ import com.lagradost.cloudstream3.utils.SubtitleHelper.fromTagToLanguageName
 import com.lagradost.cloudstream3.utils.SubtitleHelper.languages
 import com.lagradost.cloudstream3.utils.UIHelper.fixSystemBarsPadding
 import kotlinx.coroutines.*
+import java.io.File
+import kotlin.coroutines.resume
 
 /** Host pickers call addAndSelectSubtitles internally. Take ownership before that reload. */
 internal class ElevatePanelImports(
@@ -66,6 +70,34 @@ internal class ElevatePanelImports(
         dialog = null
     }
 
+    private suspend fun chooseLocal(
+        entries: List<SubtitleArchiveResolver.ArchiveEntry>
+    ): SubtitleArchiveResolver.ArchiveEntry? {
+        if (entries.size <= 1) return entries.firstOrNull()
+        var choice: AlertDialog? = null
+        try {
+            return suspendCancellableCoroutine { continuation ->
+                val d = AlertDialog.Builder(ctx)
+                    .setTitle(R.string.player_load_subtitles)
+                    .setItems(entries.map { it.path }.toTypedArray()) { _, index ->
+                        if (continuation.isActive) continuation.resume(entries[index])
+                    }
+                    .setNegativeButton(android.R.string.cancel, null)
+                    .create()
+                choice = d
+                dialog = d
+                d.setOnDismissListener {
+                    if (dialog === d) dialog = null
+                    if (continuation.isActive) continuation.resume(null)
+                }
+                d.show()
+            }
+        } finally {
+            choice?.dismiss()
+            if (dialog === choice) dialog = null
+        }
+    }
+
     fun local() {
         val registry = player.requireActivity().activityResultRegistry
         picker = registry.register("elevate-sub-${java.util.UUID.randomUUID()}", ActivityResultContracts.OpenDocument()) { uri ->
@@ -73,22 +105,70 @@ internal class ElevatePanelImports(
             picker = null
             if (uri == null || !active()) return@register
             job = scope.launch {
-                val name = withContext(Dispatchers.IO) {
-                    val resolver = ctx.contentResolver
-                    runCatching { resolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
-                    runCatching {
-                        resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use {
-                            if (it.moveToFirst()) it.getString(0) else null
+                val folder = File(ctx.cacheDir, "elevate-local-subtitles")
+                var staging: File? = null
+                try {
+                    val (name, result) = withContext(Dispatchers.IO) {
+                        folder.mkdirs()
+                        check(folder.isDirectory)
+                        val work = File.createTempFile("import-", ".tmp", folder)
+                        staging = work
+                        check(work.delete() && work.mkdir())
+                        val resolver = ctx.contentResolver
+                        runCatching { resolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
+                        val display = runCatching {
+                            resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use {
+                                if (it.moveToFirst()) it.getString(0) else null
+                            }
+                        }.getOrNull() ?: uri.lastPathSegment ?: uri.toString()
+                        val mime = runCatching { resolver.getType(uri) }.getOrNull()
+                        val prepared = resolver.openInputStream(uri)?.let {
+                            LocalSubtitleImport.prepare(it, display, mime, work, SubtitleDiagnostics::log)
                         }
-                    }.getOrNull() ?: uri.lastPathSegment ?: uri.toString()
+                        display to prepared
+                    }
+                    if (!active()) return@launch
+                    when (result) {
+                        is LocalSubtitleImport.Result.Direct -> deliver(listOf(SubtitleData(
+                            name, "", uri.toString(), SubtitleOrigin.DOWNLOADED_FILE,
+                            ".${result.extension}".toSubtitleMimeType(), emptyMap(), null)))
+                        is LocalSubtitleImport.Result.Extracted -> {
+                            val entry = chooseLocal(result.entries) ?: return@launch
+                            if (!active()) return@launch
+                            val protected = vm.state.subtitles.mapNotNull { row ->
+                                row.url.takeIf { it.startsWith("file://") }?.let { Uri.parse(it).lastPathSegment }
+                            }.toSet()
+                            val file = withContext(Dispatchers.IO) {
+                                LocalSubtitleImport.keep(entry, folder).also {
+                                    LocalSubtitleImport.prune(folder, protected + it.name)
+                                }
+                            }
+                            if (active()) deliver(listOf(SubtitleData(
+                                entry.name, "", Uri.fromFile(file).toString(), SubtitleOrigin.DOWNLOADED_FILE,
+                                file.name.toSubtitleMimeType(), emptyMap(), null)))
+                        }
+                        null -> empty()
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: SubtitleArchiveResolver.RejectedArchive) {
+                    SubtitleDiagnostics.log("LOCAL_IMPORT_ERROR", "reason=${e.reason}")
+                    if (active()) CommonActivity.showToast(player.activity, e.notice, Toast.LENGTH_SHORT)
+                } catch (e: SubtitleArchiveResolver.SizeLimit) {
+                    SubtitleDiagnostics.log("LOCAL_IMPORT_ERROR", "reason=resource_limit")
+                    if (active()) CommonActivity.showToast(player.activity, "Insufficient storage or memory for subtitle", Toast.LENGTH_SHORT)
+                } catch (e: Exception) {
+                    SubtitleDiagnostics.log("LOCAL_IMPORT_ERROR", "type=${e.javaClass.simpleName}")
+                    empty()
+                } finally {
+                    withContext(NonCancellable + Dispatchers.IO) { staging?.deleteRecursively() }
                 }
-                if (active()) deliver(listOf(SubtitleData(name, "", uri.toString(),
-                    SubtitleOrigin.DOWNLOADED_FILE, name.toSubtitleMimeType(), emptyMap(), null)))
             }
         }
         try {
-            picker?.launch(arrayOf("text/*", "text/plain", "text/str", "text/vtt", "text/x-ssa", "application/octet-stream", "application/ttml+xml",
-                "application/x-mp4-vtt", "application/x-subrip", "application/x-ssa", "application/x-sami"))
+            // Document providers frequently assign ASS/SMI/archives generic or
+            // vendor-specific MIME types. Filter by actual content after selection.
+            picker?.launch(arrayOf("*/*"))
         } catch (e: android.content.ActivityNotFoundException) {
             empty()
             close()
