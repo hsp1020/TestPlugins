@@ -145,7 +145,9 @@ internal class SourcePickerPresentationHook(private val app: Application,
             Boolean::class.javaPrimitiveType!!, TvType::class.java).apply { isAccessible = true }
         val meta = method.invoke(model, episode, response.name, response.apiName,
             response.posterUrl, response.type.isMovieType(), response.type) as DownloadObjects.DownloadEpisodeMetadata
-        downloadSubtitle(ctx, subtitle, meta)
+        if (ElevateSubtitleCacheHook.isLocalPack(subtitle.url)) {
+            if (!ElevateSubtitleDownloads.downloadLocalOriginal(ctx, subtitle, meta)) return false
+        } else downloadSubtitle(ctx, subtitle, meta)
         ExternalDownloads.toast(ctx, ctx.getString(R.string.download_started))
         true
     }.onFailure { android.util.Log.w("ElevateAnissia", "Native subtitle download failed", it) }.getOrDefault(false)
@@ -297,8 +299,10 @@ internal class SourcePickerPresentationHook(private val app: Application,
                             if (!ExternalDownloads.handoffManualSubtitle(ctx, target, episode, title, subtitle, label))
                                 ExternalDownloads.toast(ctx, "Cannot open external downloader")
                             popup.callback(null)
-                        } else if (originalIndex != null && originalIndex >= (baseSubs?.size ?: 0)) {
-                            // Supplemented row wasn't in the immutable original callback's list.
+                        } else if (originalIndex != null && (originalIndex >= (baseSubs?.size ?: 0) ||
+                                subtitle?.let { ElevateSubtitleCacheHook.isLocalPack(it.url) } == true)) {
+                            // Supplemental rows need our callback; local originals also
+                            // need their real extension instead of the host SRT/VTT guess.
                             if (episode == null || subtitle == null || !downloadAddedNative(ctx, model, episode, subtitle))
                                 ExternalDownloads.toast(ctx, "Cannot download subtitle")
                             popup.callback(null)

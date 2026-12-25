@@ -13,6 +13,7 @@ import com.lagradost.cloudstream3.newSubtitleFile
 import com.lagradost.cloudstream3.ui.player.Cache
 import com.lagradost.cloudstream3.ui.player.ExtractorUri
 import com.lagradost.cloudstream3.ui.player.PlayerGeneratorViewModel
+import com.lagradost.cloudstream3.ui.player.PlayerSubtitleHelper.Companion.toSubtitleMimeType
 import com.lagradost.cloudstream3.utils.DOWNLOAD_HEADER_CACHE
 import com.lagradost.cloudstream3.utils.DataStore.getKey
 import com.lagradost.cloudstream3.utils.downloader.DownloadObjects
@@ -365,6 +366,10 @@ internal object ElevateSubtitleCacheHook {
     private fun localPackFile(ctx: Context, meta: JSONObject): File? =
         LocalSubtitleImport.cachedFile(File(ctx.cacheDir, LocalSubtitleImport.CACHE_DIRECTORY), meta.optString("file"))
 
+    fun localPackExtension(ctx: Context, url: String): String? =
+        if (isLocalPack(url)) localTrack(ctx, url)?.url?.let { Uri.parse(it).lastPathSegment }
+            ?.let(LocalSubtitleImport::payloadExtension) else null
+
     fun pruneLocalPack(ctx: Context, include: Boolean = localPackEnabled(ctx)) =
         pruneOriginalBindings(ctx, LOCAL_PACK, include) { _, meta -> localPackFile(ctx, meta) != null }
 
@@ -515,8 +520,9 @@ internal object ElevateSubtitleCacheHook {
             if (anissia && !anissiaEnabled(ctx) || !anissia && !localPackEnabled(ctx)) return null
             val meta = saved ?: index(ctx).getString(name, null)?.let { runCatching { JSONObject(it) }.getOrNull() } ?: return null
             val file = (if (anissia) anissiaFile(ctx, name) else localPackFile(ctx, meta)) ?: return null
+            val mime = if (anissia) ElevateSubtitleTranslation.subtitleMime(file) else file.name.toSubtitleMimeType()
             return SubtitleData(meta.getString("target"), meta.getString("suffix"), Uri.fromFile(file).toString(),
-                SubtitleOrigin.DOWNLOADED_FILE, ElevateSubtitleTranslation.subtitleMime(file), emptyMap(), meta.optString("lang"))
+                SubtitleOrigin.DOWNLOADED_FILE, mime, emptyMap(), meta.optString("lang"))
         }
         if (isEmbedded(url)) {
             if (!embeddedEnabled(ctx)) return null

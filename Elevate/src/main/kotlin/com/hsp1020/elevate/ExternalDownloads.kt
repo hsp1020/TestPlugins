@@ -332,9 +332,10 @@ internal object ExternalDownloads {
         val headers: Map<String, String>
     )
 
-    private fun subtitleTransfer(stem: String, subtitle: SubtitleData, label: String): Transfer {
+    private fun subtitleTransfer(context: Context, stem: String, subtitle: SubtitleData, label: String): Transfer {
         val url = subtitle.getFixedUrl()
-        val extension = if (url.contains(".srt", ignoreCase = true)) "srt" else "vtt"
+        val extension = ElevateSubtitleCacheHook.localPackExtension(context, subtitle.url)
+            ?: if (url.contains(".srt", ignoreCase = true)) "srt" else "vtt"
         val available = (255 - stem.toByteArray(Charsets.UTF_8).size -
             extension.toByteArray(Charsets.UTF_8).size - 2).coerceAtLeast(1)
         val suffix = safePart(label, available)
@@ -367,7 +368,7 @@ internal object ExternalDownloads {
             }?.displayName
         val stem = existing?.let { subtitleStemFromVideo(episode.id, it) }
             ?: episodeStem(episode.id, title, episode.season, episode.episode)
-        return handoffTransfers(context, app, listOf(subtitleTransfer(stem, subtitle, shownTitle)))
+        return handoffTransfers(context, app, listOf(subtitleTransfer(context, stem, subtitle, shownTitle)))
     }
 
     // Only the chosen app writes files. Keep ordinary links on the synchronous path.
@@ -510,7 +511,7 @@ internal object ExternalDownloads {
                 ?: filename.substringBeforeLast('.')
             val subs = matchingSubtitles(context, subtitles[queued.id].orEmpty())
             listOf(video) + subs.map { choice ->
-                subtitleTransfer(stem, choice.subtitle, choice.title)
+                subtitleTransfer(context, stem, choice.subtitle, choice.title)
             }
         }
         handoffTransfers(context, app, transfers)

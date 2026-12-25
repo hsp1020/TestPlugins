@@ -4,6 +4,12 @@ import android.content.Context
 import android.os.SystemClock
 import android.util.LruCache
 import com.lagradost.cloudstream3.app
+import com.lagradost.cloudstream3.TvType
+import com.lagradost.cloudstream3.ui.player.SubtitleData
+import com.lagradost.cloudstream3.ui.result.ExtractorSubtitleLink
+import com.lagradost.cloudstream3.utils.downloader.DownloadFileManagement
+import com.lagradost.cloudstream3.utils.downloader.DownloadObjects
+import com.lagradost.cloudstream3.utils.downloader.VideoDownloadManager
 import kotlinx.coroutines.*
 import okhttp3.Interceptor
 import okhttp3.Protocol
@@ -54,6 +60,42 @@ internal object ElevateSubtitleDownloads {
         }
         try { return task.await() }
         finally { synchronized(pending) { if (pending[url] === task) pending.remove(url) } }
+    }
+
+    // The host's downloadSubtitle helper hardcodes SRT/VTT. Reuse the real
+    // host naming rules and single-file downloader for local originals,
+    // choosing their actual preserved extension.
+    private fun namingMethod(name: String, vararg types: Class<*>) =
+        DownloadFileManagement::class.java.declaredMethods.singleOrNull {
+            it.name.substringBefore('$') == name && it.parameterTypes.contentEquals(types)
+        }?.apply { isAccessible = true }
+
+    private val localFileName by lazy { namingMethod("getFileName", Context::class.java,
+        DownloadObjects.DownloadEpisodeMetadata::class.java) }
+    private val localFolder by lazy { namingMethod("getFolder", TvType::class.java, String::class.java) }
+
+    fun downloadLocalOriginal(ctx: Context, subtitle: SubtitleData,
+                              meta: DownloadObjects.DownloadEpisodeMetadata): Boolean {
+        val extension = ElevateSubtitleCacheHook.localPackExtension(ctx, subtitle.url) ?: return false
+        val type = meta.type ?: return false
+        val name = runCatching {
+            localFileName?.invoke(DownloadFileManagement, ctx, meta) as? String
+        }.getOrNull() ?: return false
+        val folder = runCatching {
+            localFolder?.invoke(DownloadFileManagement, type, meta.mainName) as? String
+        }.getOrNull() ?: return false
+        scope.launch {
+            try {
+                VideoDownloadManager.downloadThing(ctx.applicationContext,
+                    ExtractorSubtitleLink(subtitle.name, subtitle.url, "", subtitle.headers),
+                    "$name ${subtitle.name}", folder, extension, false, null,
+                    createNotificationCallback = {}, minimumSize = 1L)
+            } catch (e: CancellationException) { throw e }
+            catch (e: Exception) {
+                SubtitleDiagnostics.log("LOCAL_DOWNLOAD_ERROR", "type=${e.javaClass.simpleName}")
+            }
+        }
+        return true
     }
 
     // ADM and 1DM run in another process. Give them only an expiring, random loopback URL.
@@ -175,7 +217,9 @@ internal object ElevateSubtitleDownloads {
         Response.Builder().request(request).protocol(Protocol.HTTP_1_1).code(200).message("OK")
             .header("Cache-Control", "no-store").header("Accept-Ranges", "none")
             .header("Content-Length", data.size.toString())
-            .header("Content-Type", ElevateSubtitleTranslation.subtitleMime(data))
+            .header("Content-Type", (if (ElevateSubtitleCacheHook.isLocalPack(url))
+                ElevateSubtitleCacheHook.localTrack(ctx, url)?.mimeType else null)
+                ?: ElevateSubtitleTranslation.subtitleMime(data))
             .body((if (request.method == "HEAD") ByteArray(0) else data).toResponseBody()).build()
     }
 

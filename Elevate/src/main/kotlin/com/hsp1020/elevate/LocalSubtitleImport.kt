@@ -48,46 +48,55 @@ internal object LocalSubtitleImport {
                 "${it.entry.path}: ${it.reason}"
             }.orEmpty()
 
-    private val payloadName = Regex("payload-[a-f0-9]{64}\\.(?:srt|ass|ssa|vtt)")
+    fun supportedExtension(ext: String) = SubtitleArchiveResolver.supportsSubtitleExtension(ext) ||
+        ext == "ttml" || ext == "xml"
+    private val payloadName = Regex("payload-[a-f0-9]{64}\\.[a-z]+")
+    fun payloadExtension(name: String): String? = name.substringAfterLast('.', "").takeIf {
+        payloadName.matches(name) && supportedExtension(it)
+    }
     fun cachedFile(folder: File, name: String, now: Long = System.currentTimeMillis()): File? =
-        name.takeIf { payloadName.matches(it) }?.let { File(folder, it) }?.takeIf {
+        name.takeIf { payloadExtension(it) != null }?.let { File(folder, it) }?.takeIf {
             it.isFile && it.length() > 0 && now - it.lastModified() in 0 until ElevateSubtitleTranslation.CACHE_TTL_MS
         }
-
-    sealed interface Result {
-        // Preserve the host URI and native parser for ordinary, known text formats.
-        data class Direct(val extension: String) : Result
-        data class Extracted(val entries: List<SubtitleArchiveResolver.ArchiveEntry>) : Result
-    }
 
     suspend fun prepare(
         input: InputStream, name: String, mime: String?, folder: File,
         trace: (String, String) -> Unit = { _, _ -> }
-    ): Result? = input.buffered().use { source ->
+    ): SubtitleArchiveResolver.ArchiveBundle? = input.buffered().use { source ->
         val ext = name.substringAfterLast('.', "").lowercase(Locale.ROOT)
         source.mark(8)
         val archive = SubtitleArchiveResolver.archiveKind(source)
         source.reset()
-        if (archive == null) {
-            // A broken archive must never be passed to the player as SubRip.
-            if (SubtitleArchiveResolver.supportsArchiveExtension(ext)) return@use null
-            if (SubtitleArchiveResolver.supportsSubtitleExtension(ext) || ext == "ttml" || ext == "xml")
-                return@use Result.Direct(ext)
-            if (mime == "application/ttml+xml") return@use Result.Direct("ttml")
-            // Unknown filename / generic text type: verify the payload instead of
-            // passing arbitrary selected files to the native subtitle parser.
-            if (mime != null && !mime.startsWith("text/") && mime !in setOf(
-                    "application/octet-stream", "application/x-subrip", "application/x-ssa",
-                    "application/x-sami", "application/x-mp4-vtt"
-                )) return@use null
-        }
+        val directExtension = if (archive == null) when {
+            SubtitleArchiveResolver.supportsArchiveExtension(ext) -> return@use null
+            supportedExtension(ext) -> ext
+            mime == "application/ttml+xml" -> "ttml"
+            else -> null
+        } else null
+        // Unknown filename / generic text type: verify the payload instead of
+        // passing arbitrary selected files to the native subtitle parser.
+        if (archive == null && directExtension == null && mime != null &&
+            !mime.startsWith("text/") && mime !in setOf(
+                "application/octet-stream", "application/x-subrip", "application/x-ssa",
+                "application/x-sami", "application/x-mp4-vtt"
+            )) return@use null
         val temp = File.createTempFile("local-", ".tmp", folder)
         try {
             val budget = SubtitleArchiveResolver.budget(folder)
-            val maximum = if (archive != null) budget else minOf(budget, SubtitleArchiveResolver.entryLimit().toLong())
-            SubtitleArchiveResolver.copyInput(source, temp, maximum, SubtitleArchiveResolver.reserve(folder))
-            val bundle = SubtitleArchiveResolver.unpack(temp, folder, name, trace)
-            bundle?.takeIf { it.entries.isNotEmpty() }?.let { Result.Extracted(it.entries) }
+            val maximum = if (archive != null || directExtension != null) budget
+                else minOf(budget, SubtitleArchiveResolver.entryLimit().toLong())
+            val bytes = SubtitleArchiveResolver.copyInput(source, temp, maximum, SubtitleArchiveResolver.reserve(folder))
+            if (bytes == 0L) return@use null
+            if (directExtension != null) {
+                // Preserve the original bytes and native MIME of directly supplied
+                // subtitles (including legacy encodings and XML/TTML). The same
+                // staged entry, selection and persisted payload path serves both modes.
+                val staged = File(folder, "payload-${SubtitleArchiveResolver.digest(temp)}.$directExtension")
+                check(temp.renameTo(staged))
+                return@use SubtitleArchiveResolver.ArchiveBundle(listOf(
+                    SubtitleArchiveResolver.ArchiveEntry(name, directExtension to staged)), false)
+            }
+            SubtitleArchiveResolver.unpack(temp, folder, name, trace)?.takeIf { it.entries.isNotEmpty() }
         } finally {
             temp.delete()
         }

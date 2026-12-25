@@ -1554,13 +1554,15 @@ internal class SubtitleLanguageNormalizer(private val application: Application,
                 root?.gotoDirectory(relative, createMissingDirectories = false)
                     ?.listFiles().orEmpty().mapNotNull { file ->
                         val name = file.name() ?: return@mapNotNull null
-                        val isSami = sami && (name.endsWith(".smi", true) || name.endsWith(".sami", true))
+                        val ext = name.substringAfterLast('.', "").lowercase(Locale.ROOT)
+                        val samiFormat = ext == "smi" || ext == "sami"
+                        val isSami = sami && samiFormat
                         val base = name.substringBeforeLast('.')
                         val prefix = when {
                             isSami && (base.equals(stem, true) || base.startsWith("$stem ", true) ||
                                 base.startsWith("$stem.", true)) -> stem
                             shortPrefix != null && name.startsWith(shortPrefix) && (isSami ||
-                                (external && listOf(".srt", ".vtt", ".ass", ".ttml").any { name.endsWith(it, true) })) ->
+                                (external && !samiFormat && LocalSubtitleImport.supportedExtension(ext))) ->
                                 shortPrefix
                             else -> return@mapNotNull null
                         }

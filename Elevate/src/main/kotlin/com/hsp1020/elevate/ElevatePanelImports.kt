@@ -1,7 +1,6 @@
 package com.hsp1020.elevate
 
 import android.app.Dialog
-import android.content.Intent
 import android.content.Context
 import android.net.Uri
 import android.provider.OpenableColumns
@@ -167,11 +166,11 @@ internal class ElevatePanelImports(
         }
     }
 
-    private fun localArchiveTrack(entry: SubtitleArchiveResolver.ArchiveEntry, file: File) =
+    private fun localImportedTrack(entry: SubtitleArchiveResolver.ArchiveEntry, file: File) =
         SubtitleData(entry.name, "", Uri.fromFile(file).toString(), SubtitleOrigin.DOWNLOADED_FILE,
             file.name.toSubtitleMimeType(), emptyMap(), null)
 
-    private fun registerLocalArchiveTrack(key: Pair<String, Int>, entry: SubtitleArchiveResolver.ArchiveEntry,
+    private fun registerLocalImportedTrack(key: Pair<String, Int>, entry: SubtitleArchiveResolver.ArchiveEntry,
                                           track: SubtitleData): SubtitleData? =
         ElevateSubtitleCacheHook.bindLocalPack(ctx, key, entry.path, track)
 
@@ -209,7 +208,7 @@ internal class ElevatePanelImports(
         if (!active()) return
         val registered = withContext(Dispatchers.IO) {
             prepared.mapNotNull { (binding, file) ->
-                registerLocalArchiveTrack(binding.target.key, binding.entry, localArchiveTrack(binding.entry, file))
+                registerLocalImportedTrack(binding.target.key, binding.entry, localImportedTrack(binding.entry, file))
                     ?.let { binding to it }
             }
         }
@@ -240,60 +239,51 @@ internal class ElevatePanelImports(
                 val folder = File(ctx.cacheDir, LocalSubtitleImport.CACHE_DIRECTORY)
                 var staging: File? = null
                 try {
-                    val (name, result) = withContext(Dispatchers.IO) {
+                    val result = withContext(Dispatchers.IO) {
                         folder.mkdirs()
                         check(folder.isDirectory)
                         val work = File.createTempFile("import-", ".tmp", folder)
                         staging = work
                         check(work.delete() && work.mkdir())
                         val resolver = ctx.contentResolver
-                        runCatching { resolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
                         val display = runCatching {
                             resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use {
                                 if (it.moveToFirst()) it.getString(0) else null
                             }
                         }.getOrNull() ?: uri.lastPathSegment ?: uri.toString()
                         val mime = runCatching { resolver.getType(uri) }.getOrNull()
-                        val prepared = resolver.openInputStream(uri)?.let {
+                        resolver.openInputStream(uri)?.let {
                             LocalSubtitleImport.prepare(it, display, mime, work, SubtitleDiagnostics::log)
                         }
-                        display to prepared
                     }
                     if (!active()) return@launch
-                    when (result) {
-                        is LocalSubtitleImport.Result.Direct -> deliver(listOf(SubtitleData(
-                            name, "", uri.toString(), SubtitleOrigin.DOWNLOADED_FILE,
-                            ".${result.extension}".toSubtitleMimeType(), emptyMap(), null)))
-                        is LocalSubtitleImport.Result.Extracted -> {
-                            val selection = chooseLocal(result.entries) ?: return@launch
-                            if (!active()) return@launch
-                            val protected = vm.state.subtitles.mapNotNull { row ->
-                                val local = if (ElevateSubtitleCacheHook.isLocalPack(row.url))
-                                    ElevateSubtitleCacheHook.localTrack(ctx, row.url)?.url else row.url
-                                local?.takeIf { it.startsWith("file://") }?.let { Uri.parse(it).lastPathSegment }
-                            }.toSet()
-                            if (selection.all) {
-                                applyLocalPack(result.entries, selection.entry, folder, protected)
-                                return@launch
-                            }
-                            val entry = selection.entry ?: return@launch
-                            // Explicit single Apply always binds to the episode being
-                            // watched, even when the chosen filename is unnumbered.
-                            val key = ElevateSubtitleCacheHook.mediaKey(ctx, vm)
-                            val (track, registered) = withContext(Dispatchers.IO) {
-                                val file = LocalSubtitleImport.keep(entry, folder)
-                                LocalSubtitleImport.prune(folder, protected + file.name)
-                                val raw = localArchiveTrack(entry, file)
-                                val cached = key?.let { registerLocalArchiveTrack(it, entry, raw) }
-                                (cached ?: raw) to (cached != null)
-                            }
-                            if (active()) {
-                                deliver(listOf(track))
-                                if (!registered && active()) CommonActivity.showToast(player.activity,
-                                    "Applied · episode cache unavailable", Toast.LENGTH_SHORT)
-                            }
-                        }
-                        null -> empty()
+                    val entries = result?.entries ?: run { empty(); return@launch }
+                    val selection = chooseLocal(entries) ?: return@launch
+                    if (!active()) return@launch
+                    val protected = vm.state.subtitles.mapNotNull { row ->
+                        val local = if (ElevateSubtitleCacheHook.isLocalPack(row.url))
+                            ElevateSubtitleCacheHook.localTrack(ctx, row.url)?.url else row.url
+                        local?.takeIf { it.startsWith("file://") }?.let { Uri.parse(it).lastPathSegment }
+                    }.toSet()
+                    if (selection.all) {
+                        applyLocalPack(entries, selection.entry, folder, protected)
+                        return@launch
+                    }
+                    val entry = selection.entry ?: return@launch
+                    // A standalone file, a one-entry archive and an explicitly
+                    // selected archive entry all take the identical current-episode path.
+                    val key = ElevateSubtitleCacheHook.mediaKey(ctx, vm)
+                    val (track, registered) = withContext(Dispatchers.IO) {
+                        val file = LocalSubtitleImport.keep(entry, folder)
+                        LocalSubtitleImport.prune(folder, protected + file.name)
+                        val raw = localImportedTrack(entry, file)
+                        val cached = key?.let { registerLocalImportedTrack(it, entry, raw) }
+                        (cached ?: raw) to (cached != null)
+                    }
+                    if (active()) {
+                        deliver(listOf(track))
+                        if (!registered && active()) CommonActivity.showToast(player.activity,
+                            "Applied · episode cache unavailable", Toast.LENGTH_SHORT)
                     }
                 } catch (e: CancellationException) {
                     throw e
