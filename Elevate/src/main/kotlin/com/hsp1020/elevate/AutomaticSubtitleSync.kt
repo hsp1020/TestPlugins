@@ -5,8 +5,9 @@ import kotlin.math.roundToLong
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.async
-import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.launch
+import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.coroutineScope
 import java.security.MessageDigest
 import java.nio.ByteBuffer
@@ -191,33 +192,49 @@ internal object AutomaticSubtitleSync {
             val cpu = Runtime.getRuntime().availableProcessors().coerceAtLeast(1)
             val parallelism = (cpu - 1).coerceAtLeast(1).coerceAtMost(candidates.size.coerceAtLeast(1))
             trace("tier=$tier candidates=${candidates.size} cpu=$cpu parallelism=$parallelism")
-            scan@ for (batch in candidates.indices.chunked(parallelism)) {
-                val results = coroutineScope {
-                    batch.map { index ->
-                        async(Dispatchers.Default) {
-                            val candidate = candidates[index]
-                            val track = candidate.track
-                            alignPrepared(raw, target, track.onsets) { reason ->
+            coroutineScope {
+                // Fixed workers claim the next ranked candidate as soon as
+                // their previous calculation completes. No batch barrier.
+                val next = AtomicInteger()
+                val results = List(candidates.size) { CompletableDeferred<Fit?>() }
+                val workers = List(parallelism.coerceAtMost(candidates.size)) {
+                    launch(Dispatchers.Default) {
+                        while (true) {
+                            currentCoroutineContext().ensureActive()
+                            val index = next.getAndIncrement()
+                            if (index >= candidates.size) break
+                            val track = candidates[index].track
+                            val begun = System.nanoTime()
+                            trace("track=${track.id} computeStart=true")
+                            val fit = alignPrepared(raw, target, track.onsets) { reason ->
                                 trace("track=${track.id} rejected=$reason")
                             }
+                            trace("track=${track.id} computeMs=${(System.nanoTime() - begun) / 1_000_000}")
+                            results[index].complete(fit)
                         }
-                    }.awaitAll()
-                }
-                for ((index, fit) in batch.zip(results)) {
-                    context.ensureActive()
-                    if (fit == null) continue
-                    val candidate = candidates[index]
-                    val track = candidate.track
-                    trace("track=${track.id} tier=$tier sdh=${track.info.sdh} score=${fit.score} rate=${fit.rate}")
-                    fits += candidate to fit
-                    // Same confidence/consensus rule as the sequential implementation.
-                    if (fit.score >= .90 && index < candidates.lastIndex && !track.info.sdh) {
-                        val mapped = onsets(LongArray(raw.size) { fit.time(raw[it], it) })
-                        if ((index + 1..candidates.lastIndex).all { i ->
-                                context.ensureActive()
-                                sameSource(mapped, candidates[i].track.onsets)
-                            }) break@scan
                     }
+                }
+                try {
+                    // Consume by rank, not completion order: exactly the old
+                    // winner/tie-break and confidence rule. On early success
+                    // cancel queued and running lower-ranked work cooperatively.
+                    for ((index, job) in results.withIndex()) {
+                        context.ensureActive()
+                        val fit = job.await() ?: continue
+                        val candidate = candidates[index]
+                        val track = candidate.track
+                        trace("track=${track.id} tier=$tier sdh=${track.info.sdh} score=${fit.score} rate=${fit.rate}")
+                        fits += candidate to fit
+                        if (fit.score >= .90 && index < candidates.lastIndex && !track.info.sdh) {
+                            val mapped = onsets(LongArray(raw.size) { fit.time(raw[it], it) })
+                            if ((index + 1..candidates.lastIndex).all { i ->
+                                    context.ensureActive()
+                                    sameSource(mapped, candidates[i].track.onsets)
+                                }) break
+                        }
+                    }
+                } finally {
+                    workers.forEach { if (!it.isCompleted) it.cancel() }
                 }
             }
             if (fits.isEmpty()) continue
