@@ -143,9 +143,8 @@ internal class UpscalingBridge(
         if (!supportedRuntime()) return skip("Unsupported Media3 version")
         val parameters = player.trackSelectionParameters as? DefaultTrackSelector.Parameters
         // Unknown selector configurations are not safe for changing the video sink.
-        if (parameters == null || parameters.tunnelingEnabled) {
-            return skip("Unavailable with tunneling")
-        }
+        if (parameters == null) return skip("Unsupported track selector")
+        if (parameters.tunnelingEnabled) return skip("Unavailable with tunneling")
         if (player.currentMediaItem?.localConfiguration?.drmConfiguration != null) {
             return skip("Protected video")
         }
@@ -168,8 +167,9 @@ internal class UpscalingBridge(
             try {
                 if (!live.get() || hw.state != Renderer.STATE_DISABLED || sink.get(hw) != null ||
                     !owned.getBoolean(hw) || initialized.getBoolean(hw) || videoEffects.get(hw) != null) {
-                    Log.w(TAG, "ATTACH_SKIP rendererState=${hw.state} existingSink=${sink.get(hw) != null} owned=${owned.getBoolean(hw)} initialized=${initialized.getBoolean(hw)} effects=${videoEffects.get(hw) != null}")
-                    updateStatus("Reopen video to apply")
+                    val reason = "ATTACH_SKIP rendererState=${hw.state} existingSink=${sink.get(hw) != null} owned=${owned.getBoolean(hw)} initialized=${initialized.getBoolean(hw)} effects=${videoEffects.get(hw) != null}"
+                    Log.w(TAG, reason)
+                    updateStatus(reason)
                     return@createMessage
                 }
                 val resourceContext = object : ContextWrapper(hostContext) {
@@ -254,7 +254,7 @@ internal class UpscalingBridge(
                         "initialize", "onInputStreamChanged" -> {
                             val format = args?.firstOrNull { it is Format } as? Format
                             if (format != null && unsupported(format)) {
-                                val reason = "FORMAT_UNSUPPORTED mime=${format.sampleMimeType} color=${format.colorInfo}"
+                                val reason = "FORMAT_UNSUPPORTED mime=${format.sampleMimeType} color=${format.colorInfo} codec=${format.codecs} drm=${format.drmInitData != null}"
                                 val failure = UnsupportedVideo(reason)
                                 Log.w(TAG, reason)
                                 updateStatus(reason)

@@ -163,8 +163,17 @@ internal class UpscalingController(private val application: Application, private
                                         fallbackReason = "Unsupported Media3 version"
                                         Log.i("ElevateUpscaling", "Unsupported runtime; native playback")
                                     }
-                                } catch (failure: Exception) { Log.w("ElevateUpscaling", "Native playback", failure) }
-                                catch (failure: LinkageError) { Log.w("ElevateUpscaling", "Incompatible runtime", failure) }
+                                } catch (failure: Exception) {
+                                    val reason = "Connection failed"
+                                    fallbackReason = reason
+                                    Log.w("ElevateUpscaling", reason, failure)
+                                    dialogRefresh?.invoke()
+                                } catch (failure: LinkageError) {
+                                    val reason = "Incompatible media library"
+                                    fallbackReason = reason
+                                    Log.w("ElevateUpscaling", reason, failure)
+                                    dialogRefresh?.invoke()
+                                }
                             }
                         }
                     }
