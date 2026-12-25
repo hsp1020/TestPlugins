@@ -21,6 +21,9 @@ import com.lagradost.cloudstream3.ui.player.SubtitleData
 import com.lagradost.cloudstream3.utils.downloader.DownloadObjects
 import com.lagradost.cloudstream3.utils.downloader.DownloadUtils.downloadSubtitle
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.yield
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
@@ -35,6 +38,7 @@ import com.lagradost.cloudstream3.utils.ExtractorLinkType
 import com.lagradost.cloudstream3.utils.AppContextUtils.isUsingMobileData
 import com.lagradost.cloudstream3.ui.player.RepoLinkGenerator
 import com.lagradost.cloudstream3.ui.result.LinkLoadingResult
+import com.lagradost.cloudstream3.ui.result.LinkProgress
 import com.lagradost.cloudstream3.ui.result.EpisodeClickEvent
 import com.lagradost.cloudstream3.ui.result.ResultEpisode
 import com.lagradost.cloudstream3.ui.result.ResultViewModel2
@@ -61,6 +65,14 @@ internal class SourcePickerPresentationHook(private val app: Application,
 
         suspend fun responseForDownload(episode: ResultEpisode): LoadResponse? =
             withContext(Dispatchers.Main.immediate) { active?.loadedResponse(episode) }
+
+        suspend fun mediaForDownload(episode: ResultEpisode): Pair<SubtitleMediaResolver.Media,Int?>? =
+            withContext(Dispatchers.Main.immediate) {
+                val hook=active ?: return@withContext null
+                val response=hook.loadedResponse(episode)
+                SubtitleMediaResolver.resolve(episode,null,response,response?.let(hook.presentation),hook.app)
+                    ?.let { it to response?.year }
+            }
     }
 
     private var host: FragmentActivity? = null
@@ -346,6 +358,8 @@ internal class SourcePickerPresentationHook(private val app: Application,
         var pending: Job? = null
         var deferredPopup: SelectPopup.SelectText? = null
         val mutable = model.selectPopup as? MutableLiveData<SelectPopup?>
+        val loading = model.loadedLinks as? MutableLiveData<LinkProgress?>
+        val nativeJobField = ElevateHostAccess.resultLoadJob
 
         fun finish(popup: SelectPopup.SelectText, extra: List<SubtitleData> = emptyList(), deferred: Boolean = false) {
             val revised = runCatching { updatedPopup(fragment, model, popup, extra) }
@@ -395,49 +409,76 @@ internal class SourcePickerPresentationHook(private val app: Application,
                     val response = loadedResponse(episode,model)
                     val onlineMedia = if (OnlineSubtitleResolver.enabled(ctx))
                         SubtitleMediaResolver.resolve(episode,null,response,response?.let(presentation),ctx) else null
-                    val existingOnline=ElevateSubtitleCacheHook.registeredOnline(ctx,key)
-                    val onlineLangs = OnlineSubtitleResolver.downloadLanguages(manual=true).filter { lang ->
-                        existingOnline.none { SubtitleLanguageNormalizer.matchesPreference(it,lang) }
-                    }
+                    val onlineLangs = OnlineSubtitleResolver.downloadLanguages(manual=true)
                     val packScope = onlineMedia?.packScope(response?.year)
                     val needOnline = onlineMedia!=null && (onlineMedia.movie || onlineMedia.episode!=null) &&
                         (onlineLangs.isNotEmpty() || packScope!=null)
-                    if ((request != null && (request.movie || request.episode != null)) || needOnline) {
-                        // A saturated native cache bypasses its provider. Resolve through the
-                        // same shared loader before showing the existing picker, not a new dialog.
+                    if (((request != null && (request.movie || request.episode != null)) || needOnline) &&
+                        loading!=null && nativeJobField!=null) {
+                        // Cache saturation skips the provider wrapper. Run the same lookup
+                        // under the host's existing loading job, so Skip/CANCEL keep their
+                        // native semantics instead of leaving an invisible deferred popup.
                         deferredPopup = popup
                         mutable.value = null
-                        pending = fragment.lifecycleScope.launch {
-                            val extra = try {
-                                kotlinx.coroutines.supervisorScope {
-                                    val native = async(Dispatchers.IO) {
-                                        if (needOnline && onlineMedia!=null) {
-                                            val restored = ElevateSubtitleCacheHook.registeredOnline(ctx,key,packScope)
-                                            val rows = if (subtitleNetworkAvailable(ctx)) onlineLangs.filter { lang ->
-                                                restored.none { SubtitleLanguageNormalizer.matchesPreference(it,lang) }
-                                            }.flatMap { lang ->
-                                                OnlineSubtitleResolver.search(onlineMedia.resolvedQuery(lang,response?.year))
-                                            } else emptyList()
-                                            (restored+OnlineSubtitleResolver.register(ctx,key,rows)).distinctBy { it.url }
-                                        } else emptyList()
-                                    }
-                                    val anime = if (request != null) AnissiaDownloadLookup.load(ctx,key,request,
-                                        AnissiaTrace().child("download-popup-${episode.id}"),updated={ requestFor(episode,model)
-                                            ?.takeIf { it.title!=request.title || it.preferredTitles!=request.preferredTitles } })
-                                        else emptyList()
-                                    anime+native.await()
-                                }
-                            } catch (e: CancellationException) { throw e }
-                            catch (e: Exception) {
-                                android.util.Log.w("ElevateAnissia", "Download subtitle search failed", e)
-                                emptyList()
+                        val progress = LinkProgress(capturedResult(popup.callback)?.links?.size ?: 0,captured.size)
+                        pending = fragment.lifecycleScope.launch(Dispatchers.Main, start=CoroutineStart.LAZY) {
+                            // Let the host's previous loading-dialog dismissal finish first.
+                            yield()
+                            val self=coroutineContext[Job] ?: return@launch
+                            val bound=runCatching { nativeJobField.set(model,self); true }.getOrDefault(false)
+                            if(!bound) {
+                                deferredPopup=null
+                                finish(popup,deferred=true)
+                                return@launch
                             }
-                            if (deferredPopup === popup && fragment.isAdded && fragment.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED) &&
-                                mutable.value == null && owns(model, episode)) {
-                                deferredPopup = null
-                                finish(popup, extra, deferred = true)
+                            suspend fun showProgress(): Unit = withContext(Dispatchers.Main.immediate) {
+                                if(deferredPopup===popup && loading.value!==progress &&
+                                    runCatching { nativeJobField.get(model)===self }.getOrDefault(false)) {
+                                    loading.value=progress
+                                    SubtitleDiagnostics.log("DL_POPUP_WAIT","popup=${System.identityHashCode(popup)} links=${progress.linksLoaded} rows=${captured.size}")
+                                }
+                            }
+                            try {
+                                val extra = try {
+                                    kotlinx.coroutines.supervisorScope {
+                                        val native = async(Dispatchers.IO) {
+                                            if (needOnline && onlineMedia!=null)
+                                                OnlineSubtitleResolver.loadForDownload(ctx,key,onlineMedia,response?.year,onlineLangs,onWait=::showProgress)
+                                            else emptyList()
+                                        }
+                                        val anime = if (request != null) {
+                                            showProgress()
+                                            AnissiaDownloadLookup.load(ctx,key,request,
+                                                AnissiaTrace().child("download-popup-${episode.id}"),updated={ requestFor(episode,model)
+                                                    ?.takeIf { it.title!=request.title || it.preferredTitles!=request.preferredTitles } })
+                                        } else emptyList()
+                                        anime+native.await()
+                                    }
+                                } catch (e: CancellationException) {
+                                    // Native Skip cancels children only; dismiss/back cancels
+                                    // the parent. The persistent index retains completed rows.
+                                    if (!isActive) throw e
+                                    SubtitleDiagnostics.log("DL_POPUP_SKIP","popup=${System.identityHashCode(popup)}")
+                                    emptyList()
+                                } catch (e: Exception) {
+                                    android.util.Log.w("ElevateAnissia", "Download subtitle search failed", e)
+                                    emptyList()
+                                }
+                                if (deferredPopup === popup && fragment.isAdded &&
+                                    fragment.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED) &&
+                                    mutable.value == null && owns(model, episode)) {
+                                    deferredPopup = null
+                                    runCatching { if (nativeJobField.get(model) === self) nativeJobField.set(model,null) }
+                                    if(loading.value===progress)loading.value=null
+                                    finish(popup, extra, deferred = true)
+                                }
+                            } finally {
+                                if (deferredPopup===popup) deferredPopup=null
+                                runCatching { if (nativeJobField.get(model) === self) nativeJobField.set(model,null) }
+                                if(loading.value===progress)loading.value=null
                             }
                         }
+                        pending?.start()
                         return@Observer
                     }
                 }

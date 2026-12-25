@@ -112,23 +112,32 @@ internal object OnlineSubtitleResolver {
     private val pending = mutableMapOf<SearchKey,SearchFlight>()
     private val scope = CoroutineScope(SupervisorJob()+Dispatchers.IO)
 
-    suspend fun search(query: Query): List<Candidate> {
+    suspend fun search(query: Query, reuseEmpty:Boolean = false, onWait:suspend ()->Unit = {}): List<Candidate> {
         val providers = ids.mapNotNull(::repo)
         val key=SearchKey(query, providers.map { it.idPrefix to it.authData()?.user?.id })
         val task = searchLock.withLock {
-            searchCache[key]?.takeIf { System.currentTimeMillis()-it.first in 0 until 120*60_000L }?.let { return it.second }
+            searchCache[key]?.takeIf {
+                // Empty successful results share the stock 20-minute link-cache lifetime.
+                val ttl=if(it.second.isEmpty()) 20*60_000L else 120*60_000L
+                (it.second.isNotEmpty() || reuseEmpty) && System.currentTimeMillis()-it.first in 0 until ttl
+            }?.let { return it.second }
             pending.getOrPut(key) {
                 SearchFlight(scope.async(start=CoroutineStart.LAZY) {
                     try {
-                        val result = supervisorScope {
+                        val responses = supervisorScope {
                             providers.map { provider -> async {
-                                try { searchProvider(provider,query) }
+                                try { searchProvider(provider,query) to true }
                                 catch (e: CancellationException) { throw e }
-                                catch (e: Exception) { log("SEARCH_ERROR","provider=${provider.idPrefix} type=${e.javaClass.simpleName}"); emptyList() }
-                            } }.awaitAll().flatten()
-                        }.distinctBy { listOf(it.provider,it.data,it.lang,it.season,it.episode) }
+                                catch (e: Exception) {
+                                    log("SEARCH_ERROR","provider=${provider.idPrefix} type=${e.javaClass.simpleName}")
+                                    emptyList<Candidate>() to false
+                                }
+                            } }.awaitAll()
+                        }
+                        val result = responses.flatMap { it.first }
+                            .distinctBy { listOf(it.provider,it.data,it.lang,it.season,it.episode) }
                             .map { row -> query.scope?.let { row.copy(scopeId=it.id,localEpisode=it.episode) } ?: row }
-                        if (result.isNotEmpty()) searchLock.withLock {
+                        if (result.isNotEmpty() || responses.isNotEmpty() && responses.all { it.second }) searchLock.withLock {
                             searchCache[key]=System.currentTimeMillis() to result
                             while(searchCache.size>48) searchCache.remove(searchCache.keys.first())
                         }
@@ -137,7 +146,7 @@ internal object OnlineSubtitleResolver {
                 })
             }.also { it.users++ }
         }
-        try { return task.job.await() }
+        try { onWait(); return task.job.await() }
         finally {
             val cancel=withContext(NonCancellable) { searchLock.withLock {
                 if(--task.users==0) {
@@ -306,6 +315,24 @@ internal object OnlineSubtitleResolver {
 
     fun register(ctx: Context,key: Pair<String,Int>, rows: List<Candidate>): List<SubtitleData> =
         if(!enabled(ctx)) emptyList() else rows.map { ElevateSubtitleCacheHook.bindOnline(ctx,key,it) }
+
+    /** The native download link loader and its saturated-cache fallback share this lookup. */
+    suspend fun loadForDownload(ctx:Context,key:Pair<String,Int>,media:SubtitleMediaResolver.Media,
+                                year:Int?,languages:List<String>,publish:suspend (List<SubtitleData>)->Unit = {},
+                                onWait:suspend ()->Unit = {}):List<SubtitleData> {
+        if (!enabled(ctx)) return emptyList()
+        val restored=ElevateSubtitleCacheHook.registeredOnline(ctx,key,media.packScope(year))
+        publish(restored)
+        val result=restored.toMutableList()
+        if (subtitleNetworkAvailable(ctx)) for (lang in languages.distinct()) {
+            // A registered manual pack is not proof that all providers were searched.
+            // search() owns the positive and confirmed-empty lookup cache.
+            val rows=register(ctx,key,search(media.resolvedQuery(lang,year),reuseEmpty=true,onWait=onWait))
+            result.addAll(rows)
+            publish(rows)
+        }
+        return result.distinctBy { it.url }
+    }
 
     private val archiveLocks=Array(16){ Mutex() }
     private fun archiveFolder(ctx:Context)=File(ctx.cacheDir,"elevate-online-subtitles").apply { mkdirs() }

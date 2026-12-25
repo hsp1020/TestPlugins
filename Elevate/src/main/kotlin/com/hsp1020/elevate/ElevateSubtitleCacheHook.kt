@@ -157,18 +157,12 @@ internal object ElevateSubtitleCacheHook {
                         SubtitleDiagnostics.log("DL_RESTORE", "episode=$key rows=${rows.size} embedded=${rows.count { isEmbedded(it.url) }} captured=${captured != null} output=${output != null}")
                         publish(if(gen.page==null) rows else rows.filterNot { isOnline(it.url) })
                         if (gen.page == null && OnlineSubtitleResolver.enabled(ctx)) {
-                            val response = SourcePickerPresentationHook.responseForDownload(ep)
-                            val media = SubtitleMediaResolver.resolve(ep,null,response,null,ctx)
-                            if (media != null) {
-                                val restored = registeredOnline(ctx,key,media.packScope(response?.year))
-                                publish(restored)
-                                if (subtitleNetworkAvailable(ctx)) {
-                                    val langs = OnlineSubtitleResolver.downloadLanguages()
-                                    val found = langs.flatMap { lang ->
-                                        OnlineSubtitleResolver.search(media.resolvedQuery(lang, response?.year))
-                                    }
-                                    publish(OnlineSubtitleResolver.register(ctx,key,found))
-                                }
+                            val resolved=SourcePickerPresentationHook.mediaForDownload(ep)
+                            if(resolved!=null) OnlineSubtitleResolver.loadForDownload(ctx,key,resolved.first,
+                                resolved.second,OnlineSubtitleResolver.downloadLanguages(),::publish)
+                            else SubtitleMediaResolver.resolve(ep,null,null,null,ctx)?.let { media ->
+                                OnlineSubtitleResolver.loadForDownload(ctx,key,media,null,
+                                    OnlineSubtitleResolver.downloadLanguages(),::publish)
                             }
                         }
                         // ResultViewModel uses a page-less temporary generator for native

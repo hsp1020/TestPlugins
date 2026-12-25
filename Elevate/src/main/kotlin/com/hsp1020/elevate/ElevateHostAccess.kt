@@ -24,6 +24,7 @@ internal object ElevateHostAccess {
 
     val response by lazy { field(ResultViewModel2::class.java, "currentResponse") }
     val episodes by lazy { field(ResultViewModel2::class.java, "currentEpisodes") }
+    val resultLoadJob by lazy { field(ResultViewModel2::class.java, "currentLoadLinkJob") }
     val sourceDialog by lazy { field(FullScreenPlayer::class.java, "selectSourceDialog") }
     val subtitleDialog by lazy { field(FullScreenPlayer::class.java, "selectSubtitlesDialog") }
     val autoLanguage by lazy { field(GeneratorPlayer::class.java, "preferredAutoSelectSubtitles") }
