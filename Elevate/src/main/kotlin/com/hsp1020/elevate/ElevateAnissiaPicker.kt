@@ -825,6 +825,22 @@ private object AnissiaFiles {
             val cutoff = System.currentTimeMillis()-TTL
             folder.listFiles()?.filter { it.lastModified() < cutoff }?.forEach { it.delete() }
         }
+        if (hit.winPng) {
+            val entries = mutableListOf<Entry>()
+            AnissiaWinPng.collect(ctx, hit.page, { trace.event("WINPNG_AUTO", it) }) { file ->
+                withContext(Dispatchers.IO) {
+                    try {
+                        unpack(file.file, ctx, request, hit.creator, source, file.name, trace)
+                            ?.entries?.let { entries.addAll(it) }
+                    } catch (e: CancellationException) { throw e }
+                    catch (e: Exception) { trace.failure("WINPNG_FILE_FAILED", e) }
+                }
+            }
+            return@withContext entries.takeIf { it.isNotEmpty() }?.let {
+                Bundle(it.distinctBy { entry -> Triple(entry.name, entry.content.second.name, entry.evidence) },
+                    true, hit.creator, source)
+            }
+        }
         suspend fun fetch(address: String, filename: String): Bundle? {
             val uri = Uri.parse(address)
             val resolved = if (uri.host == "drive.google.com" && uri.pathSegments.firstOrNull() == "file" &&

@@ -178,7 +178,7 @@ internal object ElevateAnissiaSearch {
         val sourceNames: List<String> = emptyList())
     data class Hit(val label: String, val creator: String, val page: String,
         val url: String?, val browser: Boolean, val previousWebsite: Hit? = null,
-        val verifiedPageEpisode: Int? = null, val driveFiles: List<DriveFile> = emptyList())
+        val verifiedPageEpisode: Int? = null, val driveFiles: List<DriveFile> = emptyList(), val winPng: Boolean = false)
     private data class Work(val id: Long, val title: String, val original: String, val year: Int?)
     private data class Maker(val name: String, val site: String, val latest: Int?)
     private fun enc(value: String) = URLEncoder.encode(value, "UTF-8")
@@ -820,12 +820,15 @@ internal object ElevateAnissiaSearch {
                 result.putIfAbsent(url, Hit(name, maker.name, page, if (browser) null else url, browser,
                     verifiedPageEpisode = verifiedPageEpisode))
             }
-            // A public WinPNG viewer is a manual website download, not an image attachment.
-            if (pageMatches && Uri.parse(page).host.equals("harne1.tistory.com", true) &&
-                doc.select("#content img[src], #content img[data-src]").isNotEmpty() &&
-                doc.select("#winPNG, #viewFileList, script[src*=WinPNG], script[src*=winpng]").isNotEmpty()) {
+            // The public WinPNG viewer is a distinct verified post source.
+            if (pageMatches && AnissiaWinPng.publicPost(page) != null &&
+                doc.select("#content img[src], #content img[data-src]").any { image ->
+                    listOf(image.attr("src"), image.attr("data-src")).any { raw ->
+                        runCatching { URI(raw).path?.endsWith(".png", true) == true }.getOrDefault(false)
+                    }
+                }) {
                 val label = work.title + (verifiedPageEpisode?.let { " · E$it" } ?: "") + " · WinPNG"
-                result.putIfAbsent(page, Hit(label, maker.name, page, null, true, verifiedPageEpisode = verifiedPageEpisode))
+                result.putIfAbsent(page, Hit(label, maker.name, page, page, false, verifiedPageEpisode = verifiedPageEpisode, winPng = true))
                 trace.event("WINPNG_VIEWER", "matched=true")
             }
             // This identifies a site-provided download control, not a downloadable URL.
