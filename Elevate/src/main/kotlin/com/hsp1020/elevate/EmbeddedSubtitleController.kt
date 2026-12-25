@@ -124,9 +124,7 @@ internal class EmbeddedSubtitleController(private val application: Application) 
     }
 
     private fun readPreferredLanguage(): String? =
-        runCatching { settings?.getString(SUBTITLE_AUTO_SELECT_KEY, null) }
-            .getOrNull()?.trim()?.removeSurrounding("\"")
-            ?.takeIf { it.isEmpty() || it.matches(Regex("[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8})*")) }
+        SubtitleLanguageNormalizer.savedSubtitleLanguage(application)
 
     private fun currentLinkUrl(f: GeneratorPlayer): String? =
         runCatching { (linkField?.get(f.player) as? ExtractorLink)?.url }.getOrNull()

@@ -33,7 +33,7 @@ internal object OnlineSubtitleResolver {
         com.lagradost.cloudstream3.ui.subtitles.SubtitlesFragment.getDownloadSubsLanguageTagIETF()
             .mapNotNull { SubtitleLanguageNormalizer.normalizeLanguageCode(it) }.distinct().ifEmpty {
                 if(manual) listOfNotNull(SubtitleLanguageNormalizer.normalizeLanguageCode(
-                    com.lagradost.cloudstream3.ui.subtitles.SubtitlesFragment.getAutoSelectLanguageTagIETF())) else emptyList()
+                    SubtitleLanguageNormalizer.preferredSubtitleLanguage())) else emptyList()
             }
 
     fun available(candidate: Candidate) = repo(candidate.provider)!=null &&

@@ -52,7 +52,6 @@ import com.lagradost.cloudstream3.subtitles.AbstractSubtitleEntities.SubtitleSea
 import com.lagradost.cloudstream3.ui.player.DownloadFileGenerator
 import com.lagradost.cloudstream3.ui.player.ExtractorUri
 import com.lagradost.cloudstream3.ui.result.ResultEpisode
-import com.lagradost.cloudstream3.ui.subtitles.SubtitlesFragment.Companion.getAutoSelectLanguageTagIETF
 import com.lagradost.cloudstream3.utils.DataStore.getKey
 import com.lagradost.cloudstream3.utils.DOWNLOAD_HEADER_CACHE
 import com.lagradost.cloudstream3.utils.downloader.DownloadObjects
@@ -594,7 +593,7 @@ internal class ElevatePlayerPanel(
                 val type = episode?.tvType ?: offline?.tvType ?: response?.type
                 val query = SubtitleSearch(
                     query = name.orEmpty(),
-                    lang = getAutoSelectLanguageTagIETF().ifBlank { null },
+                    lang = SubtitleLanguageNormalizer.preferredSubtitleLanguage(ctx).ifBlank { null },
                     imdbId = response?.getImdbId(),
                     tmdbId = response?.getTMDbId()?.toIntOrNull(),
                     malId = response?.getMalId()?.toIntOrNull(),

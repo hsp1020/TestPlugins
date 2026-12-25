@@ -78,12 +78,28 @@ class StremioCPlugin : Plugin() {
         NativeCoilDispatcher.configure(appContext)
 
         val subtitlePrefs = appContext.getSharedPrefs()
-        val subtitleLanguage = subtitlePrefs.getString(SUBTITLE_AUTO_SELECT_KEY, null)?.trim()
-        if (subtitleLanguage != null &&
-            subtitleLanguage.matches(Regex("[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8})*"))) {
-            subtitlePrefs.edit().putString(
-                SUBTITLE_AUTO_SELECT_KEY, JSONObject.quote(subtitleLanguage)
-            ).apply()
+        val rawSubtitleLanguage = subtitlePrefs.getString(SUBTITLE_AUTO_SELECT_KEY, null)
+        if (rawSubtitleLanguage != null) {
+            val language = rawSubtitleLanguage.trim().removeSurrounding("\"")
+            // Compose reads the literal preference; the legacy settings reader expects JSON.
+            val composeSettings = runCatching {
+                Class.forName("com.lagradost.cloudstream3.ui.subtitles.SubtitlesScreen",
+                    false, CloudStreamApp::class.java.classLoader)
+            }.isSuccess
+            val none = language.isEmpty() || language.equals("None", true) ||
+                language.equals("und", true) || language == appContext.getString(R.string.none)
+            val canonical = when {
+                composeSettings && none -> "None"
+                !composeSettings && language.equals("None",true) -> JSONObject.quote(appContext.getString(R.string.none))
+                language.matches(Regex("[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8})*")) ->
+                    if (composeSettings) language else JSONObject.quote(language)
+                else -> rawSubtitleLanguage
+            }
+            if (canonical != rawSubtitleLanguage &&
+                subtitlePrefs.getString(SUBTITLE_AUTO_SELECT_KEY, null) == rawSubtitleLanguage) {
+                subtitlePrefs.edit().putString(SUBTITLE_AUTO_SELECT_KEY, canonical).apply()
+                android.util.Log.i("StremioC", "SUBTITLE_PREF_FORMAT compose=$composeSettings language=$language")
+            }
         }
 
         try {

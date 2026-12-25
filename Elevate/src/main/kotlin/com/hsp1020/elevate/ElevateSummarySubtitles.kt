@@ -11,7 +11,6 @@ import com.lagradost.cloudstream3.ui.player.SubtitleData
 import com.lagradost.cloudstream3.ui.player.SubtitleOrigin
 import com.lagradost.cloudstream3.ui.result.ResultEpisode
 import com.lagradost.cloudstream3.ui.settings.getCurrentLocale
-import com.lagradost.cloudstream3.ui.subtitles.SubtitlesFragment.Companion.getAutoSelectLanguageTagIETF
 import com.lagradost.cloudstream3.utils.SubtitleHelper
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
@@ -152,7 +151,7 @@ internal object ElevateSummarySubtitles {
                 tmdb?.let { language(ElevateTmdbMetadata.memoryOriginalLanguage(it, movie)) }
             }
         val appLanguage = getCurrentLocale(ctx).replace('_', '-').substringBefore('-')
-        val languages = listOfNotNull(getAutoSelectLanguageTagIETF(), appLanguage, original, "en")
+        val languages = listOfNotNull(SubtitleLanguageNormalizer.preferredSubtitleLanguage(ctx), appLanguage, original, "en")
             .map { it.trim().replace('_', '-').lowercase(Locale.ROOT) }
             .filter { it.isNotBlank() && it != "und" }.distinct()
         val ranks = SubtitleLanguageNormalizer.activeStremioRanks(vm)
