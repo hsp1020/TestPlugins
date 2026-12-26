@@ -23,7 +23,6 @@ import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.channels.Channel
 import com.lagradost.cloudstream3.ui.player.DownloadFileGenerator
 import com.lagradost.cloudstream3.ui.player.ExtractorUri
-import com.lagradost.cloudstream3.ui.player.PlayerSubtitleHelper.Companion.toSubtitleMimeType
 import com.lagradost.cloudstream3.utils.downloader.DownloadFileManagement
 import com.lagradost.safefile.SafeFile
 import android.app.Dialog
@@ -1603,7 +1602,7 @@ internal class SubtitleLanguageNormalizer(private val application: Application,
                         val suffix = match?.let { label.removePrefix(it.groupValues[1]).trim() }.orEmpty()
                         val uri = file.uri() ?: return@mapNotNull null
                         SubtitleData(language, suffix,
-                            uri.toString(), SubtitleOrigin.DOWNLOADED_FILE, name.toSubtitleMimeType(),
+                            uri.toString(), SubtitleOrigin.DOWNLOADED_FILE, SubtitleFormat.playbackMimeForName(name),
                             emptyMap(), trackLanguageTag(language))
                     }
             }

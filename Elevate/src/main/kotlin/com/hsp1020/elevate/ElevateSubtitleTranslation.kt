@@ -82,10 +82,13 @@ internal object ElevateSubtitleTranslation {
             selected.isGpt && !ElevateGptAuth.configured(context, selected)) return false
         when (sub.mimeType.orEmpty().substringBefore(';').trim().lowercase()) {
             "application/pgs", "application/x-pgs", "application/vobsub", "application/x-vobsub",
-            "application/dvbsubs" -> return false
+            "application/dvbsubs", "application/x-dvbsubs" -> return false
         }
         if (sub.origin == SubtitleOrigin.EMBEDDED_IN_VIDEO)
             return EmbeddedTextSession.supports(sub, player)
+        // Embedded TTML extraction yields text cues; standalone TTML XML needs
+        // a structure-preserving translation parser and is not offered yet.
+        if (sub.mimeType.orEmpty().substringBefore(';').trim().equals(SubtitleFormat.TTML.mimeType, true)) return false
         if (ElevateSubtitleCacheHook.isEmbedded(sub.url))
             return ElevateSubtitleCacheHook.embeddedEnabled(context)
         if (ElevateSubtitleCacheHook.isAnissia(sub.url))
@@ -208,7 +211,8 @@ internal object ElevateSubtitleTranslation {
         val text = bytes.toString(Charsets.UTF_8).trimStart('\uFEFF', '\r', '\n', ' ', '\t')
         check(text.isNotBlank() &&
             !text.startsWith("<html", true) && !text.startsWith("<!doctype", true)) { "Invalid subtitle response" }
-        check(text.contains("-->") || text.contains("[Events]", true)) { "No text subtitle cues" }
+        check(SubtitleFormat.detect(text) in translatableFormats &&
+            (text.contains("-->") || text.contains("[Events]", true))) { "Unsupported or empty text subtitle" }
         return text
     }
 
@@ -232,46 +236,24 @@ internal object ElevateSubtitleTranslation {
         val charset = runCatching { java.nio.charset.Charset.forName(encoding ?: "UTF-8") }
             .getOrDefault(Charsets.UTF_8)
         val content = bytes.toString(charset).trimStart('\uFEFF')
-        check(content.contains("-->") || content.contains("[Events]", true)) { "Unsupported text subtitle format" }
+        check(SubtitleFormat.detect(content) in translatableFormats &&
+            (content.contains("-->") || content.contains("[Events]", true))) { "Unsupported text subtitle format" }
         return content
     }
 
     private fun name(lang: String) = SubtitleHelper.fromTagToEnglishLanguageName(lang) ?: lang
-    // Inspect payloads, never use the cache filename to determine the MIME type.
-    private val ttmlRoot = Regex("""(?s)^(?:<\?xml\b[^?]*\?>\s*|<!--.*?-->\s*)*<(?:[\w.-]+:)?tt(?=\s|/?>)""")
-    internal fun subtitleMime(bytes: ByteArray): String {
-        val prefix = bytes.copyOfRange(0, minOf(bytes.size, 2048))
-        val head = when {
-            prefix.size >= 2 && prefix[0] == 0xff.toByte() && prefix[1] == 0xfe.toByte() ->
-                prefix.toString(Charsets.UTF_16LE)
-            prefix.size >= 2 && prefix[0] == 0xfe.toByte() && prefix[1] == 0xff.toByte() ->
-                prefix.toString(Charsets.UTF_16BE)
-            else -> prefix.toString(Charsets.UTF_8)
-        }
-        if (ttmlRoot.containsMatchIn(head.trimStart('\uFEFF', ' ', '\r', '\n', '\t'))) return "application/ttml+xml"
-        val trimmed = prefix.toString(Charsets.UTF_8).trimStart('\uFEFF', ' ', '\r', '\n', '\t')
-        return when {
-            trimmed.startsWith("WEBVTT", true) -> "text/vtt"
-            trimmed.startsWith("Title:", true) || trimmed.lineSequence().any {
-                val line = it.trim()
-                line.equals("[Script Info]", true) || line.equals("[Events]", true) ||
-                    line.equals("[V4+ Styles]", true) || line.equals("[V4 Styles]", true)
-            } -> "text/x-ssa"
-            else -> "application/x-subrip"
-        }
+    private val translatableFormats = setOf(SubtitleFormat.SRT, SubtitleFormat.VTT,
+        SubtitleFormat.ASS, SubtitleFormat.SSA)
+    internal fun isTranslationFileName(name: String, partial: Boolean = false): Boolean {
+        val stem = name.substringBeforeLast('.', "")
+        val key = if (partial) stem.removeSuffix("-partial") else stem
+        return key.matches(Regex("[a-f0-9]{64}")) &&
+            SubtitleFormat.fromExtension(name.substringAfterLast('.', "")) in translatableFormats
     }
-
-    internal fun subtitleMime(file: File): String = runCatching {
-        file.inputStream().use { input ->
-            val buffer = ByteArray(2048)
-            val n = input.read(buffer)
-            subtitleMime(if (n > 0) buffer.copyOf(n) else byteArrayOf())
-        }
-    }.getOrDefault("application/x-subrip")
 
     private fun fileTrack(file: File, lang: String, suffix: String) = SubtitleData(
         targetName(lang), suffix, Uri.fromFile(file).toString(), SubtitleOrigin.DOWNLOADED_FILE,
-        subtitleMime(file), emptyMap(), targetTag(lang) ?: lang
+        SubtitleFormat.playbackMime(file), emptyMap(), targetTag(lang) ?: lang
     )
 
     suspend fun translate(context: Context, sub: SubtitleData, lang: String,
@@ -300,7 +282,13 @@ internal object ElevateSubtitleTranslation {
         val key = digest(config + "|" + digest(original) + "|" + lang + "|" + digest(reference))
         withTranslationKey(key) { gate ->
             val dir = File(context.cacheDir, "elevate-gemini-subtitles").apply { mkdirs() }
-            val path = File(dir, key + ".srt")
+            val format = SubtitleFormat.detect(original)?.takeIf { it in translatableFormats }
+                ?: error("Unsupported text subtitle format")
+            val legacy = File(dir, "$key.srt")
+            // Keep already registered cache keys readable; new translations use
+            // their real format. No migration of an active native track.
+            val path = if (legacy.isFile && File(dir, legacy.name + ".complete").isFile) legacy
+                else File(dir, "$key.${format.extension}")
             val marker = File(dir, path.name + ".complete")
             val engineLabel = if (engine.isGpt) "GPT" else if (engine == TranslationEngine.GeminiAccount) "Gemini" else engine.name
             val legacySuffix = "$engineLabel · ${name(sourceLang)}"
@@ -351,7 +339,8 @@ internal object ElevateSubtitleTranslation {
             val output = translated.text.toByteArray(Charsets.UTF_8)
             // Partial output is playable in the current episode, but must never
             // replace a completed file or enter its persistent download index.
-            val outputPath = if (translated.complete) path else File(dir, "$key-partial.srt")
+            check(SubtitleFormat.detect(translated.text) == format) { "Translation changed subtitle format" }
+            val outputPath = if (translated.complete) path else File(dir, "$key-partial.${format.extension}")
             check(output.size <= MAX_BYTES)
             ensureActive()
             val file = withContext(Dispatchers.IO) {
@@ -371,7 +360,7 @@ internal object ElevateSubtitleTranslation {
             synchronized(translationGates) {
                 // Never remove files registered with the current video.
                 val protected = protectedUrls + track.url
-                val files = dir.listFiles()?.filter { it.extension == "srt" }
+                val files = dir.listFiles()?.filter { isTranslationFileName(it.name, partial = true) }
                     ?.sortedByDescending { it.lastModified() }.orEmpty()
                 var total = files.sumOf { it.length() }
                 var count = files.size
@@ -393,14 +382,4 @@ internal object ElevateSubtitleTranslation {
         }
     }
 
-    suspend fun completedBytes(context: Context, sub: SubtitleData): ByteArray = withContext(Dispatchers.IO) {
-        val local = isLocalResult(context, sub)
-        val file = if (local) File(java.net.URI(sub.url)) else null
-        if (file != null && file.isFile && File(file.parentFile, file.name + ".complete").isFile) {
-            val bytes = file.readBytes()
-            checkedText(bytes)
-            return@withContext bytes
-        }
-        error("Translation is not complete")
-    }
 }

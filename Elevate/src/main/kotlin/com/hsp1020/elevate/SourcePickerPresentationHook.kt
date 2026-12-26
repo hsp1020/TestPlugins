@@ -19,7 +19,6 @@ import com.lagradost.cloudstream3.TvType
 import com.lagradost.cloudstream3.isMovieType
 import com.lagradost.cloudstream3.ui.player.SubtitleData
 import com.lagradost.cloudstream3.utils.downloader.DownloadObjects
-import com.lagradost.cloudstream3.utils.downloader.DownloadUtils.downloadSubtitle
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.isActive
@@ -145,11 +144,7 @@ internal class SourcePickerPresentationHook(private val app: Application,
             Boolean::class.javaPrimitiveType!!, TvType::class.java).apply { isAccessible = true }
         val meta = method.invoke(model, episode, response.name, response.apiName,
             response.posterUrl, response.type.isMovieType(), response.type) as DownloadObjects.DownloadEpisodeMetadata
-        if (ElevateSubtitleCacheHook.isCachedOriginal(subtitle.url)) {
-            if (!ElevateSubtitleDownloads.downloadCachedOriginal(ctx, subtitle, meta)) return false
-        } else downloadSubtitle(ctx, subtitle, meta)
-        ExternalDownloads.toast(ctx, ctx.getString(R.string.download_started))
-        true
+        ElevateSubtitleDownloads.downloadSubtitle(ctx, subtitle, meta)
     }.onFailure { android.util.Log.w("ElevateAnissia", "Native subtitle download failed", it) }.getOrDefault(false)
 
     private fun labelOf(link: ExtractorLink): String =
@@ -223,17 +218,18 @@ internal class SourcePickerPresentationHook(private val app: Application,
                     ExternalDownloads.selected(ctx) != null
                 val anissia = ElevateSubtitleCacheHook.anissiaEnabled(ctx)
                 val online = OnlineSubtitleResolver.enabled(ctx)
-                if (!external && !panel && !localize && !anissia && !online) return null
+                val managed = external || panel || anissia || online ||
+                    ElevateSubtitleCacheHook.embeddedEnabled(ctx) ||
+                    ElevateSubtitleTranslation.translationEnabled(ctx)
+                if (!managed && !localize) return null
                 val captured = capturedResult(popup.callback)?.subs
                 val baseSubs = captured?.takeIf { rows -> rows.size == popup.options.size &&
                     rows.indices.all { rows[it].name == popup.options[it].asString(ctx) } }
                 val episode = capturedEpisode(popup.callback)
                     ?: (model.movie.value as? Resource.Success)?.value?.second
                     ?: (model.episodes.value as? Resource.Success)?.value?.singleOrNull()
-                val supplements = if (episode != null)
-                    (ElevateSubtitleCacheHook.registeredAnissia(ctx,episode.apiName to episode.id) +
-                     ElevateSubtitleCacheHook.registeredOnline(ctx,episode.apiName to episode.id) +
-                     ElevateSubtitleCacheHook.registeredLocalPack(ctx,episode.apiName to episode.id) + supplemental)
+                val supplements = if (managed && episode != null)
+                    (ElevateSubtitleCacheHook.registered(ctx, episode.apiName to episode.id) + supplemental)
                         .distinctBy { it.url }
                 else emptyList()
                 val subs = baseSubs?.let { rows -> rows + supplements.filter { extra -> rows.none { it.url == extra.url } } }
@@ -271,15 +267,15 @@ internal class SourcePickerPresentationHook(private val app: Application,
                     val valid = subs.indices.filter { index ->
                         val row = subs[index]
                         if (ElevateSubtitleCacheHook.isOnline(row.url)) online
-                        else if (ElevateSubtitleCacheHook.isAnissia(row.url) || ElevateSubtitleCacheHook.isLocalPack(row.url))
+                        else if (ElevateSubtitleCacheHook.isLocal(row.url))
                             ElevateSubtitleCacheHook.localTrack(ctx, row.url) != null
                         else true
                     }
-                    val fileChoices = if (external || panel || anissia || online)
+                    val fileChoices = if (managed)
                         SubtitleLanguageNormalizer.subtitleChoices(ctx, valid.map { subs[it] }, includeUnclassified = true)
                             .map { it.copy(originalIndex = valid[it.originalIndex]) }
                     else emptyList()
-                    val options = if (panel || anissia || online) fileChoices.map { txt(it.title) to it.originalIndex }
+                    val options = if (managed) fileChoices.map { txt(it.title) to it.originalIndex }
                     else valid.map { index ->
                         val sub = subs[index]
                         val label = if (localize) SubtitleLanguageNormalizer.localized(sub).name else null
@@ -299,12 +295,16 @@ internal class SourcePickerPresentationHook(private val app: Application,
                             if (!ExternalDownloads.handoffManualSubtitle(ctx, target, episode, title, subtitle, label))
                                 ExternalDownloads.toast(ctx, "Cannot open external downloader")
                             popup.callback(null)
-                        } else if (originalIndex != null && (originalIndex >= (baseSubs?.size ?: 0) ||
-                                subtitle?.let { ElevateSubtitleCacheHook.isCachedOriginal(it.url) } == true)) {
-                            // Supplemental rows need our callback; local originals also
-                            // need their real extension instead of the host SRT/VTT guess.
-                            if (episode == null || subtitle == null || !downloadAddedNative(ctx, model, episode, subtitle))
+                        } else if (managed && originalIndex != null && subtitle != null) {
+                            // Existing and supplemental subtitles share the same
+                            // explicit download path, regardless of their source.
+                            if (episode != null && downloadAddedNative(ctx, model, episode, subtitle)) popup.callback(null)
+                            else {
                                 ExternalDownloads.toast(ctx, "Cannot download subtitle")
+                                popup.callback(null)
+                            }
+                        } else if (originalIndex != null && originalIndex >= (baseSubs?.size ?: 0)) {
+                            ExternalDownloads.toast(ctx, "Cannot download subtitle")
                             popup.callback(null)
                         } else popup.callback(originalIndex)
                     }
@@ -557,3 +557,4 @@ internal class SourcePickerPresentationHook(private val app: Application,
     override fun onActivityStopped(activity: Activity) = Unit
     override fun onActivitySaveInstanceState(activity: Activity, outState: Bundle) = Unit
 }
+

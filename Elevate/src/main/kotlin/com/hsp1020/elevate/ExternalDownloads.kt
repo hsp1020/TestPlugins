@@ -41,6 +41,9 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 
@@ -332,14 +335,26 @@ internal object ExternalDownloads {
         val headers: Map<String, String>
     )
 
-    private fun subtitleTransfer(context: Context, stem: String, subtitle: SubtitleData, label: String): Transfer {
-        val url = subtitle.getFixedUrl()
-        val extension = ElevateSubtitleCacheHook.cachedOriginalExtension(context, subtitle.url)
-            ?: if (url.contains(".srt", ignoreCase = true)) "srt" else "vtt"
-        val available = (255 - stem.toByteArray(Charsets.UTF_8).size -
-            extension.toByteArray(Charsets.UTF_8).size - 2).coerceAtLeast(1)
-        val suffix = safePart(label, available)
-        return Transfer(null, url, "$stem $suffix.$extension", subtitle.headers)
+    private data class SubtitleRequest(val stem: String, val subtitle: SubtitleData, val label: String)
+
+    private data class PreparedSubtitle(val snapshot: ElevateSubtitleDownloads.Snapshot, val filename: String) {
+        fun transfer(): Transfer {
+            val prepared = snapshot.publish(filename)
+            return Transfer(null, prepared.url, prepared.filename, emptyMap())
+        }
+    }
+
+    private suspend fun prepareSubtitle(context: Context, request: SubtitleRequest): PreparedSubtitle {
+        val snapshot = ElevateSubtitleDownloads.prepare(context, request.subtitle)
+        try {
+            val extension = snapshot.extension
+            val available = (255 - request.stem.toByteArray(Charsets.UTF_8).size -
+                extension.toByteArray(Charsets.UTF_8).size - 2).coerceAtLeast(1)
+            return PreparedSubtitle(snapshot, "${request.stem} ${safePart(request.label, available)}.$extension")
+        } catch (e: Throwable) {
+            snapshot.discard()
+            throw e
+        }
     }
 
     private fun matchingSubtitles(context: Context, subs: List<SubtitleData>): List<SubtitleLanguageNormalizer.SubtitleChoice> {
@@ -368,30 +383,58 @@ internal object ExternalDownloads {
             }?.displayName
         val stem = existing?.let { subtitleStemFromVideo(episode.id, it) }
             ?: episodeStem(episode.id, title, episode.season, episode.episode)
-        return handoffTransfers(context, app, listOf(subtitleTransfer(context, stem, subtitle, shownTitle)))
+        return handoffTransfers(context, app, emptyList(), listOf(SubtitleRequest(stem, subtitle, shownTitle)))
     }
 
-    // Only the chosen app writes files. Keep ordinary links on the synchronous path.
-    private fun handoffTransfers(context: Context, app: App, transfers: List<Transfer>): Boolean {
-        val translate = transfers.map { it.queued == null && ElevateSubtitleDownloads.handles(it.url) }
-        if (true !in translate) return dispatch(context, app, transfers)
+    // The external app still writes the final files. Prepare only requested
+    // subtitles, retaining direct video links and forwarding no private headers
+    // to the loopback server.
+    private fun handoffTransfers(context: Context, app: App, videos: List<Transfer>,
+                                 subtitles: List<SubtitleRequest>): Boolean {
+        if (subtitles.isEmpty()) return dispatch(context, app, videos)
         val ctx = context.applicationContext
         scanner.launch {
-            val ready = transfers.mapIndexedNotNull { index, item ->
-                if (!translate[index]) return@mapIndexedNotNull item
-                try {
-                    val url = ElevateSubtitleDownloads.externalUrl(ctx, item.url, item.filename)
-                    item.copy(url = url, headers = emptyMap())
-                } catch (_: Exception) {
-                    kotlinx.coroutines.currentCoroutineContext().ensureActive()
-                    toast(ctx, "Local subtitle download failed")
-                    null
-                } catch (_: LinkageError) {
-                    toast(ctx, "Local subtitle download failed")
-                    null
+            val snapshots = java.util.Collections.synchronizedList(mutableListOf<PreparedSubtitle>())
+            val ready = ArrayList<Transfer>()
+            var posted = false
+            try {
+                // Bound simultaneous HTTP/storage operations and preserve input
+                // order through awaitAll. Video links themselves remain untouched.
+                val prepared = kotlinx.coroutines.supervisorScope {
+                    val permits = kotlinx.coroutines.sync.Semaphore(6)
+                    subtitles.map { request ->
+                        async {
+                            permits.withPermit {
+                                try {
+                                    if (!ElevateFeaturePrefs.enabled(ctx, ElevateFeature.EXTERNAL_DOWNLOADS)) return@withPermit null
+                                    prepareSubtitle(ctx, request).also { snapshots += it }
+                                } catch (e: kotlinx.coroutines.CancellationException) { throw e }
+                                catch (_: Exception) { toast(ctx, "Subtitle download failed"); null }
+                                catch (_: LinkageError) { toast(ctx, "Subtitle download failed"); null }
+                            }
+                        }
+                    }.awaitAll().filterNotNull()
                 }
+                kotlinx.coroutines.currentCoroutineContext().ensureActive()
+                if (!ElevateFeaturePrefs.enabled(ctx, ElevateFeature.EXTERNAL_DOWNLOADS)) return@launch
+                for (subtitle in prepared) {
+                    try { ready += subtitle.transfer() }
+                    catch (_: Exception) { toast(ctx, "Subtitle download failed") }
+                }
+                if (videos.isNotEmpty() || ready.isNotEmpty()) posted = main.post {
+                    try {
+                        if (!ElevateFeaturePrefs.enabled(ctx, ElevateFeature.EXTERNAL_DOWNLOADS) ||
+                            !dispatch(ctx, app, videos + ready))
+                            ready.forEach { ElevateSubtitleDownloads.release(it.url) }
+                    } catch (e: Exception) {
+                        ready.forEach { ElevateSubtitleDownloads.release(it.url) }
+                        toast(ctx, "Cannot open external downloader")
+                    }
+                }
+            } finally {
+                snapshots.forEach { it.snapshot.discard() }
+                if (!posted) ready.forEach { ElevateSubtitleDownloads.release(it.url) }
             }
-            if (ready.isNotEmpty()) main.post { dispatch(ctx, app, ready) }
         }
         return true
     }
@@ -478,6 +521,7 @@ internal object ExternalDownloads {
                 context.startActivity(intent)
                 launched = true
             } catch (e: Exception) {
+                group.filter { it.queued == null }.forEach { ElevateSubtitleDownloads.release(it.url) }
                 if (saved) {
                     runCatching {
                         for (video in videos) {
@@ -500,21 +544,20 @@ internal object ExternalDownloads {
         subtitles: Map<Int, List<SubtitleData>> = emptyMap()
     ) {
         val app = selected(context) ?: return toast(context, "No external download app available")
-        val transfers = requests.flatMap { (queued, link) ->
+        val pendingSubtitles = mutableListOf<SubtitleRequest>()
+        val videos = requests.mapNotNull { (queued, link) ->
             if (Uri.parse(link.url).scheme !in listOf("http", "https")) {
                 toast(context, "External download requires an HTTP(S) link")
-                return@flatMap emptyList()
+                return@mapNotNull null
             }
             val filename = fileName(queued, link)
-            val video = Transfer(queued, link.url, filename, headersFor(link))
             val stem = subtitleStemFromVideo(queued.id, filename)
                 ?: filename.substringBeforeLast('.')
             val subs = matchingSubtitles(context, subtitles[queued.id].orEmpty())
-            listOf(video) + subs.map { choice ->
-                subtitleTransfer(context, stem, choice.subtitle, choice.title)
-            }
+            pendingSubtitles += subs.map { choice -> SubtitleRequest(stem, choice.subtitle, choice.title) }
+            Transfer(queued, link.url, filename, headersFor(link))
         }
-        handoffTransfers(context, app, transfers)
+        handoffTransfers(context, app, videos, pendingSubtitles)
     }
 
     fun handoff(activity: Activity, queued: DownloadObjects.DownloadQueueWrapper, link: ExtractorLink) =
@@ -859,3 +902,4 @@ internal class ExternalDownloaderLifecycle(private val app: Application) :
     override fun onActivitySaveInstanceState(a: Activity, b: Bundle) = Unit
     override fun onActivityDestroyed(a: Activity) = Unit
 }
+

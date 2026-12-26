@@ -23,7 +23,6 @@ import com.lagradost.cloudstream3.subtitles.AbstractSubtitleEntities.SubtitleSea
 import com.lagradost.cloudstream3.syncproviders.SubtitleRepo
 import com.lagradost.cloudstream3.ui.player.GeneratorPlayer
 import com.lagradost.cloudstream3.ui.player.PlayerGeneratorViewModel
-import com.lagradost.cloudstream3.ui.player.PlayerSubtitleHelper.Companion.toSubtitleMimeType
 import com.lagradost.cloudstream3.ui.player.SubtitleData
 import com.lagradost.cloudstream3.ui.player.SubtitleOrigin
 import com.lagradost.cloudstream3.utils.SingleSelectionHelper.showDialog
@@ -168,7 +167,7 @@ internal class ElevatePanelImports(
 
     private fun localImportedTrack(entry: SubtitleArchiveResolver.ArchiveEntry, file: File) =
         SubtitleData(entry.name, "", Uri.fromFile(file).toString(), SubtitleOrigin.DOWNLOADED_FILE,
-            file.name.toSubtitleMimeType(), emptyMap(), null)
+            SubtitleFormat.playbackMimeForName(file.name), emptyMap(), null)
 
     private fun registerLocalImportedTrack(key: Pair<String, Int>, entry: SubtitleArchiveResolver.ArchiveEntry,
                                           track: SubtitleData): SubtitleData? =
@@ -325,7 +324,7 @@ internal class ElevatePanelImports(
             val resource = provider.resource(entry).getOrNull() ?: return@withContext emptyList()
             resource.getSubtitles().map {
                 SubtitleData(it.name ?: player.getName(entry, true), "", it.url, it.origin,
-                    it.url.toSubtitleMimeType(), entry.headers, entry.lang)
+                    SubtitleFormat.playbackMimeForName(Uri.parse(it.url).lastPathSegment.orEmpty()), entry.headers, entry.lang)
             }
         }
 

@@ -458,10 +458,10 @@ internal object ElevateAnissiaSearch {
         }.singleOrNull()?.also { trace.event("ENGLISH_VERIFIED", "id=${it.id} catalogue=anilist") }
     }
 
-    private fun makers(work: Work, episode: Int?, trace: AnissiaTrace): List<Maker> {
-        val endpoint = bestEffort { json("$API/anime/caption/animeNo/${work.id}", trace = trace).opt("data") }
+    private fun makers(workId: Long, episode: Int?, trace: AnissiaTrace): List<Maker> {
+        val endpoint = bestEffort { json("$API/anime/caption/animeNo/$workId", trace = trace).opt("data") }
         val captions = array(endpoint).ifEmpty {
-            val detail = bestEffort { json("$API/anime/animeNo/${work.id}", trace = trace).optJSONObject("data") }
+            val detail = bestEffort { json("$API/anime/animeNo/$workId", trace = trace).optJSONObject("data") }
             array(detail?.opt("captions"))
         }
         return captions.mapNotNull { item ->
@@ -475,9 +475,17 @@ internal object ElevateAnissiaSearch {
             trace.event("MAKER_CHECK", "site=${SubtitleDiagnostics.key(site)} host=${AnissiaTrace.host(site)} latest=$latest stale=$stale")
             if (stale) return@mapNotNull null
             Maker(item.optString("name").ifBlank { "Anissia" }, site, latest)
-        }.distinctBy { it.site.trimEnd('/') to it.name }.take(8).also { trace.event("MAKERS_FILTER", "registered=${captions.size} accepted=${it.size} episode=$episode") }
+        }.distinctBy { it.site.trimEnd('/') to it.name }.also { trace.event("MAKERS_FILTER", "registered=${captions.size} accepted=${it.size} episode=$episode") }
     }
 
+
+    suspend fun creatorForManualLink(workId: Long, destination: String, trace: AnissiaTrace): String? = withContext(Dispatchers.IO) {
+        val key = anissiaCreatorPageKey(destination) ?: return@withContext null
+        makers(workId, null, trace).asSequence()
+            .filter { anissiaCreatorPageKey(it.site) == key }
+            .map { it.name.trim() }.filter { it.isNotEmpty() && !it.equals("Anissia", true) && !it.equals("Unknown", true) }
+            .distinct().toList().singleOrNull()
+    }
 
     data class DriveFile(val url: String, val name: String)
     private data class DriveRef(val id: String, val folder: Boolean, val resourceKey: String?) {
@@ -957,7 +965,7 @@ internal object ElevateAnissiaSearch {
 
     private suspend fun discoverWork(request: Request, work: Work, trace: AnissiaTrace,
         onCreators: (suspend (List<Pair<String, String>>) -> Unit)? = null): List<Hit> {
-        val makers = makers(work, request.episode, trace)
+        val makers = makers(work.id, request.episode, trace).take(8)
         if (onCreators != null) onCreators(makers.map { it.site to it.name })
         trace.event("SEARCH_WORK", "id=${work.id} year=${work.year} episode=${request.episode} makers=${makers.size}")
         val permits = Semaphore(3)

@@ -1,5 +1,6 @@
 package com.hsp1020.elevate
 
+import android.content.Context
 import android.os.Handler
 import android.os.Looper
 import android.os.Build
@@ -98,6 +99,21 @@ internal object ElevateSubtitleLoader {
             subtitle.mimeType == MimeTypes.APPLICATION_TTML)
     }
 
+    /** Common external decode route for selection, auto-sync and whole-track summaries. */
+    suspend fun loadExternal(context: Context?, sub: SubtitleData, entry: Entry,
+                             sourceReferer: () -> String?): Prepared =
+        when {
+            ElevateSubtitleCacheHook.isOnline(sub.url) -> refresh(entry, sourceReferer())
+            ElevateSubtitleCacheHook.isLocal(sub.url) -> {
+                val file = ElevateSubtitleCacheHook.resolveAliasFile(
+                    context ?: error("Player detached"), sub.url)
+                    ?: error("Subtitle cache expired")
+                fromTranslation(Uri.fromFile(file).toString())
+            }
+            sub.origin == SubtitleOrigin.DOWNLOADED_FILE -> fromTranslation(sub.url)
+            else -> refresh(entry, sourceReferer())
+        }
+
     private var refreshBaseClient: OkHttpClient? = null
     private var refreshClient: OkHttpClient? = null
 
@@ -131,10 +147,9 @@ internal object ElevateSubtitleLoader {
     internal suspend fun readBytes(url: String, headers: Map<String, String>, max: Int,
                                    sourceReferer: String? = null, afterForbidden: Boolean = false,
                                    trace: AnissiaTrace? = null): ByteArray {
-        if (ElevateSubtitleCacheHook.isOnline(url)) {
+        if (ElevateSubtitleCacheHook.isLocal(url)) {
             val ctx = CloudStreamApp.context ?: error("Subtitle context unavailable")
-            val item = ElevateSubtitleCacheHook.onlineInfo(ctx,url) ?: error("Online subtitle unavailable")
-            val file = OnlineSubtitleResolver.resolve(ctx,item)
+            val file = ElevateSubtitleCacheHook.resolveAliasFile(ctx, url) ?: error("Subtitle cache expired")
             check(file.length() <= max) { "Subtitle exceeds limit" }
             return withContext(Dispatchers.IO) { file.readBytes() }
         }
@@ -403,7 +418,7 @@ internal object ElevateSubtitleLoader {
         val bytes = if (ElevateSami.enabled) withContext(Dispatchers.Default) { ElevateSami.convert(input) ?: input } else input
         val preview = bytes.copyOfRange(0, minOf(bytes.size, 256)).toString(Charsets.UTF_8)
         check(!preview.contains("<html", true)) { "Unexpected HTML" }
-        val detected = ElevateSubtitleTranslation.subtitleMime(bytes)
+        val detected = SubtitleFormat.playbackMime(bytes)
         val type = if (ttmlHint && detected == MimeTypes.APPLICATION_SUBRIP) MimeTypes.APPLICATION_TTML else detected
         val isAss = type == MimeTypes.TEXT_SSA
         val isTtml = type == MimeTypes.APPLICATION_TTML

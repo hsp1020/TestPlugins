@@ -93,14 +93,8 @@ internal object ElevateSummarySubtitles {
                                 val file = extract(sub)
                                 ElevateSubtitleLoader.fromTranslation(file.url)
                             } else null
-                        ElevateSubtitleCacheHook.isLocal(sub.url) ->
-                            ElevateSubtitleCacheHook.localTrack(ctx, sub.url)?.let {
-                                ElevateSubtitleLoader.fromTranslation(it.url)
-                            }
-                        sub.origin == SubtitleOrigin.DOWNLOADED_FILE ->
-                            ElevateSubtitleLoader.fromTranslation(sub.url)
                         else -> ElevateSubtitleLoader.entryFor(sub)?.let {
-                            ElevateSubtitleLoader.refresh(it, sourceReferer())
+                            ElevateSubtitleLoader.loadExternal(ctx, sub, it, sourceReferer)
                         }
                     }
                     prepared?.cues?.mapNotNull { segment ->

@@ -81,10 +81,7 @@ internal object SubtitleZipNames {
 }
 
 internal object SubtitleArchiveResolver {
-    fun supportsSubtitleExtension(ext: String): Boolean = when (ext) {
-        "ass", "ssa", "srt", "vtt", "smi", "sami", "ttml", "xml" -> true
-        else -> false
-    }
+    fun supportsSubtitleExtension(ext: String): Boolean = SubtitleFormat.fromExtension(ext) != null
 
     fun supportsArchiveExtension(ext: String) = ext in setOf("zip", "7z", "rar")
     class SizeLimit : IOException("Insufficient storage or memory for subtitle")
@@ -137,22 +134,17 @@ internal object SubtitleArchiveResolver {
 
     fun textSubtitle(bytes: ByteArray): Pair<String, ByteArray>? {
         // Keep the original encoding/XML declaration and image payload intact.
-        if (ElevateSubtitleTranslation.subtitleMime(bytes) == "application/ttml+xml")
-            return "ttml" to bytes
+        if (SubtitleFormat.detect(bytes) == SubtitleFormat.TTML)
+            return SubtitleFormat.TTML.extension to bytes
         val text = ElevateSami.decodeText(bytes) ?: return null
-        if (text.trimStart().startsWith("<SAMI", true)) {
-            return ElevateSami.toSrt(text)?.let { "srt" to it }
+        val format = SubtitleFormat.detect(text) ?: return null
+        if (format == SubtitleFormat.TTML) return format.extension to bytes
+        if (format == SubtitleFormat.SAMI) {
+            return ElevateSami.toSrt(text)?.let { SubtitleFormat.SRT.extension to it }
         }
-        val mime = ElevateSubtitleTranslation.subtitleMime(text.toByteArray(Charsets.UTF_8))
-        val ext = when {
-            mime == "text/x-ssa" && text.contains("[Events]", true) &&
-                text.contains("Dialogue:", true) -> "ass"
-            mime == "text/vtt" && text.trimStart().startsWith("WEBVTT", true) -> "vtt"
-            Regex("""(?m)\d{1,2}:\d{2}:\d{2}[,.]\d{3}\s*-->\s*\d{1,2}:\d{2}:\d{2}[,.]\d{3}""")
-                .containsMatchIn(text) -> "srt"
-            else -> return null
-        }
-        return ext to text.toByteArray(Charsets.UTF_8)
+        if (format in setOf(SubtitleFormat.ASS, SubtitleFormat.SSA) &&
+            (!text.contains("[Events]", true) || !text.contains("Dialogue:", true))) return null
+        return format.extension to text.toByteArray(Charsets.UTF_8)
     }
 
     class RejectedArchive(

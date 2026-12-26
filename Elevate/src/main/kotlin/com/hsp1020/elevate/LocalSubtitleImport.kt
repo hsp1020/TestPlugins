@@ -66,30 +66,23 @@ internal object LocalSubtitleImport {
         source.mark(8)
         val archive = SubtitleArchiveResolver.archiveKind(source)
         source.reset()
-        val directExtension = if (archive == null) when {
-            SubtitleArchiveResolver.supportsArchiveExtension(ext) -> return@use null
-            supportedExtension(ext) -> ext
-            mime == "application/ttml+xml" -> "ttml"
-            else -> null
-        } else null
-        // Unknown filename / generic text type: verify the payload instead of
-        // passing arbitrary selected files to the native subtitle parser.
-        if (archive == null && directExtension == null && mime != null &&
+        // Archive magic wins; for a direct document verify the actual subtitle
+        // payload instead of trusting the extension or provider MIME.
+        if (archive == null && !supportedExtension(ext) && mime != null &&
             !mime.startsWith("text/") && mime !in setOf(
                 "application/octet-stream", "application/x-subrip", "application/x-ssa",
-                "application/x-sami", "application/x-mp4-vtt"
+                "application/x-sami", "application/x-mp4-vtt", "application/ttml+xml", "application/xml"
             )) return@use null
         val temp = File.createTempFile("local-", ".tmp", folder)
         try {
             val budget = SubtitleArchiveResolver.budget(folder)
-            val maximum = if (archive != null || directExtension != null) budget
-                else minOf(budget, SubtitleArchiveResolver.entryLimit().toLong())
-            val bytes = SubtitleArchiveResolver.copyInput(source, temp, maximum, SubtitleArchiveResolver.reserve(folder))
+            val bytes = SubtitleArchiveResolver.copyInput(source, temp, budget, SubtitleArchiveResolver.reserve(folder))
             if (bytes == 0L) return@use null
-            if (directExtension != null) {
-                // Preserve the original bytes and native MIME of directly supplied
-                // subtitles (including legacy encodings and XML/TTML). The same
-                // staged entry, selection and persisted payload path serves both modes.
+            if (archive == null) {
+                val format = SubtitleFormat.detect(temp) ?: return@use null
+                val directExtension = format.extensionFor(name)
+                // Original bytes and encoding are preserved; only the cache
+                // filename is corrected when the declared extension is wrong.
                 val staged = File(folder, "payload-${SubtitleArchiveResolver.digest(temp)}.$directExtension")
                 check(temp.renameTo(staged))
                 return@use SubtitleArchiveResolver.ArchiveBundle(listOf(

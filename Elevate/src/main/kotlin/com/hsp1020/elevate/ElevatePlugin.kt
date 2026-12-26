@@ -384,7 +384,8 @@ class ElevatePlugin : Plugin() {
         }
         if (enabled(ElevateFeature.SOURCE_ORDERING) || enabled(ElevateFeature.SUBTITLE_LANGUAGE_NAMES) ||
             enabled(ElevateFeature.PLAYER_PANEL) || enabled(ElevateFeature.EXTERNAL_DOWNLOADS) ||
-            (enabled(ElevateFeature.ANISSIA_SUBTITLES) || enabled(ElevateFeature.ONLINE_SUBTITLES_ENHANCED))) {
+            enabled(ElevateFeature.EMBEDDED_SUBTITLES) || ElevateSubtitleTranslation.translationEnabled(application) ||
+            enabled(ElevateFeature.ANISSIA_SUBTITLES) || enabled(ElevateFeature.ONLINE_SUBTITLES_ENHANCED)) {
             if (sourcePickerPresentation == null)
                 sourcePickerPresentation = SourcePickerPresentationHook(application, ::playerPresentation).also { it.start() }
         } else {
@@ -720,7 +721,8 @@ class ElevatePlugin : Plugin() {
         nativeEpisodeOverlay = null
         compactPlayerControls?.stop()
         compactPlayerControls = null
-        subtitleHook?.stop()
+        if (subtitleHook != null) subtitleHook?.stop()
+        else ElevateSubtitleDownloads.stop() // external-only requests have no subtitle hook
         subtitleHook = null
         nativePanelEnabled = false
         nativeEpisodeListEnabled = false
@@ -2040,3 +2042,4 @@ internal class NativeEpisodeOverlayHook(
     override fun onActivityStopped(activity: Activity) = Unit
     override fun onActivitySaveInstanceState(activity: Activity, outState: Bundle) = Unit
 }
+

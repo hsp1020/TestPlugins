@@ -1512,22 +1512,8 @@ internal class ElevateSubtitleController(
     // Shared by the integrated panel and the native popup after Apply. Keep
     // the old text hidden while the one selected file is fetched and decoded.
     private suspend fun loadExternal(target: GeneratorPlayer, sub: SubtitleData,
-        entry: ElevateSubtitleLoader.Entry): ElevateSubtitleLoader.Prepared {
-        return when {
-            // Online aliases resolve through the existing subtitle loader.
-            ElevateSubtitleCacheHook.isOnline(sub.url) ->
-                ElevateSubtitleLoader.refresh(entry, sourcePageReferer(target))
-            ElevateSubtitleCacheHook.isLocal(sub.url) -> {
-                val context = target.context ?: error("Player detached")
-                val local = ElevateSubtitleCacheHook.localTrack(context, sub.url)
-                    ?: error("Translation expired")
-                ElevateSubtitleLoader.fromTranslation(local.url)
-            }
-            sub.origin == SubtitleOrigin.DOWNLOADED_FILE ->
-                ElevateSubtitleLoader.fromTranslation(sub.url)
-            else -> ElevateSubtitleLoader.refresh(entry, sourcePageReferer(target))
-        }
-    }
+        entry: ElevateSubtitleLoader.Entry): ElevateSubtitleLoader.Prepared =
+        ElevateSubtitleLoader.loadExternal(target.context, sub, entry) { sourcePageReferer(target) }
 
     // Register new imported files in the same native list as translations, then
     // use the existing late-external projection instead of addAndSelectSubtitles().
