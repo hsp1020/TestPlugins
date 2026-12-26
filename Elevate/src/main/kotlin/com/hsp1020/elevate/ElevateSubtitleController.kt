@@ -1330,7 +1330,7 @@ internal class ElevateSubtitleController(
         // all corrected cues in that same coordinate space, so even clicking a
         // cue in a different retimed section computes the right manual offset.
         val hadAlignment = nativeSyncState?.dialog?.get() === dialog
-        val cues = refreshedCues(allowAnalysis = hadAlignment) ?: return
+        val cues = refreshedCues(allowAnalysis = hadAlignment, forSync = true) ?: return
         val items = if (active == null || active == 0L) cues
             else cues.map { it.copy(startTimeMs = it.startTimeMs + active) }
         if (items.isEmpty()) return
@@ -2292,19 +2292,21 @@ internal class ElevateSubtitleController(
         return requestSubtitleRefresh(entry, button, retranslate)
     }
 
-    fun refreshedCues(candidate: GeneratorPlayer? = null, allowAnalysis: Boolean = false): List<SubtitleCue>? {
+    fun refreshedCues(candidate: GeneratorPlayer? = null, allowAnalysis: Boolean = false,
+                      forSync: Boolean = false): List<SubtitleCue>? {
         if (candidate != null && fragment !== candidate) return null
         val target = fragment ?: return null
         val url = target.player.getCurrentPreferredSubtitle()?.url ?: return null
         val prepared = preview?.takeIf { it.url == url && it.allowed() && it.cues.matchesDrawingPolicy() }?.cues
             ?: corrected?.takeIf { attemptedUrl == url && it.matchesDrawingPolicy() && autoOffset(target) != null }
-            ?: cachedCues(url, analysis = allowAnalysis)
-        return prepared?.cues?.mapNotNull { segment ->
+            ?: cachedCues(url, analysis = allowAnalysis) ?: return null
+        val cues = prepared.cues.mapNotNull { segment ->
             val lines = segment.cues.mapNotNull { it.text?.toString()?.takeIf(String::isNotBlank) }
             if (lines.isEmpty()) null else SubtitleCue(
                 segment.startTimeMs, (segment.endTimeMs - segment.startTimeMs).coerceAtLeast(1L), lines
             )
         }
+        return if (forSync) SubtitleSyncCueRepair.displayCues(cues, prepared.mimeType) else cues
     }
 
     suspend fun summaryCues(target: GeneratorPlayer): List<SubtitleCue>? {
@@ -2437,7 +2439,7 @@ internal class ElevateSubtitleHook(
     fun finishMirrorChange(player: GeneratorPlayer) = controller.finishMirrorChange(player)
     fun isOverlaySelection(player: GeneratorPlayer) = controller.isOverlaySelection(player)
     fun enableNoReload(enabled: Boolean) = controller.enableNoReload(enabled)
-    fun refreshedCues(candidate: GeneratorPlayer? = null): List<SubtitleCue>? = controller.refreshedCues(candidate)
+    fun refreshedCues(candidate: GeneratorPlayer? = null): List<SubtitleCue>? = controller.refreshedCues(candidate, forSync = true)
     fun autoOffset(candidate: GeneratorPlayer) = controller.autoOffset(candidate)
     fun refreshAppearance() = controller.refreshAppearance()
     fun drawingFixChanged() = controller.drawingFixChanged()

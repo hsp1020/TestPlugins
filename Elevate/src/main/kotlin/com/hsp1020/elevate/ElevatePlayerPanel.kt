@@ -1753,10 +1753,11 @@ internal class ElevatePlayerPanel(
             syncCueRetryPlayer = activePlayer
         }
         // CloudStream's decoder fills cue data asynchronously after selection.
-        val cues = (refreshed ?: SubtitleSyncCueRepair.cuesForPlayer(fragment)).toList()
+        val nativeCues = if (refreshed == null) SubtitleSyncCueRepair.cuesForPlayer(fragment) else emptyList()
+        val cues = (refreshed ?: SubtitleSyncCueRepair.displayCues(nativeCues, selected?.mimeType)).toList()
         syncList.removeCallbacks(syncCueRetry)
         if (refreshed == null && selected?.origin == SubtitleOrigin.URL &&
-            cues.size < 3 && syncCueRetryCount < 40) {
+            nativeCues.size < 3 && syncCueRetryCount < 40) {
             syncCueRetryCount++
             syncList.postDelayed(syncCueRetry, 250L)
         }

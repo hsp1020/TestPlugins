@@ -133,6 +133,36 @@ internal class SubtitleSyncCueRepair(private val application: Application) : App
         private fun validCues(cues: List<SubtitleCue>): List<SubtitleCue> =
             if (cues.any(::invalidCue)) cues.filterNot(::invalidCue) else cues
 
+        /** The sync list is a text navigation view, not the rendering timeline.
+         * Coalesce equal ASS text across overlapping/abutting intervals; keep the
+         * original styled cues, auto-sync fit and subtitle payload untouched. */
+        internal fun displayCues(cues: List<SubtitleCue>, mimeType: String?): List<SubtitleCue> {
+            if (mimeType != MimeTypes.TEXT_SSA && mimeType != "application/x-ssa") return cues
+            if (cues.isEmpty() || cues.any { it.durationMs <= 0L || it.endTimeMs < it.startTimeMs }) return cues
+            data class Line(val text: String, val start: Long, var end: Long)
+            val lines = ArrayList<Line>()
+            val lastByText = HashMap<String, Line>()
+            for (cue in cues.sortedBy { it.startTimeMs }) {
+                for (text in cue.text) {
+                    if (text.isBlank()) continue
+                    val last = lastByText[text]
+                    if (last != null && last.end >= cue.startTimeMs) {
+                        last.end = maxOf(last.end, cue.endTimeMs)
+                    } else {
+                        val line = Line(text, cue.startTimeMs, cue.endTimeMs)
+                        lines.add(line)
+                        lastByText[text] = line
+                    }
+                }
+            }
+            // Keep simultaneous lines grouped only if their whole interval matches.
+            // Otherwise a shorter line would gain a false tail on a second pass.
+            val result = lines.groupBy { it.start to it.end }.map { (time, group) ->
+                SubtitleCue(time.first, time.second - time.first, group.map { it.text })
+            }
+            return if (result == cues) cues else result
+        }
+
         /** Same active-renderer fallback for the native and integrated sync lists. */
         internal fun cuesForPlayer(f: GeneratorPlayer): List<SubtitleCue> {
             val selected = f.player.getCurrentPreferredSubtitle() ?: return emptyList()
@@ -229,11 +259,11 @@ internal class SubtitleSyncCueRepair(private val application: Application) : App
             } else refresh?.prepareSync()
             return
         }
-        // Preserve native cues unless there are invalid empty entries blocking active-row selection.
+        // Remove invalid empty entries and coalesce ASS animation text for display only.
         val existing = adapter.immutableCurrentList
         if (existing.isNotEmpty()) {
             repairedDialog = dialog
-            val cleaned = validCues(existing)
+            val cleaned = displayCues(validCues(existing), selectedTrack?.mimeType)
             if (cleaned !== existing) {
                 adapter.submitList(cleaned) {
                     list.post {
@@ -252,7 +282,7 @@ internal class SubtitleSyncCueRepair(private val application: Application) : App
         }
         val selected = f.player.getCurrentPreferredSubtitle() ?: return
         val active = f.playerView?.player as? ExoPlayer ?: return
-        val cues = cuesForPlayer(f)
+        val cues = displayCues(cuesForPlayer(f), selected.mimeType)
         if (cues.isEmpty() || fragment !== f || f.playerView?.player !== active ||
             f.player.getCurrentPreferredSubtitle()?.url != selected.url) return
 
