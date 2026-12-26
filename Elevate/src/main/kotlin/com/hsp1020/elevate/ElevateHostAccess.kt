@@ -378,11 +378,22 @@ internal object ElevateHostAccess {
         fun refresh(target: GeneratorPlayer): Boolean = runCatching {
             if (!matches(target) || !requested(target)) return@runCatching false
             val current = snapshot.get(host) as? List<*> ?: return@runCatching false
-            if (current !== projected) {
-                original = current
-                val next = listOf(track.getId() to true)
+            if (current === projected && target.player.getCurrentPreferredSubtitle()?.url == track.url)
+                return@runCatching true
+            // Native external IDs include the row's display name. Localization or
+            // cache metadata can replace a row without changing its subtitle URL.
+            val rows = subtitleHelper(target)?.getAllSubtitles() ?: return@runCatching false
+            val row = rows.firstOrNull { it.url == track.url && it.getId() == track.getId() }
+                ?: rows.firstOrNull { it.url == track.url } ?: return@runCatching false
+            val id = row.getId()
+            val previousId = projected?.singleOrNull()?.first
+            if (current !== projected) original = current
+            if (current !== projected || previousId != id) {
+                val next = listOf(id to true)
                 projected = next
                 snapshot.set(host, next)
+                if (previousId != null && previousId != id)
+                    SubtitleDiagnostics.log("PROJECT_REBIND", "id=${SubtitleDiagnostics.key(track.url)}")
             }
             target.player.getCurrentPreferredSubtitle()?.url == track.url
         }.getOrDefault(false)
