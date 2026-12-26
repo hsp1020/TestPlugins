@@ -40,41 +40,12 @@ jobs:
       - name: Setup Android SDK
         uses: android-actions/setup-android@v4
 
-      - name: Restore QuickSRNet native bridge
-        id: quicksrnet-cache
-        uses: actions/cache@v4
-        with:
-          path: src/Elevate/build/intermediates/quickSrNetNativeRes/raw/upscaling_quicksrnet_nnapi.so
-          # Exact key only: all native sources/headers and compiler configuration.
-          key: quicksrnet-native-v1-${{ runner.os }}-${{ runner.arch }}-ndk27.2.12479018-${{ hashFiles('src/Elevate/src/main/cpp/**', 'src/Elevate/build.gradle.kts') }}
-      
-      - name: Prepare QuickSRNet native bridge
-        id: quicksrnet-native
-        env:
-          NATIVE_CACHE_HIT: ${{ steps.quicksrnet-cache.outputs.cache-hit }}
-        run: |
-          bridge="$GITHUB_WORKSPACE/src/Elevate/build/intermediates/quickSrNetNativeRes/raw/upscaling_quicksrnet_nnapi.so"
-          if [[ "$NATIVE_CACHE_HIT" == "true" && -s "$bridge" ]] &&
-             LC_ALL=C readelf -h "$bridge" | grep -q 'Machine:.*AArch64'; then
-            echo "QuickSRNet native bridge restored; skip NDK installation and compilation"
-            echo "ready=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "ready=false" >> "$GITHUB_OUTPUT"
-            compiler="$ANDROID_HOME/ndk/27.2.12479018/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android29-clang++"
-            if [[ ! -x "$compiler" ]]; then
-              sdkmanager "ndk;27.2.12479018"
-            else
-              echo "QuickSRNet NDK already installed"
-            fi
-          fi
-
       - name: Prepare plugin versions
         run: python3 "$GITHUB_WORKSPACE/src/.github/scripts/publish_plugins.py" prepare "$GITHUB_WORKSPACE/src" "$GITHUB_WORKSPACE/builds"
 
       - name: Build Plugins
         env:
           GITHUB_REPOSITORY: "hsp1020/TestPlugins-build"
-          ELEVATE_QUICKSRNET_NATIVE_CACHE_READY: ${{ steps.quicksrnet-native.outputs.ready }}
         run: |
           cd "$GITHUB_WORKSPACE/src"
           chmod +x gradlew

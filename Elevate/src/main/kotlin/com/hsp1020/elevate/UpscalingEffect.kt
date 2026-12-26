@@ -29,13 +29,6 @@ internal class UpscalingAssets(private val resources: Resources) {
             Log.i("ElevateUpscaling", "SHADER_ASSET_OK name=$name bytes=${it.length}")
         }
     }
-    fun binary(name: String): ByteArray {
-        require(name in setOf("upscaling_quicksrnet_model", "upscaling_quicksrnet_nnapi", "upscaling_quicksrnet_qnn_model", "upscaling_quicksrnet_qnn_model_648",
-            "upscaling_quicksrnet_qnn_model_648x548", "upscaling_quicksrnet_qnn_model_batch6_648"))
-        val id = resources.getIdentifier(name, "raw", "com.example")
-        require(id != 0) { "Missing $name" }
-        return resources.openRawResource(id).use { it.readBytes() }
-    }
     fun lut(asset: UpscalingPlan.StaticTexture): ByteBuffer {
         val id = resources.getIdentifier(asset.asset, "raw", "com.example")
         require(id != 0) { "Missing ${asset.asset}" }
@@ -55,13 +48,12 @@ internal class UpscalingEffect(
     private val generation: Long,
     private val display: () -> UpscalingSize,
     private val status: (String) -> Unit,
-    private val onOutputFrame: (UpscalingSize, Long, UpscalingChoice, Double?) -> Unit = { _, _, _, _ -> },
     private val onFirstFrame: (UpscalingSize) -> Unit,
 ) : GlEffect {
     override fun toGlShaderProgram(context: Context, useHdr: Boolean): GlShaderProgram {
         Log.i("ElevateUpscaling", "Creating GL shader program: ${choice.method}/${choice.mode}/${choice.quality}")
         return try {
-            Program(context, assets, choice, generation, display, useHdr, status, onOutputFrame, onFirstFrame).also {
+            Program(assets, choice, generation, display, useHdr, status, onFirstFrame).also {
                 Log.i("ElevateUpscaling", "Created GL shader program")
             }
         } catch (failure: LinkageError) {
@@ -75,21 +67,19 @@ internal class UpscalingEffect(
     override fun isNoOp(inputWidth: Int, inputHeight: Int): Boolean = false
 
     private class Program(
-        private val context: Context,
         private val assets: UpscalingAssets,
         private val choice: UpscalingChoice,
         private val generation: Long,
         private val display: () -> UpscalingSize,
         private val hdr: Boolean,
         private val status: (String) -> Unit,
-        private val onOutputFrame: (UpscalingSize, Long, UpscalingChoice, Double?) -> Unit,
         private val onFirstFrame: (UpscalingSize) -> Unit,
     ) : BaseGlShaderProgram(hdr, 2) {
         private data class Target(val texture: Int, val framebuffer: Int)
         private data class TargetKey(val slot: Int, val channels: Int)
         private data class Bound(
             val program: GlProgram, val pass: UpscalingPlan.Pass, val framebuffer: Int,
-            val textures: List<Int>, val label: String,
+            val textures: List<Int>,
         )
         private var plan: UpscalingPlan.Plan? = null
         private var input = UpscalingSize(0, 0)
@@ -99,32 +89,22 @@ internal class UpscalingEffect(
         private val staticTextures = mutableMapOf<Int, Int>()
         private var resultTexture = -1
         private var resultSize = UpscalingSize(0, 0)
-        private var ownedTextureBytes = 0L
         private var copy: GlProgram? = null
         private var singleCopy: GlProgram? = null
         private var firstFrame = true
         private var configuredDisplay = UpscalingSize(0, 0)
-        private var quickSrNet: QuickSrNetUpscaler? = null
-        private var quickSrNetGpuUnpack: QuickSrNetGpuUnpack? = null
-        private var quickSrNetReadTarget: Target? = null
-        private var quickSrNetOutputTexture = 0
-        private var quickSrNetOutputSize: UpscalingSize? = null
-        private var quickSrNetTimingFrames = 0
-        private var actualChoice = choice.copy(variant = choice.method.resolveVariant(choice.variant), qsnBenchmarkVariant = null)
-        private var diagnostics = UpscalingDiagnostics(generation, choice)
+        // Try the validated production path first; retain the compatible shader
+        // graph as a setup-only fallback on unsupported GPUs.
+        private var optimized = choice.method != UpscalingMethod.NONE
         // Keep the final copy behavior of the validated paths. EWA, RAVU and
         // Anime4K were tested with their original final copy, not the old
         // experimental shared-copy optimization.
         private val optimizedCopy = choice.method in setOf(UpscalingMethod.BICUBIC, UpscalingMethod.SGSR,
-            UpscalingMethod.FSR, UpscalingMethod.FSRCNNX, UpscalingMethod.QUICKSRNET)
-
-        private fun textureBytes(size: UpscalingSize, channels: Int, bytes: Int): Long =
-            size.width.toLong() * size.height * channels * bytes
+            UpscalingMethod.FSR, UpscalingMethod.FSRCNNX)
 
         override fun configure(inputWidth: Int, inputHeight: Int): Size {
             releaseChain()
-            actualChoice = choice.copy(variant = choice.method.resolveVariant(choice.variant), qsnBenchmarkVariant = null)
-            diagnostics = UpscalingDiagnostics(generation, actualChoice)
+            optimized = choice.method != UpscalingMethod.NONE
             firstFrame = true
             input = UpscalingSize(inputWidth, inputHeight)
             configuredDisplay = display()
@@ -135,48 +115,8 @@ internal class UpscalingEffect(
                 if (copy == null) copy = GlProgram(COPY_VERTEX, COPY_FRAGMENT).also(::setQuad)
                 Log.i(TAG, "COPY_SHADER_OK")
                 if (hdr || !isGles3()) {
-                    status(if (choice.qsnBenchmarkVariant != null) "QuickSRNet benchmark unsupported: HDR/GLES3"
-                        else if (hdr) "HDR bypass" else "GLES3 unavailable")
+                    status(if (hdr) "HDR bypass" else "GLES3 unavailable")
                     return Size(inputWidth, inputHeight)
-                }
-                if (choice.method == UpscalingMethod.QUICKSRNET) {
-                    val target = UpscalingPlan.displayTarget(input, configuredDisplay)
-                    if (target.width <= input.width || target.height <= input.height) {
-                        status(if (choice.qsnBenchmarkVariant != null) "QuickSRNet benchmark unsupported: No upscale needed"
-                            else "No upscale needed")
-                        return Size(inputWidth, inputHeight)
-                    }
-                    val max = IntArray(1)
-                    GLES20.glGetIntegerv(GLES20.GL_MAX_TEXTURE_SIZE, max, 0)
-                    if (input.width.toLong() * input.height * 16 > Int.MAX_VALUE.toLong() ||
-                        input.width * 2L > max[0] || input.height * 2L > max[0] ||
-                        target.width > max[0] || target.height > max[0]) {
-                        status(if (choice.qsnBenchmarkVariant != null) "QuickSRNet benchmark unsupported: resolution"
-                            else "QuickSRNet resolution unsupported")
-                        return Size(inputWidth, inputHeight)
-                    }
-                    if (actualChoice.variant != UpscalingVariant.ORIGINAL) {
-                        try { ensureSingleCopy() }
-                        catch (failure: Exception) {
-                            Log.w(TAG, "OPTIMIZATION_SETUP_FALLBACK method=QUICKSRNET", failure)
-                            if (choice.qsnBenchmarkVariant != null) {
-                                status("QuickSRNet benchmark unsupported: baseline GPU setup")
-                                return Size(inputWidth, inputHeight)
-                            }
-                            actualChoice = choice.copy(variant = UpscalingVariant.ORIGINAL, qsnBenchmarkVariant = null)
-                            diagnostics = UpscalingDiagnostics(generation, actualChoice)
-                        }
-                    }
-                    if (choice.qsnBenchmarkVariant == QsnBenchmarkVariant.GPU_UNPACK &&
-                        !QuickSrNetGpuUnpack.supports(input)) {
-                        status("QuickSRNet benchmark unsupported: GPU unpack capabilities")
-                        return Size(inputWidth, inputHeight)
-                    }
-                    quickSrNetOutputSize = target
-                    quickSrNet = QuickSrNetUpscaler(context, assets, input, status,
-                        optimized = actualChoice.variant != UpscalingVariant.ORIGINAL, benchmarkVariant = choice.qsnBenchmarkVariant)
-                    Log.i(TAG, "GPU_MEMORY_LAYOUT generation=$generation method=${choice.method} variant=${actualChoice.variant} qsnCandidate=${choice.qsnBenchmarkVariant} plannedTextureBytes=${textureBytes(input, 4, 1) + textureBytes(UpscalingSize(input.width*2,input.height*2),4,1) + if (choice.qsnBenchmarkVariant == QsnBenchmarkVariant.GPU_UNPACK) textureBytes(input,12,1) else 0L}")
-                    return Size(target.width, target.height)
                 }
                 val original = UpscalingPlan.build(input, configuredDisplay, choice, assets::read)
                 var candidate = original
@@ -184,21 +124,19 @@ internal class UpscalingEffect(
                 // partially optimized plan.
                 while (true) {
                     try {
-                        candidate = if (actualChoice.variant == UpscalingVariant.OPTIMIZED &&
+                        candidate = if (optimized &&
                             choice.method == UpscalingMethod.ANIME4K && original.passes.isNotEmpty())
                             requireNotNull(UpscalingAnime4KClampFusion.plan(original)) { "Anime4K fusion unavailable" }
                         else original
-                        configureChain(candidate, actualChoice)
+                        configureChain(candidate, optimized)
                         break
                     } catch (failure: Throwable) {
-                        if (actualChoice.variant == UpscalingVariant.ORIGINAL ||
+                        if (!optimized ||
                             (failure !is Exception && failure !is OutOfMemoryError)) throw failure
-                        val fallback = UpscalingVariant.ORIGINAL
-                        Log.w(TAG, "OPTIMIZATION_SETUP_FALLBACK generation=$generation method=${choice.method} variant=${actualChoice.variant} fallback=$fallback", failure)
+                        Log.w(TAG, "OPTIMIZATION_SETUP_FALLBACK generation=$generation method=${choice.method}", failure)
                         releaseChain()
                         runCatching { GlUtil.checkGlError() }
-                        actualChoice = choice.copy(variant = fallback)
-                        diagnostics = UpscalingDiagnostics(generation, actualChoice)
+                        optimized = false
                     }
                 }
                 plan = candidate
@@ -249,7 +187,6 @@ internal class UpscalingEffect(
                 val fbo = GlUtil.createFboForTexture(texture)
                 try {
                     require(GLES20.glCheckFramebufferStatus(GLES20.GL_FRAMEBUFFER) == GLES20.GL_FRAMEBUFFER_COMPLETE)
-                    ownedTextureBytes += textureBytes(size, channels, if (floating) 2 else 1)
                     return Target(texture, fbo)
                 } catch (failure: Exception) {
                     runCatching { GlUtil.deleteFbo(fbo) }; throw failure
@@ -279,8 +216,7 @@ internal class UpscalingEffect(
             }
         }
 
-        private fun configureChain(candidate: UpscalingPlan.Plan, configuredChoice: UpscalingChoice) {
-            val optimized = configuredChoice.variant == UpscalingVariant.OPTIMIZED
+        private fun configureChain(candidate: UpscalingPlan.Plan, optimized: Boolean) {
             val max = IntArray(1)
             GLES20.glGetIntegerv(GLES20.GL_MAX_TEXTURE_SIZE, max, 0)
             require(max[0] > 0 && candidate.slots.all { it.width <= max[0] && it.height <= max[0] })
@@ -300,7 +236,6 @@ internal class UpscalingEffect(
                 GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
                 GLES30.glTexImage2D(GLES20.GL_TEXTURE_2D, 0, GLES30.GL_RGBA16F, asset.size.width, asset.size.height,
                     0, GLES20.GL_RGBA, GLES20.GL_FLOAT, assets.lut(asset))
-                ownedTextureBytes += textureBytes(asset.size,4,2)
                 GlUtil.checkGlError()
                 Log.i(TAG, "LUT_OK asset=${asset.asset} size=${asset.size}")
             }
@@ -351,8 +286,7 @@ internal class UpscalingEffect(
                 if (fragment != base) candidateShaders++
                 val vertex = if (fragment.startsWith("#version 310 es")) VERTEX.replace("#version 300 es","#version 310 es") else VERTEX
                 val program = GlProgram(vertex,fragment)
-                val label = if (fused) "pass$index+pass${index+1}" else "pass$index"
-                programs += Bound(program,pass,fbo,inputs,label)
+                programs += Bound(program,pass,fbo,inputs)
                 setQuad(program)
                 active[pass.slot] = target
                 if (nextTarget != null) active[checkNotNull(next).slot] = nextTarget
@@ -362,14 +296,11 @@ internal class UpscalingEffect(
                 require(candidateShaders == 1) { "Optimized shader not applicable" }
             resultTexture = if (candidate.resultSlot >= 0) active.getValue(candidate.resultSlot).texture else -1
             resultSize = candidate.resultSize
-            Log.i(TAG, "SHADER_PLAN_OK generation=$generation method=${choice.method} variant=${actualChoice.variant} passes=${programs.size} originalPasses=${candidate.passes.size} result=${candidate.resultSize}")
-            Log.i(TAG, "SHADER_PASS_MAP generation=$generation method=${choice.method} variant=${actualChoice.variant} stages=" +
-                programs.joinToString(",") { "${it.label}:${it.pass.shader.hook}/${it.pass.shader.save}:${it.pass.size.width}x${it.pass.size.height}" })
-            Log.i(TAG, "GPU_MEMORY_LAYOUT generation=$generation method=${choice.method} variant=${actualChoice.variant} ownedTextureBytes=$ownedTextureBytes textures=${targets.size} mrtFbos=${mrtFbos.size}")
+            Log.i(TAG, "SHADER_PLAN_OK generation=$generation method=${choice.method} optimized=$optimized passes=${programs.size} originalPasses=${candidate.passes.size} result=${candidate.resultSize}")
+
         }
 
         override fun drawFrame(inputTexId: Int, presentationTimeUs: Long) {
-            val startNs = System.nanoTime()
             val outputFbo = IntArray(1)
             val viewport = IntArray(4)
             GLES20.glGetIntegerv(GLES20.GL_FRAMEBUFFER_BINDING, outputFbo, 0)
@@ -378,12 +309,10 @@ internal class UpscalingEffect(
             var activePass = -1
             try {
                 GLES20.glDisable(GLES20.GL_BLEND)
-                diagnostics.startFrame(startNs, presentationTimeUs)
                 for ((index, bound) in programs.withIndex()) {
                     activePass = index
                     val pass = bound.pass
                     val program = bound.program
-                    diagnostics.begin(bound.label)
                     GlUtil.focusFramebufferUsingCurrentContext(bound.framebuffer, pass.size.width, pass.size.height)
                     program.use()
                     pass.inputs.forEachIndexed { i, binding ->
@@ -395,21 +324,16 @@ internal class UpscalingEffect(
                     }
                     program.bindAttributesAndUniforms()
                     GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
-                    diagnostics.end()
                 }
                 activePass = programs.size
                 val current = plan
-                val quickSrNetStartedAt = if (quickSrNet != null) System.nanoTime() else 0L
-                val quickSrNetResult = drawQuickSrNet(inputTexId)
-                val result = quickSrNetResult ?: resultTexture.takeIf { it >= 0 } ?: inputTexId
-                val size = quickSrNetOutputSize ?: current?.output ?: input
-                val source = if (quickSrNetResult != null) UpscalingSize(input.width * 2, input.height * 2)
-                    else if (resultTexture >= 0) resultSize else input
-                diagnostics.begin("output")
+                val result = resultTexture.takeIf { it >= 0 } ?: inputTexId
+                val size = current?.output ?: input
+                val source = if (resultTexture >= 0) resultSize else input
                 GlUtil.focusFramebufferUsingCurrentContext(outputFbo[0], size.width, size.height)
                 val sameSize = source == size
                 val outputProgram = when {
-                    sameSize && optimizedCopy && actualChoice.variant == UpscalingVariant.OPTIMIZED -> singleCopy ?: copy
+                    sameSize && optimizedCopy && optimized -> singleCopy ?: copy
                     else -> copy
                 }
                 checkNotNull(outputProgram).apply {
@@ -422,20 +346,6 @@ internal class UpscalingEffect(
                 }
                 GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
                 GlUtil.checkGlError()
-                diagnostics.end()
-                diagnostics.finishFrame(startNs, presentationTimeUs, programs.isNotEmpty() || quickSrNetResult != null)
-                val qsnFrameMs = if (quickSrNetResult != null)
-                    (System.nanoTime() - quickSrNetStartedAt) / 1_000_000.0 else null
-                if (qsnFrameMs != null) {
-                    quickSrNet?.applied(qsnFrameMs, presentationTimeUs)
-                    if (quickSrNet?.ready() != true) releaseQuickSrNetTextures()
-                }
-                // Optional explicit capture reads this completed output only after
-                // regular performance timing; no extra GL read on ordinary frames.
-                val frameChoice = if (choice.qsnBenchmarkVariant != null) actualChoice.copy(
-                    qsnBenchmarkVariant = if (quickSrNetResult != null) quickSrNet?.actualBenchmarkVariant else null)
-                    else actualChoice
-                onOutputFrame(size, presentationTimeUs, frameChoice, qsnFrameMs)
                 if (firstFrame) {
                     firstFrame = false
                     if (current != null && current.passes.isNotEmpty()) {
@@ -445,7 +355,6 @@ internal class UpscalingEffect(
                     onFirstFrame(configuredDisplay)
                 }
             } catch (failure: Exception) {
-                diagnostics.abortSample()
                 status("Frame processing failed")
                 Log.e(TAG, "FRAME_ERROR pass=$activePass", failure)
                 throw VideoFrameProcessingException(failure, presentationTimeUs)
@@ -456,106 +365,11 @@ internal class UpscalingEffect(
             }
         }
 
-        private fun drawQuickSrNet(inputTexId: Int): Int? {
-            val processor = quickSrNet ?: return null
-            if (!processor.ready()) return null
-            val stageStart = System.nanoTime()
-            val reportTiming = quickSrNetTimingFrames < 3 || (quickSrNetTimingFrames + 1) % 60 == 0
-            try {
-                diagnostics.begin("npuInputCopy")
-                val target = quickSrNetReadTarget ?: run {
-                    val texture = GlUtil.createTexture(input.width, input.height, false)
-                    try {
-                        Target(texture, GlUtil.createFboForTexture(texture)).also { quickSrNetReadTarget = it }
-                    } catch (e: Exception) {
-                        GlUtil.deleteTexture(texture)
-                        throw e
-                    }
-                }
-                GlUtil.focusFramebufferUsingCurrentContext(target.framebuffer, input.width, input.height)
-                checkNotNull(if (actualChoice.variant != UpscalingVariant.ORIGINAL) singleCopy ?: copy else copy).apply {
-                    use()
-                    setSamplerTexIdUniform("uTex", inputTexId, 0)
-                    setFloatsUniformIfPresent("uOffset", floatArrayOf(0f, 0f))
-                    bindAttributesAndUniforms()
-                }
-                GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
-                diagnostics.end()
-                val buffer = processor.input().apply { clear() }
-                val readStartedAt = System.nanoTime()
-                GLES20.glReadPixels(0, 0, input.width, input.height, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, buffer)
-                GlUtil.checkGlError()
-                val readMs = (System.nanoTime() - readStartedAt) / 1_000_000.0
-                val nativeStartedAt = System.nanoTime()
-                if (!processor.process()) {
-                    Log.w("ElevateQuickSRNet", "GL_TIMING success=false setupMs=${(readStartedAt - stageStart) / 1_000_000.0} readbackMs=$readMs nativeMs=${(System.nanoTime() - nativeStartedAt) / 1_000_000.0}")
-                    releaseQuickSrNetTextures()
-                    return null
-                }
-                val nativeMs = (System.nanoTime() - nativeStartedAt) / 1_000_000.0
-                val textureStartedAt = System.nanoTime()
-                if (quickSrNetOutputTexture == 0) quickSrNetOutputTexture = GlUtil.createTexture(input.width * 2, input.height * 2, false)
-                val uploadStartedAt = System.nanoTime()
-                val textureCreateMs = (uploadStartedAt - textureStartedAt) / 1_000_000.0
-                diagnostics.begin("npuUpload")
-                if (processor.gpuUnpack) {
-                    val unpack = quickSrNetGpuUnpack ?: QuickSrNetGpuUnpack.create(input).also {
-                        quickSrNetGpuUnpack = it
-                    }
-                    unpack.uploadAndDraw(processor.output().apply { clear() }, quickSrNetOutputTexture)
-                } else {
-                    GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, quickSrNetOutputTexture)
-                    GLES20.glTexSubImage2D(GLES20.GL_TEXTURE_2D, 0, 0, 0, input.width * 2, input.height * 2,
-                        GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, processor.output().apply { clear() })
-                }
-                GlUtil.checkGlError()
-                diagnostics.end()
-                quickSrNetTimingFrames++
-                if (reportTiming) {
-                    Log.i("ElevateQuickSRNet", "GL_TIMING frame=$quickSrNetTimingFrames success=true setupMs=${(readStartedAt - stageStart) / 1_000_000.0} readbackMs=$readMs nativeMs=$nativeMs textureCreateMs=$textureCreateMs uploadMs=${(System.nanoTime() - uploadStartedAt) / 1_000_000.0}")
-                }
-                return quickSrNetOutputTexture
-            } catch (e: Exception) {
-                diagnostics.abortSample()
-                processor.fail("QuickSRNet NPU processing failed", "GL_TRANSFER_FAILED ${e.javaClass.simpleName}: ${e.message}")
-                releaseQuickSrNetTextures()
-                return null
-            } catch (e: OutOfMemoryError) {
-                diagnostics.abortSample()
-                processor.fail("QuickSRNet memory unavailable", "GL_BUFFER_MEMORY_UNAVAILABLE")
-                releaseQuickSrNetTextures()
-                return null
-            } catch (e: LinkageError) {
-                diagnostics.abortSample()
-                processor.fail("QuickSRNet NPU unavailable", "NATIVE_FRAME_FAILED ${e.javaClass.simpleName}")
-                releaseQuickSrNetTextures()
-                return null
-            }
-        }
-
-        private fun releaseQuickSrNetTextures() {
-            quickSrNetGpuUnpack?.let { runCatching { it.close() } }
-            quickSrNetGpuUnpack = null
-            quickSrNetReadTarget?.let {
-                runCatching { GlUtil.deleteFbo(it.framebuffer) }
-                runCatching { GlUtil.deleteTexture(it.texture) }
-            }
-            quickSrNetReadTarget = null
-            if (quickSrNetOutputTexture != 0) runCatching { GlUtil.deleteTexture(quickSrNetOutputTexture) }
-            quickSrNetOutputTexture = 0
-        }
-
         private fun setQuad(program: GlProgram) {
             program.setBufferAttribute("aPosition", GlUtil.getNormalizedCoordinateBounds(), GlUtil.HOMOGENEOUS_COORDINATE_VECTOR_SIZE)
         }
 
         private fun releaseChain() {
-            diagnostics.close()
-            quickSrNet?.close()
-            quickSrNet = null
-            quickSrNetOutputSize = null
-            quickSrNetTimingFrames = 0
-            releaseQuickSrNetTextures()
             plan = null
             programs.forEach { runCatching { it.program.delete() } }
             programs.clear()
@@ -568,7 +382,6 @@ internal class UpscalingEffect(
             targets.clear()
             resultTexture = -1
             resultSize = input
-            ownedTextureBytes = 0L
             staticTextures.values.forEach { runCatching { GlUtil.deleteTexture(it) } }
             staticTextures.clear()
         }

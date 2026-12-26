@@ -114,51 +114,9 @@ tasks.named<CompileDexTask>("compileDex") {
 }
 // The pinned .cs3 packager links only the module's resource directory. Merge
 // the effect's GLSL resources before AAPT2; never copy the host resource table.
-// QuickSRNet is optional hardware inference via the Android system NNAPI. Build only
-// the small ARM64 JNI bridge and package it as a raw resource (the cs3
-// packager does not install JNI libraries into the host application's APK).
-val quickSrNetNativeRes = layout.buildDirectory.dir("intermediates/quickSrNetNativeRes")
-val quickSrNetNdkVersion = "27.2.12479018"
-val quickSrNetNativeSource = layout.projectDirectory.file("src/main/cpp/quicksrnet_nnapi.cpp")
-val compileQuickSrNetNative by tasks.registering(Exec::class) {
-    inputs.file(quickSrNetNativeSource)
-    inputs.file(layout.projectDirectory.file("src/main/cpp/quicksrnet_qnn.h"))
-    inputs.file(layout.projectDirectory.file("src/main/cpp/quicksrnet_pixels.h"))
-    inputs.dir(layout.projectDirectory.dir("src/main/cpp/ort"))
-    inputs.property("ndkVersion", quickSrNetNdkVersion)
-    val output = quickSrNetNativeRes.map { it.file("raw/upscaling_quicksrnet_nnapi.so") }
-    outputs.file(output)
-    // The CI cache key covers the entire native source tree and compiler options.
-    // Local builds and cache misses still execute the same pinned NDK compiler.
-    val restoredNative = providers.environmentVariable("ELEVATE_QUICKSRNET_NATIVE_CACHE_READY")
-    onlyIf {
-        val cached = restoredNative.orNull == "true" && output.get().asFile.let { it.isFile && it.length() > 0L }
-        if (cached) logger.lifecycle("QuickSRNet native bridge restored from CI cache")
-        !cached
-    }
-    doFirst {
-        val sdk = project.extensions.getByType<com.android.build.gradle.BaseExtension>().sdkDirectory
-        val os = System.getProperty("os.name").lowercase()
-        val host = when {
-            os.startsWith("windows") -> "windows-x86_64"
-            os.startsWith("mac") -> "darwin-x86_64"
-            else -> "linux-x86_64"
-        }
-        val suffix = if (os.startsWith("windows")) ".cmd" else ""
-        val clang = sdk.resolve("ndk/$quickSrNetNdkVersion/toolchains/llvm/prebuilt/$host/bin/aarch64-linux-android29-clang++$suffix")
-        require(clang.isFile) { "Install Android NDK $quickSrNetNdkVersion to build QuickSRNet" }
-        val out = output.get().asFile
-        out.parentFile.mkdirs()
-        commandLine(clang.absolutePath, "-std=c++17", "-O2", "-fPIC", "-shared",
-            "-static-libstdc++", "-Wl,-z,max-page-size=16384",
-            "-I"+layout.projectDirectory.dir("src/main/cpp/ort").asFile.absolutePath,
-            quickSrNetNativeSource.asFile.absolutePath, "-o", out.absolutePath, "-lneuralnetworks", "-llog", "-ldl")
-    }
-}
 val upscalingRes = layout.buildDirectory.dir("intermediates/upscalingMergedRes")
 val prepareUpscalingRes by tasks.registering(Sync::class) {
-    dependsOn(extractUpscalingEffect, compileQuickSrNetNative)
-    from(quickSrNetNativeRes)
+    dependsOn(extractUpscalingEffect)
     from(layout.projectDirectory.dir("src/main/res"))
     from(effectExtractDir.map { it.dir("res") })
     into(upscalingRes)
@@ -173,8 +131,7 @@ tasks.named<Zip>("make") {
     from(layout.projectDirectory.file("third-party/Anime4K-LICENSE.txt")) { into("META-INF") }
     from(layout.projectDirectory.file("third-party/Media3-LICENSE.txt")) { into("META-INF") }
     listOf("FSR-LICENSE.txt", "SGSR-LICENSE.txt", "Upscaling-LGPL-3.0.txt",
-        "Upscaling-GPL-3.0.txt", "Upscaling-NOTICE.txt", "QuickSRNet-LICENSE.txt", "QuickSRNet-NOTICE.txt",
-        "ONNXRuntime-LICENSE.txt", "ONNXRuntime-ThirdPartyNotices.txt", "ONNXRuntime-QNN-LICENSE.txt").forEach {
+        "Upscaling-GPL-3.0.txt", "Upscaling-NOTICE.txt").forEach {
         from(layout.projectDirectory.file("third-party/$it")) { into("META-INF") }
     }
 }

@@ -23,23 +23,12 @@ internal enum class UpscalingMethod(val label: String, val description: String) 
     EWA("EWA", "Medium · EWA Lanczos Sharp provides natural-looking upscaling for movies and anime."),
     RAVU("RAVU", "Medium · Balanced detail enhancement with reduced halos around edges. Suitable for movies and anime."),
     FSRCNNX("FSRCNNX", "Heavy · High-quality detail reconstruction, particularly suitable for live-action movies."),
-    QUICKSRNET("QuickSRNet", "Experimental · Mobile AI upscaling for sharper images using the device’s supported NPU. Requires supported NPU hardware."),
     ANIME4K("Anime4K", "Variable · Restores anime line art and reduces blur and compression artifacts. GPU load varies by mode and quality.")
 }
-internal enum class UpscalingVariant { ORIGINAL, OPTIMIZED }
-internal val UpscalingMethod.hasOptimizedVariant: Boolean get() = this != UpscalingMethod.NONE
-internal val UpscalingMethod.defaultVariant: UpscalingVariant
-    get() = if (hasOptimizedVariant) UpscalingVariant.OPTIMIZED else UpscalingVariant.ORIGINAL
-internal fun UpscalingMethod.resolveVariant(variant: UpscalingVariant): UpscalingVariant =
-    if (hasOptimizedVariant) variant else UpscalingVariant.ORIGINAL
-internal fun UpscalingMethod.benchmarkVariant(optimized: Boolean): UpscalingVariant =
-    if (optimized) defaultVariant else UpscalingVariant.ORIGINAL
 internal data class UpscalingChoice(
     val method: UpscalingMethod,
     val mode: Anime4KMode,
     val quality: Anime4KQuality,
-    val variant: UpscalingVariant = method.defaultVariant,
-    val qsnBenchmarkVariant: QsnBenchmarkVariant? = null,
 )
 internal data class UpscalingSize(val width: Int, val height: Int) {
     val valid get() = width > 0 && height > 0
@@ -127,7 +116,7 @@ internal object UpscalingPlan {
 
     fun build(input: UpscalingSize, display: UpscalingSize, choice: UpscalingChoice,
               read: (String) -> String): Plan {
-        if (choice.method == UpscalingMethod.NONE || choice.method == UpscalingMethod.QUICKSRNET) return Plan(emptyList(), emptyList(), -1, input, input)
+        if (choice.method == UpscalingMethod.NONE) return Plan(emptyList(), emptyList(), -1, input, input)
         val target = displayTarget(input, display)
         val canUpscale = target.width.toDouble() / input.width > 1.2 &&
             target.height.toDouble() / input.height > 1.2
