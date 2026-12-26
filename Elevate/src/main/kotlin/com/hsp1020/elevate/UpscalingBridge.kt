@@ -33,6 +33,7 @@ import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
 /** Explicit factory avoids the host's Class.forName lookup into a child .cs3.
@@ -121,6 +122,51 @@ internal class UpscalingBridge(
     private var lastTarget: UpscalingSize? = null
     private var firstFrameSeen = false
     @Volatile private var effectGeneration = 0L
+    @Volatile private var diagnosticChoice = choice
+    private val acceptedInputs = AtomicLong()
+    private val refusedAttempts = AtomicLong()
+    private data class DecoderSample(
+        val generation: Long, val counters: Any, val dropped: Int, val skipped: Int,
+        val droppedInput: Int, val rendered: Int, val accepted: Long, val refused: Long,
+        val outputs: Long, val timeNs: Long, val ptsUs: Long,
+    )
+    // Application looper only. Counter deltas are never reused across decoder resets.
+    private var previousDecoderSample: DecoderSample? = null
+
+    private fun reportPlayback(generation: Long, choice: UpscalingChoice, outputs: Long, ptsUs: Long) {
+        val now = System.nanoTime()
+        val accepted = acceptedInputs.get()
+        val refused = refusedAttempts.get()
+        appHandler.post {
+            if (!live.get() || generation != effectGeneration) return@post
+            try {
+                val counters = player.videoDecoderCounters ?: return@post
+                counters.ensureUpdated()
+                val sample = DecoderSample(generation, counters, counters.droppedBufferCount,
+                    counters.skippedOutputBufferCount, counters.droppedInputBufferCount, counters.renderedOutputBufferCount,
+                    accepted, refused, outputs, now, ptsUs)
+                val prev = previousDecoderSample
+                previousDecoderSample = sample
+                if (prev == null || prev.generation != generation || prev.counters !== counters ||
+                    sample.dropped < prev.dropped || sample.skipped < prev.skipped ||
+                    sample.droppedInput < prev.droppedInput || sample.rendered < prev.rendered ||
+                    outputs <= prev.outputs || now <= prev.timeNs) return@post
+                val elapsed = (now-prev.timeNs)/1e9
+                Log.i(TAG, "PLAYBACK_PERF generation=$generation method=${choice.method} mode=${choice.mode} quality=${choice.quality}" +
+                    " sourceFps=${player.videoFormat?.frameRate} speed=${player.playbackParameters.speed} playing=${player.isPlaying} state=${player.playbackState} outputs=${outputs-prev.outputs} wallSec=$elapsed" +
+                    " outputFps=${(outputs-prev.outputs)/elapsed} ptsSpanUs=${ptsUs-prev.ptsUs}" +
+                    " accepted=${accepted-prev.accepted} refusedAttempts=${refused-prev.refused}" +
+                    " decoderDropped=${sample.dropped-prev.dropped} decoderSkipped=${sample.skipped-prev.skipped}" +
+                    " decoderDroppedInput=${sample.droppedInput-prev.droppedInput} decoderRendered=${sample.rendered-prev.rendered}" +
+                    " maxConsecutiveDropped=${counters.maxConsecutiveDroppedBufferCount}")
+            } catch (failure: Exception) {
+                Log.w(TAG, "PLAYBACK_PERF_UNAVAILABLE ${failure.javaClass.simpleName}")
+            } catch (failure: LinkageError) {
+                Log.w(TAG, "PLAYBACK_PERF_UNAVAILABLE ${failure.javaClass.simpleName}")
+            }
+        }
+    }
+
     private var loggedInputAttempt = false
     private var loggedInputAccepted = false
     private val looper = player.playbackLooper
@@ -184,6 +230,8 @@ internal class UpscalingBridge(
                     // to make such a failure visible and route it to the normal player fallback.
                     val reported = AtomicBoolean(false)
                     val outputLogged = AtomicBoolean(false)
+                    var outputGeneration = -1L
+                    var outputFrames = 0L
                     val tracedListener = Proxy.newProxyInstance(VideoFrameProcessor.Listener::class.java.classLoader,
                         arrayOf(VideoFrameProcessor.Listener::class.java)) trace@{ _, method, args ->
                         when (method.name) {
@@ -195,7 +243,21 @@ internal class UpscalingBridge(
                                 return@trace null
                             }
                             "onOutputSizeChanged" -> Log.i(TAG, "PROCESSOR_OUTPUT_SIZE ${args?.getOrNull(0)}x${args?.getOrNull(1)}")
-                            "onOutputFrameAvailableForRendering" -> if (outputLogged.compareAndSet(false, true)) Log.i(TAG, "PROCESSOR_FIRST_OUTPUT")
+                            "onOutputFrameAvailableForRendering" -> {
+                                if (outputLogged.compareAndSet(false, true)) Log.i(TAG, "PROCESSOR_FIRST_OUTPUT")
+                                val generation = effectGeneration
+                                if (outputGeneration != generation) {
+                                    outputGeneration = generation
+                                    outputFrames = 0
+                                }
+                                if (args?.getOrNull(1) != true) {
+                                    outputFrames++
+                                    if (outputFrames == 1L || outputFrames % 60 == 0L) {
+                                        val pts = args?.getOrNull(0) as? Long
+                                        if (pts != null) reportPlayback(generation, diagnosticChoice, outputFrames, pts)
+                                    }
+                                }
+                            }
                             "onError" -> Log.e(TAG, "PROCESSOR_ERROR", args?.getOrNull(0) as? Throwable)
                             "onEnded" -> Log.i(TAG, "PROCESSOR_ENDED")
                         }
@@ -263,7 +325,7 @@ internal class UpscalingBridge(
                             }
                             if (format != null && format.width > 0 && format.height > 0)
                                 selectedInput = UpscalingSize(format.width, format.height)
-                            Log.i(TAG, "${method.name}: ${format?.width}x${format?.height}")
+                            Log.i(TAG, "${method.name}: ${format?.width}x${format?.height} sourceFps=${format?.frameRate}")
                         }
                         "setOutputSurfaceInfo" -> {
                             (args?.getOrNull(1) as? Size)?.let {
@@ -309,6 +371,8 @@ internal class UpscalingBridge(
                             }
                         }
                         if (method.name == "handleInputFrame") {
+                            if (result == true) acceptedInputs.incrementAndGet()
+                            else if (result == false) refusedAttempts.incrementAndGet()
                             if (!loggedInputAttempt) {
                                 loggedInputAttempt = true
                                 Log.i(TAG, "First decoder buffer offered: result=$result")
@@ -377,10 +441,11 @@ internal class UpscalingBridge(
         val target = selectedInput?.let { UpscalingPlan.displayTarget(it, display) } ?: display
         if (!force && lastChoice == choice && lastTarget == target) return
         Log.i(TAG, "EFFECT_APPLY method=${choice.method} mode=${choice.mode} quality=${choice.quality} target=$target initial=$force")
+        diagnosticChoice = choice
         val generation = ++effectGeneration
         firstFrameSeen = false
         updateStatus("Preparing")
-        val effect: Effect = UpscalingEffect(assets, choice, outputSize::get, { value ->
+        val effect: Effect = UpscalingEffect(assets, choice, generation, outputSize::get, { value ->
             if (live.get() && generation == effectGeneration && requested.get() == choice) updateStatus(value)
         }) { configuredDisplay ->
             anyFrameProcessed.set(true)
