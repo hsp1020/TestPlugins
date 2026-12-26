@@ -83,6 +83,17 @@ def convert(layers, out, packed, tile=TILE):
     packed.write_bytes(raw)
 
 
+def specialize_qnn(source, output, batch, height, width):
+    """Change only input/output static dimensions, not weights or graph operations."""
+    model = onnx.load(source)
+    for value, channels in [(model.graph.input[0], 3), (model.graph.output[0], 12)]:
+        shape = value.type.tensor_type.shape.dim
+        assert [d.dim_value for d in shape] == [1, channels, TILE, TILE]
+        shape[0].dim_value, shape[2].dim_value, shape[3].dim_value = batch, height, width
+    onnx.checker.check_model(model, full_check=True)
+    onnx.save(model, output)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("checkpoint", type=Path)
@@ -90,14 +101,14 @@ if __name__ == "__main__":
     parser.add_argument("onnx", type=Path)
     parser.add_argument("packed", type=Path)
     parser.add_argument("--qnn-648", type=Path, help="Optional 648 static QNN model, with identical W8A8 weights")
+    parser.add_argument("--qnn-rect", type=Path, help="Benchmark-only 648×548 static QNN model")
+    parser.add_argument("--qnn-batch6", type=Path, help="Benchmark-only 6×648×648 static QNN batch")
     args = parser.parse_args()
     convert(load(args.checkpoint, args.encodings), args.onnx, args.packed)
-    if args.qnn_648:
-        model = onnx.load(args.onnx)
-        for value in [*model.graph.input, *model.graph.output]:
-            shape = value.type.tensor_type.shape.dim
-            assert shape[2].dim_value == TILE and shape[3].dim_value == TILE
-            shape[2].dim_value = 648
-            shape[3].dim_value = 648
-        onnx.checker.check_model(model)
-        onnx.save(model, args.qnn_648)
+    for output, batch, height, width in [
+        (args.qnn_648, 1, 648, 648),
+        (args.qnn_rect, 1, 548, 648),
+        (args.qnn_batch6, 6, 648, 648),
+    ]:
+        if output:
+            specialize_qnn(args.onnx, output, batch, height, width)

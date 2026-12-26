@@ -39,6 +39,7 @@ internal data class UpscalingChoice(
     val mode: Anime4KMode,
     val quality: Anime4KQuality,
     val variant: UpscalingVariant = method.defaultVariant,
+    val qsnBenchmarkVariant: QsnBenchmarkVariant? = null,
 )
 internal data class UpscalingSize(val width: Int, val height: Int) {
     val valid get() = width > 0 && height > 0

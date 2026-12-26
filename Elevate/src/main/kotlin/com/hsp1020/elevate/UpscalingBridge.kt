@@ -134,12 +134,14 @@ internal class UpscalingBridge(
     private val benchmark = UpscalingBenchmark(player, appHandler, ::change, capture,
         changed = { if (live.get()) onStatusChanged() },
         notice = { android.widget.Toast.makeText(hostContext, it, android.widget.Toast.LENGTH_LONG).show() },
-        onCaptureRead = { captureEpoch.incrementAndGet() })
+        onCaptureRead = { captureEpoch.incrementAndGet() }, context = hostContext)
 
     val benchmarkRunning: Boolean get() = benchmark.running
     val benchmarkStatus: String get() = benchmark.status
     fun startBenchmark(optimized: Boolean): Boolean =
         live.get() && installed.get() && benchmarkReady(state.get()) && benchmark.start(optimized, requested.get())
+    fun startQuickSrNetBenchmark(): Boolean =
+        live.get() && installed.get() && benchmarkReady(state.get()) && benchmark.startQuickSrNet(requested.get())
     fun cancelBenchmark(reason: String) { benchmark.cancel(reason) }
     val capturedPtsUs: Long? get() = capture.lastPtsUs
     val capturedPositionMs: Long? get() = capture.lastPositionMs
@@ -490,7 +492,7 @@ internal class UpscalingBridge(
         val display = outputSize.get()
         val target = selectedInput?.let { UpscalingPlan.displayTarget(it, display) } ?: display
         if (!force && lastChoice == choice && lastTarget == target) return
-        Log.i(TAG, "EFFECT_APPLY method=${choice.method} mode=${choice.mode} quality=${choice.quality} variant=${choice.variant} target=$target initial=$force")
+        Log.i(TAG, "EFFECT_APPLY method=${choice.method} mode=${choice.mode} quality=${choice.quality} variant=${choice.variant} qsnCandidate=${choice.qsnBenchmarkVariant} target=$target initial=$force")
         capture.cancelPending("effect changed")
         val generation = ++effectGeneration
         outputSeries.set(null)
@@ -498,17 +500,17 @@ internal class UpscalingBridge(
         updateStatus("Preparing")
         val effect: Effect = UpscalingEffect(assets, choice, generation, outputSize::get, { value ->
             if (live.get() && generation == effectGeneration && requested.get() == choice) updateStatus(value)
-        }, onOutputFrame = { actualSize, ptsUs, actualChoice ->
+        }, onOutputFrame = { actualSize, ptsUs, actualChoice, qsnFrameMs ->
             if (live.get() && generation == effectGeneration) {
                 val previous = outputSeries.get()
                 val outputStatus = state.get()
                 val ready = benchmarkReady(outputStatus)
                 if (previous == null || previous.generation != generation || previous.choice != actualChoice || previous.ready != ready) {
                     outputSeries.set(OutputSeries(generation, actualChoice, ptsUs, ready))
-                    Log.i(TAG, "OUTPUT_SERIES generation=$generation method=${actualChoice.method} mode=${actualChoice.mode} quality=${actualChoice.quality} variant=${actualChoice.variant} requestedVariant=${choice.variant} ready=$ready ptsUs=$ptsUs output=${actualSize.width}x${actualSize.height}")
+                    Log.i(TAG, "OUTPUT_SERIES generation=$generation method=${actualChoice.method} mode=${actualChoice.mode} quality=${actualChoice.quality} variant=${actualChoice.variant} requestedVariant=${choice.variant} qsnCandidate=${actualChoice.qsnBenchmarkVariant} requestedQsnCandidate=${choice.qsnBenchmarkVariant} ready=$ready ptsUs=$ptsUs output=${actualSize.width}x${actualSize.height}")
                     appHandler.post { if (live.get() && generation == effectGeneration) onStatusChanged() }
                 }
-                benchmark.onFrame(actualSize, ptsUs, generation, actualChoice, choice, outputStatus)
+                benchmark.onFrame(actualSize, ptsUs, generation, actualChoice, choice, outputStatus, qsnFrameMs)
                 if (ready) {
                     if (capture.onFrame(actualSize, ptsUs, generation, actualChoice)) captureEpoch.incrementAndGet()
                 } else if (capture.busy) capture.cancelPending("upscaler warming up")
@@ -548,3 +550,4 @@ internal class UpscalingBridge(
         Log.i(TAG, "BRIDGE_STOP without effect re-registration")
     }
 }
+

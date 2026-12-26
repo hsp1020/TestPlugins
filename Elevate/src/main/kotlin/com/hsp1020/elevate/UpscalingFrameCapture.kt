@@ -30,6 +30,41 @@ internal class UpscalingFrameCapture(private val context: Context, private val c
     // legitimately yields a negative PTS. Only null denotes an unsaved frame.
     private val savedPoint = AtomicReference<CapturePoint?>(null)
     private val main = Handler(Looper.getMainLooper())
+    private class QualityRun(val id: String, val file: File) {
+        @Volatile var point: Pair<UpscalingSize, Long>? = null
+    }
+    private val qualityRun = AtomicReference<QualityRun?>(null)
+    fun beginQsnQuality(id: String) {
+        qualityRun.getAndSet(null)?.file?.delete()
+        val file = File(context.cacheDir, "elevate-qsn-quality-$id.rgba")
+        file.delete()
+        qualityRun.set(QualityRun(id, file))
+    }
+    fun endQsnQuality(id: String) {
+        val active = qualityRun.get() ?: return
+        if (active.id == id && qualityRun.compareAndSet(active, null)) active.file.delete()
+    }
+    private fun compareQsn(request: Request, actual: UpscalingChoice, size: UpscalingSize, pts: Long,
+        pixels: ByteBuffer, bytes: Int) {
+        val active = qualityRun.get() ?: return
+        val id = request.benchmarkId ?: return
+        if (!id.startsWith("${active.id}_QSN_") || actual.qsnBenchmarkVariant == null) return
+        val case = id.removePrefix("${active.id}_QSN_")
+        try {
+            if (case == "BASELINE") {
+                QsnFrameQuality.save(active.file, pixels, bytes)
+                active.point = size to pts
+                Log.i(TAG, "QSN_QUALITY_REFERENCE run=${active.id} ptsUs=$pts size=${size.width}x${size.height} bytes=$bytes")
+            } else if (active.point == (size to pts) && active.file.isFile) {
+                val q = QsnFrameQuality.compare(active.file, pixels, bytes)
+                Log.i(TAG, "QSN_QUALITY run=${active.id} case=$case ptsUs=$pts size=${size.width}x${size.height} pixels=${q.pixels} changedRgbPixels=${q.changedRgbPixels} changedAlphaPixels=${q.changedAlphaPixels} maxRgb=${q.maxRgb} maxAlpha=${q.maxAlpha} mae=${q.mae} psnr=${q.psnr} exact=${q.changedRgbPixels == 0L && q.changedAlphaPixels == 0L}")
+            } else Log.w(TAG, "QSN_QUALITY_UNMEASURED run=${active.id} case=$case reason=reference_missing_or_mismatched")
+        } catch (failure: Exception) {
+            Log.w(TAG, "QSN_QUALITY_UNMEASURED run=${active.id} case=$case reason=${failure.javaClass.simpleName}")
+        } finally {
+            if (qualityRun.get() !== active) active.file.delete()
+        }
+    }
     val lastPtsUs: Long? get() = savedPoint.get()?.ptsUs
     val lastPositionMs: Long? get() = savedPoint.get()?.positionMs
     val busy: Boolean get() = pending.get() != null
@@ -74,6 +109,11 @@ internal class UpscalingFrameCapture(private val context: Context, private val c
     fun onFrame(size: UpscalingSize, ptsUs: Long, generation: Long, actual: UpscalingChoice): Boolean {
         val request = pending.get() ?: return false
         if (request.claimed.get() || request.generation != generation) return false
+        if (request.choice.qsnBenchmarkVariant != null && actual != request.choice) {
+            if (request.claimed.compareAndSet(false, true)) finish(request, "",
+                "CAPTURE_MISS reason=qsn_candidate_mismatch expected=${request.choice.qsnBenchmarkVariant} actual=${actual.qsnBenchmarkVariant}")
+            return false
+        }
         val target = request.targetPtsUs
         if (target != null && ptsUs != target) {
             if (ptsUs > target || System.nanoTime() - request.armedAtNs > 15_000_000_000L) {
@@ -94,6 +134,7 @@ internal class UpscalingFrameCapture(private val context: Context, private val c
             // Position is unspecified by GLES; use absolute offsets on the writer.
             Thread({
                 try {
+                    compareQsn(request, actual, size, ptsUs, pixels, bytes.toInt())
                     val bitmap = Bitmap.createBitmap(size.width, size.height, Bitmap.Config.ARGB_8888)
                     val fileName = "Elevate_${request.benchmarkId?.let { "${it}_" }.orEmpty()}${actual.method}_${actual.mode}_${actual.quality}_${actual.variant}_${size.width}x${size.height}_${ptsUs}us_${System.currentTimeMillis()}.png"
                     val location = try {
@@ -187,3 +228,4 @@ internal class UpscalingFrameCapture(private val context: Context, private val c
         const val TAG = "ElevateUpscaling"
     }
 }
+

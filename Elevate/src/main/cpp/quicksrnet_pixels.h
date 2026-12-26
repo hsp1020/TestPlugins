@@ -66,4 +66,28 @@ inline void unpackRow(const uint8_t* packed,uint8_t* top,uint8_t* bottom,
         }
     }
 }
+// Wider SIMD candidate, exact CRD byte arrangement; baseline remains unchanged.
+inline void unpackRowWide(const uint8_t* packed,uint8_t* top,uint8_t* bottom,
+                          size_t pixel,size_t plane,int count) {
+    int x=0;
+#if defined(__aarch64__)
+    const uint8x16_t alpha=vdupq_n_u8(255);
+    for(;x+16<=count;x+=16){
+        const size_t p=pixel+x;
+        for(int dy=0;dy<2;++dy){
+            uint8x16x4_t lo,hi;
+            for(int c=0;c<3;++c){
+                const size_t channel=size_t(c*4+dy*2);
+                const uint8x16_t a=vld1q_u8(packed+channel*plane+p);
+                const uint8x16_t b=vld1q_u8(packed+(channel+1)*plane+p);
+                lo.val[c]=vzip1q_u8(a,b);hi.val[c]=vzip2q_u8(a,b);
+            }
+            lo.val[3]=alpha;hi.val[3]=alpha;
+            auto* row=(dy?bottom:top)+8*x;
+            vst4q_u8(row,lo);vst4q_u8(row+64,hi);
+        }
+    }
+#endif
+    unpackRow(packed,top+8*x,bottom+8*x,pixel+x,plane,count-x,true);
+}
 }

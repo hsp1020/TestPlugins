@@ -1,6 +1,9 @@
 package com.hsp1020.elevate
 
 import android.content.Context
+import android.content.ContentValues
+import android.os.Environment
+import android.provider.MediaStore
 import android.os.Build
 import android.util.Log
 import java.io.File
@@ -38,6 +41,9 @@ internal object QuickSrNetNative {
     }
     external fun create(data: ByteArray): Long
     external fun createQnn(data: ByteArray, directory: String, arch: Int, tile: Int): Long
+    external fun createQnnCandidate(data: ByteArray, directory: String, arch: Int,
+        tileWidth: Int, tileHeight: Int, variant: Int, profilePath: String?): Long
+    external fun processPacked(handle: Long, input: ByteBuffer, output: ByteBuffer, width: Int, height: Int): Int
     external fun estimateMs(handle: Long, width: Int, height: Int): Double
     external fun process(handle: Long, input: ByteBuffer, output: ByteBuffer, width: Int, height: Int): Int
     external fun destroy(handle: Long)
@@ -157,8 +163,11 @@ internal class QuickSrNetUpscaler(
     private val size: UpscalingSize,
     private val status: (String) -> Unit,
     private val optimized: Boolean = false,
+    private val benchmarkVariant: QsnBenchmarkVariant? = null,
 ) {
     private val lock = Any()
+    private val appContext = context.applicationContext
+    private var profileFile: File? = null
     private var handle = 0L
     private var closed = false
     @Volatile private var failed = false
@@ -169,6 +178,13 @@ internal class QuickSrNetUpscaler(
     private var maxFrameMs = 0.0
     private var inputBuffer: ByteBuffer? = null
     private var outputBuffer: ByteBuffer? = null
+    val gpuUnpack: Boolean get() = benchmarkVariant == QsnBenchmarkVariant.GPU_UNPACK
+    // Actual candidate is exposed only after a successful full frame AND upload.
+    private var executedVariant: QsnBenchmarkVariant? = null
+    val actualBenchmarkVariant: QsnBenchmarkVariant?
+        get() = executedVariant.takeIf { approved && !failed }
+    private fun failureStatus(default: String): String = if (benchmarkVariant != null)
+        "QuickSRNet benchmark unsupported: ${benchmarkVariant.name} ($default)" else default
 
     init {
         status("Preparing QuickSRNet NPU")
@@ -176,12 +192,13 @@ internal class QuickSrNetUpscaler(
         preparation.execute {
             if (synchronized(lock) { closed }) return@execute
             var created = 0L
+            var pendingProfile: File? = null
             try {
                 QuickSrNetNative.load(context.applicationContext, assets)
                 val arch = QnnRuntime.arch()
                 var backend = "NNAPI"
                 var tile = BASE_TILE
-                try {
+                if (benchmarkVariant == null) try {
                     created = QuickSrNetNative.create(assets.binary("upscaling_quicksrnet_model"))
                     check(created != 0L)
                 } catch (e: Exception) {
@@ -204,7 +221,41 @@ internal class QuickSrNetUpscaler(
                             check(it != 0L)
                         }
                     }
-                    if (tile == LARGE_TILE) {
+                    if (benchmarkVariant != null) {
+                        // Compare QNN against QNN: no NNAPI or 512 fallback can masquerade
+                        // as an experiment. Only the explicit BASELINE uses original setup.
+                        check(optimized) { "Benchmark requires the optimized baseline" }
+                        val variant = benchmarkVariant
+                        val height = if (variant == QsnBenchmarkVariant.RECT) RECT_HEIGHT else tile
+                        if (variant == QsnBenchmarkVariant.RECT) {
+                            check(tile == LARGE_TILE && size.height >= RECT_HEIGHT &&
+                                paddedPixels(size, LARGE_TILE, RECT_HEIGHT) < paddedPixels(size, tile)) {
+                                "Rectangular tile not beneficial or incompatible with input dimensions"
+                            }
+                        }
+                        if (variant == QsnBenchmarkVariant.BATCH) {
+                            check(tile == LARGE_TILE && tileCount(size, tile, tile) == 6L) {
+                                "Batch6 requires exactly six 648 tiles"
+                            }
+                        }
+                        val resource = when (variant) {
+                            QsnBenchmarkVariant.RECT -> "upscaling_quicksrnet_qnn_model_648x548"
+                            QsnBenchmarkVariant.BATCH -> "upscaling_quicksrnet_qnn_model_batch6_648"
+                            else -> if (tile == LARGE_TILE) "upscaling_quicksrnet_qnn_model_648" else "upscaling_quicksrnet_qnn_model"
+                        }
+                        val profile = if (variant.diagnostic) {
+                            File.createTempFile("elevate-qsn-profile-", ".csv", appContext.cacheDir).also {
+                                it.delete()
+                                pendingProfile = it
+                            }.absolutePath
+                        } else null
+                        Log.i(TAG, "QSN_CANDIDATE_START candidate=$variant tile=${tile}x$height model=$resource profile=$profile")
+                        created = if (variant == QsnBenchmarkVariant.BASELINE) createQnn(tile)
+                            else QuickSrNetNative.createQnnCandidate(assets.binary(resource), directory.absolutePath,
+                                arch, tile, height, variant.nativeId, profile)
+                        check(created != 0L) { "QNN candidate not initialized: $variant" }
+                        Log.i(TAG, "QSN_CANDIDATE_READY candidate=$variant tile=${tile}x$height")
+                    } else if (tile == LARGE_TILE) {
                         try {
                             created = createQnn(tile)
                         } catch (e: Exception) {
@@ -222,13 +273,16 @@ internal class QuickSrNetUpscaler(
                 val allocationStart = System.nanoTime()
                 if (synchronized(lock) { closed }) return@execute
                 val preparedInput = prepareBuffer(4)
-                val preparedOutput = prepareBuffer(16)
+                val preparedOutput = prepareBuffer(if (gpuUnpack) 12 else 16)
                 Log.i(TAG, "BUFFER_READY inputBytes=${preparedInput.capacity()} outputBytes=${preparedOutput.capacity()} allocationMs=${(System.nanoTime() - allocationStart) / 1_000_000.0}")
                 synchronized(lock) {
                     if (!closed) {
                         inputBuffer = preparedInput
                         outputBuffer = preparedOutput
                         handle = created
+                        executedVariant = benchmarkVariant
+                        profileFile = pendingProfile
+                        pendingProfile = null
                         created = 0
                         status("Processing first frame")
                     }
@@ -237,7 +291,7 @@ internal class QuickSrNetUpscaler(
                 synchronized(lock) {
                     if (!closed) {
                         failed = true
-                        status("QuickSRNet NPU unavailable")
+                        status(failureStatus("QuickSRNet NPU unavailable"))
                         Log.w(TAG, "INIT_FAILED", e)
                     }
                 }
@@ -245,7 +299,7 @@ internal class QuickSrNetUpscaler(
                 synchronized(lock) {
                     if (!closed) {
                         failed = true
-                        status("QuickSRNet memory unavailable")
+                        status(failureStatus("QuickSRNet memory unavailable"))
                         Log.w(TAG, "INIT_MEMORY_UNAVAILABLE", e)
                     }
                 }
@@ -253,12 +307,13 @@ internal class QuickSrNetUpscaler(
                 synchronized(lock) {
                     if (!closed) {
                         failed = true
-                        status("QuickSRNet NPU unavailable")
+                        status(failureStatus("QuickSRNet NPU unavailable"))
                         Log.w(TAG, "NATIVE_UNAVAILABLE", e)
                     }
                 }
             } finally {
                 if (created != 0L) QuickSrNetNative.destroy(created)
+                pendingProfile?.delete()
             }
         }
     }
@@ -286,7 +341,8 @@ internal class QuickSrNetUpscaler(
         val start = System.nanoTime()
         val result = synchronized(lock) {
             if (closed || handle == 0L) return false
-            QuickSrNetNative.process(handle, input(), output(), size.width, size.height)
+            if (gpuUnpack) QuickSrNetNative.processPacked(handle, input(), output(), size.width, size.height)
+            else QuickSrNetNative.process(handle, input(), output(), size.width, size.height)
         }
         val ms = (System.nanoTime() - start) / 1_000_000.0
         if (result != 0) {
@@ -304,7 +360,7 @@ internal class QuickSrNetUpscaler(
         if (!approved) {
             approved = true
             status("Active")
-            Log.i(TAG, "FIRST_FRAME_OK input=$size totalMs=$totalMs ptsUs=$presentationTimeUs")
+            Log.i(TAG, "FIRST_FRAME_OK input=$size candidate=$benchmarkVariant totalMs=$totalMs ptsUs=$presentationTimeUs")
         }
         // Include GPU readback, upload and draw submission, not merely NPU inference.
         frameCount++
@@ -319,10 +375,11 @@ internal class QuickSrNetUpscaler(
         if (failed) return
         failed = true
         Log.w(TAG, detail)
-        status(reason)
+        status(failureStatus(reason))
         synchronized(lock) {
             if (handle != 0L) QuickSrNetNative.destroy(handle)
             handle = 0L
+            exportProfile()
         }
         inputBuffer = null
         outputBuffer = null
@@ -333,21 +390,62 @@ internal class QuickSrNetUpscaler(
             closed = true
             if (handle != 0L) QuickSrNetNative.destroy(handle)
             handle = 0L
+            exportProfile()
         }
         inputBuffer = null
         outputBuffer = null
+    }
+
+    // QNN closes its CSV on session destruction. Export after teardown,
+    // off the playback/GL thread; no profiling write costs in timing candidates.
+    private fun exportProfile() {
+        val file = profileFile ?: return
+        profileFile = null
+        preparation.execute {
+            try {
+                require(file.isFile && file.length() > 0) { "QNN profile CSV missing" }
+                val folder = "${Environment.DIRECTORY_DOWNLOADS}/Elevate/Benchmarks"
+                val name = "Elevate_QSN_PROFILE_${System.currentTimeMillis()}.csv"
+                val resolver = appContext.contentResolver
+                val values = ContentValues().apply {
+                    put(MediaStore.MediaColumns.DISPLAY_NAME, name)
+                    put(MediaStore.MediaColumns.MIME_TYPE, "text/csv")
+                    put(MediaStore.MediaColumns.RELATIVE_PATH, folder)
+                    put(MediaStore.MediaColumns.IS_PENDING, 1)
+                }
+                val uri = requireNotNull(resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values))
+                try {
+                    requireNotNull(resolver.openOutputStream(uri)).use { output ->
+                        file.inputStream().use { it.copyTo(output) }
+                    }
+                    check(resolver.update(uri, ContentValues().apply {
+                        put(MediaStore.MediaColumns.IS_PENDING, 0)
+                    }, null, null) == 1)
+                } catch (failure: Exception) {
+                    runCatching { resolver.delete(uri, null, null) }
+                    throw failure
+                }
+                Log.i(TAG, "QSN_PROFILE_SAVED location=$folder/$name bytes=${file.length()}")
+            } catch (failure: Exception) {
+                Log.w(TAG, "QSN_PROFILE_UNAVAILABLE reason=${failure.message}")
+            } finally { file.delete() }
+        }
     }
 
     companion object {
         private const val TAG = "ElevateQuickSRNet"
         private const val BASE_TILE = 512
         private const val LARGE_TILE = 648
+        private const val RECT_HEIGHT = 548
         private const val CONTEXT = 4
-        private fun paddedPixels(size: UpscalingSize, tile: Int): Long {
-            val core = tile - 2 * CONTEXT
-            return ((size.width.toLong() + core - 1) / core) *
-                ((size.height.toLong() + core - 1) / core) * tile * tile
+        private fun tileCount(size: UpscalingSize, width: Int, height: Int): Long {
+            val coreW = width - 2 * CONTEXT
+            val coreH = height - 2 * CONTEXT
+            return ((size.width.toLong() + coreW - 1) / coreW) *
+                ((size.height.toLong() + coreH - 1) / coreH)
         }
+        private fun paddedPixels(size: UpscalingSize, tile: Int, height: Int = tile): Long =
+            tileCount(size, tile, height) * tile * height
 
         internal fun selectQnnTile(size: UpscalingSize, optimized: Boolean): Int {
             // Retain the true source edge for both tile sizes. A dimension smaller
@@ -360,3 +458,4 @@ internal class QuickSrNetUpscaler(
         }
     }
 }
+

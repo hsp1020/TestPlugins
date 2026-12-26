@@ -323,6 +323,9 @@ internal class UpscalingController(private val application: Application, private
             val quality = nativeParts() ?: return
             val benchmark = nativeParts() ?: return
             val automatic = nativeParts() ?: return
+            val qsn = nativeParts() ?: return
+            qsn.buttons.drop(1).forEach(qsn.row::removeView)
+            val qsnButton = qsn.buttons.first()
             automatic.row.removeView(automatic.buttons[2])
             val capture = nativeParts() ?: return
             capture.row.removeView(capture.buttons[2])
@@ -334,7 +337,7 @@ internal class UpscalingController(private val application: Application, private
             val titleBottomMargin = (title.layoutParams as LinearLayout.LayoutParams).bottomMargin
             val methodRows = methodParts.map { it.row }
             val modeRows = modeParts.map { it.row }
-            val rows = methodRows + modeRows + quality.row + benchmark.row + capture.row + automatic.row
+            val rows = methodRows + modeRows + quality.row + benchmark.row + capture.row + automatic.row + qsn.row
             val benchmarkTitle = benchmark.label
             benchmark.row.removeView(benchmark.buttons[2])
             val benchmarkButtons = benchmark.buttons.take(2)
@@ -342,7 +345,7 @@ internal class UpscalingController(private val application: Application, private
             val captureButtons = capture.buttons.take(2)
             val methods = methodParts.flatMap { it.buttons }
             val modes = modeParts.flatMap { it.buttons }
-            val allButtons = methods + modes + quality.buttons + benchmarkButtons + captureButtons + automaticButtons
+            val allButtons = methods + modes + quality.buttons + benchmarkButtons + captureButtons + automaticButtons + qsnButton
             val buttonParams = allButtons.associateWith { LinearLayout.LayoutParams(it.layoutParams as LinearLayout.LayoutParams) }
             val rowParams = rows.associateWith { LinearLayout.LayoutParams(it.layoutParams as LinearLayout.LayoutParams) }
             val methodButtons = UpscalingMethod.entries.zip(methods).toMap()
@@ -366,6 +369,7 @@ internal class UpscalingController(private val application: Application, private
             body.addView(benchmark.row)
             body.addView(capture.row)
             body.addView(automatic.row)
+            body.addView(qsn.row)
 
             fun arrange(compact: Boolean) {
                 fun pack(groupRows: List<LinearLayout>, buttons: List<MaterialButton>, columns: Int) {
@@ -404,7 +408,7 @@ internal class UpscalingController(private val application: Application, private
                 modeInfo.visibility = if (anime) View.VISIBLE else View.GONE
                 rows.forEach { row ->
                     row.visibility = if (row.childCount > 0 && (row in methodRows || (anime && row !== benchmark.row) ||
-                        (row === benchmark.row && selected.method.hasOptimizedVariant) || row === capture.row || row === automatic.row)) View.VISIBLE else View.GONE
+                        (row === benchmark.row && selected.method.hasOptimizedVariant) || row === capture.row || row === automatic.row || row === qsn.row)) View.VISIBLE else View.GONE
                 }
                 val actual = bridge?.actualChoice?.takeIf { it.method == selected.method }
                 val actualText = if (actual != null && actual.variant != selected.variant) " → ${actual.variant}" else ""
@@ -422,6 +426,7 @@ internal class UpscalingController(private val application: Application, private
                 automaticButtons[1].text = "Optimized Benchmark"
                 automaticButtons[0].isEnabled = benchmarking || canAdjustAnime4K
                 automaticButtons[1].isEnabled = !benchmarking && canAdjustAnime4K
+                qsnButton.isEnabled = !benchmarking && canAdjustAnime4K
                 val capturable = !benchmarking && canAdjustAnime4K && (status == "Active" || status == "No upscale needed" || status == "Disabled for this video") && actual != null && bridge?.captureBusy == false
                 captureButtons[0].isEnabled = capturable
                 captureButtons[1].isEnabled = capturable && bridge?.capturedPtsUs != null
@@ -469,6 +474,10 @@ internal class UpscalingController(private val application: Application, private
             }
             preset(automaticButtons[1], "Optimized Benchmark") {
                 if (bridge?.startBenchmark(true) == true) dialog?.dismiss()
+                else Toast.makeText(act, "Benchmark needs seekable SDR video with at least 25 seconds", Toast.LENGTH_LONG).show()
+            }
+            preset(qsnButton, "QuickSRNet Benchmark") {
+                if (bridge?.startQuickSrNetBenchmark() == true) dialog?.dismiss()
                 else Toast.makeText(act, "Benchmark needs seekable SDR video with at least 25 seconds", Toast.LENGTH_LONG).show()
             }
             preset(captureButtons[0], "Capture PNG") {
