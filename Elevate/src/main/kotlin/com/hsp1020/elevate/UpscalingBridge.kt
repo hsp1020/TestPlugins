@@ -132,13 +132,18 @@ internal class UpscalingBridge(
     }
     private val captureEpoch = AtomicLong()
     val capturedPtsUs: Long? get() = capture.lastPtsUs
+    val capturedPositionMs: Long? get() = capture.lastPositionMs
     val captureBusy: Boolean get() = capture.busy
     val actualChoice: UpscalingChoice? get() = outputSeries.get()?.takeIf { it.generation == effectGeneration }?.choice
 
     fun requestCapture(samePts: Boolean): Boolean {
         val series = outputSeries.get()?.takeIf { it.generation == effectGeneration } ?: return false
         if (!live.get() || !installed.get() || !series.ready || !benchmarkReady(state.get())) return false
-        return capture.request(series.generation, requested.get(), samePts)
+        // Display-only approximation for finding the frame again. Exact matching
+        // continues to use the signed GL presentation timestamp.
+        val positionMs = if (android.os.Looper.myLooper() == player.applicationLooper)
+            player.currentPosition.takeIf { it >= 0 } else null
+        return capture.request(series.generation, requested.get(), samePts, positionMs)
     }
     private val acceptedInputs = AtomicLong()
     private val refusedAttempts = AtomicLong()

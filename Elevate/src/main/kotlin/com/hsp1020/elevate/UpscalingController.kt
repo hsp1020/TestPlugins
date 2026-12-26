@@ -409,7 +409,10 @@ internal class UpscalingController(private val application: Application, private
                 val actual = bridge?.actualChoice?.takeIf { it.method == selected.method }
                 val actualText = if (actual != null && actual.variant != selected.variant) " → ${actual.variant}" else ""
                 benchmarkTitle.text = "Benchmark: ${selected.variant}$actualText" +
-                    (bridge?.capturedPtsUs?.let { " · PTS $it µs" } ?: "")
+                    (bridge?.capturedPositionMs?.let { ms ->
+                        val seconds = ms / 1000
+                        " · ~%02d:%02d:%02d".format(java.util.Locale.ROOT, seconds / 3600, seconds / 60 % 60, seconds % 60)
+                    } ?: bridge?.capturedPtsUs?.let { " · PTS $it µs" } ?: "")
                 benchmarkButtons.values.forEach { it.isEnabled = canAdjustAnime4K }
                 val capturable = canAdjustAnime4K && (status == "Active" || status == "No upscale needed" || status == "Disabled for this video") && actual != null && bridge?.captureBusy == false
                 captureButtons[0].isEnabled = capturable

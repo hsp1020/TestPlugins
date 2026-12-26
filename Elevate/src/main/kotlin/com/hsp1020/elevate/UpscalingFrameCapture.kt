@@ -14,29 +14,33 @@ import android.widget.Toast
 import java.io.File
 import java.nio.ByteBuffer
 import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
 /** Explicit diagnostic action, never a frame sampler. Read exactly one final FBO,
  * and encode/write the PNG away from the Media3 GL and application threads. */
 internal class UpscalingFrameCapture(private val context: Context, private val changed: () -> Unit) {
-    private class Request(val generation: Long, val choice: UpscalingChoice, val targetPtsUs: Long?) {
+    private data class CapturePoint(val ptsUs: Long, val positionMs: Long?)
+    private class Request(val generation: Long, val choice: UpscalingChoice, val targetPtsUs: Long?, val positionMs: Long?) {
         val claimed = AtomicBoolean(false)
         val armedAtNs = System.nanoTime()
     }
 
     private val pending = AtomicReference<Request?>(null)
-    private val savedPtsUs = AtomicLong(-1L)
+    // Media3 frame time is relative to the renderer start position; seeking before it
+    // legitimately yields a negative PTS. Only null denotes an unsaved frame.
+    private val savedPoint = AtomicReference<CapturePoint?>(null)
     private val main = Handler(Looper.getMainLooper())
-    val lastPtsUs: Long? get() = savedPtsUs.get().takeIf { it >= 0 }
+    val lastPtsUs: Long? get() = savedPoint.get()?.ptsUs
+    val lastPositionMs: Long? get() = savedPoint.get()?.positionMs
     val busy: Boolean get() = pending.get() != null
 
-    fun request(generation: Long, choice: UpscalingChoice, samePts: Boolean): Boolean {
-        val target = if (samePts) lastPtsUs ?: return false else null
-        val request = Request(generation, choice, target)
+    fun request(generation: Long, choice: UpscalingChoice, samePts: Boolean, positionMs: Long?): Boolean {
+        val previous = if (samePts) savedPoint.get() ?: return false else null
+        val target = previous?.ptsUs
+        val request = Request(generation, choice, target, if (samePts) previous?.positionMs else positionMs)
         if (!pending.compareAndSet(null, request)) return false
-        Log.i(TAG, "CAPTURE_ARM generation=$generation method=${choice.method} variant=${choice.variant} targetPtsUs=${target ?: "next"}")
-        message(if (target == null) "Capturing next frame" else "Waiting for exact PTS $target")
+        Log.i(TAG, "CAPTURE_ARM generation=$generation method=${choice.method} variant=${choice.variant} targetPtsUs=${target ?: "next"} approximatePositionMs=${request.positionMs ?: "unknown"}")
+        message(if (target == null) "Capturing next frame" else "Waiting for exact frame at ${request.positionMs?.let { formatPosition(it) } ?: "PTS $target"}")
         // One-shot request timeout, not a playback sampler or polling loop.
         main.postDelayed({
             if (pending.get() === request && request.claimed.compareAndSet(false, true)) {
@@ -62,7 +66,7 @@ internal class UpscalingFrameCapture(private val context: Context, private val c
         if (target != null && ptsUs != target) {
             if (ptsUs > target || System.nanoTime() - request.armedAtNs > 15_000_000_000L) {
                 if (request.claimed.compareAndSet(false, true)) finish(request,
-                    "Exact frame missed: seek before $target µs, then try again",
+                    "Exact frame missed: seek before ${request.positionMs?.let { formatPosition(it) } ?: "PTS $target µs"}, then try again",
                     "CAPTURE_MISS targetPtsUs=$target receivedPtsUs=$ptsUs generation=$generation")
             }
             return false
@@ -98,8 +102,8 @@ internal class UpscalingFrameCapture(private val context: Context, private val c
                         }
                         writePng(bitmap, fileName)
                     } finally { bitmap.recycle() }
-                    savedPtsUs.set(ptsUs)
-                    finish(request, "Saved $fileName", "CAPTURE_END generation=$generation method=${actual.method} variant=${actual.variant} ptsUs=$ptsUs location=$location")
+                    savedPoint.set(CapturePoint(ptsUs, request.positionMs))
+                    finish(request, "Saved $fileName", "CAPTURE_END generation=$generation method=${actual.method} variant=${actual.variant} ptsUs=$ptsUs approximatePositionMs=${request.positionMs ?: "unknown"} location=$location")
                 } catch (failure: Exception) {
                     finish(request, "Unable to save capture", "CAPTURE_ERROR generation=$generation reason=${failure.javaClass.simpleName}")
                 } catch (_: OutOfMemoryError) {
@@ -159,6 +163,11 @@ internal class UpscalingFrameCapture(private val context: Context, private val c
             Toast.makeText(context, notice, Toast.LENGTH_LONG).show()
             changed()
         }
+    }
+
+    private fun formatPosition(ms: Long): String {
+        val seconds = ms / 1000
+        return "%02d:%02d:%02d".format(java.util.Locale.ROOT, seconds / 3600, seconds / 60 % 60, seconds % 60)
     }
 
     private companion object {
