@@ -45,7 +45,7 @@ internal class UpscalingController(private val application: Application, private
     private fun choice(): UpscalingChoice {
         val saved = prefs.getString("UPSCALING_METHOD", "ANIME4K") ?: "ANIME4K"
         val method = runCatching { UpscalingMethod.valueOf(if (saved == "SPAN") "QUICKSRNET" else saved) }
-            .getOrDefault(UpscalingMethod.ANIME4K).takeUnless { it == UpscalingMethod.NONE } ?: UpscalingMethod.ANIME4K
+            .getOrDefault(UpscalingMethod.ANIME4K)
         val mode = runCatching { Anime4KMode.valueOf(prefs.getString("UPSCALING_ANIME4K_MODE", "A") ?: "A") }.getOrDefault(Anime4KMode.A)
         val quality = runCatching { Anime4KQuality.valueOf(prefs.getString("UPSCALING_ANIME4K_QUALITY", "FAST") ?: "FAST") }.getOrDefault(Anime4KQuality.FAST)
         return UpscalingChoice(method, mode, quality)
@@ -55,7 +55,7 @@ internal class UpscalingController(private val application: Application, private
         prefs.edit().putString("UPSCALING_METHOD", choice.method.name)
             .putString("UPSCALING_ANIME4K_MODE", choice.mode.name)
             .putString("UPSCALING_ANIME4K_QUALITY", choice.quality.name).apply()
-        sessions.values.forEach { it.bridge?.change(it.effectiveChoice()) }
+        sessions.values.forEach { it.bridge?.change(choice) }
     }
 
     private val nativeSettings = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
@@ -117,17 +117,6 @@ internal class UpscalingController(private val application: Application, private
         private var nextLeft = View.NO_ID
         private var dialog: AlertDialog? = null
         private var dialogRefresh: (() -> Unit)? = null
-        private var disabledForVideo = false
-        private var hadPlayer = false
-
-        fun effectiveChoice(): UpscalingChoice = choice().let { if (disabledForVideo) it.copy(method = UpscalingMethod.NONE) else it }
-        private fun selectMethod(method: UpscalingMethod) {
-            disabledForVideo = method == UpscalingMethod.NONE
-            if (disabledForVideo) {
-                Log.i("ElevateUpscaling", "VIDEO_PRESET_NONE")
-                bridge?.change(effectiveChoice())
-            } else select(choice().copy(method = method))
-        }
 
         fun bind() {
             val host = ElevatePlayerCallbacks.hostOf(fragment)
@@ -141,10 +130,6 @@ internal class UpscalingController(private val application: Application, private
                             hasNativeDimensions = false
                             awaitingChangedDimensions = false
                             currentPlayer = p
-                            if (p != null) {
-                                if (hadPlayer) disabledForVideo = false
-                                hadPlayer = true
-                            }
                             if (p != null && !nativeFallback && running) {
                                 try {
                                     Log.i("ElevateUpscaling", "PLAYER_UPDATED fragment=${fragment.javaClass.simpleName}")
@@ -152,7 +137,7 @@ internal class UpscalingController(private val application: Application, private
                                     val display = UpscalingSize(surface?.width ?: 0, surface?.height ?: 0)
                                     if (UpscalingBridge.supportedRuntime()) {
                                         bridge = UpscalingBridge(root.context.applicationContext, resources,
-                                            assets, p, effectiveChoice(), display, { size ->
+                                            assets, p, choice(), display, { size ->
                                             if (currentPlayer === p) repairChangedDimensions(size)
                                         }, {
                                             if (currentPlayer === p) dialogRefresh?.invoke()
@@ -307,7 +292,7 @@ internal class UpscalingController(private val application: Application, private
         private fun showDialog() {
             val act = fragment.activity ?: return
             if (dialog?.isShowing == true) return
-            Log.i("ElevateUpscaling", "DIALOG_OPEN method=${effectiveChoice().method}")
+            Log.i("ElevateUpscaling", "DIALOG_OPEN method=${choice().method}")
             // Every control is inflated from the host's existing speed dialog.
             data class NativeParts(val root: LinearLayout, val label: TextView, val row: LinearLayout,
                                    val buttons: List<MaterialButton>)
@@ -421,14 +406,14 @@ internal class UpscalingController(private val application: Application, private
                 val canAdjustAnime4K = !nativeFallback && current != null &&
                     (current.attached || status == "Preparing") &&
                     !status.startsWith("FORMAT_UNSUPPORTED") && status != "HDR bypass" && status != "GLES3 unavailable"
-                render(effectiveChoice(), status, true, canAdjustAnime4K)
+                render(choice(), status, true, canAdjustAnime4K)
             }
             fun preset(button: MaterialButton, text: String, action: () -> Unit) {
                 button.id = View.generateViewId()
                 button.text = text
                 button.setOnClickListener { action(); refresh() }
             }
-            methodButtons.forEach { (method, button) -> preset(button, method.label) { selectMethod(method) } }
+            methodButtons.forEach { (method, button) -> preset(button, method.label) { select(choice().copy(method = method)) } }
             Anime4KMode.entries.zip(modes).forEach { (mode, button) -> preset(button, mode.label) { select(choice().copy(mode = mode)) } }
             Anime4KQuality.entries.zip(quality.buttons).forEach { (q, button) -> preset(button, q.label) { select(choice().copy(quality = q)) } }
 
@@ -539,8 +524,8 @@ internal class UpscalingController(private val application: Application, private
                     window.attributes = params
                 }
             }
-            Log.i("ElevateUpscaling", "DIALOG_SHOWN method=${effectiveChoice().method}")
-            methodButtons[effectiveChoice().method]?.requestFocus()
+            Log.i("ElevateUpscaling", "DIALOG_SHOWN method=${choice().method}")
+            methodButtons[choice().method]?.requestFocus()
         }
 
         private fun removeButton() {
