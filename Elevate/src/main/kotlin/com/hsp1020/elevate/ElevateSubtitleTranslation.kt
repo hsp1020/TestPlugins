@@ -86,9 +86,6 @@ internal object ElevateSubtitleTranslation {
         }
         if (sub.origin == SubtitleOrigin.EMBEDDED_IN_VIDEO)
             return EmbeddedTextSession.supports(sub, player)
-        // Embedded TTML extraction yields text cues; standalone TTML XML needs
-        // a structure-preserving translation parser and is not offered yet.
-        if (sub.mimeType.orEmpty().substringBefore(';').trim().equals(SubtitleFormat.TTML.mimeType, true)) return false
         if (ElevateSubtitleCacheHook.isEmbedded(sub.url))
             return ElevateSubtitleCacheHook.embeddedEnabled(context)
         if (ElevateSubtitleCacheHook.isAnissia(sub.url))
@@ -217,6 +214,8 @@ internal object ElevateSubtitleTranslation {
     }
 
     internal fun readSourceText(context: Context, bytes: ByteArray, embeddedSource: Boolean): String {
+        // XML declares its own encoding and uses the shared text-node adapter.
+        if (SubtitleFormat.detect(bytes) == SubtitleFormat.TTML) return TtmlSubtitleDocument.decode(bytes)
         // Matroska text is UTF-8; do not apply the user's external-file encoding override.
         if (embeddedSource) return checkedText(bytes)
         ElevateSami.convert(bytes)?.let { return it.toString(Charsets.UTF_8) }
@@ -243,7 +242,7 @@ internal object ElevateSubtitleTranslation {
 
     private fun name(lang: String) = SubtitleHelper.fromTagToEnglishLanguageName(lang) ?: lang
     private val translatableFormats = setOf(SubtitleFormat.SRT, SubtitleFormat.VTT,
-        SubtitleFormat.ASS, SubtitleFormat.SSA)
+        SubtitleFormat.ASS, SubtitleFormat.SSA, SubtitleFormat.TTML)
     internal fun isTranslationFileName(name: String, partial: Boolean = false): Boolean {
         val stem = name.substringBeforeLast('.', "")
         val key = if (partial) stem.removeSuffix("-partial") else stem

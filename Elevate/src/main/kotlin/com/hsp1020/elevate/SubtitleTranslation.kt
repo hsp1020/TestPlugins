@@ -69,7 +69,8 @@ internal object SubtitleTranslation {
     private data class Protected(val value: String, val optionalBreak: Boolean)
     private data class Cue(val id: Int, val first: Int, val last: Int, val prefix: String,
                            val text: String, val tokenStart: Int, val tags: List<Protected>,
-                           val fixedHead: String, val fixedTail: String, val fixedPerLine: Boolean) {
+                           val fixedHead: String, val fixedTail: String, val fixedPerLine: Boolean,
+                           val validateFormat: ((String) -> Boolean)? = null) {
         fun marker(index: Int) = "[T${tokenStart + index}]"
 
         fun restore(raw: String, onReject: ((String) -> Unit)? = null): String? {
@@ -132,15 +133,17 @@ internal object SubtitleTranslation {
             if (normalized.count { it == '\n' } > last - first) return reject("line-count")
             if (normalized.lines().any(String::isBlank)) return reject("blank-line")
             val dialogue = text.takeWhile { it.isWhitespace() } + normalized + text.takeLastWhile { it.isWhitespace() }
-            return if (fixedPerLine) dialogue.split('\n').joinToString("\n") { fixedHead + it + fixedTail }
+            val restoredText = if (fixedPerLine) dialogue.split('\n').joinToString("\n") { fixedHead + it + fixedTail }
                 else fixedHead + dialogue + fixedTail
+            return restoredText.takeIf { validateFormat?.invoke(it) != false } ?: reject("format-boundary")
         }
     }
 
-    private fun parse(lines: List<String>): List<Cue> {
+    private fun parse(lines: List<String>, ttml: TtmlSubtitleDocument? = null): List<Cue> {
         val cues = ArrayList<Cue>()
         var nextToken = 0
-        fun add(first: Int, last: Int, prefix: String, raw: String, ass: Boolean) {
+        fun add(first: Int, last: Int, prefix: String, raw: String, ass: Boolean,
+                validateFormat: ((String) -> Boolean)? = null) {
             // Keep the existing drawing-aware ASS path. SRT/VTT visual wrappers
             // covering the whole dialogue can be restored locally as well.
             val fixed = ass && !drawing.containsMatchIn(raw)
@@ -179,9 +182,11 @@ internal object SubtitleTranslation {
                 } else append(body.substring(start))
             }
             if (token.replace(masked, "").any { it.isLetterOrDigit() })
-                cues.add(Cue(cues.size, first, last, prefix, masked, tokenStart, tags, head, tail, style?.perLine == true))
+                cues.add(Cue(cues.size, first, last, prefix, masked, tokenStart, tags, head, tail, style?.perLine == true, validateFormat))
         }
-        if (lines.any { it.trim().equals("[Events]", true) } && lines.any { it.trimStart().startsWith("Dialogue:", true) }) {
+        if (ttml != null) {
+            for ((i, line) in lines.withIndex()) add(i, i, "", line, false) { ttml.valid(i, it) }
+        } else if (lines.any { it.trim().equals("[Events]", true) } && lines.any { it.trimStart().startsWith("Dialogue:", true) }) {
             var events = false
             var fields = 10
             for ((i, line) in lines.withIndex()) {
@@ -660,29 +665,44 @@ internal object SubtitleTranslation {
         return result
     }
 
-    private fun render(lines: List<String>, cues: List<Cue>, values: Array<String?>, separator: String): String = buildList<String> {
-        var start = 0
-        for (cue in cues) {
-            // Replace the entire cue body, not its old line slots. A missing
-            // visual newline must not leave an untranslated line behind.
-            val value = values[cue.id] ?: continue
-            addAll(lines.subList(start, cue.first))
-            val replacement = value.split('\n')
-            add(cue.prefix + replacement.first())
-            addAll(replacement.drop(1))
-            start = cue.last + 1
-        }
-        addAll(lines.subList(start, lines.size))
-    }.joinToString(separator)
+    private data class ParsedSubtitle(
+        val lines: List<String>, val cues: List<Cue>, val separator: String, val ttml: TtmlSubtitleDocument?
+    )
+
+    private fun parseDocument(source: String): ParsedSubtitle {
+        val ttml = if (SubtitleFormat.detect(source) == SubtitleFormat.TTML) TtmlSubtitleDocument.parse(source) else null
+        val lines = ttml?.translationLines ?: source.lines()
+        val separator = if ("\r\n" in source) "\r\n" else "\n"
+        return ParsedSubtitle(lines, parse(lines, ttml), separator, ttml)
+    }
+
+    private fun render(lines: List<String>, cues: List<Cue>, values: Array<String?>, separator: String,
+                       ttml: TtmlSubtitleDocument? = null): String {
+        if (ttml != null) return ttml.render(cues.mapNotNull { cue ->
+            values[cue.id]?.let { cue.first to it }
+        }.toMap())
+        return buildList<String> {
+            var start = 0
+            for (cue in cues) {
+                // Replace the entire cue body, not its old line slots. A missing
+                // visual newline must not leave an untranslated line behind.
+                val value = values[cue.id] ?: continue
+                addAll(lines.subList(start, cue.first))
+                val replacement = value.split('\n')
+                add(cue.prefix + replacement.first())
+                addAll(replacement.drop(1))
+                start = cue.last + 1
+            }
+            addAll(lines.subList(start, lines.size))
+        }.joinToString(separator)
+    }
 
     // Non-streaming engines share parsing, protected-marker restoration and
     // timeline rendering; failed cues retain their original dialogue.
     suspend fun translateBatched(source: String, target: String, sourceLang: String,
                                  engine: TranslationEngine, translator: ElevateTranslation,
                                  previewEnabled: () -> Boolean, preview: (String) -> Unit): Result {
-        val lines = source.lines()
-        val separator = if ("\r\n" in source) "\r\n" else "\n"
-        val cues = parse(lines)
+        val (lines, cues, separator, ttml) = parseDocument(source)
         val values = arrayOfNulls<String>(cues.size)
         val auto = engine == TranslationEngine.Auto
         val base = Locale.forLanguageTag(sourceLang.replace('_', '-')).language
@@ -799,28 +819,26 @@ internal object SubtitleTranslation {
             val interval = if (cues.size >= 1000 || source.length >= 200_000) 1_000_000_000L else 500_000_000L
             if (previewEnabled() && now - lastPreview >= interval && values.any { it != null }) {
                 lastPreview = now
-                preview(render(lines, cues, values, separator))
+                preview(render(lines, cues, values, separator, ttml))
             }
         }
         val translated = values.count { it != null }
         check(translated > 0) { "No validated subtitle cues" }
         SubtitleDiagnostics.log("BATCH_TRANSLATION_FINAL",
             "id=$trace engine=${run.engine} translated=$translated total=${cues.size} failed=${cues.size - translated}")
-        return Result(render(lines, cues, values, separator), translated, cues.size)
+        return Result(render(lines, cues, values, separator, ttml), translated, cues.size)
     }
 
     suspend fun translate(source: String, target: String,
                           promptContext: String, sourceLang: String, previewEnabled: () -> Boolean,
                           preview: (String) -> Unit, engine: TranslationEngine, parallelism: Int,
                           request: suspend (JSONObject, Stream) -> Unit): Result {
-        val lines = source.lines()
-        val separator = if ("\r\n" in source) "\r\n" else "\n"
-        val cues = parse(lines)
+        val (lines, cues, separator, ttml) = parseDocument(source)
         val values = arrayOfNulls<String>(cues.size)
         // SSE callbacks run on different OkHttp threads. Serialize only the shared
         // preview state, not HTTP requests or per-batch JSON decoding.
         val previewLock = Any()
-        fun render(): String = render(lines, cues, values, separator)
+        fun render(): String = render(lines, cues, values, separator, ttml)
         var lastPreview: Long? = null
         val differentLanguage = differentTranslationLanguage(sourceLang, target)
         val previewInterval = if (cues.size >= 1000 || source.length >= 200_000) 1_000_000_000L else 500_000_000L

@@ -17,6 +17,8 @@ import okhttp3.Response
 import okhttp3.ResponseBody.Companion.toResponseBody
 import okhttp3.ResponseBody.Companion.asResponseBody
 import okhttp3.MediaType.Companion.toMediaType
+import okio.buffer
+import okio.source
 import java.io.File
 import java.io.RandomAccessFile
 import java.io.IOException
@@ -295,7 +297,7 @@ internal object ElevateSubtitleDownloads {
             .header("Content-Length", file.length().toString())
             .header("Content-Type", mime)
             .body(if (request.method == "HEAD") ByteArray(0).toResponseBody()
-                else file.asResponseBody(mime.toMediaType())).build()
+                else file.source().buffer().asResponseBody(mime.toMediaType(), file.length())).build()
     }
 
     fun start(ctx: Context) {
