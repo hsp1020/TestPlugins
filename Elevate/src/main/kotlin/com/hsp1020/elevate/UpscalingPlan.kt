@@ -26,12 +26,31 @@ internal enum class UpscalingMethod(val label: String, val description: String) 
     QUICKSRNET("QuickSRNet", "Experimental · Mobile AI upscaling for sharper images using the device’s supported NPU. Requires supported NPU hardware."),
     ANIME4K("Anime4K", "Variable · Restores anime line art and reduces blur and compression artifacts. GPU load varies by mode and quality.")
 }
-internal enum class UpscalingVariant { ORIGINAL, OPTIMIZED, CLAMP }
+internal enum class UpscalingVariant { ORIGINAL, OPTIMIZED, EXPERIMENTAL, SECONDARY }
+internal val UpscalingMethod.hasOptimizedVariant: Boolean
+    get() = this == UpscalingMethod.BICUBIC || this == UpscalingMethod.SGSR ||
+        this == UpscalingMethod.FSR || this == UpscalingMethod.FSRCNNX || this == UpscalingMethod.QUICKSRNET
+internal val UpscalingMethod.hasExperimentalVariant: Boolean
+    get() = this == UpscalingMethod.EWA || this == UpscalingMethod.RAVU ||
+        this == UpscalingMethod.FSRCNNX || this == UpscalingMethod.ANIME4K
+internal val UpscalingMethod.hasSecondaryVariant: Boolean get() = this == UpscalingMethod.RAVU
+internal val UpscalingMethod.defaultVariant: UpscalingVariant
+    get() = if (hasOptimizedVariant) UpscalingVariant.OPTIMIZED else UpscalingVariant.ORIGINAL
+internal fun UpscalingMethod.resolveVariant(variant: UpscalingVariant): UpscalingVariant = when (variant) {
+    UpscalingVariant.ORIGINAL -> UpscalingVariant.ORIGINAL
+    UpscalingVariant.OPTIMIZED -> defaultVariant
+    UpscalingVariant.EXPERIMENTAL -> if (hasExperimentalVariant) variant else defaultVariant
+    UpscalingVariant.SECONDARY -> if (hasSecondaryVariant) variant else defaultVariant
+}
+internal fun UpscalingMethod.benchmarkVariant(optimized: Boolean): UpscalingVariant =
+    if (!optimized) UpscalingVariant.ORIGINAL
+    else if (hasExperimentalVariant) UpscalingVariant.EXPERIMENTAL
+    else defaultVariant
 internal data class UpscalingChoice(
     val method: UpscalingMethod,
     val mode: Anime4KMode,
     val quality: Anime4KQuality,
-    val variant: UpscalingVariant = UpscalingVariant.OPTIMIZED,
+    val variant: UpscalingVariant = method.defaultVariant,
 )
 internal data class UpscalingSize(val width: Int, val height: Int) {
     val valid get() = width > 0 && height > 0

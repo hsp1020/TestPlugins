@@ -131,12 +131,23 @@ internal class UpscalingBridge(
         if (live.get()) onStatusChanged()
     }
     private val captureEpoch = AtomicLong()
+    private val benchmark = UpscalingBenchmark(player, appHandler, ::change, capture,
+        changed = { if (live.get()) onStatusChanged() },
+        notice = { android.widget.Toast.makeText(hostContext, it, android.widget.Toast.LENGTH_LONG).show() },
+        onCaptureRead = { captureEpoch.incrementAndGet() })
+
+    val benchmarkRunning: Boolean get() = benchmark.running
+    val benchmarkStatus: String get() = benchmark.status
+    fun startBenchmark(optimized: Boolean): Boolean =
+        live.get() && installed.get() && benchmarkReady(state.get()) && benchmark.start(optimized, requested.get())
+    fun cancelBenchmark(reason: String) { benchmark.cancel(reason) }
     val capturedPtsUs: Long? get() = capture.lastPtsUs
     val capturedPositionMs: Long? get() = capture.lastPositionMs
     val captureBusy: Boolean get() = capture.busy
     val actualChoice: UpscalingChoice? get() = outputSeries.get()?.takeIf { it.generation == effectGeneration }?.choice
 
     fun requestCapture(samePts: Boolean): Boolean {
+        if (benchmark.running) return false
         val series = outputSeries.get()?.takeIf { it.generation == effectGeneration } ?: return false
         if (!live.get() || !installed.get() || !series.ready || !benchmarkReady(state.get())) return false
         // Display-only approximation for finding the frame again. Exact matching
@@ -378,6 +389,7 @@ internal class UpscalingBridge(
                             Log.i(TAG, "SINK_RELEASE")
                             appHandler.removeCallbacks(startupWatchdog)
                             live.set(false)
+                            appHandler.post { benchmark.cancel("sink released", restorePosition = false) }
                             capture.cancelPending("sink released")
                             installed.set(false)
                             pending.set(false)
@@ -496,6 +508,7 @@ internal class UpscalingBridge(
                     Log.i(TAG, "OUTPUT_SERIES generation=$generation method=${actualChoice.method} mode=${actualChoice.mode} quality=${actualChoice.quality} variant=${actualChoice.variant} requestedVariant=${choice.variant} ready=$ready ptsUs=$ptsUs output=${actualSize.width}x${actualSize.height}")
                     appHandler.post { if (live.get() && generation == effectGeneration) onStatusChanged() }
                 }
+                benchmark.onFrame(actualSize, ptsUs, generation, actualChoice, choice, outputStatus)
                 if (ready) {
                     if (capture.onFrame(actualSize, ptsUs, generation, actualChoice)) captureEpoch.incrementAndGet()
                 } else if (capture.busy) capture.cancelPending("upscaler warming up")
@@ -527,6 +540,7 @@ internal class UpscalingBridge(
 
     fun stop() {
         if (!live.compareAndSet(true, false)) return
+        benchmark.abandon("player closed")
         capture.cancelPending("player closed")
         appHandler.removeCallbacks(startupWatchdog)
         // Renderer owns and releases the graph. Re-registering effects while an

@@ -43,10 +43,7 @@ internal class UpscalingController(private val application: Application, private
     private val sessions = linkedMapOf<GeneratorPlayer, Session>()
     private var running = false
     // Diagnostic selection is intentionally process-local, not a preference.
-    private var benchmarkVariant = UpscalingVariant.OPTIMIZED
-
-    private fun normalizedVariant(method: UpscalingMethod, variant: UpscalingVariant): UpscalingVariant =
-        if (method != UpscalingMethod.ANIME4K && variant == UpscalingVariant.CLAMP) UpscalingVariant.OPTIMIZED else variant
+    private var benchmarkVariant: UpscalingVariant? = null
 
     private fun choice(): UpscalingChoice {
         val saved = prefs.getString("UPSCALING_METHOD", "ANIME4K") ?: "ANIME4K"
@@ -54,19 +51,18 @@ internal class UpscalingController(private val application: Application, private
             .getOrDefault(UpscalingMethod.ANIME4K)
         val mode = runCatching { Anime4KMode.valueOf(prefs.getString("UPSCALING_ANIME4K_MODE", "A") ?: "A") }.getOrDefault(Anime4KMode.A)
         val quality = runCatching { Anime4KQuality.valueOf(prefs.getString("UPSCALING_ANIME4K_QUALITY", "FAST") ?: "FAST") }.getOrDefault(Anime4KQuality.FAST)
-        return UpscalingChoice(method, mode, quality, normalizedVariant(method, benchmarkVariant))
+        return UpscalingChoice(method, mode, quality, method.resolveVariant(benchmarkVariant ?: method.defaultVariant))
     }
     private fun select(choice: UpscalingChoice) {
         val previous = this.choice()
-        val selected = choice.copy(variant = normalizedVariant(choice.method, choice.variant))
-        benchmarkVariant = selected.variant
+        val selected = choice.copy(variant = choice.method.resolveVariant(choice.variant))
         Log.i("ElevateUpscaling", "PRESET_SELECTED method=${selected.method} mode=${selected.mode} quality=${selected.quality} variant=${selected.variant}")
         if (previous.method != selected.method || previous.mode != selected.mode || previous.quality != selected.quality) {
             prefs.edit().putString("UPSCALING_METHOD", selected.method.name)
                 .putString("UPSCALING_ANIME4K_MODE", selected.mode.name)
                 .putString("UPSCALING_ANIME4K_QUALITY", selected.quality.name).apply()
         }
-        sessions.values.forEach { it.bridge?.change(selected) }
+        sessions.values.forEach { it.bridge?.cancelBenchmark("manual selection"); it.bridge?.change(selected) }
     }
 
     private val nativeSettings = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
@@ -90,7 +86,7 @@ internal class UpscalingController(private val application: Application, private
         if (!running) return
         Log.i("ElevateUpscaling", "FEATURE_STOP reopen video to apply")
         running = false
-        benchmarkVariant = UpscalingVariant.OPTIMIZED
+        benchmarkVariant = null
         application.unregisterActivityLifecycleCallbacks(this)
         nativePrefs.unregisterOnSharedPreferenceChangeListener(nativeSettings)
         owners.forEach { it.supportFragmentManager.unregisterFragmentLifecycleCallbacks(lifecycle) }
@@ -326,6 +322,8 @@ internal class UpscalingController(private val application: Application, private
             val modeParts = (0..1).map { nativeParts() ?: return }
             val quality = nativeParts() ?: return
             val benchmark = nativeParts() ?: return
+            val automatic = nativeParts() ?: return
+            automatic.row.removeView(automatic.buttons[2])
             val capture = nativeParts() ?: return
             capture.row.removeView(capture.buttons[2])
             val body = methodParts.first().root
@@ -336,13 +334,14 @@ internal class UpscalingController(private val application: Application, private
             val titleBottomMargin = (title.layoutParams as LinearLayout.LayoutParams).bottomMargin
             val methodRows = methodParts.map { it.row }
             val modeRows = modeParts.map { it.row }
-            val rows = methodRows + modeRows + quality.row + benchmark.row + capture.row
+            val rows = methodRows + modeRows + quality.row + benchmark.row + capture.row + automatic.row
             val benchmarkTitle = benchmark.label
-            val benchmarkButtons = UpscalingVariant.entries.zip(benchmark.buttons).toMap()
+            val benchmarkButtons = benchmark.buttons
+            val automaticButtons = automatic.buttons.take(2)
             val captureButtons = capture.buttons.take(2)
             val methods = methodParts.flatMap { it.buttons }
             val modes = modeParts.flatMap { it.buttons }
-            val allButtons = methods + modes + quality.buttons + benchmark.buttons + captureButtons
+            val allButtons = methods + modes + quality.buttons + benchmarkButtons + captureButtons + automaticButtons
             val buttonParams = allButtons.associateWith { LinearLayout.LayoutParams(it.layoutParams as LinearLayout.LayoutParams) }
             val rowParams = rows.associateWith { LinearLayout.LayoutParams(it.layoutParams as LinearLayout.LayoutParams) }
             val methodButtons = UpscalingMethod.entries.zip(methods).toMap()
@@ -365,6 +364,7 @@ internal class UpscalingController(private val application: Application, private
             label(benchmarkTitle, true)
             body.addView(benchmark.row)
             body.addView(capture.row)
+            body.addView(automatic.row)
 
             fun arrange(compact: Boolean) {
                 fun pack(groupRows: List<LinearLayout>, buttons: List<MaterialButton>, columns: Int) {
@@ -402,19 +402,27 @@ internal class UpscalingController(private val application: Application, private
                 modeTitle.visibility = if (anime) View.VISIBLE else View.GONE
                 modeInfo.visibility = if (anime) View.VISIBLE else View.GONE
                 rows.forEach { row ->
-                    row.visibility = if (row.childCount > 0 && (row in methodRows || anime ||
-                        row === benchmark.row || row === capture.row)) View.VISIBLE else View.GONE
+                    row.visibility = if (row.childCount > 0 && (row in methodRows || (anime && row !== benchmark.row) ||
+                        (row === benchmark.row && (selected.method.hasOptimizedVariant || selected.method.hasExperimentalVariant)) || row === capture.row || row === automatic.row)) View.VISIBLE else View.GONE
                 }
-                benchmarkButtons[UpscalingVariant.CLAMP]?.visibility = if (anime) View.VISIBLE else View.GONE
                 val actual = bridge?.actualChoice?.takeIf { it.method == selected.method }
                 val actualText = if (actual != null && actual.variant != selected.variant) " → ${actual.variant}" else ""
-                benchmarkTitle.text = "Benchmark: ${selected.variant}$actualText" +
+                benchmarkTitle.text = if (bridge?.benchmarkRunning == true) bridge?.benchmarkStatus else "Benchmark: ${selected.variant}$actualText" +
                     (bridge?.capturedPositionMs?.let { ms ->
                         val seconds = ms / 1000
                         " · ~%02d:%02d:%02d".format(java.util.Locale.ROOT, seconds / 3600, seconds / 60 % 60, seconds % 60)
                     } ?: bridge?.capturedPtsUs?.let { " · PTS $it µs" } ?: "")
-                benchmarkButtons.values.forEach { it.isEnabled = canAdjustAnime4K }
-                val capturable = canAdjustAnime4K && (status == "Active" || status == "No upscale needed" || status == "Disabled for this video") && actual != null && bridge?.captureBusy == false
+                val benchmarking = bridge?.benchmarkRunning == true
+                methods.forEach { it.isEnabled = !benchmarking }
+                modes.forEach { it.isEnabled = !benchmarking }
+                quality.buttons.forEach { it.isEnabled = !benchmarking }
+                benchmarkButtons.forEach { it.isEnabled = canAdjustAnime4K && !benchmarking }
+                benchmarkButtons[2].visibility = if (selected.method.hasSecondaryVariant) View.VISIBLE else View.GONE
+                automaticButtons[0].text = if (benchmarking) "Cancel Benchmark" else "Basic Benchmark"
+                automaticButtons[1].text = "Optimized Benchmark"
+                automaticButtons[0].isEnabled = benchmarking || canAdjustAnime4K
+                automaticButtons[1].isEnabled = !benchmarking && canAdjustAnime4K
+                val capturable = !benchmarking && canAdjustAnime4K && (status == "Active" || status == "No upscale needed" || status == "Disabled for this video") && actual != null && bridge?.captureBusy == false
                 captureButtons[0].isEnabled = capturable
                 captureButtons[1].isEnabled = capturable && bridge?.capturedPtsUs != null
                 if (setFocus) {
@@ -448,16 +456,21 @@ internal class UpscalingController(private val application: Application, private
                 button.text = text
                 button.setOnClickListener { action(); refresh() }
             }
-            methodButtons.forEach { (method, button) -> preset(button, method.label) { select(choice().copy(method = method)) } }
+            methodButtons.forEach { (method, button) -> preset(button, method.label) { benchmarkVariant = null; select(choice().copy(method = method, variant = method.defaultVariant)) } }
             Anime4KMode.entries.zip(modes).forEach { (mode, button) -> preset(button, mode.label) { select(choice().copy(mode = mode)) } }
             Anime4KQuality.entries.zip(quality.buttons).forEach { (q, button) -> preset(button, q.label) { select(choice().copy(quality = q)) } }
-            benchmarkButtons.forEach { (variant, button) ->
-                val text = when (variant) {
-                    UpscalingVariant.ORIGINAL -> "Original"
-                    UpscalingVariant.OPTIMIZED -> "Optimized"
-                    UpscalingVariant.CLAMP -> "Clamp"
-                }
-                preset(button, text) { select(choice().copy(variant = variant)) }
+            preset(benchmarkButtons[0], "Original") { benchmarkVariant = UpscalingVariant.ORIGINAL; select(choice()) }
+            preset(benchmarkButtons[1], "Candidate") { benchmarkVariant = choice().method.benchmarkVariant(true); select(choice()) }
+            preset(benchmarkButtons[2], "Secondary") { benchmarkVariant = UpscalingVariant.SECONDARY; select(choice()) }
+            preset(automaticButtons[0], "Basic Benchmark") {
+                val current = bridge
+                if (current?.benchmarkRunning == true) current.cancelBenchmark("user cancelled")
+                else if (current?.startBenchmark(false) == true) dialog?.dismiss()
+                else Toast.makeText(act, "Benchmark needs seekable SDR video with at least 25 seconds", Toast.LENGTH_LONG).show()
+            }
+            preset(automaticButtons[1], "Optimized Benchmark") {
+                if (bridge?.startBenchmark(true) == true) dialog?.dismiss()
+                else Toast.makeText(act, "Benchmark needs seekable SDR video with at least 25 seconds", Toast.LENGTH_LONG).show()
             }
             preset(captureButtons[0], "Capture PNG") {
                 if (bridge?.requestCapture(false) == true) dialog?.dismiss()
@@ -475,7 +488,7 @@ internal class UpscalingController(private val application: Application, private
                 body.measure(widthSpec, View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED))
                 body.measuredHeight
             }
-            fun buttonsFit() = allButtons.filter { it.visibility == View.VISIBLE }.all { button ->
+            fun buttonsFit() = allButtons.filter { it.visibility == View.VISIBLE && (it.parent as? View)?.visibility == View.VISIBLE }.all { button ->
                 val text = button.transformationMethod?.getTransformation(button.text, button) ?: button.text
                 android.text.Layout.getDesiredWidth(text, button.paint) <=
                     button.measuredWidth - button.compoundPaddingLeft - button.compoundPaddingRight

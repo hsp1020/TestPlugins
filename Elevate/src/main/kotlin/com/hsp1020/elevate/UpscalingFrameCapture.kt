@@ -20,7 +20,7 @@ import java.util.concurrent.atomic.AtomicReference
  * and encode/write the PNG away from the Media3 GL and application threads. */
 internal class UpscalingFrameCapture(private val context: Context, private val changed: () -> Unit) {
     private data class CapturePoint(val ptsUs: Long, val positionMs: Long?)
-    private class Request(val generation: Long, val choice: UpscalingChoice, val targetPtsUs: Long?, val positionMs: Long?) {
+    private class Request(val generation: Long, val choice: UpscalingChoice, val targetPtsUs: Long?, val positionMs: Long?, val benchmarkId: String? = null, val completed: ((Boolean, Long?) -> Unit)? = null) {
         val claimed = AtomicBoolean(false)
         val armedAtNs = System.nanoTime()
     }
@@ -47,6 +47,18 @@ internal class UpscalingFrameCapture(private val context: Context, private val c
                 finish(request, "No matching frame arrived: resume video and retry",
                     "CAPTURE_MISS targetPtsUs=${target ?: "next"} reason=timeout")
             }
+        }, 15_000L)
+        return true
+    }
+
+    fun requestBenchmark(generation: Long, choice: UpscalingChoice, targetPtsUs: Long,
+                         positionMs: Long?, id: String, completed: (Boolean, Long?) -> Unit): Boolean {
+        val request = Request(generation, choice, targetPtsUs, positionMs, id, completed)
+        if (!pending.compareAndSet(null, request)) return false
+        Log.i(TAG, "CAPTURE_ARM benchmark=$id generation=$generation targetPtsUs=$targetPtsUs")
+        main.postDelayed({
+            if (pending.get() === request && request.claimed.compareAndSet(false, true))
+                finish(request, "", "CAPTURE_MISS benchmark=$id reason=timeout")
         }, 15_000L)
         return true
     }
@@ -83,7 +95,7 @@ internal class UpscalingFrameCapture(private val context: Context, private val c
             Thread({
                 try {
                     val bitmap = Bitmap.createBitmap(size.width, size.height, Bitmap.Config.ARGB_8888)
-                    val fileName = "Elevate_${actual.method}_${actual.mode}_${actual.quality}_${actual.variant}_${size.width}x${size.height}_${ptsUs}us_${System.currentTimeMillis()}.png"
+                    val fileName = "Elevate_${request.benchmarkId?.let { "${it}_" }.orEmpty()}${actual.method}_${actual.mode}_${actual.quality}_${actual.variant}_${size.width}x${size.height}_${ptsUs}us_${System.currentTimeMillis()}.png"
                     val location = try {
                         bitmap.setHasAlpha(true)
                         bitmap.setPremultiplied(false)
@@ -102,8 +114,8 @@ internal class UpscalingFrameCapture(private val context: Context, private val c
                         }
                         writePng(bitmap, fileName)
                     } finally { bitmap.recycle() }
-                    savedPoint.set(CapturePoint(ptsUs, request.positionMs))
-                    finish(request, "Saved $fileName", "CAPTURE_END generation=$generation method=${actual.method} variant=${actual.variant} ptsUs=$ptsUs approximatePositionMs=${request.positionMs ?: "unknown"} location=$location")
+                    if (request.benchmarkId == null) savedPoint.set(CapturePoint(ptsUs, request.positionMs))
+                    finish(request, "Saved $fileName", "CAPTURE_END generation=$generation method=${actual.method} variant=${actual.variant} ptsUs=$ptsUs approximatePositionMs=${request.positionMs ?: "unknown"} location=$location", ptsUs)
                 } catch (failure: Exception) {
                     finish(request, "Unable to save capture", "CAPTURE_ERROR generation=$generation reason=${failure.javaClass.simpleName}")
                 } catch (_: OutOfMemoryError) {
@@ -152,10 +164,11 @@ internal class UpscalingFrameCapture(private val context: Context, private val c
         return file.absolutePath
     }
 
-    private fun finish(request: Request, notice: String, log: String) {
+    private fun finish(request: Request, notice: String, log: String, ptsUs: Long? = null) {
         pending.compareAndSet(request, null)
         Log.i(TAG, log)
-        message(notice)
+        if (request.completed != null) main.post { request.completed.invoke(ptsUs != null, ptsUs); changed() }
+        else message(notice)
     }
 
     private fun message(notice: String) {
