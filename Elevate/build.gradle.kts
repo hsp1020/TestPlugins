@@ -1,4 +1,17 @@
+import com.android.build.gradle.internal.errors.MessageReceiverImpl
+import com.android.build.gradle.options.SyncOptions.ErrorFormatMode
+import com.android.builder.dexing.ClassFileInputs
+import com.android.builder.dexing.DexArchiveBuilder
+import com.android.builder.dexing.DexParameters
+import com.android.builder.dexing.r8.ClassFileProviderFactory
+import com.google.common.io.Closer
 import com.lagradost.cloudstream3.gradle.tasks.CompileDexTask
+import org.objectweb.asm.ClassReader
+import org.objectweb.asm.tree.ClassNode
+import org.slf4j.LoggerFactory
+import java.io.File
+import java.nio.file.Path
+import java.util.stream.Collectors
 import com.lagradost.cloudstream3.gradle.tasks.CompileResourcesTask
 import org.gradle.api.tasks.bundling.Zip
 
@@ -55,11 +68,41 @@ val embeddedAnissiaArchives by configurations.creating {
     isCanBeConsumed = false
     isTransitive = false
 }
-val anissiaArchiveDexInput = layout.buildDirectory.dir("intermediates/anissiaArchiveDexInput")
-val prepareAnissiaArchiveDex by tasks.registering(Sync::class) {
+// Prune only the private archive implementation. We keep all SevenZ/XZ/RAR/SLF4J
+// APIs and their transitive dependencies, with no renaming or optimization.
+val archiveClassJar = tasks.register<Zip>("packAnissiaArchiveClasses") {
     from(embeddedAnissiaArchives.elements.map { files ->
         files.map { zipTree(it.asFile).matching { include("**/*.class"); exclude("META-INF/**", "module-info.class") } }
     })
+    destinationDirectory.set(layout.buildDirectory.dir("intermediates/anissiaArchiveClasses"))
+    archiveFileName.set("archive-input.jar")
+    duplicatesStrategy = DuplicatesStrategy.FAIL
+}
+val archiveKeepRules = layout.projectDirectory.file("archive-keep.pro")
+val shrunkArchiveJar = layout.buildDirectory.file("intermediates/anissiaArchiveClasses/archive-shrunk.jar")
+val shrinkAnissiaArchives by tasks.registering(JavaExec::class) {
+    dependsOn(archiveClassJar)
+    val inputJar = archiveClassJar.flatMap { it.archiveFile }
+    inputs.file(inputJar)
+    inputs.file(archiveKeepRules)
+    outputs.file(shrunkArchiveJar)
+    classpath = files(com.android.tools.r8.R8::class.java.protectionDomain.codeSource.location)
+    mainClass.set("com.android.tools.r8.R8")
+    maxHeapSize = "2g"
+    doFirst {
+        val output = shrunkArchiveJar.get().asFile
+        output.parentFile.mkdirs()
+        output.delete()
+        args("--classfile", "--release", "--pg-compat", "--no-data-resources",
+            "--lib", System.getProperty("java.home"),
+            "--pg-conf", archiveKeepRules.asFile.absolutePath,
+            "--output", output.absolutePath, inputJar.get().asFile.absolutePath)
+    }
+}
+val anissiaArchiveDexInput = layout.buildDirectory.dir("intermediates/anissiaArchiveDexInput")
+val prepareAnissiaArchiveDex by tasks.registering(Sync::class) {
+    dependsOn(shrinkAnissiaArchives)
+    from(shrunkArchiveJar.map { zipTree(it.asFile).matching { include("**/*.class") } })
     into(anissiaArchiveDexInput)
 }
 tasks.named<CompileDexTask>("compileDex") {
@@ -111,6 +154,54 @@ val prepareUpscalingEffectDex by tasks.registering(Sync::class) {
 tasks.named<CompileDexTask>("compileDex") {
     dependsOn(prepareUpscalingEffectDex)
     input.from(effectDexInput)
+}
+// CloudStream's pinned compileDex hardcodes debuggable=true. Only Elevate switches
+// to release D8; keep the same host ABI, desugaring, annotation discovery, task
+// inputs/outputs and package layout. No R8 shrinking/renaming of plugin code.
+tasks.named<CompileDexTask>("compileDex") {
+    inputs.property("elevateReleaseDex", true)
+    setActions(emptyList())
+    doLast {
+        val dexDir = outputFile.get().asFile.parentFile
+        dexDir.mkdirs()
+        val classNames = mutableListOf<String>()
+        Closer.create().use { closer ->
+            val dexBuilder = DexArchiveBuilder.createD8DexBuilder(
+                DexParameters(
+                    minSdkVersion = minSdk.get(),
+                    debuggable = false,
+                    dexPerClass = false,
+                    withDesugaring = true,
+                    desugarBootclasspath = ClassFileProviderFactory(bootClasspath.files.map(File::toPath))
+                        .also { closer.register(it) },
+                    desugarClasspath = ClassFileProviderFactory(emptyList<Path>()).also { closer.register(it) },
+                    coreLibDesugarConfig = null,
+                    messageReceiver = MessageReceiverImpl(ErrorFormatMode.HUMAN_READABLE,
+                        LoggerFactory.getLogger(CompileDexTask::class.java)),
+                    enableApiModeling = false
+                )
+            )
+            val files = input.files.flatMap { root ->
+                val source = ClassFileInputs.fromPath(root.toPath())
+                closer.register(source)
+                source.entries { _, _ -> true }.use { it.collect(Collectors.toList()) }
+            }
+            for (file in files) {
+                val node = ClassNode()
+                ClassReader(file.readAllBytes()).accept(node, ClassReader.SKIP_CODE or ClassReader.SKIP_DEBUG or ClassReader.SKIP_FRAMES)
+                if (node.visibleAnnotations.orEmpty().any { it.desc == "Lcom/lagradost/cloudstream3/plugins/CloudstreamPlugin;" })
+                    classNames.add(node.name.replace('/', '.'))
+            }
+            require(classNames.size == 1) { "Expected one Elevate plugin class, got $classNames" }
+            // Remove a previous build's dex files so the single-dex check is meaningful.
+            dexDir.listFiles()?.filter { it.name.matches(Regex("classes[0-9]*[.]dex")) }?.forEach { it.delete() }
+            dexBuilder.convert(files.stream(), dexDir.toPath(), null)
+        }
+        check(outputFile.get().asFile.isFile && dexDir.listFiles()?.count { it.name.matches(Regex("classes[0-9]*[.]dex")) } == 1) {
+            "Elevate must produce exactly one DEX"
+        }
+        pluginClassFile.get().asFile.writeText(classNames.single())
+    }
 }
 // The pinned .cs3 packager links only the module's resource directory. Merge
 // the effect's GLSL resources before AAPT2; never copy the host resource table.
