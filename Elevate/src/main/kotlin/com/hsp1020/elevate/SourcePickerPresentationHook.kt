@@ -145,8 +145,8 @@ internal class SourcePickerPresentationHook(private val app: Application,
             Boolean::class.javaPrimitiveType!!, TvType::class.java).apply { isAccessible = true }
         val meta = method.invoke(model, episode, response.name, response.apiName,
             response.posterUrl, response.type.isMovieType(), response.type) as DownloadObjects.DownloadEpisodeMetadata
-        if (ElevateSubtitleCacheHook.isLocalPack(subtitle.url)) {
-            if (!ElevateSubtitleDownloads.downloadLocalOriginal(ctx, subtitle, meta)) return false
+        if (ElevateSubtitleCacheHook.isCachedOriginal(subtitle.url)) {
+            if (!ElevateSubtitleDownloads.downloadCachedOriginal(ctx, subtitle, meta)) return false
         } else downloadSubtitle(ctx, subtitle, meta)
         ExternalDownloads.toast(ctx, ctx.getString(R.string.download_started))
         true
@@ -300,7 +300,7 @@ internal class SourcePickerPresentationHook(private val app: Application,
                                 ExternalDownloads.toast(ctx, "Cannot open external downloader")
                             popup.callback(null)
                         } else if (originalIndex != null && (originalIndex >= (baseSubs?.size ?: 0) ||
-                                subtitle?.let { ElevateSubtitleCacheHook.isLocalPack(it.url) } == true)) {
+                                subtitle?.let { ElevateSubtitleCacheHook.isCachedOriginal(it.url) } == true)) {
                             // Supplemental rows need our callback; local originals also
                             // need their real extension instead of the host SRT/VTT guess.
                             if (episode == null || subtitle == null || !downloadAddedNative(ctx, model, episode, subtitle))

@@ -376,9 +376,13 @@ internal object ElevateSubtitleCacheHook {
         }.getOrNull()
     }
 
-    fun localPackExtension(ctx: Context, url: String): String? =
-        if (isLocalPack(url)) localTrack(ctx, url)?.url?.let { Uri.parse(it).lastPathSegment }
-            ?.let(LocalSubtitleImport::payloadExtension) else null
+    fun isCachedOriginal(url: String) = isLocalPack(url) || isAnissia(url) || isEmbedded(url)
+
+    // Internal alias suffixes are stable lookup keys, not the on-disk format.
+    fun cachedOriginalExtension(ctx: Context, url: String): String? =
+        if (isCachedOriginal(url)) localTrack(ctx, url)?.url?.let { Uri.parse(it).lastPathSegment }
+            ?.substringAfterLast('.', "")?.lowercase(java.util.Locale.ROOT)
+            ?.takeIf(SubtitleArchiveResolver::supportsSubtitleExtension) else null
 
     fun pruneLocalPack(ctx: Context, include: Boolean = localPackEnabled(ctx)) =
         pruneOriginalBindings(ctx, LOCAL_PACK, include) { _, meta -> localPackFile(ctx, meta) != null }

@@ -64,7 +64,7 @@ internal object ElevateSubtitleDownloads {
 
     // The host's downloadSubtitle helper hardcodes SRT/VTT. Reuse the real
     // host naming rules and single-file downloader for local originals,
-    // choosing their actual preserved extension.
+    // choosing their actual preserved extension regardless of the alias suffix.
     private fun namingMethod(name: String, vararg types: Class<*>) =
         DownloadFileManagement::class.java.declaredMethods.singleOrNull {
             it.name.substringBefore('$') == name && it.parameterTypes.contentEquals(types)
@@ -74,9 +74,9 @@ internal object ElevateSubtitleDownloads {
         DownloadObjects.DownloadEpisodeMetadata::class.java) }
     private val localFolder by lazy { namingMethod("getFolder", TvType::class.java, String::class.java) }
 
-    fun downloadLocalOriginal(ctx: Context, subtitle: SubtitleData,
+    fun downloadCachedOriginal(ctx: Context, subtitle: SubtitleData,
                               meta: DownloadObjects.DownloadEpisodeMetadata): Boolean {
-        val extension = ElevateSubtitleCacheHook.localPackExtension(ctx, subtitle.url) ?: return false
+        val extension = ElevateSubtitleCacheHook.cachedOriginalExtension(ctx, subtitle.url) ?: return false
         val type = meta.type ?: return false
         val name = runCatching {
             localFileName?.invoke(DownloadFileManagement, ctx, meta) as? String

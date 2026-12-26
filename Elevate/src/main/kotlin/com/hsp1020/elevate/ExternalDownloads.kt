@@ -334,7 +334,7 @@ internal object ExternalDownloads {
 
     private fun subtitleTransfer(context: Context, stem: String, subtitle: SubtitleData, label: String): Transfer {
         val url = subtitle.getFixedUrl()
-        val extension = ElevateSubtitleCacheHook.localPackExtension(context, subtitle.url)
+        val extension = ElevateSubtitleCacheHook.cachedOriginalExtension(context, subtitle.url)
             ?: if (url.contains(".srt", ignoreCase = true)) "srt" else "vtt"
         val available = (255 - stem.toByteArray(Charsets.UTF_8).size -
             extension.toByteArray(Charsets.UTF_8).size - 2).coerceAtLeast(1)

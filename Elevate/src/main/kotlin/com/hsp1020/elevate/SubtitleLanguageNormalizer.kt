@@ -340,7 +340,9 @@ internal class SubtitleLanguageNormalizer(private val application: Application,
         private val embeddedForcedLabel = Regex("""(?i)\bforced?\b|강제""")
         private val embeddedTrackPrefix = Regex("""^\d+:""")
 
-        private const val ANISSIA_PRIORITY = 3L
+        private const val LOCAL_IMPORT_PRIORITY = 3L
+        private const val ANISSIA_PRIORITY = 4L
+        internal const val ONLINE_PRIORITY = 5L
         private const val ADDON_BASE = 1L shl 32
         internal const val SYNTHETIC_TEXT_TRACK_PREFIX = "cs3:"
 
@@ -389,6 +391,8 @@ internal class SubtitleLanguageNormalizer(private val application: Application,
             sub: SubtitleData, stremioRanks: Map<*, *>?,
             tracks: Map<String, Pair<Tracks.Group, Int>> = emptyMap()
         ): Long {
+            if (ElevateSubtitleCacheHook.isLocalPack(sub.url) ||
+                CloudStreamApp.context?.let { localImportDetail(it, sub) } != null) return LOCAL_IMPORT_PRIORITY
             if (CloudStreamApp.context?.let { isAnissiaDownloadedSubtitle(it, sub) } == true ||
                 ElevateSubtitleCacheHook.isAnissia(sub.url)) return ANISSIA_PRIORITY
             CloudStreamApp.context?.let { ctx ->

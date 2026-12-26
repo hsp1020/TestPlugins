@@ -71,7 +71,7 @@ internal object OnlineSubtitleResolver {
         val season: Int?, val episode: Int?, val exactEpisode: Boolean, val pack: Boolean,
         val scopeId: String? = null, val localEpisode: Int? = null) {
         val source get() = when(provider) { "opensubtitles" -> "OpenSubtitles"; "subdl" -> "SubDL"; else -> "SubSource" }
-        val rank: Long get() = (if (ai) 1L shl 36 else if (sdh) 1L shl 35 else 4L) + ids.indexOf(provider).coerceAtLeast(0)
+        val rank: Long get() = (if (ai) 1L shl 36 else if (sdh) 1L shl 35 else SubtitleLanguageNormalizer.ONLINE_PRIORITY) + ids.indexOf(provider).coerceAtLeast(0)
         fun entity() = SubtitleEntity(provider, release, lang, data, if (episode == null && season == null) TvType.Movie else TvType.TvSeries,
             source, episode, season, year, sdh)
         fun detail(): String {
