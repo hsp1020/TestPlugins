@@ -553,7 +553,12 @@ private object AnissiaFiles {
                 val payload = ElevateSubtitleLoader.readToFile(resolved, mapOf("Referer" to hit.page),
                     temp, (folder.usableSpace-reserved).coerceAtLeast(0L), reserved, hit.page, trace)
                 trace.event("DOWNLOAD_RESULT", "mode=direct bytes=$payload")
-                return unpack(temp, ctx, mappedRequest, hit.creator, source, filename, trace, hit.numbering)
+                val bundle = unpack(temp, ctx, mappedRequest, hit.creator, source, filename, trace, hit.numbering)
+                if (hit.archiveExpected && bundle?.archive != true) {
+                    trace.event("ARCHIVE_CANDIDATE_REJECT", "reason=not_archive")
+                    return null
+                }
+                return bundle
             } finally { temp.delete() }
         }
         if (hit.driveFiles.isNotEmpty()) {
@@ -588,16 +593,26 @@ private object AnissiaFiles {
         trace: AnissiaTrace): Bundle? = downloadDirect(ctx, hit, request, trace)
 
     private suspend fun directAutomatic(ctx: Context, hit: ElevateAnissiaSearch.Hit, request: ElevateAnissiaSearch.Request,
-        trace: AnissiaTrace, currentSourceNames: suspend () -> List<String>): SubtitleData? = withContext(Dispatchers.IO) {
+        trace: AnissiaTrace, currentSourceNames: suspend () -> List<String>,
+        indexed: List<Choice>): SubtitleData? = withContext(Dispatchers.IO) {
         val key = cacheKey(hit, request)
         cached(ctx, key)?.let { trace.event("CACHE_LOOKUP", "hit=true browser=false"); return@withContext track(it, hit.creator, request.episode) }
         trace.event("CACHE_LOOKUP", "hit=false browser=false")
         val bundle = downloadDirect(ctx, hit, request, trace) ?: return@withContext null
         val sourceNames = if (bundle.entries.size > 1) currentSourceNames().ifEmpty { request.sourceNames } else emptyList()
         val selected = selectAutomatic(bundle, request, hit, sourceNames, trace)
-        val subtitle = store(ctx, selected.content, key, hit.creator, request, hit, trace,
-            indexEpisode = false, displayEpisode = selected.singleEpisode?.first ?: request.episode)
-        val file = File(dir(ctx), "$key.${selected.content.first}")
+        // Repair older Unknown imports in place when the verified downloaded
+        // content is identical. Keep the existing alias and its cache lifetime.
+        val hash = digest(selected.content.second)
+        val repair = indexed.firstOrNull { it.hash == hash && it.creator.equals("Unknown", true) }
+            ?.file?.let { freshAnissiaFile(ctx, it.name) }
+            ?.takeIf { !hit.creator.equals("Unknown", true) && !hit.creator.equals("Anissia", true) }
+        val displayEpisode = selected.singleEpisode?.first ?: request.episode
+        val subtitle = repair?.let { track(it, hit.creator, displayEpisode) }
+            ?: store(ctx, selected.content, key, hit.creator, request, hit, trace,
+                indexEpisode = false, displayEpisode = displayEpisode)
+        val file = repair ?: File(dir(ctx), "$key.${selected.content.first}")
+        if (repair != null) trace.event("CACHE_CREATOR_REPAIR", "episode=${request.episode}")
         indexBundle(ctx, bundle, selected, file, request, trace, automatic = true)
         trace.event("CACHE_STORE", "format=${selected.content.first} bytes=${selected.content.second.length()}")
         subtitle
@@ -647,7 +662,7 @@ private object AnissiaFiles {
             if (reason != "direct") continue
             try {
                 // Never show a dialog or fall back to a browser during discovery.
-                val sub = directAutomatic(ctx, hit, request, trace, currentSourceNames) ?: continue
+                val sub = directAutomatic(ctx, hit, request, trace, currentSourceNames, indexed) ?: continue
                 val path = Uri.parse(sub.url).path ?: continue
                 val hash = File(path).inputStream().use { stream ->
                     val md = MessageDigest.getInstance("SHA-256")
@@ -660,7 +675,10 @@ private object AnissiaFiles {
                     }
                     md.digest().joinToString("") { "%02x".format(it.toInt() and 0xff) }
                 }
-                if (seen.add(hash)) publish(listOf(sub)) else trace.event("AUTO_SKIP", "reason=duplicate_content")
+                val repair = indexed.any { it.hash == hash && it.creator.equals("Unknown", true) &&
+                    it.file?.let { file -> Uri.fromFile(file).toString() == sub.url } == true } &&
+                    !hit.creator.equals("Unknown", true) && !hit.creator.equals("Anissia", true)
+                if (seen.add(hash) || repair) publish(listOf(sub)) else trace.event("AUTO_SKIP", "reason=duplicate_content")
             } catch (e: CancellationException) { throw e }
             catch (e: RejectedArchive) { trace.event("AUTO_SKIP", "reason=archive_requires_review detail=${e.reason}") }
             catch (e: Exception) { trace.failure("AUTO_DOWNLOAD_FAILED", e) }
@@ -801,14 +819,27 @@ internal class ElevateAnissiaPicker(
     private var disposed = false
     private var serial = 0
     private var webSerial = 0
-    private val webCreators = HashMap<String, String?>()
+    private data class WebSource(val creator: String?, val workId: Long?, val target: String,
+        val numbers: SubtitleEpisodeEvidence.Numbers, val hit: ElevateAnissiaSearch.Hit? = null) {
+        fun sameIdentity(other: WebSource) = creator == other.creator && workId == other.workId
+    }
+    private val webCreators = HashMap<String, WebSource?>()
     private var verifiedWorkId: Long? = null
 
-    private fun rememberWebCreator(url: String, creator: String) {
-        if (creator.isBlank() || creator.equals("Anissia", true) || creator.equals("Unknown", true)) return
+    private fun validCreator(creator: String?) = creator?.takeIf {
+        it.isNotBlank() && !it.equals("Anissia", true) && !it.equals("Unknown", true)
+    }
+    private fun sourceFromHit(hit: ElevateAnissiaSearch.Hit) =
+        WebSource(validCreator(hit.creator), hit.workId, hit.page, hit.numbers, hit)
+
+    private fun rememberWebCreator(url: String, creator: String, workId: Long?,
+        numbers: SubtitleEpisodeEvidence.Numbers) {
+        val name = validCreator(creator) ?: return
         val key = anissiaCreatorPageKey(url) ?: return
-        if (!webCreators.containsKey(key)) webCreators[key] = creator
-        else if (webCreators[key] != creator) webCreators[key] = null
+        val source = WebSource(name, workId, url, numbers)
+        if (!webCreators.containsKey(key)) webCreators[key] = source
+        else if (webCreators[key]?.sameIdentity(source) != true) webCreators[key] = null
+        else webCreators[key] = source
     }
 
     private val observer = LifecycleEventObserver { _, event ->
@@ -963,23 +994,29 @@ internal class ElevateAnissiaPicker(
                     val sameWorkQuery = value == request.title && (!explicitYear || year == request.year)
                     val searchRequest = request.copy(year = if (explicitYear) year else request.year, explicitYear = explicitYear)
                         .let { if (sameWorkQuery) it else it.copy(numberInput = null, numbers = SubtitleEpisodeEvidence.Numbers(), numbersResolved = true) }
+                    var searchWorkId: Long? = null
+                    var searchNumbers = SubtitleEpisodeEvidence.Numbers()
                     val hits = ElevateAnissiaSearch.search(
                         searchRequest, value, trace.child("search-$id"), onWork = { work, numbers ->
                             withContext(Dispatchers.Main.immediate) {
-                                if (id == serial && active() && sameWorkQuery) {
-                                    verifiedWorkId = work
-                                    request = request.copy(numbers = numbers, numbersResolved = true)
+                                if (id == serial && active()) {
+                                    searchWorkId = work
+                                    searchNumbers = numbers
+                                    if (sameWorkQuery) {
+                                        verifiedWorkId = work
+                                        request = request.copy(numbers = numbers, numbersResolved = true)
+                                    }
                                 }
                             }
                         }) { creators ->
                         withContext(Dispatchers.Main.immediate) {
                             if (id == serial && active())
-                                creators.forEach { (url, name) -> rememberWebCreator(url, name) }
+                                creators.forEach { (url, name) -> rememberWebCreator(url, name, searchWorkId, searchNumbers) }
                         }
                     }
                     val rows = AnissiaFiles.resolveChoices(ctx, request, hits, local, trace)
                     if (id != serial || !active()) { trace.event("SEARCH_ABORT", "serial=$id reason=stale_or_inactive"); return@launch }
-                    hits.forEach { rememberWebCreator(it.page, it.creator) }
+                    hits.forEach { rememberWebCreator(it.page, it.creator, it.workId, it.numbers) }
                     adapter.addAll(rows)
                     trace.event("SEARCH_COMPLETE", "serial=$id hits=${hits.size} browser=${hits.count { it.browser }}")
                 } catch (e: CancellationException) { trace.event("SEARCH_CANCEL", "serial=$id"); throw e }
@@ -1084,7 +1121,8 @@ internal class ElevateAnissiaPicker(
         runSearch(request.title)
     }
 
-    private fun openWeb(address: String, hit: ElevateAnissiaSearch.Hit?, onDownload: (AnissiaFiles.Bundle) -> Unit) {
+    private fun openWeb(address: String, hit: ElevateAnissiaSearch.Hit?, onDownload: (AnissiaFiles.Bundle) -> Unit,
+        initialSource: WebSource? = null) {
         val session = ++webSerial
         trace.event("WEB_REQUEST_ENTER", "web=$session manual=${hit == null}")
         fun webEvent(name: String, detail: String = "") = trace.event(name, "web=$session $detail")
@@ -1119,11 +1157,29 @@ internal class ElevateAnissiaPicker(
         data class ManualCreatorLink(val workId: Long, val target: String, val pageKey: String)
         var manualCreatorLink: ManualCreatorLink? = null
         var manualCreatorJob: Job? = null
-        var lastVerifiedManualCreator: String? = null
-        var lastVerifiedManualTarget: Pair<Long, String>? = null
+        // One retained source per web session, regardless of whether entry was
+        // from a verified result row or the manual catalogue. Navigation alone
+        // never clears it. Exact-page provenance below still gates blob downloads.
+        var retainedSource = initialSource ?: hit?.let(::sourceFromHit)
+        fun sourceForPage(key: String?): WebSource? {
+            if (key == null) return null
+            val selected = hit?.takeIf { anissiaCreatorPageKey(it.page) == key }?.let(::sourceFromHit)
+            val known = webCreators[key]
+            return selected?.takeIf { known == null || it.sameIdentity(known) } ?: known
+        }
+        fun retainPageSource(source: WebSource?) {
+            if (source != null && (retainedSource?.sameIdentity(source) != true ||
+                    (source.hit != null && retainedSource?.hit == null) ||
+                    (source.numbers.alternate.isNotEmpty() && retainedSource?.numbers?.alternate.isNullOrEmpty())))
+                retainedSource = source
+        }
+        fun verifiedSource(name: String, id: Long, target: String): WebSource =
+            WebSource(name, id, target, request.numbers.takeIf { id == verifiedWorkId }
+                ?: SubtitleEpisodeEvidence.Numbers())
+
         fun noteCreatorNavigation(from: String?, destination: String, redirect: Boolean) {
-            if (hit != null) return
             val key = anissiaCreatorPageKey(destination) ?: run { manualCreatorLink = null; return }
+            retainPageSource(sourceForPage(key))
             val id = anissiaWorkPageId(from)
             val prior = manualCreatorLink
             manualCreatorLink = when {
@@ -1141,11 +1197,8 @@ internal class ElevateAnissiaPicker(
                             trace.failure("WEB_CREATOR_LOOKUP_FAILED", e, "work=${link.workId}")
                             null
                         }
-                        if (creator != null) {
-                            lastVerifiedManualCreator = creator
-                            lastVerifiedManualTarget = link.workId to link.target
-                        }
-                        webEvent("WEB_CREATOR_LINK", "work=${link.workId} matched=${creator != null} retained=${lastVerifiedManualCreator != null}")
+                        if (creator != null) retainedSource = verifiedSource(creator, link.workId, link.target)
+                        webEvent("WEB_CREATOR_LINK", "work=${link.workId} matched=${creator != null} retained=${retainedSource != null}")
                     }
                 }
                 else -> null
@@ -1498,7 +1551,10 @@ internal class ElevateAnissiaPicker(
                         clearRetry()
                         status.visibility = View.GONE
                     }
-                    if (!pageFailed) visibleCreatorPage = anissiaCreatorPageKey(url)
+                    if (!pageFailed) {
+                        visibleCreatorPage = anissiaCreatorPageKey(url)
+                        retainPageSource(sourceForPage(visibleCreatorPage))
+                    }
                     pageVisible++
                     webEvent("WEB_VISIBLE", "host=${AnissiaTrace.host(url)}")
                 }
@@ -1510,7 +1566,10 @@ internal class ElevateAnissiaPicker(
                         clearRetry()
                         status.visibility = View.GONE
                     }
-                    if (!pageFailed && url == view.url) visibleCreatorPage = anissiaCreatorPageKey(url)
+                    if (!pageFailed && url == view.url) {
+                        visibleCreatorPage = anissiaCreatorPageKey(url)
+                        retainPageSource(sourceForPage(visibleCreatorPage))
+                    }
                     pageFinishes++
                     webEvent("WEB_FINISH", "host=${AnissiaTrace.host(url)} progress=${view.progress} contentHeight=${view.contentHeight}")
                 }
@@ -1590,14 +1649,13 @@ internal class ElevateAnissiaPicker(
                 val agent = userAgent ?: web.settings.userAgentString
                 val pageKey = visibleCreatorPage.takeUnless { pageFailed }
                 val verifiedHit = hit?.takeIf { pageKey != null && anissiaCreatorPageKey(it.page) == pageKey }
-                val knownCreator = if (pageKey != null && webCreators.containsKey(pageKey)) webCreators[pageKey]
-                    else verifiedHit?.creator?.takeUnless { it.isBlank() || it.equals("Anissia", true) }
+                val pageSource = sourceForPage(pageKey)
                 val currentRenderUrl = web.url
                 val downloadKey = anissiaCreatorPageKey(downloadUrl)
-                val manualLink = if (!pageFailed && hit == null) manualCreatorLink?.takeIf {
+                val manualLink = if (!pageFailed) manualCreatorLink?.takeIf {
                     it.pageKey == pageKey || it.pageKey == downloadKey
                 } else null
-                val directWorkId = if (!pageFailed && hit == null && manualLink == null && downloadKey != null)
+                val directWorkId = if (!pageFailed && manualLink == null && downloadKey != null)
                     anissiaWorkPageId(currentRenderUrl) else null
                 val pendingCreator = manualCreatorJob
                 val recentGesture = lastWebGesture > 0L && SystemClock.elapsedRealtime() - lastWebGesture <= 10_000L
@@ -1606,26 +1664,25 @@ internal class ElevateAnissiaPicker(
                         pendingCreator?.join()
                         // The exact page/link verification still gates WinPNG. Only ordinary
                         // file downloads inherit the session's last verified creator name.
-                        val verifiedCreator = manualLink?.let { link ->
-                            lastVerifiedManualCreator.takeIf { lastVerifiedManualTarget == (link.workId to link.target) }
+                        val clickedSource = manualLink?.let { link ->
+                            retainedSource?.takeIf { it.workId == link.workId && it.target == link.target && it.creator != null }
                         } ?: directWorkId?.let { id ->
                             ElevateAnissiaSearch.creatorForManualLink(id, downloadUrl, trace.child("manual-creator"))
+                                ?.let { verifiedSource(it, id, downloadUrl) }
                         }
-                        if (directWorkId != null && verifiedCreator != null) {
-                            lastVerifiedManualCreator = verifiedCreator
-                            lastVerifiedManualTarget = directWorkId to downloadUrl
-                        }
-                        val creator = verifiedCreator ?: knownCreator ?: lastVerifiedManualCreator.takeUnless { blob }
-                        val mappedRequest = if (verifiedHit != null) request.copy(numbers = verifiedHit.numbers)
-                            else if (hit == null && verifiedWorkId != null && lastVerifiedManualTarget?.first == verifiedWorkId)
-                                ElevateAnissiaSearch.prepareNumbers(request, trace.child("web-coordinates"), subtitleNetworkAvailable(ctx))
-                            else request.copy(numbers = SubtitleEpisodeEvidence.Numbers())
-                        webEvent("WEB_CREATOR", "matched=${creator != null} clickedVerified=${verifiedCreator != null} retained=${lastVerifiedManualCreator != null}")
+                        if (clickedSource != null) retainedSource = clickedSource else retainPageSource(pageSource)
+                        val exactSource = clickedSource ?: pageSource
+                        val source = if (blob) exactSource else retainedSource ?: exactSource
+                        val creator = source?.creator
+                        val sourceHit = source?.hit
+                        val mappedRequest = request.copy(numbers = source?.numbers ?: SubtitleEpisodeEvidence.Numbers())
+                        webEvent("WEB_CREATOR", "matched=${creator != null} clickedVerified=${clickedSource != null} retained=${retainedSource != null} " +
+                            "work=${source?.workId} mapped=${mappedRequest.numbers.alternate.size} source=${if (blob) "exact" else "retained"}")
                         val bundle = if (blob) {
                             if (!recentGesture ||
                                 currentRenderUrl == null || pageKey == null ||
                                 pageKey != anissiaCreatorPageKey(currentRenderUrl) ||
-                                (verifiedHit == null && !webCreators.containsKey(pageKey) && verifiedCreator == null)) {
+                                (verifiedHit == null && !webCreators.containsKey(pageKey) && clickedSource == null)) {
                                 webEvent("WINPNG_BLOB", "rejected=gesture_or_page")
                                 null
                             } else {
@@ -1636,15 +1693,17 @@ internal class ElevateAnissiaPicker(
                                     { webEvent("WINPNG_BLOB", it) })
                                 try {
                                     downloaded?.let {
-                                        val sourceHit = verifiedHit ?: ElevateAnissiaSearch.Hit(it.name,
+                                        val blobHit = sourceHit ?: ElevateAnissiaSearch.Hit(it.name,
                                             creator ?: "Unknown", currentRenderUrl, null, true)
                                         AnissiaFiles.browserDownloadedFile(ctx, it.file, it.name, creator ?: "Unknown",
-                                            mappedRequest, sourceHit, trace.child("web-$session-winpng"))
+                                            mappedRequest, blobHit, trace.child("web-$session-winpng"))
                                     }
                                 } finally { downloaded?.file?.delete() }
                             }
                         } else AnissiaFiles.browser(ctx, downloadUrl, agent,
-                            creator ?: "Unknown", mappedRequest, verifiedHit, trace.child("web-$session-download"),
+                            creator ?: "Unknown", mappedRequest,
+                            sourceHit?.let { if (it.url == null) it.copy(url = downloadUrl) else it },
+                            trace.child("web-$session-download"),
                             browserCookies, fileName)
                         if (!active() || !window.isShowing) { webEvent("DOWNLOAD_ABORT", "reason=inactive_or_closed"); return@launch }
                         if (bundle != null) {
@@ -1674,7 +1733,7 @@ internal class ElevateAnissiaPicker(
                 webEvent("WEB_DISMISS", "active=${active()}")
                 cleanup()
                 if (retryRequested && active() && browser == null &&
-                    owner.lifecycle.currentState == Lifecycle.State.RESUMED) openWeb(url, hit, onDownload)
+                    owner.lifecycle.currentState == Lifecycle.State.RESUMED) openWeb(url, hit, onDownload, retainedSource)
             }
             // Post once the view is attached. Renderer probes must never gate navigation.
             val load = Runnable {

@@ -203,7 +203,7 @@ internal object ElevateAnissiaSearch {
         val verifiedPageEpisode: Int? = null, val driveFiles: List<DriveFile> = emptyList(), val winPng: Boolean = false,
         val numbers: SubtitleEpisodeEvidence.Numbers = SubtitleEpisodeEvidence.Numbers(),
         val numbering: SubtitleEpisodeEvidence.Numbers.Scheme = SubtitleEpisodeEvidence.Numbers.Scheme.UNKNOWN,
-        val workId: Long? = null)
+        val workId: Long? = null, val archiveExpected: Boolean = false)
     private data class Work(val id: Long, val title: String, val original: String, val year: Int?)
     private data class Maker(val name: String, val site: String, val latest: Int?)
     private fun enc(value: String) = URLEncoder.encode(value, "UTF-8")
@@ -849,8 +849,16 @@ internal object ElevateAnissiaSearch {
                 }
                 if (episode != null && evidence.isNotEmpty() && !matches) { wrongEpisode++; decision("wrongEpisode"); return }
                 // A range/list in a ZIP is useful, but a combined ASS/SRT cannot be split by episode.
-                val archive = file.substringBefore('?').substringAfterLast('.', "").lowercase(Locale.ROOT) in archiveExt ||
+                val declaredArchive = file.substringBefore('?').substringAfterLast('.', "").lowercase(Locale.ROOT) in archiveExt ||
                     label.substringAfterLast('.', "").lowercase(Locale.ROOT) in archiveExt
+                // Shared Drive file pages hide the file extension. A range-only
+                // link in the verified article is an archive candidate, not a
+                // confirmed archive; the payload resolver must prove the format.
+                val opaqueArchive = !declaredArchive && !browser && inPost &&
+                    driveRef(url)?.folder == false && !linkExt.containsMatchIn(file) &&
+                    !linkExt.containsMatchIn(label) && matches &&
+                    SubtitleEpisodeEvidence.episodeRangeOnly(label)
+                val archive = declaredArchive || opaqueArchive
                 val fileMatches = possibleSingle(evidence) ||
                     (archive && evidence.isNotEmpty() && matches)
                 if (episode != null && SubtitleEpisodeEvidence.bundled(evidence) && !archive) { combined++; decision("combined"); return }
@@ -858,13 +866,14 @@ internal object ElevateAnissiaSearch {
                 val samePost = inPost && episode != null && fileMatches &&
                     (listOfNotNull(episode, numbers.alternate[episode]).any { candidate ->
                         SubtitleEpisodeEvidence.episodeOnly(label, candidate, season)
-                    }) &&
+                    } || (archive && SubtitleEpisodeEvidence.episodeRangeOnly(label))) &&
                     SubtitleEpisodeEvidence.matchesSeason(label, season)
                 val verified = pageMatches || samePost || (titleOk("$name $file") && (episode == null || fileMatches))
                 if (!verified) { unverified++; decision("unverified"); return }
-                decision(if (url in result) "duplicate" else if (browser) "browser" else if (samePost) "article_episode" else "direct")
+                decision(if (url in result) "duplicate" else if (browser) "browser" else if (opaqueArchive) "article_archive_candidate"
+                    else if (samePost) "article_episode" else "direct")
                 result.putIfAbsent(url, Hit(name, maker.name, page, if (browser) null else url, browser,
-                    verifiedPageEpisode = verifiedPageEpisode))
+                    verifiedPageEpisode = verifiedPageEpisode, archiveExpected = opaqueArchive))
             }
             // The public WinPNG viewer is a distinct verified post source.
             if (pageMatches && AnissiaWinPng.publicPost(page) != null &&

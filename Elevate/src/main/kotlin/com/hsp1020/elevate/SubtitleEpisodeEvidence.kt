@@ -290,6 +290,11 @@ internal object SubtitleEpisodeEvidence {
         return (term.matches(text) || coordinate.matches(text)) && single(spans(text), episode, season)
     }
 
+    /** A bare range/list label inside a verified article can identify a pack,
+     * but only the downloaded payload can prove that it is an archive. */
+    fun episodeRangeOnly(label: String): Boolean =
+        expression.matches(normalized(label).trim()) && bundled(spans(label))
+
     /** Shared season-pack index: only unambiguous entries can be reused across episodes. */
     fun verifiedEpisode(spans: List<Span>,season: Int?): Int? =
         spans.singleOrNull()?.takeIf { !it.multiple && it.first>0 &&
