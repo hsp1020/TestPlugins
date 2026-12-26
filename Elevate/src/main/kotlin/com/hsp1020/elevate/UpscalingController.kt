@@ -336,7 +336,8 @@ internal class UpscalingController(private val application: Application, private
             val modeRows = modeParts.map { it.row }
             val rows = methodRows + modeRows + quality.row + benchmark.row + capture.row + automatic.row
             val benchmarkTitle = benchmark.label
-            val benchmarkButtons = benchmark.buttons
+            benchmark.row.removeView(benchmark.buttons[2])
+            val benchmarkButtons = benchmark.buttons.take(2)
             val automaticButtons = automatic.buttons.take(2)
             val captureButtons = capture.buttons.take(2)
             val methods = methodParts.flatMap { it.buttons }
@@ -403,7 +404,7 @@ internal class UpscalingController(private val application: Application, private
                 modeInfo.visibility = if (anime) View.VISIBLE else View.GONE
                 rows.forEach { row ->
                     row.visibility = if (row.childCount > 0 && (row in methodRows || (anime && row !== benchmark.row) ||
-                        (row === benchmark.row && (selected.method.hasOptimizedVariant || selected.method.hasExperimentalVariant)) || row === capture.row || row === automatic.row)) View.VISIBLE else View.GONE
+                        (row === benchmark.row && selected.method.hasOptimizedVariant) || row === capture.row || row === automatic.row)) View.VISIBLE else View.GONE
                 }
                 val actual = bridge?.actualChoice?.takeIf { it.method == selected.method }
                 val actualText = if (actual != null && actual.variant != selected.variant) " → ${actual.variant}" else ""
@@ -417,7 +418,6 @@ internal class UpscalingController(private val application: Application, private
                 modes.forEach { it.isEnabled = !benchmarking }
                 quality.buttons.forEach { it.isEnabled = !benchmarking }
                 benchmarkButtons.forEach { it.isEnabled = canAdjustAnime4K && !benchmarking }
-                benchmarkButtons[2].visibility = if (selected.method.hasSecondaryVariant) View.VISIBLE else View.GONE
                 automaticButtons[0].text = if (benchmarking) "Cancel Benchmark" else "Basic Benchmark"
                 automaticButtons[1].text = "Optimized Benchmark"
                 automaticButtons[0].isEnabled = benchmarking || canAdjustAnime4K
@@ -460,8 +460,7 @@ internal class UpscalingController(private val application: Application, private
             Anime4KMode.entries.zip(modes).forEach { (mode, button) -> preset(button, mode.label) { select(choice().copy(mode = mode)) } }
             Anime4KQuality.entries.zip(quality.buttons).forEach { (q, button) -> preset(button, q.label) { select(choice().copy(quality = q)) } }
             preset(benchmarkButtons[0], "Original") { benchmarkVariant = UpscalingVariant.ORIGINAL; select(choice()) }
-            preset(benchmarkButtons[1], "Candidate") { benchmarkVariant = choice().method.benchmarkVariant(true); select(choice()) }
-            preset(benchmarkButtons[2], "Secondary") { benchmarkVariant = UpscalingVariant.SECONDARY; select(choice()) }
+            preset(benchmarkButtons[1], "Optimized") { benchmarkVariant = choice().method.benchmarkVariant(true); select(choice()) }
             preset(automaticButtons[0], "Basic Benchmark") {
                 val current = bridge
                 if (current?.benchmarkRunning == true) current.cancelBenchmark("user cancelled")

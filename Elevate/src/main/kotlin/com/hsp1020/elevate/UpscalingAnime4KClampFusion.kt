@@ -1,10 +1,10 @@
 package com.hsp1020.elevate
 
 /**
- * Optional Anime4K A/B bandwidth candidate. Fuse final model output and highlight
+ * Anime4K bandwidth optimization. Fuse final model output and highlight
  * clamp at their ORIGINAL resolution, before the existing final resize. Avoid one
  * full-size RGBA16F write/read. The intermediate is kept highp instead of
- * round-tripping through half-float; visual equivalence must be verified.
+ * round-tripping through half-float; the original remains available for A/B.
  *
  * The first pass's safe output slot is retained. The following clamp output slot
  * may reuse one of the first pass's inputs, and MUST NOT be used for fusion.

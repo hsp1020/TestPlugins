@@ -89,10 +89,7 @@ internal class UpscalingEffect(
         private data class Bound(
             val program: GlProgram, val pass: UpscalingPlan.Pass, val framebuffer: Int,
             val textures: List<Int>, val label: String,
-            val compute: UpscalingWinograd? = null,
-            val computeTargets: Pair<Int, Int>? = null,
         )
-        private class WinogradFailure(cause: Exception) : Exception(cause)
         private var plan: UpscalingPlan.Plan? = null
         private var input = UpscalingSize(0, 0)
         private val programs = mutableListOf<Bound>()
@@ -113,6 +110,11 @@ internal class UpscalingEffect(
         private var quickSrNetTimingFrames = 0
         private var actualChoice = choice.copy(variant = choice.method.resolveVariant(choice.variant))
         private var diagnostics = UpscalingDiagnostics(generation, choice)
+        // Keep the final copy behavior of the validated paths. EWA, RAVU and
+        // Anime4K were tested with their original final copy, not the old
+        // experimental shared-copy optimization.
+        private val optimizedCopy = choice.method in setOf(UpscalingMethod.BICUBIC, UpscalingMethod.SGSR,
+            UpscalingMethod.FSR, UpscalingMethod.FSRCNNX, UpscalingMethod.QUICKSRNET)
 
         private fun textureBytes(size: UpscalingSize, channels: Int, bytes: Int): Long =
             size.width.toLong() * size.height * channels * bytes
@@ -164,25 +166,20 @@ internal class UpscalingEffect(
                 }
                 val original = UpscalingPlan.build(input, configuredDisplay, choice, assets::read)
                 var candidate = original
-                // The production default is independent of the benchmark variants. Any
-                // unsupported candidate is retried using the exact original graph (or
-                // accepted memory optimization for FSRCNNX), never a partially fused plan.
+                // A setup failure retries the entire original graph, never a
+                // partially optimized plan.
                 while (true) {
                     try {
-                        candidate = when {
-                            actualChoice.variant == UpscalingVariant.EXPERIMENTAL && choice.method == UpscalingMethod.ANIME4K ->
-                                requireNotNull(UpscalingAnime4KClampFusion.plan(original)) { "Anime4K fusion unavailable" }
-                            actualChoice.variant == UpscalingVariant.SECONDARY && choice.method == UpscalingMethod.RAVU ->
-                                requireNotNull(UpscalingRavuOptimization.fusedPlan(original)) { "RAVU fusion unavailable" }
-                            else -> original
-                        }
+                        candidate = if (actualChoice.variant == UpscalingVariant.OPTIMIZED &&
+                            choice.method == UpscalingMethod.ANIME4K && original.passes.isNotEmpty())
+                            requireNotNull(UpscalingAnime4KClampFusion.plan(original)) { "Anime4K fusion unavailable" }
+                        else original
                         configureChain(candidate, actualChoice)
                         break
                     } catch (failure: Throwable) {
                         if (actualChoice.variant == UpscalingVariant.ORIGINAL ||
                             (failure !is Exception && failure !is OutOfMemoryError)) throw failure
-                        val fallback = if (actualChoice.variant in setOf(UpscalingVariant.EXPERIMENTAL, UpscalingVariant.SECONDARY))
-                            choice.method.defaultVariant else UpscalingVariant.ORIGINAL
+                        val fallback = UpscalingVariant.ORIGINAL
                         Log.w(TAG, "OPTIMIZATION_SETUP_FALLBACK generation=$generation method=${choice.method} variant=${actualChoice.variant} fallback=$fallback", failure)
                         releaseChain()
                         runCatching { GlUtil.checkGlError() }
@@ -213,7 +210,7 @@ internal class UpscalingEffect(
             if (singleCopy == null) singleCopy = GlProgram(COPY_VERTEX, SINGLE_COPY_FRAGMENT).also(::setQuad)
         }
 
-        private fun createTarget(size: UpscalingSize, floating: Boolean, channels: Int, immutable: Boolean = false): Target {
+        private fun createTarget(size: UpscalingSize, floating: Boolean, channels: Int): Target {
             val texture = if (channels == 1) {
                 require(floating)
                 val ids = IntArray(1)
@@ -233,9 +230,6 @@ internal class UpscalingEffect(
                     runCatching { GlUtil.deleteTexture(ids[0]) }
                     throw failure
                 }
-            } else if (immutable) {
-                require(floating && channels == 4)
-                UpscalingWinograd.createRgba16fTexture(size)
             } else GlUtil.createTexture(size.width, size.height, floating)
             try {
                 val fbo = GlUtil.createFboForTexture(texture)
@@ -272,8 +266,7 @@ internal class UpscalingEffect(
         }
 
         private fun configureChain(candidate: UpscalingPlan.Plan, configuredChoice: UpscalingChoice) {
-            val optimized = configuredChoice.method.hasOptimizedVariant && configuredChoice.variant != UpscalingVariant.ORIGINAL
-            val experimental = configuredChoice.variant == UpscalingVariant.EXPERIMENTAL
+            val optimized = configuredChoice.variant == UpscalingVariant.OPTIMIZED
             val max = IntArray(1)
             GLES20.glGetIntegerv(GLES20.GL_MAX_TEXTURE_SIZE, max, 0)
             require(max[0] > 0 && candidate.slots.all { it.width <= max[0] && it.height <= max[0] })
@@ -297,7 +290,7 @@ internal class UpscalingEffect(
                 GlUtil.checkGlError()
                 Log.i(TAG, "LUT_OK asset=${asset.asset} size=${asset.size}")
             }
-            if (optimized) ensureSingleCopy()
+            if (optimized && optimizedCopy) ensureSingleCopy()
             val floatIntermediates = choice.method !in setOf(UpscalingMethod.EWA, UpscalingMethod.SGSR, UpscalingMethod.BICUBIC)
             val active = mutableMapOf<Int, Target>()
             val major = IntArray(1); val minor = IntArray(1)
@@ -308,16 +301,14 @@ internal class UpscalingEffect(
             val drawBuffers=max[0]
             GLES20.glGetIntegerv(GLES30.GL_MAX_COLOR_ATTACHMENTS,max,0)
             val canMrt = drawBuffers >= 2 && max[0] >= 2
-            if (experimental && choice.method == UpscalingMethod.RAVU) require(gather) { "RAVU gather requires GLES 3.1" }
-            val winograd = experimental && choice.method == UpscalingMethod.FSRCNNX
-            if (winograd) require(gather && canMrt && UpscalingWinograd.supports(input) &&
-                UpscalingWinograd.compatiblePlan(candidate)) { "Winograd unavailable for this model or GPU" }
+            if (optimized && choice.method == UpscalingMethod.RAVU && candidate.passes.isNotEmpty())
+                require(gather) { "RAVU gather requires GLES 3.1" }
             if (optimized && choice.method == UpscalingMethod.SGSR && !gather) Log.i(TAG, "SGSR_GATHER_FALLBACK reason=GLES31_unavailable")
 
             val passes = candidate.passes
             fun targetFor(index: Int, pass: UpscalingPlan.Pass): Target {
                 val channels = if (optimized) UpscalingGpuOptimization.channels(choice.method,index,pass) else 4
-                return targets.getOrPut(TargetKey(pass.slot,channels)) { createTarget(pass.size,floatIntermediates,channels,winograd && channels == 4) }
+                return targets.getOrPut(TargetKey(pass.slot,channels)) { createTarget(pass.size,floatIntermediates,channels) }
             }
             var index = 0
             var candidateShaders = 0
@@ -339,29 +330,22 @@ internal class UpscalingEffect(
                     else if (optimized) UpscalingGpuOptimization.fragment(choice.method,pass,gather)
                     else UpscalingPlan.fragment(pass)
                 val fragment = when {
-                    experimental && choice.method == UpscalingMethod.EWA -> UpscalingEwaPolynomial.fragment(base)
-                    experimental && choice.method == UpscalingMethod.RAVU -> UpscalingRavuGather.fragment(pass,gather) ?: base
+                    optimized && choice.method == UpscalingMethod.EWA -> UpscalingEwaPolynomial.fragment(base)
+                    optimized && choice.method == UpscalingMethod.RAVU -> UpscalingRavuGather.fragment(pass,gather) ?: base
                     else -> base
                 }
                 if (fragment != base) candidateShaders++
                 val vertex = if (fragment.startsWith("#version 310 es")) VERTEX.replace("#version 300 es","#version 310 es") else VERTEX
                 val program = GlProgram(vertex,fragment)
-                val computeName = if (winograd && fused && nextTarget != null)
-                    UpscalingWinograd.assetName(pass,checkNotNull(next)) else null
-                val compute = try { computeName?.let { UpscalingWinograd.create(assets.read(it)) } }
-                    catch (failure: Throwable) { runCatching { program.delete() }; throw failure }
                 val label = if (fused) "pass$index+pass${index+1}" else "pass$index"
-                programs += Bound(program,pass,fbo,inputs,label,compute,
-                    if (compute != null) target.texture to checkNotNull(nextTarget).texture else null)
+                programs += Bound(program,pass,fbo,inputs,label)
                 setQuad(program)
-                if (compute != null) Log.i(TAG, "WINOGRAD_STAGE generation=$generation asset=$computeName size=${pass.size}")
                 active[pass.slot] = target
                 if (nextTarget != null) active[checkNotNull(next).slot] = nextTarget
                 index += if (fused) 2 else 1
             }
-            if (experimental && choice.method in setOf(UpscalingMethod.EWA, UpscalingMethod.RAVU))
-                require(candidateShaders == 1) { "Experimental shader not applicable" }
-            if (winograd) require(programs.count { it.compute != null } == 4) { "Incomplete Winograd stages" }
+            if (optimized && candidate.passes.isNotEmpty() && choice.method in setOf(UpscalingMethod.EWA, UpscalingMethod.RAVU))
+                require(candidateShaders == 1) { "Optimized shader not applicable" }
             resultTexture = if (candidate.resultSlot >= 0) active.getValue(candidate.resultSlot).texture else -1
             resultSize = candidate.resultSize
             Log.i(TAG, "SHADER_PLAN_OK generation=$generation method=${choice.method} variant=${actualChoice.variant} passes=${programs.size} originalPasses=${candidate.passes.size} result=${candidate.resultSize}")
@@ -380,49 +364,24 @@ internal class UpscalingEffect(
             var activePass = -1
             try {
                 GLES20.glDisable(GLES20.GL_BLEND)
-                fun drawPasses(useWinograd: Boolean) {
-                    for ((index, bound) in programs.withIndex()) {
-                        activePass = index
-                        val pass = bound.pass
-                        val program = bound.program
-                        val compute = bound.compute?.takeIf { useWinograd }
-                        diagnostics.begin(if (compute != null) "${bound.label}:winograd" else bound.label)
-                        if (compute != null) {
-                            try {
-                                val output = checkNotNull(bound.computeTargets)
-                                GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
-                                compute.dispatch(bound.textures[0],bound.textures[1],output.first,output.second,pass.size)
-                            } catch (failure: Exception) { throw WinogradFailure(failure) }
-                        } else {
-                            GlUtil.focusFramebufferUsingCurrentContext(bound.framebuffer, pass.size.width, pass.size.height)
-                            program.use()
-                            pass.inputs.forEachIndexed { i, binding ->
-                                val tex = if (bound.textures[i] == -1) inputTexId else bound.textures[i]
-                                if (program.getUniformLocation("uTex$i") >= 0)
-                                    program.setSamplerTexIdUniform("uTex$i", tex, i)
-                                program.setFloatsUniformIfPresent("uSize$i", floatArrayOf(binding.size.width.toFloat(), binding.size.height.toFloat()))
-                                program.setFloatsUniformIfPresent("uPt$i", floatArrayOf(1f / binding.size.width, 1f / binding.size.height))
-                            }
-                            program.bindAttributesAndUniforms()
-                            GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
-                        }
-                        diagnostics.end()
-                    }
-                }
                 diagnostics.startFrame(startNs, presentationTimeUs)
-                try {
-                    drawPasses(actualChoice.method == UpscalingMethod.FSRCNNX && actualChoice.variant == UpscalingVariant.EXPERIMENTAL)
-                } catch (failure: WinogradFailure) {
-                    // Do not leave a mixed compute/raster result or mislabel the benchmark.
-                    // Every raster stage remains compiled; rerun this whole frame with MRT.
-                    diagnostics.abortSample()
-                    diagnostics.close()
-                    runCatching { GlUtil.checkGlError() }
-                    Log.w(TAG, "WINOGRAD_RUNTIME_FALLBACK generation=$generation pass=$activePass", failure)
-                    actualChoice = actualChoice.copy(variant = UpscalingVariant.OPTIMIZED)
-                    diagnostics = UpscalingDiagnostics(generation, actualChoice)
-                    diagnostics.startFrame(System.nanoTime(), presentationTimeUs)
-                    drawPasses(false)
+                for ((index, bound) in programs.withIndex()) {
+                    activePass = index
+                    val pass = bound.pass
+                    val program = bound.program
+                    diagnostics.begin(bound.label)
+                    GlUtil.focusFramebufferUsingCurrentContext(bound.framebuffer, pass.size.width, pass.size.height)
+                    program.use()
+                    pass.inputs.forEachIndexed { i, binding ->
+                        val tex = if (bound.textures[i] == -1) inputTexId else bound.textures[i]
+                        if (program.getUniformLocation("uTex$i") >= 0)
+                            program.setSamplerTexIdUniform("uTex$i", tex, i)
+                        program.setFloatsUniformIfPresent("uSize$i", floatArrayOf(binding.size.width.toFloat(), binding.size.height.toFloat()))
+                        program.setFloatsUniformIfPresent("uPt$i", floatArrayOf(1f / binding.size.width, 1f / binding.size.height))
+                    }
+                    program.bindAttributesAndUniforms()
+                    GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+                    diagnostics.end()
                 }
                 activePass = programs.size
                 val current = plan
@@ -436,7 +395,7 @@ internal class UpscalingEffect(
                 GlUtil.focusFramebufferUsingCurrentContext(outputFbo[0], size.width, size.height)
                 val sameSize = source == size
                 val outputProgram = when {
-                    sameSize && actualChoice.method.hasOptimizedVariant && actualChoice.variant != UpscalingVariant.ORIGINAL -> singleCopy ?: copy
+                    sameSize && optimizedCopy && actualChoice.variant == UpscalingVariant.OPTIMIZED -> singleCopy ?: copy
                     else -> copy
                 }
                 checkNotNull(outputProgram).apply {
@@ -570,7 +529,7 @@ internal class UpscalingEffect(
             quickSrNetTimingFrames = 0
             releaseQuickSrNetTextures()
             plan = null
-            programs.forEach { runCatching { it.program.delete() }; runCatching { it.compute?.close() } }
+            programs.forEach { runCatching { it.program.delete() } }
             programs.clear()
             mrtFbos.forEach { runCatching { GlUtil.deleteFbo(it) } }
             mrtFbos.clear()

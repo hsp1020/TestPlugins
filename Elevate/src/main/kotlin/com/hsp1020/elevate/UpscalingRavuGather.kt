@@ -1,6 +1,6 @@
 package com.hsp1020.elevate
 
-/** Experimental hardware-gather RAVU classifier. Retains original filtering, coefficient table
+/** Hardware-gather RAVU classifier. Retains original filtering, coefficient table
  * and anti-ringing. Near unstable tensor or class boundaries, re-sample the original bilinear
  * coordinates and reclassify. Requires GLES 3.1 for textureGather; otherwise return null.
  */

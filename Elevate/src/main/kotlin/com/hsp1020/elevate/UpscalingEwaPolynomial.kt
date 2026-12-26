@@ -1,13 +1,13 @@
 package com.hsp1020.elevate
 
 /**
- * Experimental full-radius EWA Lanczos Sharp approximation.
+ * Full-radius EWA Lanczos Sharp approximation.
  *
  * Fits the original analytic radial Jinc-windowed Jinc weights as a factorized
  * polynomial in squared normalized distance. The two internal roots and double
  * zero at the original radius are retained. Four weights are evaluated together;
  * no phase texture, radial lookup, square root, or nested inner loop is needed.
- * This is an A/B candidate, not a device-validated replacement for stock EWA.
+ * The original shader remains available for A/B and setup fallback.
  */
 internal object UpscalingEwaPolynomial {
     fun fragment(original: String): String {
