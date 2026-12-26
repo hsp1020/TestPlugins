@@ -110,9 +110,25 @@ internal object AnissiaTitle {
             (if (yearMatches) 10 else 0)
     }
 
+    // Compare structural evidence separately from the title score. A bare
+    // series title must not outscore its explicitly matching later season.
+    data class WorkRank(val season: Boolean, val part: Boolean, val year: Boolean,
+        val score: Int) : Comparable<WorkRank> {
+        override fun compareTo(other: WorkRank): Int =
+            compareValuesBy(this, other, { it.season }, { it.part }, { it.year }, { it.score })
+
+        fun decisiveOver(other: WorkRank): Boolean =
+            this > other && (season != other.season || part != other.part ||
+                year != other.year || score - other.score >= 8)
+
+        fun canReturnEarly(wantedSeason: Int?, expectedYear: Int?): Boolean =
+            score >= 120 && ((wantedSeason ?: 1) <= 1 || season) &&
+                (expectedYear == null || year)
+    }
+
     fun rankWork(query: String, title: String, original: String, season: Int?,
-        expectedYear: Int?, year: Int?, report: ((String) -> Unit)? = null): Int {
-        fun reject(reason: String): Int { report?.invoke(reason); return 0 }
+        expectedYear: Int?, year: Int?, report: ((String) -> Unit)? = null): WorkRank? {
+        fun reject(reason: String): WorkRank? { report?.invoke(reason); return null }
         val a = split(query)
         val b = split(title)
         val c = split(original)
@@ -131,8 +147,11 @@ internal object AnissiaTitle {
             val p = split(value)
             return p.base + (claimed?.let { " Season $it" } ?: "") + (part?.let { " Part $it" } ?: "")
         }
-        return maxOf(rank(query, scoped(title), season, expectedYear, year, report),
+        val score = maxOf(rank(query, scoped(title), season, expectedYear, year, report),
             rank(query, scoped(original), season, expectedYear, year, report))
+        if (score == 0) return null
+        return WorkRank(wanted != null && claimed == wanted, a.cour != null && part == a.cour,
+            expectedYear != null && expectedYear == year, score)
     }
 
     fun episodeLabel(label: String): Int? = explicitEpisode(label)
@@ -295,7 +314,7 @@ internal object ElevateAnissiaSearch {
         englishCandidates: MutableMap<Long, EnglishCandidate>? = null): Work? {
         suspend fun find(names: List<String>, year: Int?): Work? {
             val seen = hashSetOf<String>()
-            val candidates = linkedMapOf<Long, Pair<Work, Int>>()
+            val candidates = linkedMapOf<Long, Pair<Work, AnissiaTitle.WorkRank>>()
             val distinct = names.filter { it.isNotBlank() }.let { supplied ->
                 if (englishCandidates == null) supplied.distinct()
                 else {
@@ -357,19 +376,21 @@ internal object ElevateAnissiaSearch {
                             val reasons = mutableListOf<String>()
                             val score = if (englishCandidates != null && english(name)) {
                                 reasons.add("defer_english")
-                                0
+                                null
                             } else AnissiaTitle.rankWork(name, w.title, w.original,
                                 requested.season ?: request.season, year, w.year) { reasons.add(it) }
-                            "$i=$score(${reasons.joinToString("/")})" to score
+                            "$i=${score ?: 0}(${reasons.joinToString("/")})" to score
                         }
-                        val grade = scores.maxOf { it.second }
-                        trace.event("CATALOGUE_SCORE", "id=${w.id} best=$grade byAlias=${scores.joinToString { it.first }}")
-                        if (grade > (candidates[w.id]?.second ?: 0)) candidates[w.id] = w to grade
+                        val grade = scores.mapNotNull { it.second }.maxOrNull()
+                        trace.event("CATALOGUE_SCORE", "id=${w.id} best=${grade ?: 0} byAlias=${scores.joinToString { it.first }}")
+                        if (grade != null && candidates[w.id]?.second?.let { grade > it } != false)
+                            candidates[w.id] = w to grade
                     }
                     val ranked = candidates.values.sortedByDescending { it.second }
                     val top = ranked.firstOrNull()
-                    if (top != null && top.second >= 120 &&
-                        (ranked.size == 1 || top.second > ranked[1].second)) {
+                    val wantedSeason = AnissiaTitle.split(query).season ?: request.season
+                    if (top != null && top.second.canReturnEarly(wantedSeason, year) &&
+                        (ranked.size == 1 || top.second.decisiveOver(ranked[1].second))) {
                         trace.event("CATALOGUE_MATCH", "id=${top.first.id} year=${top.first.year} score=${top.second} candidates=${ranked.size} early=true")
                         return top.first
                     }
@@ -377,7 +398,7 @@ internal object ElevateAnissiaSearch {
             }
             val ranked = candidates.values.sortedByDescending { it.second }
             val top = ranked.firstOrNull() ?: return null
-            return top.first.takeIf { ranked.size == 1 || top.second - ranked[1].second >= 8 }.also {
+            return top.first.takeIf { ranked.size == 1 || top.second.decisiveOver(ranked[1].second) }.also {
                 trace.event("CATALOGUE_MATCH", "accepted=${it != null} id=${top.first.id} year=${top.first.year} score=${top.second} candidates=${ranked.size} runnerUp=${ranked.getOrNull(1)?.second}")
             }
         }
