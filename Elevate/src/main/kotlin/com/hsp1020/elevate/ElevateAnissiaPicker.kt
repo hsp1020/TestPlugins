@@ -1092,6 +1092,9 @@ internal class ElevateAnissiaPicker(
         var visibleCreatorPage: String? = null
         data class ManualCreatorLink(val workId: Long, val target: String, val pageKey: String)
         var manualCreatorLink: ManualCreatorLink? = null
+        var manualCreatorJob: Job? = null
+        var lastVerifiedManualCreator: String? = null
+        var lastVerifiedManualTarget: Pair<Long, String>? = null
         fun noteCreatorNavigation(from: String?, destination: String, redirect: Boolean) {
             if (hit != null) return
             val key = anissiaCreatorPageKey(destination) ?: run { manualCreatorLink = null; return }
@@ -1099,7 +1102,26 @@ internal class ElevateAnissiaPicker(
             val prior = manualCreatorLink
             manualCreatorLink = when {
                 redirect && prior != null -> prior.copy(pageKey = key)
-                id != null && anissiaWorkPageId(destination) == null -> ManualCreatorLink(id, destination, key)
+                id != null && anissiaWorkPageId(destination) == null -> ManualCreatorLink(id, destination, key).also { link ->
+                    // Verify the actual clicked registration once; retain the last verified
+                    // name through subsequent posts and attachment redirects in this dialog.
+                    manualCreatorJob?.cancel()
+                    manualCreatorJob = scope.launch {
+                        val creator = try {
+                            ElevateAnissiaSearch.creatorForManualLink(link.workId, link.target, trace.child("manual-creator"))
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            trace.failure("WEB_CREATOR_LOOKUP_FAILED", e, "work=${link.workId}")
+                            null
+                        }
+                        if (creator != null) {
+                            lastVerifiedManualCreator = creator
+                            lastVerifiedManualTarget = link.workId to link.target
+                        }
+                        webEvent("WEB_CREATOR_LINK", "work=${link.workId} matched=${creator != null} retained=${lastVerifiedManualCreator != null}")
+                    }
+                }
                 else -> null
             }
         }
@@ -1110,6 +1132,7 @@ internal class ElevateAnissiaPicker(
             diagnosticJob?.cancel()
             initialTimeoutJob?.cancel()
             mainWatch?.cancel()
+            manualCreatorJob?.cancel()
             webEvent("WEB_CLEANUP", "requests=${resourceCount.get()} documents=${documentRequests.get()} errors=${resourceErrors.get()} starts=$pageStarts visible=$pageVisible finishes=$pageFinishes progress=$lastProgress consoleErrors=$consoleErrors")
             browserJob?.cancel(); browserJob = null
             if (browser === createdWindow) browser = null
@@ -1547,17 +1570,27 @@ internal class ElevateAnissiaPicker(
                 val downloadKey = anissiaCreatorPageKey(downloadUrl)
                 val manualLink = if (!pageFailed && hit == null) manualCreatorLink?.takeIf {
                     it.pageKey == pageKey || it.pageKey == downloadKey
-                } ?: anissiaWorkPageId(currentRenderUrl)?.let { id ->
-                    downloadKey?.let { ManualCreatorLink(id, downloadUrl, it) }
                 } else null
+                val directWorkId = if (!pageFailed && hit == null && manualLink == null && downloadKey != null)
+                    anissiaWorkPageId(currentRenderUrl) else null
+                val pendingCreator = manualCreatorJob
                 val recentGesture = lastWebGesture > 0L && SystemClock.elapsedRealtime() - lastWebGesture <= 10_000L
                 browserJob = scope.launch {
                     try {
+                        pendingCreator?.join()
+                        // The exact page/link verification still gates WinPNG. Only ordinary
+                        // file downloads inherit the session's last verified creator name.
                         val verifiedCreator = manualLink?.let { link ->
-                            ElevateAnissiaSearch.creatorForManualLink(link.workId, link.target, trace.child("manual-creator"))
+                            lastVerifiedManualCreator.takeIf { lastVerifiedManualTarget == (link.workId to link.target) }
+                        } ?: directWorkId?.let { id ->
+                            ElevateAnissiaSearch.creatorForManualLink(id, downloadUrl, trace.child("manual-creator"))
                         }
-                        val creator = verifiedCreator ?: knownCreator
-                        webEvent("WEB_CREATOR", "matched=${creator != null} clickedVerified=${verifiedCreator != null}")
+                        if (directWorkId != null && verifiedCreator != null) {
+                            lastVerifiedManualCreator = verifiedCreator
+                            lastVerifiedManualTarget = directWorkId to downloadUrl
+                        }
+                        val creator = verifiedCreator ?: knownCreator ?: lastVerifiedManualCreator.takeUnless { blob }
+                        webEvent("WEB_CREATOR", "matched=${creator != null} clickedVerified=${verifiedCreator != null} retained=${lastVerifiedManualCreator != null}")
                         val bundle = if (blob) {
                             if (!recentGesture ||
                                 currentRenderUrl == null || pageKey == null ||
