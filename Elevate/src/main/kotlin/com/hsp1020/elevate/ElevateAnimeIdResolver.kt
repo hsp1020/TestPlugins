@@ -651,7 +651,7 @@ internal object ElevateAnimeIdResolver {
     }
 
     /** Cache-only subtitle hints; do not trigger mapping or metadata lookups. */
-    suspend fun cachedAnissiaMapping(ids: ElevateMediaIdentity.Ids, season: Int?, episode: Int?): Mapping? {
+    suspend fun cachedSubtitleMapping(ids: ElevateMediaIdentity.Ids, season: Int?, episode: Int?): Mapping? {
         val imdb = ids.imdb
         if (imdb != null && season != null && episode != null)
             cachedVerifiedEpisode(imdb, season, episode)?.mapping?.let { return it }

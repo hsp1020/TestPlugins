@@ -148,6 +148,142 @@ internal object ElevateEpisodeMapping {
         }
     }
 
+
+    /** The same source status/season identities used by episode metadata, without
+     * changing the player's local episode keys or issuing a second TMDB lookup. */
+    data class SubtitleNumberInput(val season: Int?, val sourceSeason: Int?,
+        val episode: Int?, val ids: ElevateMediaIdentity.Ids,
+        val sourceTmdbId: String?, val statuses: Map<Pair<Int,Int>,SourceEpisodeStatus>,
+        val locals: Set<Int>)
+
+    fun subtitleNumberInput(sync: Map<String,String>, ids: ElevateMediaIdentity.Ids,
+        season: Int?, sourceSeason: Int?, episode: Int?, available: Set<Int>): SubtitleNumberInput {
+        val statuses = sourceEpisodeStatuses(sync)
+        val local = statuses.keys.filter { it.first == season }.map { it.second }.toSet()
+            .ifEmpty { available }.filter { it > 0 }.toSet()
+        return SubtitleNumberInput(season, sourceSeason, episode, ids,
+            sync["metadata_tmdb_id"]?.takeIf { sync["metadata_tmdb_type"] == "tv" && it == ids.tmdb },
+            statuses, local)
+    }
+
+    private fun subtitleNumbers(input: SubtitleNumberInput, map: Map<Int,Int>, source: String):
+        SubtitleEpisodeEvidence.Numbers? {
+        val local = input.locals
+        val checked = map.filterKeys { it in local }
+        if (checked.isEmpty() || input.episode !in checked || checked.values.any { it <= 0 } ||
+            checked.values.distinct().size != checked.size || checked.all { it.key == it.value }) return null
+        return SubtitleEpisodeEvidence.Numbers(local, checked, source)
+    }
+
+    private fun subtitleTmdbNumbers(input: SubtitleNumberInput, targets: Map<Int,Pair<Int,Int>>,
+        source: String): SubtitleEpisodeEvidence.Numbers? {
+        val season = targets.values.map { it.first }.distinct().singleOrNull()?.takeIf { it > 0 } ?: return null
+        val first = targets[1]?.second
+        // An ordinary season's episode numbering is not an independent absolute
+        // coordinate. A merged/split target must have an actual offset.
+        if (season >= (input.season ?: 1) && (first == null || first <= 1)) return null
+        return subtitleNumbers(input, targets.mapValues { it.value.second }, source)
+    }
+
+    fun suppliedSubtitleNumbers(input: SubtitleNumberInput,
+        mapping: ElevateAnimeIdResolver.Mapping?): SubtitleEpisodeEvidence.Numbers {
+        val fallback = SubtitleEpisodeEvidence.Numbers(input.locals)
+        val season = input.season?.takeIf { it > 0 } ?: return fallback
+        val source = input.statuses.filterKeys { it.first == season }.mapKeys { it.key.second }
+        subtitleNumbers(input, source.mapNotNull { (n,s) -> s.absolute?.let { n to it } }.toMap(),
+            "SOURCE_ABSOLUTE")?.let { return it }
+        if (input.sourceTmdbId != null) {
+            val unique = input.statuses.values.mapNotNull { it.tmdbTarget }.groupingBy { it }.eachCount()
+            val targets = source.mapNotNull { (n,s) -> s.tmdbTarget?.takeIf { unique[it] == 1 }?.let { n to it } }.toMap()
+            subtitleTmdbNumbers(input, targets, "SOURCE_TMDB")?.let { return it }
+        }
+        val m = mapping?.takeIf { it.tmdb != null && it.tmdb == input.ids.tmdb &&
+            input.sourceSeason?.let(it::matchesSeason) == true &&
+            (input.ids.imdb == null || it.episodeImdb == input.ids.imdb) } ?: return fallback
+        val first = m.tmdbFromEpisode?.takeIf { it > 1 } ?: return fallback
+        val targetSeason = m.tmdbSeason?.takeIf { it > 0 } ?: return fallback
+        if (m.tmdbRanges.isNotEmpty() || input.locals.minOrNull() != 1) return fallback
+        val targets = input.locals.mapNotNull { n ->
+            (first.toLong() + n - 1).takeIf { it in 1L..Int.MAX_VALUE.toLong() }
+                ?.let { n to (targetSeason to it.toInt()) }
+        }.toMap()
+        // Explicit source coordinates must not disagree with the season offset.
+        if (input.sourceTmdbId != null && source.any { (n,status) ->
+                status.tmdbTarget != null && targets[n] != null && status.tmdbTarget != targets[n]
+            }) return fallback
+        return subtitleTmdbNumbers(input, targets, "SEASON_MAPPING") ?: fallback
+    }
+
+    suspend fun resolveSubtitleNumbers(input: SubtitleNumberInput,
+        mapping: ElevateAnimeIdResolver.Mapping?, online: Boolean): SubtitleEpisodeEvidence.Numbers {
+        val supplied = suppliedSubtitleNumbers(input, mapping)
+        if (supplied.alternate.isNotEmpty() || input.season == null || input.season <= 0 ||
+            input.episode == null || input.locals.isEmpty()) return supplied
+        val cached = if (mapping == null || mapping.tmdbFromEpisode == null)
+            ElevateAnimeIdResolver.cachedSubtitleMapping(input.ids, input.sourceSeason, input.episode) else null
+        if (cached != null) suppliedSubtitleNumbers(input, cached).takeIf { it.alternate.isNotEmpty() }?.let { return it }
+        val imdb = input.ids.imdb
+        val imdbLocal = input.sourceSeason == input.season &&
+            (input.ids.imdbEpisode == null || input.ids.imdbEpisode == input.episode)
+        if (imdb != null && imdbLocal) {
+            val verified = input.locals.mapNotNull { n ->
+                val hit = ElevateAnimeIdResolver.cachedVerifiedEpisode(imdb, input.season, n)
+                    ?: return@mapNotNull null
+                val m = hit.mapping
+                if (m.tmdb != input.ids.tmdb || m.episodeImdb != imdb || m.tmdbSeason == null ||
+                    m.tmdbFromEpisode == null || !m.matchesSeason(input.season)) return@mapNotNull null
+                val target = m.tmdbFromEpisode.toLong() + hit.localEpisode - 1
+                if (target !in 1L..Int.MAX_VALUE.toLong()) null else n to (m.tmdbSeason to target.toInt())
+            }.toMap()
+            subtitleTmdbNumbers(input, verified, "VERIFIED_EPISODE_CACHE")?.let { return it }
+        }
+        if (!online) return supplied
+        // Already verified metadata wins; only use the existing shared Kitsu
+        // lookup for unresolved later seasons, never a duplicate lookup path.
+        if (imdb != null && input.season > 1 && imdbLocal) {
+            val absolutes = try {
+                withTimeoutOrNull(4_000L) { ElevateAnimeIdResolver.kitsuApiImdbAbsolutes(imdb) }.orEmpty()
+            } catch (e: kotlinx.coroutines.CancellationException) { throw e }
+              catch (_: Exception) { emptyMap() }
+            subtitleNumbers(input, absolutes.filterKeys { it.first == input.season }.mapKeys { it.key.second },
+                "KITSU_ABSOLUTE")?.let { return it }
+        }
+        // The existing verifier already owns AIOStreams, Kitsu, TVDB and SIMKL
+        // discovery/flight logic. Only unresolved coordinates enter that path.
+        var verifiedMapping = mapping ?: cached
+        if (imdb != null && imdbLocal && input.season > 1 &&
+            input.statuses[input.season to input.episode]?.tmdbTarget == null) {
+            val verified = try {
+                ElevateAnimeIdResolver.verifiedEpisode(imdb, input.season, input.episode,
+                    feature = "SUBTITLE_COORDINATES", provided = verifiedMapping)
+            } catch (e: kotlinx.coroutines.CancellationException) { throw e }
+              catch (_: Exception) { null }
+            if (verified != null && verified.localEpisode == input.episode) {
+                suppliedSubtitleNumbers(input, verified.mapping).takeIf { it.alternate.isNotEmpty() }?.let { return it }
+                if (verifiedMapping == null) verifiedMapping = verified.mapping
+            }
+        }
+        // SeriesGraph is the final exact-episode fallback. Reuse the ratings/
+        // episode mapping cache and its one-to-one tconst/target validation.
+        val tmdb = input.ids.tmdb ?: return supplied
+        val sameWork = input.sourceTmdbId == tmdb || verifiedMapping?.let {
+            it.tmdb == tmdb && (input.ids.imdb == null || it.episodeImdb == input.ids.imdb) &&
+                it.matchesSeason(input.sourceSeason ?: input.season)
+        } == true
+        if (!sameWork || input.statuses[input.season to input.episode]?.tmdbTarget ==
+            (input.season to input.episode)) return supplied
+        val exact = input.statuses.filterKeys { it.first == input.season }.mapNotNull { (key,status) ->
+            status.episodeImdbId?.takeUnless { it == imdb }?.let { key.second to it }
+        }.toMap()
+        val mal = verifiedMapping?.takeIf { it.tmdb == tmdb && it.matchesSeason(input.sourceSeason ?: input.season) }?.mal
+        if (exact.isEmpty() && mal == null) return supplied
+        val graph = try {
+            ElevateEpisodeRatings.graphSubtitleTargets(tmdb, exact, mal, input.locals)
+        } catch (e: kotlinx.coroutines.CancellationException) { throw e }
+          catch (_: Exception) { emptyMap() }
+        return subtitleTmdbNumbers(input, graph, "SERIESGRAPH_EXACT") ?: supplied
+    }
+
     fun sourceTmdbTargets(syncData: Map<String, String>, detailId: String?,
         specialSeason: Int?, statuses: Map<Pair<Int, Int>, SourceEpisodeStatus>): Map<Pair<Int, Int>, Pair<Int, Int>> {
         if (detailId == null || syncData["metadata_tmdb_id"] != detailId ||

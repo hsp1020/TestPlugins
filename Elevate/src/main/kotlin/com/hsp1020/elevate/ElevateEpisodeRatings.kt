@@ -223,6 +223,22 @@ internal class ElevateEpisodeRatings(private val fragment: Fragment, private val
             }.toMap()
         }
 
+        /** Exact episode-ID or season-scoped MAL bridge for the shared subtitle resolver.
+         * Both use the same graph flight/cache as ratings; conflicting claims are discarded.
+         */
+        suspend fun graphSubtitleTargets(tmdb: String, episodes: Map<Int,String>, mal: String?,
+            locals: Set<Int>): Map<Int,Pair<Int,Int>> {
+            if (tmdb.toLongOrNull()?.let { it > 0 } != true) return emptyMap()
+            val graph = graphRows(tmdb) ?: return emptyMap()
+            val exactRows = graph.exactImdb.values.toSet()
+            val claims = locals.mapNotNull { n ->
+                val exact = episodes[n]?.let { graph.exactImdb[it]?.tmdb }
+                val local = mal?.let { graph.mal[it to n] }?.takeIf { it in exactRows }?.tmdb
+                listOfNotNull(exact, local).distinct().singleOrNull()?.let { n to it }
+            }
+            return claims.groupBy { it.second }.values.mapNotNull { it.singleOrNull() }.toMap()
+        }
+
         // Prefer the API's explicit TMDB coordinates. Its season_number can be
         // a synthetic ordering when several IMDb titles share one TMDB series.
         private suspend fun fetchGraph(inputs: List<Input>, ids: ElevateMediaIdentity.Ids,

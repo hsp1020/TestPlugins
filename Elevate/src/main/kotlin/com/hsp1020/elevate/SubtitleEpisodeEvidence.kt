@@ -297,4 +297,61 @@ internal object SubtitleEpisodeEvidence {
 
     fun single(spans: List<Span>, episode: Int?, season: Int? = null): Boolean =
         spans.singleOrNull()?.let { !it.multiple && (episode == null || it.contains(episode, season)) } == true
+    /** One verified local -> alternate numbering scheme for a single season.
+     * Never infer an offset from the user's selection. Explicit S/E filenames stay local.
+     */
+    data class Numbers(val locals: Set<Int> = emptySet(), val alternate: Map<Int,Int> = emptyMap(),
+        val source: String = "LOCAL") {
+        enum class Scheme { UNKNOWN, LOCAL, ALTERNATE, CONFLICT }
+        private val inverse = alternate.entries.associate { it.value to it.key }
+        fun scheme(numbers: Collection<Int>): Scheme {
+            if (alternate.isEmpty() || numbers.isEmpty()) return Scheme.UNKNOWN
+            val localOnly = numbers.any { it in locals && it !in inverse }
+            val alternateOnly = numbers.any { it in inverse && it !in locals }
+            return when {
+                localOnly && alternateOnly -> Scheme.CONFLICT
+                alternateOnly -> Scheme.ALTERNATE
+                localOnly -> Scheme.LOCAL
+                else -> Scheme.UNKNOWN
+            }
+        }
+        // A season in a work/folder name only scopes the file to that season.
+        // It is not the same as an explicit S02E01/2x01 coordinate.
+        fun numberingSpans(spans: List<Span>, raw: String, season: Int?): List<Span> {
+            if (alternate.isEmpty() || season == null || coordinate.containsMatchIn(normalized(raw)) ||
+                englishFirst.findAll(normalized(raw)).any { it.groupValues[1].isNotEmpty() } ||
+                seasons(raw).any { it != season }) return spans
+            return spans.map { if (it.season == season) it.copy(season = null) else it }
+        }
+
+        fun bundleScheme(rows: List<List<Span>>): Scheme =
+            scheme(rows.mapNotNull { it.singleOrNull()?.takeIf { s -> s.season == null && !s.multiple }?.first })
+
+        fun localEpisode(spans: List<Span>, season: Int?, scheme: Scheme = Scheme.UNKNOWN): Int? {
+            val n = verifiedEpisode(spans, season) ?: return null
+            if (alternate.isEmpty()) return n
+            if (spans.single().season != null) return n.takeIf { it in locals }
+            return when (scheme) {
+                Scheme.LOCAL -> n.takeIf { it in locals }
+                Scheme.ALTERNATE -> inverse[n]
+                Scheme.UNKNOWN -> listOfNotNull(n.takeIf { it in locals }, inverse[n]).distinct().singleOrNull()
+                Scheme.CONFLICT -> null
+            }
+        }
+
+        // Discovery may expose both candidates. Automatic application must still
+        // verify the actual file, including ambiguous overlapping numbers.
+        fun matches(spans: List<Span>, episode: Int?, season: Int?, scheme: Scheme = Scheme.UNKNOWN): Boolean {
+            if (episode == null) return true
+            if (alternate.isEmpty()) return match(spans, episode, season)
+            return spans.any { span ->
+                if (span.season != null) span.contains(episode, season)
+                else (scheme != Scheme.ALTERNATE && span.contains(episode, season)) ||
+                    (scheme != Scheme.LOCAL && alternate[episode]?.let { span.contains(it, season) } == true)
+            }
+        }
+        fun possibleSingle(spans: List<Span>, episode: Int?, season: Int?, scheme: Scheme = Scheme.UNKNOWN): Boolean =
+            spans.singleOrNull()?.let { !it.multiple && matches(spans, episode, season, scheme) } == true
+    }
+
 }

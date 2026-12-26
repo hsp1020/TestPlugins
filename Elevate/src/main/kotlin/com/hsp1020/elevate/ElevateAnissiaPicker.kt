@@ -226,8 +226,13 @@ internal fun anissiaRequest(episode: ResultEpisode?, offline: ExtractorUri?,
                     ids.imdbEpisode ?: number, sync["metadata_kitsu_imdb_episodes"])
             })) return null
     val mapping = ElevateMediaIdentity.seasonMapping(sync, ids, sourceSeason)
+    val local = ElevateMediaIdentity.episodes(metadata).filter { (it.season ?: 1) == season }
+        .mapNotNull { it.episode }.toSet()
+    val numberInput = ElevateEpisodeMapping.subtitleNumberInput(sync, ids, season, sourceSeason, number, local)
+    val numbers = ElevateEpisodeMapping.suppliedSubtitleNumbers(numberInput, mapping)
     return ElevateAnissiaSearch.Request(title, season, number, seasonYear ?: firstYear, ids.tmdb, movie,
         ids = ids, mapping = mapping, sourceSeason = sourceSeason,
+        numberInput = numberInput, numbers = numbers,
         preferredTitles = listOfNotNull(display, shown?.sync?.get("metadata_swap_original_title")),
         fallbackYear = metadata?.year?.takeIf { movie || sourceSeason == 1 },
         yearSource = if (seasonYear != null) "SEASON_METADATA" else if (firstYear != null) "SEASON_E1" else null)
@@ -282,34 +287,43 @@ private object AnissiaFiles {
         val evidence: List<SubtitleEpisodeEvidence.Span>) {
         val singleEpisode get() = evidence.singleOrNull()?.takeUnless { it.multiple }
     }
-    data class Bundle(val entries: List<Entry>, val archive: Boolean, val creator: String, val source: String)
+    data class Bundle(val entries: List<Entry>, val archive: Boolean, val creator: String, val source: String,
+        val numbers: SubtitleEpisodeEvidence.Numbers = SubtitleEpisodeEvidence.Numbers(),
+        val numbering: SubtitleEpisodeEvidence.Numbers.Scheme = SubtitleEpisodeEvidence.Numbers.Scheme.UNKNOWN) {
+        private val scheme by lazy {
+            val inferred = numbers.bundleScheme(entries.map { it.evidence })
+            if (inferred != SubtitleEpisodeEvidence.Numbers.Scheme.UNKNOWN) inferred else numbering
+        }
+        fun localEpisode(entry: Entry, season: Int?): Int? = numbers.localEpisode(entry.evidence, season, scheme)
+    }
     data class Pending(val bundle: Bundle, val entry: Entry)
 
     private suspend fun unpack(
         file: File, ctx: Context, request: ElevateAnissiaSearch.Request, creator: String,
-        source: String, filename: String, trace: AnissiaTrace
+        source: String, filename: String, trace: AnissiaTrace,
+        numbering: SubtitleEpisodeEvidence.Numbers.Scheme = SubtitleEpisodeEvidence.Numbers.Scheme.UNKNOWN
     ): Bundle? {
         trace.event("SUBTITLE_EPISODE", "season=${request.season} episode=${request.episode}")
         val archive = SubtitleArchiveResolver.unpack(file, dir(ctx), filename) { stage, details ->
             trace.event(stage, details)
         } ?: return null
         return Bundle(archive.entries.map {
-            val evidence=SubtitleEpisodeEvidence.fileSpans(it.path)
+            val evidence=request.numbers.numberingSpans(SubtitleEpisodeEvidence.fileSpans(it.path), it.path, request.season)
             trace.event("ZIP_ENTRY_EVIDENCE","key=${AnissiaTrace.titleKey(it.path)} evidence=${evidence.take(6)}")
             Entry(it.name,it.content,evidence)
-        }, archive.archive, creator, source)
+        }, archive.archive, creator, source, request.numbers, numbering)
     }
 
-    private fun episodeMatches(entry: Entry, request: ElevateAnissiaSearch.Request): Boolean =
-        SubtitleEpisodeEvidence.single(entry.evidence, request.episode, request.season)
+    private fun episodeMatches(bundle: Bundle, entry: Entry, request: ElevateAnissiaSearch.Request): Boolean =
+        request.episode == null || bundle.localEpisode(entry, request.season) == request.episode
 
     private fun selectAutomatic(bundle: Bundle, request: ElevateAnissiaSearch.Request,
         hit: ElevateAnissiaSearch.Hit, sourceNames: List<String>, trace: AnissiaTrace): Entry {
         val episode = request.episode
         val matches = bundle.entries.filter { entry ->
-            episode == null || episodeMatches(entry, request) ||
+            episode == null || episodeMatches(bundle, entry, request) ||
                 (entry.evidence.isEmpty() && bundle.entries.size == 1 &&
-                    (!bundle.archive || hit.verifiedPageEpisode == episode))
+                    ((!bundle.archive && bundle.numbers.alternate.isEmpty()) || hit.verifiedPageEpisode == episode))
         }
         val selected = if (matches.size <= 1) matches.firstOrNull() else
             matches[SubtitleVariantResolver.preferredIndex(matches.map { it.name }, sourceNames)]
@@ -325,7 +339,7 @@ private object AnissiaFiles {
         if (request.movie) return
         // The chosen file belongs to the current episode by verification or explicit manual choice.
         // Only a verified current episode unlocks adding other entries under their own episodes.
-        val includeBundle = bundle.archive && episodeMatches(selected, request)
+        val includeBundle = bundle.archive && episodeMatches(bundle, selected, request)
         val folder = dir(ctx)
         var saved = 0
         val entries = if (includeBundle) bundle.entries else listOf(selected)
@@ -335,7 +349,7 @@ private object AnissiaFiles {
                 currentCoroutineContext().ensureActive()
                 val span = entry.singleEpisode
                 val target = if (entry === selected) episode else
-                    SubtitleEpisodeEvidence.verifiedEpisode(entry.evidence,request.season) ?: continue
+                    bundle.localEpisode(entry, request.season) ?: continue
                 val hash = digest(entry.content.second)
                 val key = episodePrefix(request, target) + hash
                 if (!seen.add(key) && entry !== selected) continue
@@ -365,7 +379,7 @@ private object AnissiaFiles {
 
     fun manualNotice(pending: Pending, request: ElevateAnissiaSearch.Request): String? {
         val episode = request.episode ?: return null
-        if (episodeMatches(pending.entry, request)) return null
+        if (episodeMatches(pending.bundle, pending.entry, request)) return null
         val span = pending.entry.singleEpisode ?: return "Episode could not be verified."
         val detected = span.season?.let { "S${it}E${span.first}" } ?: "E${span.first}"
         return "Filename indicates $detected. You’re watching E$episode."
@@ -500,6 +514,7 @@ private object AnissiaFiles {
     private suspend fun downloadDirect(ctx: Context, hit: ElevateAnissiaSearch.Hit,
         request: ElevateAnissiaSearch.Request, trace: AnissiaTrace): Bundle? = withContext(Dispatchers.IO) {
         val url = hit.url ?: run { trace.event("DOWNLOAD_RESULT", "mode=direct reason=missing_url"); return@withContext null }
+        val mappedRequest = request.copy(numbers = hit.numbers)
         val folder = dir(ctx)
         val source = sourceKey(hit, request)
         synchronized(this@AnissiaFiles) {
@@ -511,7 +526,7 @@ private object AnissiaFiles {
             AnissiaWinPng.collect(ctx, hit.page, { trace.event("WINPNG_AUTO", it) }) { file ->
                 withContext(Dispatchers.IO) {
                     try {
-                        unpack(file.file, ctx, request, hit.creator, source, file.name, trace)
+                        unpack(file.file, ctx, mappedRequest, hit.creator, source, file.name, trace, hit.numbering)
                             ?.entries?.let { entries.addAll(it) }
                     } catch (e: CancellationException) { throw e }
                     catch (e: Exception) { trace.failure("WINPNG_FILE_FAILED", e) }
@@ -519,7 +534,7 @@ private object AnissiaFiles {
             }
             return@withContext entries.takeIf { it.isNotEmpty() }?.let {
                 Bundle(it.distinctBy { entry -> Triple(entry.name, entry.content.second.name, entry.evidence) },
-                    true, hit.creator, source)
+                    true, hit.creator, source, hit.numbers, hit.numbering)
             }
         }
         suspend fun fetch(address: String, filename: String): Bundle? {
@@ -538,7 +553,7 @@ private object AnissiaFiles {
                 val payload = ElevateSubtitleLoader.readToFile(resolved, mapOf("Referer" to hit.page),
                     temp, (folder.usableSpace-reserved).coerceAtLeast(0L), reserved, hit.page, trace)
                 trace.event("DOWNLOAD_RESULT", "mode=direct bytes=$payload")
-                return unpack(temp, ctx, request, hit.creator, source, filename, trace)
+                return unpack(temp, ctx, mappedRequest, hit.creator, source, filename, trace, hit.numbering)
             } finally { temp.delete() }
         }
         if (hit.driveFiles.isNotEmpty()) {
@@ -552,7 +567,7 @@ private object AnissiaFiles {
             }
             return@withContext entries.takeIf { it.isNotEmpty() }?.let {
                 Bundle(it.distinctBy { (name, content, evidence) -> Triple(name, content.second.name, evidence) },
-                    true, hit.creator, source)
+                    true, hit.creator, source, hit.numbers, hit.numbering)
             }
         }
         val filename = Uri.parse(url).lastPathSegment?.takeIf {
@@ -566,7 +581,7 @@ private object AnissiaFiles {
         request: ElevateAnissiaSearch.Request, hit: ElevateAnissiaSearch.Hit?, trace: AnissiaTrace): Bundle? =
         withContext(Dispatchers.IO) {
             unpack(file, ctx, request, creator, hit?.let { sourceKey(it, request) }
-                ?: digest(filename.toByteArray()), filename, trace)
+                ?: digest(filename.toByteArray()), filename, trace, hit?.numbering ?: SubtitleEpisodeEvidence.Numbers.Scheme.UNKNOWN)
         }
 
     suspend fun directManual(ctx: Context, hit: ElevateAnissiaSearch.Hit, request: ElevateAnissiaSearch.Request,
@@ -690,7 +705,8 @@ private object AnissiaFiles {
                             val size = conn.inputStream.use { copyInput(it,temp,maximum,reserved) }
                             trace.event("DOWNLOAD_RESULT", "mode=browser bytes=$size")
                             return@withContext unpack(temp, ctx, request, creator,
-                                hit?.let { sourceKey(it, request) } ?: digest(url.toByteArray()), filename, trace)
+                                hit?.let { sourceKey(it, request) } ?: digest(url.toByteArray()), filename, trace,
+                                hit?.numbering ?: SubtitleEpisodeEvidence.Numbers.Scheme.UNKNOWN)
                         } catch (_: SizeLimit) {
                             trace.event("DOWNLOAD_RESULT", "reason=resource_limit")
                             throw RejectedArchive("Subtitle download exceeds available storage", "download_limit")
@@ -769,7 +785,7 @@ internal object AnissiaDownloadLookup {
 
 internal class ElevateAnissiaPicker(
     private val fragment: GeneratorPlayer,
-    private val request: ElevateAnissiaSearch.Request,
+    private var request: ElevateAnissiaSearch.Request,
     private val trace: AnissiaTrace,
     private val stillCurrent: () -> Boolean,
     private val applySubtitle: (SubtitleData) -> Boolean
@@ -786,6 +802,7 @@ internal class ElevateAnissiaPicker(
     private var serial = 0
     private var webSerial = 0
     private val webCreators = HashMap<String, String?>()
+    private var verifiedWorkId: Long? = null
 
     private fun rememberWebCreator(url: String, creator: String) {
         if (creator.isBlank() || creator.equals("Anissia", true) || creator.equals("Unknown", true)) return
@@ -943,9 +960,18 @@ internal class ElevateAnissiaPicker(
                             setBusy(false)
                         }
                     }
+                    val sameWorkQuery = value == request.title && (!explicitYear || year == request.year)
+                    val searchRequest = request.copy(year = if (explicitYear) year else request.year, explicitYear = explicitYear)
+                        .let { if (sameWorkQuery) it else it.copy(numberInput = null, numbers = SubtitleEpisodeEvidence.Numbers(), numbersResolved = true) }
                     val hits = ElevateAnissiaSearch.search(
-                        request.copy(year = if (explicitYear) year else request.year, explicitYear = explicitYear),
-                        value, trace.child("search-$id")) { creators ->
+                        searchRequest, value, trace.child("search-$id"), onWork = { work, numbers ->
+                            withContext(Dispatchers.Main.immediate) {
+                                if (id == serial && active() && sameWorkQuery) {
+                                    verifiedWorkId = work
+                                    request = request.copy(numbers = numbers, numbersResolved = true)
+                                }
+                            }
+                        }) { creators ->
                         withContext(Dispatchers.Main.immediate) {
                             if (id == serial && active())
                                 creators.forEach { (url, name) -> rememberWebCreator(url, name) }
@@ -1590,6 +1616,10 @@ internal class ElevateAnissiaPicker(
                             lastVerifiedManualTarget = directWorkId to downloadUrl
                         }
                         val creator = verifiedCreator ?: knownCreator ?: lastVerifiedManualCreator.takeUnless { blob }
+                        val mappedRequest = if (verifiedHit != null) request.copy(numbers = verifiedHit.numbers)
+                            else if (hit == null && verifiedWorkId != null && lastVerifiedManualTarget?.first == verifiedWorkId)
+                                ElevateAnissiaSearch.prepareNumbers(request, trace.child("web-coordinates"), subtitleNetworkAvailable(ctx))
+                            else request.copy(numbers = SubtitleEpisodeEvidence.Numbers())
                         webEvent("WEB_CREATOR", "matched=${creator != null} clickedVerified=${verifiedCreator != null} retained=${lastVerifiedManualCreator != null}")
                         val bundle = if (blob) {
                             if (!recentGesture ||
@@ -1609,12 +1639,12 @@ internal class ElevateAnissiaPicker(
                                         val sourceHit = verifiedHit ?: ElevateAnissiaSearch.Hit(it.name,
                                             creator ?: "Unknown", currentRenderUrl, null, true)
                                         AnissiaFiles.browserDownloadedFile(ctx, it.file, it.name, creator ?: "Unknown",
-                                            request, sourceHit, trace.child("web-$session-winpng"))
+                                            mappedRequest, sourceHit, trace.child("web-$session-winpng"))
                                     }
                                 } finally { downloaded?.file?.delete() }
                             }
                         } else AnissiaFiles.browser(ctx, downloadUrl, agent,
-                            creator ?: "Unknown", request, verifiedHit, trace.child("web-$session-download"),
+                            creator ?: "Unknown", mappedRequest, verifiedHit, trace.child("web-$session-download"),
                             browserCookies, fileName)
                         if (!active() || !window.isShowing) { webEvent("DOWNLOAD_ABORT", "reason=inactive_or_closed"); return@launch }
                         if (bundle != null) {

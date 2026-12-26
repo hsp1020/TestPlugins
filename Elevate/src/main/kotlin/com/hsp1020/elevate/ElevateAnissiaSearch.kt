@@ -194,10 +194,16 @@ internal object ElevateAnissiaSearch {
         val mapping: ElevateAnimeIdResolver.Mapping? = null,
         val sourceSeason: Int? = season, val fallbackYear: Int? = null, val yearSource: String? = null,
         val preferredTitles: List<String> = emptyList(),
-        val sourceNames: List<String> = emptyList())
+        val sourceNames: List<String> = emptyList(),
+        val numberInput: ElevateEpisodeMapping.SubtitleNumberInput? = null,
+        val numbers: SubtitleEpisodeEvidence.Numbers = SubtitleEpisodeEvidence.Numbers(),
+        val numbersResolved: Boolean = false)
     data class Hit(val label: String, val creator: String, val page: String,
         val url: String?, val browser: Boolean, val previousWebsite: Hit? = null,
-        val verifiedPageEpisode: Int? = null, val driveFiles: List<DriveFile> = emptyList(), val winPng: Boolean = false)
+        val verifiedPageEpisode: Int? = null, val driveFiles: List<DriveFile> = emptyList(), val winPng: Boolean = false,
+        val numbers: SubtitleEpisodeEvidence.Numbers = SubtitleEpisodeEvidence.Numbers(),
+        val numbering: SubtitleEpisodeEvidence.Numbers.Scheme = SubtitleEpisodeEvidence.Numbers.Scheme.UNKNOWN,
+        val workId: Long? = null)
     private data class Work(val id: Long, val title: String, val original: String, val year: Int?)
     private data class Maker(val name: String, val site: String, val latest: Int?)
     private fun enc(value: String) = URLEncoder.encode(value, "UTF-8")
@@ -599,7 +605,8 @@ internal object ElevateAnissiaSearch {
     }
     private suspend fun driveFolderHit(root: DriveRef, label: String, page: String, creator: String,
         work: Work, episode: Int?, season: Int?, titleOk: (String) -> Boolean, registered: Boolean,
-        parentTitle: String?, deadline: Long, trace: AnissiaTrace): Hit? {
+        parentTitle: String?, deadline: Long, trace: AnissiaTrace,
+        numbers: SubtitleEpisodeEvidence.Numbers, numbering: SubtitleEpisodeEvidence.Numbers.Scheme): Hit? {
         val context = listOfNotNull(label.takeIf(titleOk), parentTitle?.takeIf(titleOk), work.title.takeIf { registered })
         if (context.isEmpty()) return null
         val expectedSeasons = listOf(work.title, work.original).flatMap { SubtitleEpisodeEvidence.seasons(it) }.toSet()
@@ -628,10 +635,10 @@ internal object ElevateAnissiaSearch {
             if (!titleOk(stem) && !(inherited && (numberedDriveStem(stem) || (archive && neutralDriveName(stem))))) continue
             val name = if (wantedSeason != null && seasonSets.any { it == setOf(wantedSeason) })
                 "Season $wantedSeason/$leaf" else path.joinToString("/")
-            val spans = SubtitleEpisodeEvidence.fileSpans(name)
+            val spans = numbers.numberingSpans(SubtitleEpisodeEvidence.fileSpans(name), name, wantedSeason)
             if (!archive && episode != null && !SubtitleEpisodeEvidence.single(spans, null, wantedSeason)) continue
             selected.putIfAbsent(file.ref.id, DriveFile(file.ref.url(), name))
-            if (episode == null || (archive && spans.isEmpty()) || SubtitleEpisodeEvidence.match(spans, episode, wantedSeason)) possible = true
+            if (episode == null || (archive && spans.isEmpty()) || numbers.matches(spans, episode, wantedSeason, numbering)) possible = true
         }
         trace.event("DRIVE_FOLDER_MATCH", "accepted=${selected.size} target=$possible season=$wantedSeason part=$wantedPart")
         if (!possible || selected.isEmpty()) return null
@@ -726,7 +733,15 @@ internal object ElevateAnissiaSearch {
         return links.toList().also { trace.event("MAKER_INDEX", "host=$host links=${it.size}") }
     }
 
-    private suspend fun discover(maker: Maker, work: Work, episode: Int?, season: Int?, trace: AnissiaTrace): List<Hit> {
+    private suspend fun discover(maker: Maker, work: Work, episode: Int?, season: Int?, trace: AnissiaTrace,
+        numbers: SubtitleEpisodeEvidence.Numbers): List<Hit> {
+        val numbering = numbers.scheme(listOfNotNull(maker.latest))
+        fun evidence(label: String) = numbers.numberingSpans(SubtitleEpisodeEvidence.spans(label), label, season)
+        fun matches(spans: List<SubtitleEpisodeEvidence.Span>) = numbers.matches(spans, episode, season, numbering)
+        fun episodeMatches(label: String) = SubtitleEpisodeEvidence.matchesSeason(label, season) && matches(evidence(label))
+        fun possibleSingle(spans: List<SubtitleEpisodeEvidence.Span>) = numbers.possibleSingle(spans, episode, season, numbering)
+        fun resultHit(hit: Hit) = hit.copy(numbers = numbers, numbering = numbering, workId = work.id)
+
         trace.event("MAKER_START", "host=${AnissiaTrace.host(maker.site)} creator=${maker.name.filter { it.isLetterOrDigit() || it in " _-." }.take(60)} episode=$episode latest=${maker.latest}")
         val titles = listOf(work.title, work.original).filter { it.isNotBlank() }
         fun titleOk(text: String): Boolean {
@@ -743,7 +758,7 @@ internal object ElevateAnissiaSearch {
         }
         fun grade(label: String): Int {
             val matches = titleOk(label)
-            val ep = AnissiaTitle.episodeMatch(label, episode, season)
+            val ep = episodeMatches(label)
             return (if (matches) 30 else 0) + (if (ep && matches) 100 else 0)
         }
         val queue = linkedMapOf(naverPost(maker.site) to 200)
@@ -758,8 +773,8 @@ internal object ElevateAnissiaSearch {
         if (directFolder != null) {
             val website = Hit(work.title + " · Website", maker.name, maker.site, null, true)
             val hit = driveFolderHit(directFolder, work.title, maker.site, maker.name, work,
-                episode, season, ::titleOk, true, null, deadline, trace)
-            return listOf(hit?.copy(previousWebsite = website) ?: website)
+                episode, season, ::titleOk, true, null, deadline, trace, numbers, numbering)
+            return listOf(resultHit(hit?.copy(previousWebsite = website) ?: website))
         }
         fun enqueue(url: String, label: String, forced: Int = 0) {
             if (!sameSite(maker.site, url) || isFile(url) || isDriveFolder(url)) return
@@ -791,16 +806,16 @@ internal object ElevateAnissiaSearch {
             val heading = doc.selectFirst("h1")?.text().orEmpty()
             val context = "${doc.title()} $heading"
             val postTitles = listOf(heading, doc.selectFirst("meta[property=og:title]")?.attr("content").orEmpty(), doc.title()).filter { titleOk(it) }
-            val postTitle = postTitles.firstOrNull { AnissiaTitle.episodeMatch(it, episode, season) }
+            val postTitle = postTitles.firstOrNull { episodeMatches(it) }
                 ?: postTitles.firstOrNull().orEmpty()
-            val pageMatches = postTitles.any { AnissiaTitle.episodeMatch(it, episode, season) }
+            val pageMatches = postTitles.any { episodeMatches(it) }
             val bundled = postTitles.any { SubtitleEpisodeEvidence.bundled(SubtitleEpisodeEvidence.spans(it)) }
             trace.event("PAGE_TITLE", "page=${seen.size} final=${SubtitleDiagnostics.key(page)} heading=${AnissiaTrace.titleKey(heading)} " +
                 "document=${AnissiaTrace.titleKey(doc.title())} matches=${postTitles.map { AnissiaTrace.titleKey(it) }} episode=$pageMatches")
-            val pageEvidence = postTitles.map { SubtitleEpisodeEvidence.spans(it) }.filter { it.isNotEmpty() }
+            val pageEvidence = postTitles.map(::evidence).filter { it.isNotEmpty() }
             val verifiedPageEpisode = episode?.takeIf {
                 pageMatches && pageEvidence.isNotEmpty() &&
-                    pageEvidence.all { spans -> SubtitleEpisodeEvidence.single(spans, it, season) }
+                    pageEvidence.all { spans -> numbers.localEpisode(spans, season, numbering) == it }
             }
             if (pageMatches && matchingPage == null) {
                 matchingPage = page
@@ -826,8 +841,8 @@ internal object ElevateAnissiaSearch {
                 if (browser) protectedOffered++
                 val file = filename(url)
                 val name = file.takeIf { linkExt.containsMatchIn(it) } ?: label.ifBlank { file.ifBlank { work.title } }
-                val evidence = SubtitleEpisodeEvidence.spans(file).ifEmpty { SubtitleEpisodeEvidence.spans(label) }
-                val matches = SubtitleEpisodeEvidence.match(evidence, episode, season)
+                val evidence = evidence(file).ifEmpty { evidence(label) }
+                val matches = matches(evidence)
                 fun decision(reason: String) {
                     trace.event("PAGE_LINK", "page=${seen.size} index=$offered key=${SubtitleDiagnostics.key(url)} host=${AnissiaTrace.host(url)} " +
                         "label=${AnissiaTrace.titleKey(label)} protected=$browser evidence=${evidence.take(6)} matches=$matches decision=$reason")
@@ -836,12 +851,14 @@ internal object ElevateAnissiaSearch {
                 // A range/list in a ZIP is useful, but a combined ASS/SRT cannot be split by episode.
                 val archive = file.substringBefore('?').substringAfterLast('.', "").lowercase(Locale.ROOT) in archiveExt ||
                     label.substringAfterLast('.', "").lowercase(Locale.ROOT) in archiveExt
-                val fileMatches = SubtitleEpisodeEvidence.single(evidence, episode, season) ||
+                val fileMatches = possibleSingle(evidence) ||
                     (archive && evidence.isNotEmpty() && matches)
                 if (episode != null && SubtitleEpisodeEvidence.bundled(evidence) && !archive) { combined++; decision("combined"); return }
                 if (bundled && episode != null && !fileMatches) { ambiguousBundle++; decision("ambiguousBundle"); return }
                 val samePost = inPost && episode != null && fileMatches &&
-                    SubtitleEpisodeEvidence.episodeOnly(label, episode, season) &&
+                    (listOfNotNull(episode, numbers.alternate[episode]).any { candidate ->
+                        SubtitleEpisodeEvidence.episodeOnly(label, candidate, season)
+                    }) &&
                     SubtitleEpisodeEvidence.matchesSeason(label, season)
                 val verified = pageMatches || samePost || (titleOk("$name $file") && (episode == null || fileMatches))
                 if (!verified) { unverified++; decision("unverified"); return }
@@ -878,7 +895,7 @@ internal object ElevateAnissiaSearch {
                     val parentTitle = articleTitle?.takeIf { inside && titleOk(it) }
                     if ((titleOk(text) || parentTitle != null) && expandedDrive.add(folder.id)) {
                         driveFolderHit(folder, text, page, maker.name, work, episode, season, ::titleOk,
-                            false, parentTitle, deadline, trace)?.let { result.putIfAbsent(folder.url(), it) }
+                            false, parentTitle, deadline, trace, numbers, numbering)?.let { result.putIfAbsent(folder.url(), it) }
                     }
                 } else if (isFile(url)) offer(url, text, inPost = verifiedBody != null &&
                     a.parents().contains(verifiedBody) && a.closest("aside, nav, footer, .comments, .comment") == null)
@@ -922,15 +939,15 @@ internal object ElevateAnissiaSearch {
             0 -> listOf(website)
             1 -> listOf(result.values.first().copy(previousWebsite = website))
             else -> result.values.take(12)
-        }
+        }.map(::resultHit)
     }
 
     private suspend fun cachedHints(request: Request): Request {
         val mapping = request.mapping?.let { existing ->
             if (existing.animeYear != null && existing.title != null) existing
-            else ElevateAnimeIdResolver.supplementSeason(existing, ElevateAnimeIdResolver.cachedAnissiaMapping(
+            else ElevateAnimeIdResolver.supplementSeason(existing, ElevateAnimeIdResolver.cachedSubtitleMapping(
                 request.ids, request.sourceSeason, request.episode))
-        } ?: ElevateAnimeIdResolver.cachedAnissiaMapping(request.ids, request.sourceSeason, request.episode)
+        } ?: ElevateAnimeIdResolver.cachedSubtitleMapping(request.ids, request.sourceSeason, request.episode)
         val aliases = (request.aliases + listOfNotNull(mapping?.title) + mapping?.synonyms.orEmpty()).distinct()
         if (request.explicitYear || request.year != null) return request.copy(aliases = aliases, mapping = mapping)
         val local = request.movie || request.sourceSeason == 1 ||
@@ -948,11 +965,26 @@ internal object ElevateAnissiaSearch {
             yearSource = request.fallbackYear?.let { "WORK_METADATA" })
     }
 
+    suspend fun prepareNumbers(input: Request, trace: AnissiaTrace, online: Boolean): Request {
+        if (input.movie || input.numberInput == null || input.numbersResolved) return input
+        if (input.numbers.alternate.isNotEmpty()) {
+            trace.event("EPISODE_NUMBERS", "source=${input.numbers.source} local=${input.episode} alternate=${input.numbers.alternate[input.episode]} mapped=${input.numbers.alternate.size}")
+            return input.copy(numbersResolved = true)
+        }
+        val numbers = ElevateEpisodeMapping.resolveSubtitleNumbers(input.numberInput, input.mapping, online)
+        trace.event("EPISODE_NUMBERS", "source=${numbers.source} local=${input.episode} alternate=${numbers.alternate[input.episode]} mapped=${numbers.alternate.size}")
+        return input.copy(numbers = numbers, numbersResolved = online)
+    }
+
     suspend fun search(input: Request, query: String, trace: AnissiaTrace = AnissiaTrace(),
+        onWork: (suspend (Long, SubtitleEpisodeEvidence.Numbers) -> Unit)? = null,
         onCreators: (suspend (List<Pair<String, String>>) -> Unit)? = null): List<Hit> = withContext(Dispatchers.IO) {
         if (query.isBlank()) { trace.event("SEARCH_NO_WORK", "reason=blank_query"); return@withContext emptyList() }
-        val request = cachedHints(input)
-        val work = searchWork(request, query, trace) ?: return@withContext emptyList()
+        val hinted = cachedHints(input)
+        val work = searchWork(hinted, query, trace) ?: return@withContext emptyList()
+        val request = if (query == input.title) prepareNumbers(hinted, trace, true)
+            else hinted.copy(numberInput = null, numbers = SubtitleEpisodeEvidence.Numbers(), numbersResolved = true)
+        onWork?.invoke(work.id, request.numbers)
         discoverWork(request, work, trace, onCreators)
     }
 
@@ -973,7 +1005,7 @@ internal object ElevateAnissiaSearch {
                 work = verifyEnglish(request, candidates.values, trace.child("english-fallback"))
             }
         }
-        work?.let { discoverWork(request, it, trace) }.orEmpty()
+        work?.let { discoverWork(prepareNumbers(request, trace, true), it, trace) }.orEmpty()
     }
 
     private suspend fun searchWork(request: Request, query: String, trace: AnissiaTrace,
@@ -992,7 +1024,7 @@ internal object ElevateAnissiaSearch {
         val permits = Semaphore(3)
         return coroutineScope {
             makers.mapIndexed { makerIndex, maker -> async {
-                permits.withPermit { discover(maker, work, request.episode, request.season, trace.child("maker-$makerIndex")) }
+                permits.withPermit { discover(maker, work, request.episode, request.season, trace.child("maker-$makerIndex"), request.numbers) }
             } }.awaitAll().flatten().distinctBy { Triple(it.creator, it.url ?: it.page, it.label) }.also { rows ->
                 rows.forEachIndexed { i, hit ->
                     trace.event("SEARCH_ROW", "index=$i page=${SubtitleDiagnostics.key(hit.page)} link=${SubtitleDiagnostics.key(hit.url)} browser=${hit.browser}")
