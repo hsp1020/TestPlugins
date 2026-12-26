@@ -15,7 +15,6 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.lang.reflect.Field
-import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
@@ -84,7 +83,9 @@ internal class ElevateLibassOverlay private constructor(
         abi.player.get(support) === media
 
     @Suppress("UNCHECKED_CAST")
-    private fun tracks() = abi.tracks.get(support) as ConcurrentHashMap<String, Long>
+    // The host may desugar ConcurrentHashMap to j$.util.concurrent.ConcurrentHashMap.
+    // Use the shared mutable Map ABI; removal still runs under the host's native lock.
+    private fun tracks(): MutableMap<String, Long> = abi.tracks.get(support) as MutableMap<String, Long>
 
     private fun safe(action: () -> Unit) {
         runCatching(action).onFailure { Log.w("ElevateSubtitleOverlay", "Native ASS output failed", it) }
