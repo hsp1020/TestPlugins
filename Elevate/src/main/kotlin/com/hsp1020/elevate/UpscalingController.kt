@@ -216,6 +216,7 @@ internal class UpscalingController(private val application: Application, private
                             val reason = UpscalingBridge.unsupportedFailureReason(error)
                                 ?: bridge?.status?.takeUnless {
                                     it == "Active" || it == "Waiting for video" || it == "Processing first frame" ||
+                                        it == "No upscale needed" || it == "Disabled for this video" ||
                                         it.startsWith("Preparing") || it.startsWith("Downloading")
                                 } ?: "Frame processing failed"
                             fallbackToNative(reason, error) {

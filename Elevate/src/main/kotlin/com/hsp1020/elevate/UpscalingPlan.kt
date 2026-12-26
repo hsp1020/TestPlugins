@@ -114,20 +114,46 @@ internal object UpscalingPlan {
         return stack.single().also { require(it.isFinite()) }
     }
 
+    private fun animeCanUpscale(input: UpscalingSize, target: UpscalingSize): Boolean =
+        target.width.toDouble() / input.width > 1.2 &&
+            target.height.toDouble() / input.height > 1.2
+
+    /** Shared eligibility for both the GL planner and the player's status. */
+    fun requiresProcessing(input: UpscalingSize, display: UpscalingSize, choice: UpscalingChoice): Boolean {
+        if (choice.method == UpscalingMethod.NONE) return false
+        val target = displayTarget(input, display)
+        if (choice.method == UpscalingMethod.ANIME4K)
+            return !choice.mode.denoise || animeCanUpscale(input, target)
+        if (!input.valid) return false
+        val scale = minOf(target.width.toDouble() / input.width, target.height.toDouble() / input.height)
+        val threshold = when (choice.method) {
+            UpscalingMethod.RAVU -> 1.414214
+            UpscalingMethod.FSRCNNX -> 1.3
+            else -> 1.0
+        }
+        return scale > threshold
+    }
+
+    /** Unknown geometry must wait for the native format/surface events. */
+    fun noOpStatus(choice: UpscalingChoice, input: UpscalingSize?, display: UpscalingSize): String? {
+        if (choice.method == UpscalingMethod.NONE) return "Disabled for this video"
+        if (input?.valid != true || !display.valid) return null
+        return if (!requiresProcessing(input, display, choice)) "No upscale needed" else null
+    }
+
+    fun canReusePassThrough(registeredChoice: UpscalingChoice?, registeredStatus: String,
+                            requestedChoice: UpscalingChoice, input: UpscalingSize?, display: UpscalingSize): Boolean =
+        registeredChoice != null &&
+            (registeredStatus == "No upscale needed" || registeredStatus == "Disabled for this video") &&
+            noOpStatus(registeredChoice, input, display) != null &&
+            noOpStatus(requestedChoice, input, display) != null
+
     fun build(input: UpscalingSize, display: UpscalingSize, choice: UpscalingChoice,
               read: (String) -> String): Plan {
-        if (choice.method == UpscalingMethod.NONE) return Plan(emptyList(), emptyList(), -1, input, input)
+        if (!requiresProcessing(input, display, choice)) return Plan(emptyList(), emptyList(), -1, input, input)
         val target = displayTarget(input, display)
-        val canUpscale = target.width.toDouble() / input.width > 1.2 &&
-            target.height.toDouble() / input.height > 1.2
+        val canUpscale = animeCanUpscale(input, target)
         if (choice.method != UpscalingMethod.ANIME4K) {
-            val scale = minOf(target.width.toDouble() / input.width, target.height.toDouble() / input.height)
-            val threshold = when (choice.method) {
-                UpscalingMethod.RAVU -> 1.414214
-                UpscalingMethod.FSRCNNX -> 1.3
-                else -> 1.0
-            }
-            if (!input.valid || scale <= threshold) return Plan(emptyList(), emptyList(), -1, input, input)
             val luma = choice.method in setOf(UpscalingMethod.RAVU, UpscalingMethod.FSRCNNX)
             val shaders = buildList {
                 if (luma) add(Shader("MAIN", listOf("MAIN"), "MAIN", "HOOKED.w", "HOOKED.h", null,
@@ -145,7 +171,6 @@ internal object UpscalingPlan {
             return allocate(input, target, shaders, true)
         }
         val mode = choice.mode
-        if (mode.denoise && !canUpscale) return Plan(emptyList(), emptyList(), -1, input, input)
         val suffix = choice.quality.suffix
         val clamp = parse(read("anime4k_clamp_highlights"))
         fun model(name: String) = parse(read("anime4k_${name}_$suffix"))

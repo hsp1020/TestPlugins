@@ -115,12 +115,14 @@ internal class UpscalingBridge(
     val attached: Boolean get() = installed.get()
     private val pending = AtomicBoolean(false)
     private var renderer: MediaCodecVideoRenderer? = null
-    private var selectedInput: UpscalingSize? = null
+    @Volatile private var selectedInput: UpscalingSize? = null
     private var lastDecodedInput: UpscalingSize? = null
     private var lastChoice: UpscalingChoice? = null
     private var lastTarget: UpscalingSize? = null
     private var firstFrameSeen = false
     @Volatile private var effectGeneration = 0L
+    private data class EffectStatus(val generation: Long, val value: String)
+    private val effectStatus = AtomicReference(EffectStatus(0L, "Preparing"))
     private var loggedInputAttempt = false
     private var loggedInputAccepted = false
     private val looper = player.playbackLooper
@@ -373,18 +375,60 @@ internal class UpscalingBridge(
         }
     }
 
+    private fun publishSelectionStatus(value: String) {
+        // Do not temporarily hide an already reported format or GPU limitation.
+        val previous = state.get()
+        if (previous.startsWith("FORMAT_UNSUPPORTED") || previous == "HDR bypass" ||
+            previous == "GLES3 unavailable") return
+        updateStatus(value)
+    }
+
+    private fun recordEffectStatus(generation: Long, choice: UpscalingChoice, value: String) {
+        // Remember what the registered graph actually reported, even if a different
+        // preset was selected while it was preparing. Reject stale generations.
+        while (true) {
+            val previous = effectStatus.get()
+            if (previous.generation != generation) return
+            if (effectStatus.compareAndSet(previous, EffectStatus(generation, value))) break
+        }
+        if (live.get() && generation == effectGeneration && requested.get() == choice) updateStatus(value)
+    }
+
     private fun applyEffect(force: Boolean) {
         val targetRenderer = renderer ?: return
         val choice = requested.get()
         val display = outputSize.get()
-        val target = selectedInput?.let { UpscalingPlan.displayTarget(it, display) } ?: display
-        if (!force && lastChoice == choice && lastTarget == target) return
+        val input = selectedInput
+        val target = input?.let { UpscalingPlan.displayTarget(it, display) } ?: display
+        val noOp = UpscalingPlan.noOpStatus(choice, input, display)
+        val registered = effectStatus.get()
+        if (!force && lastChoice == choice && lastTarget == target) {
+            // A quick A -> B -> A selection can be coalesced before the graph
+            // changes; restore the registered effect's actual status.
+            if (registered.generation == effectGeneration) {
+                val value = registered.value
+                publishSelectionStatus(if (noOp != null && value in setOf("Preparing", "Processing first frame", "Active",
+                    "No upscale needed", "Disabled for this video")) noOp else value)
+            }
+            return
+        }
+        if (!force && noOp != null && registered.generation == effectGeneration &&
+            UpscalingPlan.canReusePassThrough(lastChoice, registered.value, choice, input, display)) {
+            // Both the confirmed old graph and newly selected preset are pass-through.
+            // Retain the real registered choice so a future geometry change can make
+            // the requested preset eligible and re-register it then.
+            lastTarget = target
+            publishSelectionStatus(noOp)
+            Log.i(TAG, "EFFECT_REUSE_PASS_THROUGH method=${choice.method} input=$input display=$display")
+            return
+        }
         Log.i(TAG, "EFFECT_APPLY method=${choice.method} mode=${choice.mode} quality=${choice.quality} target=$target initial=$force")
         val generation = ++effectGeneration
+        effectStatus.set(EffectStatus(generation, "Preparing"))
         firstFrameSeen = false
-        updateStatus("Preparing")
+        publishSelectionStatus(noOp ?: "Preparing")
         val effect: Effect = UpscalingEffect(assets, choice, generation, outputSize::get, { value ->
-            if (live.get() && generation == effectGeneration && requested.get() == choice) updateStatus(value)
+            recordEffectStatus(generation, choice, value)
         }) { configuredDisplay ->
             anyFrameProcessed.set(true)
             appHandler.removeCallbacks(startupWatchdog)
@@ -404,7 +448,7 @@ internal class UpscalingBridge(
 
     fun change(choice: UpscalingChoice) {
         if (requested.getAndSet(choice) != choice && installed.get()) {
-            updateStatus("Preparing")
+            publishSelectionStatus(UpscalingPlan.noOpStatus(choice, selectedInput, outputSize.get()) ?: "Preparing")
         }
         queueUpdate()
     }
