@@ -26,10 +26,12 @@ internal enum class UpscalingMethod(val label: String, val description: String) 
     QUICKSRNET("QuickSRNet", "Experimental · Mobile AI upscaling for sharper images using the device’s supported NPU. Requires supported NPU hardware."),
     ANIME4K("Anime4K", "Variable · Restores anime line art and reduces blur and compression artifacts. GPU load varies by mode and quality.")
 }
+internal enum class UpscalingVariant { ORIGINAL, OPTIMIZED, CLAMP }
 internal data class UpscalingChoice(
     val method: UpscalingMethod,
     val mode: Anime4KMode,
     val quality: Anime4KQuality,
+    val variant: UpscalingVariant = UpscalingVariant.OPTIMIZED,
 )
 internal data class UpscalingSize(val width: Int, val height: Int) {
     val valid get() = width > 0 && height > 0

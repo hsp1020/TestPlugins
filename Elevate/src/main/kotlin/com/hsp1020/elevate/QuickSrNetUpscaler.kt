@@ -37,7 +37,7 @@ internal object QuickSrNetNative {
         loaded = true
     }
     external fun create(data: ByteArray): Long
-    external fun createQnn(data: ByteArray, directory: String, arch: Int): Long
+    external fun createQnn(data: ByteArray, directory: String, arch: Int, tile: Int): Long
     external fun estimateMs(handle: Long, width: Int, height: Int): Double
     external fun process(handle: Long, input: ByteBuffer, output: ByteBuffer, width: Int, height: Int): Int
     external fun destroy(handle: Long)
@@ -156,6 +156,7 @@ internal class QuickSrNetUpscaler(
     assets: UpscalingAssets,
     private val size: UpscalingSize,
     private val status: (String) -> Unit,
+    private val optimized: Boolean = false,
 ) {
     private val lock = Any()
     private var handle = 0L
@@ -179,6 +180,7 @@ internal class QuickSrNetUpscaler(
                 QuickSrNetNative.load(context.applicationContext, assets)
                 val arch = QnnRuntime.arch()
                 var backend = "NNAPI"
+                var tile = BASE_TILE
                 try {
                     created = QuickSrNetNative.create(assets.binary("upscaling_quicksrnet_model"))
                     check(created != 0L)
@@ -194,12 +196,27 @@ internal class QuickSrNetUpscaler(
                     if (synchronized(lock) { closed }) return@execute
                     status("Preparing QuickSRNet QNN")
                     backend = "QNN_HTP_W8A8"
-                    Log.i(TAG, "QNN_MODEL model=QuickSRNet-Small precision=W8A8 arch=$arch")
-                    created = QuickSrNetNative.createQnn(assets.binary("upscaling_quicksrnet_qnn_model"), directory.absolutePath, arch)
-                    check(created != 0L)
+                    tile = selectQnnTile(size, optimized)
+                    fun createQnn(tile: Int): Long {
+                        val resource = if (tile == LARGE_TILE) "upscaling_quicksrnet_qnn_model_648" else "upscaling_quicksrnet_qnn_model"
+                        Log.i(TAG, "QNN_MODEL model=QuickSRNet-Small precision=W8A8 arch=$arch tile=$tile optimized=$optimized")
+                        return QuickSrNetNative.createQnn(assets.binary(resource), directory.absolutePath, arch, tile).also {
+                            check(it != 0L)
+                        }
+                    }
+                    if (tile == LARGE_TILE) {
+                        try {
+                            created = createQnn(tile)
+                        } catch (e: Exception) {
+                            Log.w(TAG, "QNN_TILE_FALLBACK rejected=$tile fallback=$BASE_TILE", e)
+                            if (synchronized(lock) { closed }) return@execute
+                            tile = BASE_TILE
+                        }
+                    }
+                    if (created == 0L) created = createQnn(BASE_TILE)
                 }
                 val estimate = QuickSrNetNative.estimateMs(created, size.width, size.height)
-                Log.i(TAG, "PREFLIGHT model=QuickSRNet-Small backend=$backend input=$size estimatedFrameMs=$estimate performanceLimit=none")
+                Log.i(TAG, "PREFLIGHT model=QuickSRNet-Small backend=$backend input=$size tile=$tile optimized=$optimized estimatedFrameMs=$estimate performanceLimit=none")
                 // Allocate and physically touch the direct buffer pages on the worker,
                 // rather than faulting them in during the first video frame.
                 val allocationStart = System.nanoTime()
@@ -323,6 +340,21 @@ internal class QuickSrNetUpscaler(
 
     companion object {
         private const val TAG = "ElevateQuickSRNet"
+        private const val BASE_TILE = 512
+        private const val LARGE_TILE = 648
+        private const val CONTEXT = 4
+        private fun paddedPixels(size: UpscalingSize, tile: Int): Long {
+            val core = tile - 2 * CONTEXT
+            return ((size.width.toLong() + core - 1) / core) *
+                ((size.height.toLong() + core - 1) / core) * tile * tile
+        }
+
+        internal fun selectQnnTile(size: UpscalingSize, optimized: Boolean): Int {
+            // Retain the true source edge for both tile sizes. A dimension smaller
+            // than 648 would require extra zero extension and can alter edge pixels.
+            return if (optimized && size.width >= LARGE_TILE && size.height >= LARGE_TILE &&
+                paddedPixels(size, LARGE_TILE) < paddedPixels(size, BASE_TILE)) LARGE_TILE else BASE_TILE
+        }
         private val preparation = Executors.newSingleThreadExecutor { task ->
             Thread(task, "ElevateQuickSRNet-init").apply { isDaemon = true }
         }

@@ -89,5 +89,15 @@ if __name__ == "__main__":
     parser.add_argument("encodings", type=Path)
     parser.add_argument("onnx", type=Path)
     parser.add_argument("packed", type=Path)
+    parser.add_argument("--qnn-648", type=Path, help="Optional 648 static QNN model, with identical W8A8 weights")
     args = parser.parse_args()
     convert(load(args.checkpoint, args.encodings), args.onnx, args.packed)
+    if args.qnn_648:
+        model = onnx.load(args.onnx)
+        for value in [*model.graph.input, *model.graph.output]:
+            shape = value.type.tensor_type.shape.dim
+            assert shape[2].dim_value == TILE and shape[3].dim_value == TILE
+            shape[2].dim_value = 648
+            shape[3].dim_value = 648
+        onnx.checker.check_model(model)
+        onnx.save(model, args.qnn_648)

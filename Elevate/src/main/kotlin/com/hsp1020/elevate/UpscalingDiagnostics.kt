@@ -33,7 +33,7 @@ internal class UpscalingDiagnostics(
 ) {
     private data class Query(val id: Int, val stage: String)
     private val tag = "ElevateUpscaling"
-    private val key = "generation=$generation method=${choice.method} mode=${choice.mode} quality=${choice.quality}"
+    private val key = "generation=$generation method=${choice.method} mode=${choice.mode} quality=${choice.quality} variant=${choice.variant}"
     private val cpu = UpscalingFrameWindow()
     private var frame = 0L
     private var enhancedFrames = 0

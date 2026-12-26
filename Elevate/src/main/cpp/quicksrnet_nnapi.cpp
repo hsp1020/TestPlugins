@@ -19,7 +19,9 @@
 #include "quicksrnet_pixels.h"
 
 namespace {
-constexpr unsigned T=512, M=4, CORE=T-2*M;
+constexpr unsigned BASE_TILE=512, LARGE_TILE=648, M=4;
+// NNAPI retains its original packed, fixed-shape model. Only QNN may choose LARGE_TILE.
+constexpr unsigned T=BASE_TILE;
 using Clock=std::chrono::steady_clock;
 double elapsed(Clock::time_point t) { return std::chrono::duration<double,std::milli>(Clock::now()-t).count(); }
 void check(int code,const char* stage) {
@@ -33,6 +35,7 @@ struct Session {
     std::vector<uint8_t> output;
     double tileMs=0;
     uint32_t frames=0;
+    unsigned tile=BASE_TILE;
     std::unique_ptr<QnnImageSession> qnn;
     ~Session(){ if(compilation)ANeuralNetworksCompilation_free(compilation); if(model)ANeuralNetworksModel_free(model); }
     std::vector<uint8_t>& inputBytes(){return qnn?qnn->inputBytes():input;}
@@ -163,7 +166,7 @@ void build(Session& s) {
     const char* name=nullptr;ANeuralNetworksDevice_getName(selected,&name);
     __android_log_print(ANDROID_LOG_INFO,"ElevateQuickSRNet","NPU_READY device=%s compileMs=%.1f tileMs=%.2f tile=%u",name?name:"?",compileMs,s.tileMs,T);
 }
-unsigned tiles(int w,int h){return ((w+CORE-1)/CORE)*((h+CORE-1)/CORE);}
+unsigned tiles(int w,int h,unsigned tile){const unsigned core=tile-2*M;return ((w+core-1)/core)*((h+core-1)/core);}
 }
 extern "C" JNIEXPORT jlong JNICALL
 Java_com_hsp1020_elevate_QuickSrNetNative_create(JNIEnv* env,jobject,jbyteArray data){
@@ -180,7 +183,7 @@ Java_com_hsp1020_elevate_QuickSrNetNative_create(JNIEnv* env,jobject,jbyteArray 
     }
 }
 extern "C" JNIEXPORT jlong JNICALL
-Java_com_hsp1020_elevate_QuickSrNetNative_createQnn(JNIEnv* env,jobject,jbyteArray data,jstring path,jint arch){
+Java_com_hsp1020_elevate_QuickSrNetNative_createQnn(JNIEnv* env,jobject,jbyteArray data,jstring path,jint arch,jint tile){
     try{
         if(!data||!path||(arch!=69&&arch!=73&&arch!=75&&arch!=79&&arch!=81&&arch!=85))throw std::runtime_error("QNN unsupported HTP architecture");
         auto s=std::make_unique<Session>();
@@ -193,9 +196,11 @@ Java_com_hsp1020_elevate_QuickSrNetNative_createQnn(JNIEnv* env,jobject,jbyteArr
         if(!chars)return 0;
         const std::string dir(chars);
         env->ReleaseStringUTFChars(path,chars);
-        s->qnn=std::make_unique<QnnImageSession>(T);
+        if(tile!=int(BASE_TILE)&&tile!=int(LARGE_TILE))throw std::runtime_error("QNN tile unsupported");
+        s->tile=static_cast<unsigned>(tile);
+        s->qnn=std::make_unique<QnnImageSession>(s->tile);
         const auto init=Clock::now();
-        s->qnn->initialize(dir,static_cast<unsigned>(arch),T,model);
+        s->qnn->initialize(dir,static_cast<unsigned>(arch),s->tile,model);
         const double compileMs=elapsed(init);
         auto& warm=s->inputBytes();
         for(size_t i=0;i<warm.size();++i)warm[i]=static_cast<uint8_t>(i*131u+i/251u);
@@ -203,7 +208,7 @@ Java_com_hsp1020_elevate_QuickSrNetNative_createQnn(JNIEnv* env,jobject,jbyteArr
         double sum=0;
         for(int i=0;i<3;i++){auto t=Clock::now();s->run();sum+=elapsed(t);}
         s->tileMs=sum/3;
-        __android_log_print(ANDROID_LOG_INFO,"ElevateQuickSRNet","NPU_READY device=QNN_HTP arch=%d compileMs=%.1f tileMs=%.2f tile=%u",arch,compileMs,s->tileMs,T);
+        __android_log_print(ANDROID_LOG_INFO,"ElevateQuickSRNet","NPU_READY device=QNN_HTP arch=%d compileMs=%.1f tileMs=%.2f tile=%u",arch,compileMs,s->tileMs,s->tile);
         return reinterpret_cast<jlong>(s.release());
     }catch(const std::exception& e){
         __android_log_print(ANDROID_LOG_WARN,"ElevateQuickSRNet","QNN_INIT_ERROR %s",e.what());
@@ -214,8 +219,8 @@ extern "C" JNIEXPORT jdouble JNICALL
 Java_com_hsp1020_elevate_QuickSrNetNative_estimateMs(JNIEnv*,jobject,jlong handle,jint w,jint h){
     auto s=reinterpret_cast<Session*>(handle);
     if(!s||w<=0||h<=0||int64_t(w)*h>std::numeric_limits<int32_t>::max()/16)return 1e9;
-    const unsigned count=tiles(w,h);
-    __android_log_print(ANDROID_LOG_INFO,"ElevateQuickSRNet","ESTIMATE size=%dx%d tiles=%u tileMs=%.2f margin=%u",w,h,count,s->tileMs,M);
+    const unsigned count=tiles(w,h,s->tile);
+    __android_log_print(ANDROID_LOG_INFO,"ElevateQuickSRNet","ESTIMATE size=%dx%d tiles=%u tile=%u tileMs=%.2f margin=%u",w,h,count,s->tile,s->tileMs,M);
     return s->tileMs*count;
 }
 extern "C" JNIEXPORT jint JNICALL
@@ -228,6 +233,10 @@ Java_com_hsp1020_elevate_QuickSrNetNative_process(JNIEnv* env,jobject,jlong hand
     if(pixels>std::numeric_limits<int32_t>::max()/16||
        env->GetDirectBufferCapacity(srcBuf)<pixels*4||
        env->GetDirectBufferCapacity(dstBuf)<pixels*16)return -1;
+    const unsigned tile=s->tile,core=tile-2*M;
+    // 648 is only selected for source dimensions >=648. This avoids changing native
+    // convolution boundary behavior when the smaller baseline sees a true edge.
+    if(tile==LARGE_TILE&&(w<int(tile)||h<int(tile)))return -1;
     const auto start=Clock::now();
     const uint32_t frame=++s->frames;
     double packMs=0,runMs=0,unpackMs=0;
@@ -235,40 +244,40 @@ Java_com_hsp1020_elevate_QuickSrNetNative_process(JNIEnv* env,jobject,jlong hand
     const bool trace=frame<=3||frame%60==0;
     auto report=[&](int code,const char* stage){
         if(trace||code!=0)__android_log_print(code?ANDROID_LOG_WARN:ANDROID_LOG_INFO,"ElevateQuickSRNet",
-            "FRAME_TIMING frame=%u code=%d stage=%s tiles=%u/%u ran=%u packMs=%.2f npuMs=%.2f unpackMs=%.2f totalMs=%.2f",
-            frame,code,stage,completed,tiles(w,h),ran,packMs,runMs,unpackMs,elapsed(start));
+            "FRAME_TIMING frame=%u code=%d stage=%s tiles=%u/%u tile=%u ran=%u packMs=%.2f npuMs=%.2f unpackMs=%.2f totalMs=%.2f",
+            frame,code,stage,completed,tiles(w,h,tile),tile,ran,packMs,runMs,unpackMs,elapsed(start));
         return code;
     };
     try{
         auto& pixelsIn=s->inputBytes();
         const auto& pixelsOut=s->outputBytes();
         const bool planar=bool(s->qnn);
-        constexpr size_t plane=size_t(T)*T;
-        for(int y0=0;y0<h;y0+=CORE)for(int x0=0;x0<w;x0+=CORE){
-            const int sx=std::clamp(x0-int(M),0,std::max(0,w-int(T)));
-            const int sy=std::clamp(y0-int(M),0,std::max(0,h-int(T)));
-            const int columns=std::min(int(T),w-sx),rows=std::min(int(T),h-sy);
+        const size_t plane=size_t(tile)*tile;
+        for(int y0=0;y0<h;y0+=core)for(int x0=0;x0<w;x0+=core){
+            const int sx=std::clamp(x0-int(M),0,std::max(0,w-int(tile)));
+            const int sy=std::clamp(y0-int(M),0,std::max(0,h-int(tile)));
+            const int columns=std::min(int(tile),w-sx),rows=std::min(int(tile),h-sy);
             const auto packStart=Clock::now();
-            if(w<int(T)||h<int(T))std::fill(pixelsIn.begin(),pixelsIn.end(),uint8_t(0));
+            if(w<int(tile)||h<int(tile))std::fill(pixelsIn.begin(),pixelsIn.end(),uint8_t(0));
             for(int y=0;y<rows;++y){
                 const auto* rgba=src+(size_t(h-1-(sy+y))*w+sx)*4;
-                quicksrnet_pixels::packRow(rgba,pixelsIn.data(),size_t(y)*T,plane,columns,planar);
+                quicksrnet_pixels::packRow(rgba,pixelsIn.data(),size_t(y)*tile,plane,columns,planar);
             }
             const double tilePack=elapsed(packStart);packMs+=tilePack;
             const auto runStart=Clock::now();
             s->run();++ran;
             const double tileRun=elapsed(runStart);runMs+=tileRun;
             const auto unpackStart=Clock::now();
-            const int x1=std::min(w,x0+int(CORE)),y1=std::min(h,y0+int(CORE));
+            const int x1=std::min(w,x0+int(core)),y1=std::min(h,y0+int(core));
             for(int y=y0;y<y1;++y){
                 auto* top=dst+(size_t(2*h-1-2*y)*2*w+2*x0)*4;
                 auto* bottom=top-size_t(2*w)*4;
                 quicksrnet_pixels::unpackRow(pixelsOut.data(),top,bottom,
-                    size_t(y-sy)*T+x0-sx,plane,x1-x0,planar);
+                    size_t(y-sy)*tile+x0-sx,plane,x1-x0,planar);
             }
             const double tileUnpack=elapsed(unpackStart);unpackMs+=tileUnpack;++completed;
             if(frame==1)__android_log_print(ANDROID_LOG_INFO,"ElevateQuickSRNet",
-                "TILE_TIMING index=%u/%u packMs=%.2f npuMs=%.2f unpackMs=%.2f",completed,tiles(w,h),tilePack,tileRun,tileUnpack);
+                "TILE_TIMING index=%u/%u tile=%u packMs=%.2f npuMs=%.2f unpackMs=%.2f",completed,tiles(w,h,tile),tile,tilePack,tileRun,tileUnpack);
         }
         return report(0,"complete");
     }catch(const std::exception& e){

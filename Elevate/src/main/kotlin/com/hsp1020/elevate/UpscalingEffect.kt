@@ -30,7 +30,7 @@ internal class UpscalingAssets(private val resources: Resources) {
         }
     }
     fun binary(name: String): ByteArray {
-        require(name in setOf("upscaling_quicksrnet_model", "upscaling_quicksrnet_nnapi", "upscaling_quicksrnet_qnn_model"))
+        require(name in setOf("upscaling_quicksrnet_model", "upscaling_quicksrnet_nnapi", "upscaling_quicksrnet_qnn_model", "upscaling_quicksrnet_qnn_model_648"))
         val id = resources.getIdentifier(name, "raw", "com.example")
         require(id != 0) { "Missing $name" }
         return resources.openRawResource(id).use { it.readBytes() }
@@ -54,12 +54,13 @@ internal class UpscalingEffect(
     private val generation: Long,
     private val display: () -> UpscalingSize,
     private val status: (String) -> Unit,
+    private val onOutputFrame: (UpscalingSize, Long, UpscalingChoice) -> Unit = { _, _, _ -> },
     private val onFirstFrame: (UpscalingSize) -> Unit,
 ) : GlEffect {
     override fun toGlShaderProgram(context: Context, useHdr: Boolean): GlShaderProgram {
         Log.i("ElevateUpscaling", "Creating GL shader program: ${choice.method}/${choice.mode}/${choice.quality}")
         return try {
-            Program(context, assets, choice, generation, display, useHdr, status, onFirstFrame).also {
+            Program(context, assets, choice, generation, display, useHdr, status, onOutputFrame, onFirstFrame).also {
                 Log.i("ElevateUpscaling", "Created GL shader program")
             }
         } catch (failure: LinkageError) {
@@ -80,16 +81,29 @@ internal class UpscalingEffect(
         private val display: () -> UpscalingSize,
         private val hdr: Boolean,
         private val status: (String) -> Unit,
+        private val onOutputFrame: (UpscalingSize, Long, UpscalingChoice) -> Unit,
         private val onFirstFrame: (UpscalingSize) -> Unit,
     ) : BaseGlShaderProgram(hdr, 2) {
         private data class Target(val texture: Int, val framebuffer: Int)
-        private data class Bound(val program: GlProgram, val pass: UpscalingPlan.Pass)
+        private data class TargetKey(val slot: Int, val channels: Int)
+        private data class Bound(
+            val program: GlProgram, val pass: UpscalingPlan.Pass, val framebuffer: Int,
+            val textures: List<Int>, val label: String,
+        )
         private var plan: UpscalingPlan.Plan? = null
         private var input = UpscalingSize(0, 0)
         private val programs = mutableListOf<Bound>()
-        private val targets = mutableListOf<Target>()
+        private val targets = mutableMapOf<TargetKey, Target>()
+        private val mrtFbos = mutableListOf<Int>()
         private val staticTextures = mutableMapOf<Int, Int>()
+        private var ewaPhaseTexture = 0
+        private var resultTexture = -1
+        private var resultSize = UpscalingSize(0, 0)
+        private var clampStats = -1
+        private var ownedTextureBytes = 0L
         private var copy: GlProgram? = null
+        private var singleCopy: GlProgram? = null
+        private var clampCopy: GlProgram? = null
         private var firstFrame = true
         private var configuredDisplay = UpscalingSize(0, 0)
         private var quickSrNet: QuickSrNetUpscaler? = null
@@ -97,21 +111,25 @@ internal class UpscalingEffect(
         private var quickSrNetOutputTexture = 0
         private var quickSrNetOutputSize: UpscalingSize? = null
         private var quickSrNetTimingFrames = 0
+        private var actualChoice = choice
         private var diagnostics = UpscalingDiagnostics(generation, choice)
+
+        private fun textureBytes(size: UpscalingSize, channels: Int, bytes: Int): Long =
+            size.width.toLong() * size.height * channels * bytes
 
         override fun configure(inputWidth: Int, inputHeight: Int): Size {
             releaseChain()
-            diagnostics = UpscalingDiagnostics(generation, choice)
+            actualChoice = choice
+            diagnostics = UpscalingDiagnostics(generation, actualChoice)
             firstFrame = true
             input = UpscalingSize(inputWidth, inputHeight)
             configuredDisplay = display()
+            resultSize = input
             Log.i(TAG, "Configure shader: ${input.width}x${input.height}, display=${configuredDisplay.width}x${configuredDisplay.height}")
             try {
                 Log.i(TAG, "GL_CAPABILITIES version=${GLES20.glGetString(GLES20.GL_VERSION)} renderer=${GLES20.glGetString(GLES20.GL_RENDERER)}")
                 if (copy == null) copy = GlProgram(COPY_VERTEX, COPY_FRAGMENT).also(::setQuad)
                 Log.i(TAG, "COPY_SHADER_OK")
-                // Signed CNN values require real floating-point render targets.
-                // Never substitute RGBA8 intermediates for the CNN feature maps.
                 if (hdr || !isGles3()) {
                     status(if (hdr) "HDR bypass" else "GLES3 unavailable")
                     return Size(inputWidth, inputHeight)
@@ -122,7 +140,6 @@ internal class UpscalingEffect(
                         status("No upscale needed")
                         return Size(inputWidth, inputHeight)
                     }
-                    // Respect only real texture and Java direct-buffer capacity limits.
                     val max = IntArray(1)
                     GLES20.glGetIntegerv(GLES20.GL_MAX_TEXTURE_SIZE, max, 0)
                     if (input.width.toLong() * input.height * 16 > Int.MAX_VALUE.toLong() ||
@@ -131,67 +148,40 @@ internal class UpscalingEffect(
                         status("QuickSRNet resolution unsupported")
                         return Size(inputWidth, inputHeight)
                     }
+                    if (actualChoice.variant != UpscalingVariant.ORIGINAL) {
+                        try { ensureSingleCopy() }
+                        catch (failure: Exception) {
+                            Log.w(TAG, "OPTIMIZATION_SETUP_FALLBACK method=QUICKSRNET", failure)
+                            actualChoice = choice.copy(variant = UpscalingVariant.ORIGINAL)
+                            diagnostics = UpscalingDiagnostics(generation, actualChoice)
+                        }
+                    }
                     quickSrNetOutputSize = target
-                    quickSrNet = QuickSrNetUpscaler(context, assets, input, status)
+                    quickSrNet = QuickSrNetUpscaler(context, assets, input, status,
+                        optimized = actualChoice.variant != UpscalingVariant.ORIGINAL)
+                    Log.i(TAG, "GPU_MEMORY_LAYOUT generation=$generation method=${choice.method} variant=${actualChoice.variant} plannedTextureBytes=${textureBytes(input, 4, 1) + textureBytes(UpscalingSize(input.width*2,input.height*2),4,1)}")
                     return Size(target.width, target.height)
                 }
                 val candidate = UpscalingPlan.build(input, configuredDisplay, choice, assets::read)
-                Log.i(TAG, "SHADER_PLAN_OK generation=$generation passes=${candidate.passes.size} slots=${candidate.slots.size} result=${candidate.resultSize}")
-                val max = IntArray(1)
-                GLES20.glGetIntegerv(GLES20.GL_MAX_TEXTURE_SIZE, max, 0)
-                require(max[0] > 0 && candidate.slots.all { it.width <= max[0] && it.height <= max[0] })
-                require(candidate.output.width <= max[0] && candidate.output.height <= max[0])
-                val neededLuts = candidate.passes.flatMap { it.inputs }.map { it.slot }.toSet()
-                for (asset in UpscalingPlan.StaticTexture.entries.filter { it.slot in neededLuts }) {
-                    require(asset.size.width <= max[0] && asset.size.height <= max[0])
-                    val ids = IntArray(1)
-                    GLES20.glGenTextures(1, ids, 0)
-                    require(ids[0] != 0)
-                    staticTextures[asset.slot] = ids[0]
-                    GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, ids[0])
-                    GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_NEAREST)
-                    GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_NEAREST)
-                    GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
-                    GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
-                    GLES30.glTexImage2D(GLES20.GL_TEXTURE_2D, 0, GLES30.GL_RGBA16F, asset.size.width, asset.size.height,
-                        0, GLES20.GL_RGBA, GLES20.GL_FLOAT, assets.lut(asset))
-                    GlUtil.checkGlError()
-                    Log.i(TAG, "LUT_OK asset=${asset.asset} size=${asset.size}")
+                try {
+                    configureChain(candidate, actualChoice)
+                } catch (failure: Throwable) {
+                    if (actualChoice.variant == UpscalingVariant.ORIGINAL ||
+                        (failure !is Exception && failure !is OutOfMemoryError)) throw failure
+                    // If the device rejects R16F/MRT/a new shader, retain the entire original chain.
+                    Log.w(TAG, "OPTIMIZATION_SETUP_FALLBACK generation=$generation method=${choice.method} variant=${actualChoice.variant}", failure)
+                    releaseChain()
+                    runCatching { GlUtil.checkGlError() }
+                    actualChoice = choice.copy(variant = UpscalingVariant.ORIGINAL)
+                    diagnostics = UpscalingDiagnostics(generation, actualChoice)
+                    configureChain(candidate, actualChoice)
                 }
-                val floatIntermediates = choice.method !in setOf(UpscalingMethod.EWA, UpscalingMethod.SGSR, UpscalingMethod.BICUBIC)
-                for ((index, slot) in candidate.slots.withIndex()) {
-                    val texture = GlUtil.createTexture(slot.width, slot.height, floatIntermediates)
-                    try {
-                        val framebuffer = GlUtil.createFboForTexture(texture)
-                        targets += Target(texture, framebuffer)
-                    } catch (failure: Exception) {
-                        Log.e(TAG, "FBO_ERROR slot=$index size=$slot", failure)
-                        runCatching { GlUtil.deleteTexture(texture) }
-                        throw failure
-                    }
-                }
-                Log.i(TAG, "FBO_ALL_OK count=${targets.size}")
-                for ((index, pass) in candidate.passes.withIndex()) {
-                    try {
-                        val program = GlProgram(VERTEX, UpscalingPlan.fragment(pass))
-                        programs += Bound(program, pass)
-                        setQuad(program)
-                    } catch (failure: Throwable) {
-                        Log.e(TAG, "GLSL_COMPILE_ERROR pass=$index hook=${pass.shader.hook} save=${pass.shader.save}", failure)
-                        throw failure
-                    }
-                }
-                Log.i(TAG, "GLSL_ALL_OK count=${programs.size}")
-                Log.i(TAG, "SHADER_PASS_MAP generation=$generation method=${choice.method} stages=" +
-                    candidate.passes.mapIndexed { i, pass -> "pass$i:${pass.shader.hook}/${pass.shader.save}:${pass.size.width}x${pass.size.height}" }.joinToString(","))
                 plan = candidate
                 status(when {
                     choice.method == UpscalingMethod.NONE -> "Disabled for this video"
                     candidate.passes.isEmpty() -> "No upscale needed"
                     else -> "Processing first frame"
                 })
-                Log.i(TAG, "plan method=${choice.method} mode=${choice.mode} quality=${choice.quality} passes=${candidate.passes.size} " +
-                    "in=${input.width}x${input.height} out=${candidate.output.width}x${candidate.output.height} textures=${targets.size}")
                 return Size(candidate.output.width, candidate.output.height)
             } catch (failure: LinkageError) {
                 Log.e(TAG, "Shader configuration linkage error", failure)
@@ -203,6 +193,180 @@ internal class UpscalingEffect(
                 if (copy == null) throw VideoFrameProcessingException(failure)
                 return Size(inputWidth, inputHeight)
             }
+        }
+
+        private fun ensureSingleCopy() {
+            if (singleCopy == null) singleCopy = GlProgram(COPY_VERTEX, SINGLE_COPY_FRAGMENT).also(::setQuad)
+        }
+
+        private fun createTarget(size: UpscalingSize, floating: Boolean, channels: Int): Target {
+            val texture = if (channels == 1) {
+                require(floating)
+                val ids = IntArray(1)
+                GLES20.glGenTextures(1, ids, 0)
+                require(ids[0] != 0)
+                try {
+                    GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, ids[0])
+                    GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
+                    GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
+                    GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
+                    GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
+                    GLES30.glTexImage2D(GLES20.GL_TEXTURE_2D, 0, GLES30.GL_R16F, size.width, size.height,
+                        0, GLES30.GL_RED, GLES30.GL_HALF_FLOAT, null)
+                    GlUtil.checkGlError()
+                    ids[0]
+                } catch (failure: Exception) {
+                    runCatching { GlUtil.deleteTexture(ids[0]) }
+                    throw failure
+                }
+            } else GlUtil.createTexture(size.width, size.height, floating)
+            try {
+                val fbo = GlUtil.createFboForTexture(texture)
+                try {
+                    require(GLES20.glCheckFramebufferStatus(GLES20.GL_FRAMEBUFFER) == GLES20.GL_FRAMEBUFFER_COMPLETE)
+                    ownedTextureBytes += textureBytes(size, channels, if (floating) 2 else 1)
+                    return Target(texture, fbo)
+                } catch (failure: Exception) {
+                    runCatching { GlUtil.deleteFbo(fbo) }; throw failure
+                }
+            } catch (failure: Exception) {
+                runCatching { GlUtil.deleteTexture(texture) }
+                throw failure
+            }
+        }
+
+        private fun mrtFramebuffer(first: Target, second: Target): Int {
+            val id = IntArray(1)
+            GLES20.glGenFramebuffers(1, id, 0)
+            require(id[0] != 0)
+            try {
+                GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, id[0])
+                GLES20.glFramebufferTexture2D(GLES20.GL_FRAMEBUFFER, GLES20.GL_COLOR_ATTACHMENT0, GLES20.GL_TEXTURE_2D, first.texture, 0)
+                GLES20.glFramebufferTexture2D(GLES20.GL_FRAMEBUFFER, GLES30.GL_COLOR_ATTACHMENT1, GLES20.GL_TEXTURE_2D, second.texture, 0)
+                GLES30.glDrawBuffers(2, intArrayOf(GLES20.GL_COLOR_ATTACHMENT0, GLES30.GL_COLOR_ATTACHMENT1), 0)
+                GlUtil.checkGlError()
+                require(GLES20.glCheckFramebufferStatus(GLES20.GL_FRAMEBUFFER) == GLES20.GL_FRAMEBUFFER_COMPLETE)
+                mrtFbos += id[0]
+                return id[0]
+            } catch (failure: Exception) {
+                runCatching { GlUtil.deleteFbo(id[0]) }
+                throw failure
+            }
+        }
+
+        private fun configureChain(candidate: UpscalingPlan.Plan, configuredChoice: UpscalingChoice) {
+            val optimized = configuredChoice.variant != UpscalingVariant.ORIGINAL
+            val max = IntArray(1)
+            GLES20.glGetIntegerv(GLES20.GL_MAX_TEXTURE_SIZE, max, 0)
+            require(max[0] > 0 && candidate.slots.all { it.width <= max[0] && it.height <= max[0] })
+            require(candidate.output.width <= max[0] && candidate.output.height <= max[0])
+            val maxTextureSize = max[0]
+            val neededLuts = candidate.passes.flatMap { it.inputs }.map { it.slot }.toSet()
+            for (asset in UpscalingPlan.StaticTexture.entries.filter { it.slot in neededLuts }) {
+                require(asset.size.width <= maxTextureSize && asset.size.height <= maxTextureSize)
+                val ids = IntArray(1)
+                GLES20.glGenTextures(1, ids, 0)
+                require(ids[0] != 0)
+                staticTextures[asset.slot] = ids[0]
+                GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, ids[0])
+                GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_NEAREST)
+                GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_NEAREST)
+                GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
+                GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
+                GLES30.glTexImage2D(GLES20.GL_TEXTURE_2D, 0, GLES30.GL_RGBA16F, asset.size.width, asset.size.height,
+                    0, GLES20.GL_RGBA, GLES20.GL_FLOAT, assets.lut(asset))
+                ownedTextureBytes += textureBytes(asset.size,4,2)
+                GlUtil.checkGlError()
+                Log.i(TAG, "LUT_OK asset=${asset.asset} size=${asset.size}")
+            }
+            val phase = if (optimized && choice.method == UpscalingMethod.EWA && candidate.passes.isNotEmpty())
+                UpscalingEwaPhase.build(input, candidate.output, assets.lut(UpscalingPlan.StaticTexture.EWA), maxTextureSize)
+            else null
+            if (phase != null) {
+                val ids = IntArray(1); GLES20.glGenTextures(1, ids, 0)
+                require(ids[0] != 0)
+                ewaPhaseTexture = ids[0]
+                GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, ewaPhaseTexture)
+                GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D,GLES20.GL_TEXTURE_MIN_FILTER,GLES20.GL_NEAREST)
+                GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D,GLES20.GL_TEXTURE_MAG_FILTER,GLES20.GL_NEAREST)
+                GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D,GLES20.GL_TEXTURE_WRAP_S,GLES20.GL_CLAMP_TO_EDGE)
+                GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D,GLES20.GL_TEXTURE_WRAP_T,GLES20.GL_CLAMP_TO_EDGE)
+                GLES30.glTexImage2D(GLES20.GL_TEXTURE_2D,0,GLES30.GL_RGBA32F,phase.width,phase.height,0,
+                    GLES20.GL_RGBA,GLES20.GL_FLOAT,phase.weights)
+                GlUtil.checkGlError()
+                ownedTextureBytes += textureBytes(UpscalingSize(phase.width, phase.height),4,4)
+                Log.i(TAG, "EWA_PHASE_LUT width=${phase.width} height=${phase.height}")
+            } else if (optimized && choice.method == UpscalingMethod.EWA) Log.i(TAG, "EWA_PHASE_SKIP reason=not_applicable_or_texture_limit")
+
+            if (optimized) ensureSingleCopy()
+            val floatIntermediates = choice.method !in setOf(UpscalingMethod.EWA, UpscalingMethod.SGSR, UpscalingMethod.BICUBIC)
+            val active = mutableMapOf<Int, Target>()
+            val major = IntArray(1); val minor = IntArray(1)
+            GLES20.glGetIntegerv(GLES30.GL_MAJOR_VERSION, major, 0)
+            GLES20.glGetIntegerv(GLES30.GL_MINOR_VERSION, minor, 0)
+            val gather = major[0] > 3 || (major[0] == 3 && minor[0] >= 1)
+            GLES20.glGetIntegerv(GLES30.GL_MAX_DRAW_BUFFERS,max,0)
+            val drawBuffers=max[0]
+            GLES20.glGetIntegerv(GLES30.GL_MAX_COLOR_ATTACHMENTS,max,0)
+            val canMrt = drawBuffers >= 2 && max[0] >= 2
+            val deferredClamp = if (configuredChoice.variant == UpscalingVariant.CLAMP && choice.method == UpscalingMethod.ANIME4K)
+                UpscalingGpuOptimization.clampFinalPass(candidate) else null
+            val deferClamp = deferredClamp != null
+            if (configuredChoice.variant == UpscalingVariant.CLAMP && !deferClamp) {
+                actualChoice = configuredChoice.copy(variant = UpscalingVariant.OPTIMIZED)
+                diagnostics = UpscalingDiagnostics(generation, actualChoice)
+                Log.i(TAG, "CLAMP_SKIP reason=no_downscale")
+            }
+            val passes = if (deferClamp) candidate.passes.dropLast(1) else candidate.passes
+            fun targetFor(index: Int, pass: UpscalingPlan.Pass): Target {
+                val channels = if (optimized) UpscalingGpuOptimization.channels(choice.method,index,pass) else 4
+                return targets.getOrPut(TargetKey(pass.slot,channels)) { createTarget(pass.size,floatIntermediates,channels) }
+            }
+            var index = 0
+            while (index < passes.size) {
+                val pass = passes[index]
+                val next = passes.getOrNull(index+1)
+                val fused = optimized && canMrt && next != null && UpscalingGpuOptimization.canCombine(choice.method,pass,next)
+                val inputs = pass.inputs.map { binding ->
+                    when {
+                        binding.slot == -1 -> -1
+                        binding.slot < -1 -> staticTextures.getValue(binding.slot)
+                        else -> active.getValue(binding.slot).texture
+                    }
+                }
+                val target = targetFor(index,pass)
+                val nextTarget = if (fused) targetFor(index+1,checkNotNull(next)) else null
+                val fbo = if (nextTarget != null) mrtFramebuffer(target,nextTarget) else target.framebuffer
+                var fragment = when {
+                    fused -> UpscalingGpuOptimization.combinedFragment(pass,checkNotNull(next))
+                    optimized -> UpscalingGpuOptimization.fragment(choice.method,index,pass,gather)
+                    else -> UpscalingPlan.fragment(pass)
+                }
+                if (phase != null) fragment = phase.fragment(fragment)
+                val vertex = if (fragment.startsWith("#version 310 es")) VERTEX.replace("#version 300 es","#version 310 es") else VERTEX
+                val program = GlProgram(vertex,fragment)
+                val label = if (fused) "pass$index+pass${index+1}" else "pass$index"
+                programs += Bound(program,pass,fbo,inputs,label)
+                setQuad(program)
+                active[pass.slot] = target
+                if (nextTarget != null) active[checkNotNull(next).slot] = nextTarget
+                index += if (fused) 2 else 1
+            }
+            if (deferClamp) {
+                val clamp = checkNotNull(deferredClamp)
+                resultTexture = active.getValue(clamp.inputs[0].slot).texture
+                resultSize = clamp.inputs[0].size
+                clampStats = active.getValue(clamp.inputs[1].slot).texture
+                clampCopy = GlProgram(VERTEX, UpscalingGpuOptimization.clampFinalFragment(clamp))
+                setQuad(checkNotNull(clampCopy))
+            } else {
+                resultTexture = if (candidate.resultSlot >= 0) active.getValue(candidate.resultSlot).texture else -1
+                resultSize = candidate.resultSize
+            }
+            Log.i(TAG, "SHADER_PLAN_OK generation=$generation method=${choice.method} variant=${actualChoice.variant} passes=${programs.size} originalPasses=${candidate.passes.size} result=${candidate.resultSize}")
+            Log.i(TAG, "SHADER_PASS_MAP generation=$generation method=${choice.method} variant=${actualChoice.variant} stages=" +
+                programs.joinToString(",") { "${it.label}:${it.pass.shader.hook}/${it.pass.shader.save}:${it.pass.size.width}x${it.pass.size.height}" })
+            Log.i(TAG, "GPU_MEMORY_LAYOUT generation=$generation method=${choice.method} variant=${actualChoice.variant} ownedTextureBytes=$ownedTextureBytes textures=${targets.size} mrtFbos=${mrtFbos.size}")
         }
 
         override fun drawFrame(inputTexId: Int, presentationTimeUs: Long) {
@@ -218,22 +382,20 @@ internal class UpscalingEffect(
                 diagnostics.startFrame(startNs, presentationTimeUs)
                 for ((index, bound) in programs.withIndex()) {
                     activePass = index
-                    val (program, pass) = bound
-                    diagnostics.beginPass(index)
-                    val target = targets[pass.slot]
-                    GlUtil.focusFramebufferUsingCurrentContext(target.framebuffer, pass.size.width, pass.size.height)
+                    val pass = bound.pass
+                    val program = bound.program
+                    diagnostics.begin(bound.label)
+                    GlUtil.focusFramebufferUsingCurrentContext(bound.framebuffer, pass.size.width, pass.size.height)
                     program.use()
-                    pass.inputs.forEachIndexed { index, binding ->
-                        val tex = when {
-                            binding.slot == -1 -> inputTexId
-                            binding.slot < -1 -> staticTextures.getValue(binding.slot)
-                            else -> targets[binding.slot].texture
-                        }
-                        if (program.getUniformLocation("uTex$index") >= 0)
-                            program.setSamplerTexIdUniform("uTex$index", tex, index)
-                        program.setFloatsUniformIfPresent("uSize$index", floatArrayOf(binding.size.width.toFloat(), binding.size.height.toFloat()))
-                        program.setFloatsUniformIfPresent("uPt$index", floatArrayOf(1f / binding.size.width, 1f / binding.size.height))
+                    pass.inputs.forEachIndexed { i, binding ->
+                        val tex = if (bound.textures[i] == -1) inputTexId else bound.textures[i]
+                        if (program.getUniformLocation("uTex$i") >= 0)
+                            program.setSamplerTexIdUniform("uTex$i", tex, i)
+                        program.setFloatsUniformIfPresent("uSize$i", floatArrayOf(binding.size.width.toFloat(), binding.size.height.toFloat()))
+                        program.setFloatsUniformIfPresent("uPt$i", floatArrayOf(1f / binding.size.width, 1f / binding.size.height))
                     }
+                    if (ewaPhaseTexture != 0 && program.getUniformLocation("phaseWeights") >= 0)
+                        program.setSamplerTexIdUniform("phaseWeights",ewaPhaseTexture,pass.inputs.size)
                     program.bindAttributesAndUniforms()
                     GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
                     diagnostics.end()
@@ -242,18 +404,29 @@ internal class UpscalingEffect(
                 val current = plan
                 val quickSrNetStartedAt = if (quickSrNet != null) System.nanoTime() else 0L
                 val quickSrNetResult = drawQuickSrNet(inputTexId)
-                val result = quickSrNetResult ?: current?.resultSlot?.takeIf { it >= 0 }?.let { targets[it].texture } ?: inputTexId
+                val result = quickSrNetResult ?: resultTexture.takeIf { it >= 0 } ?: inputTexId
                 val size = quickSrNetOutputSize ?: current?.output ?: input
+                val source = if (quickSrNetResult != null) UpscalingSize(input.width * 2, input.height * 2)
+                    else if (resultTexture >= 0) resultSize else input
                 diagnostics.begin("output")
                 GlUtil.focusFramebufferUsingCurrentContext(outputFbo[0], size.width, size.height)
-                checkNotNull(copy).apply {
+                val sameSize = source == size
+                val outputProgram = when {
+                    clampStats >= 0 -> clampCopy
+                    sameSize && actualChoice.variant != UpscalingVariant.ORIGINAL -> singleCopy ?: copy
+                    else -> copy
+                }
+                checkNotNull(outputProgram).apply {
                     use()
-                    setSamplerTexIdUniform("uTex", result, 0)
-                    val source = if (quickSrNetResult != null) UpscalingSize(input.width * 2, input.height * 2)
-                        else current?.resultSize ?: input
-                    setFloatsUniform("uOffset", floatArrayOf(
-                        if (source.width > size.width) 0.25f / size.width else 0f,
-                        if (source.height > size.height) 0.25f / size.height else 0f))
+                    if (clampStats >= 0) {
+                        setSamplerTexIdUniform("uTex0", result, 0)
+                        setSamplerTexIdUniform("uTex1", clampStats, 1)
+                    } else {
+                        setSamplerTexIdUniform("uTex", result, 0)
+                        setFloatsUniformIfPresent("uOffset", floatArrayOf(
+                            if (source.width > size.width) 0.25f / size.width else 0f,
+                            if (source.height > size.height) 0.25f / size.height else 0f))
+                    }
                     bindAttributesAndUniforms()
                 }
                 GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
@@ -264,6 +437,9 @@ internal class UpscalingEffect(
                     quickSrNet?.applied((System.nanoTime() - quickSrNetStartedAt) / 1_000_000.0, presentationTimeUs)
                     if (quickSrNet?.ready() != true) releaseQuickSrNetTextures()
                 }
+                // Optional explicit capture reads this completed output only after
+                // regular performance timing; no extra GL read on ordinary frames.
+                onOutputFrame(size, presentationTimeUs, actualChoice)
                 if (firstFrame) {
                     firstFrame = false
                     if (current != null && current.passes.isNotEmpty()) {
@@ -301,10 +477,10 @@ internal class UpscalingEffect(
                     }
                 }
                 GlUtil.focusFramebufferUsingCurrentContext(target.framebuffer, input.width, input.height)
-                checkNotNull(copy).apply {
+                checkNotNull(if (actualChoice.variant != UpscalingVariant.ORIGINAL) singleCopy ?: copy else copy).apply {
                     use()
                     setSamplerTexIdUniform("uTex", inputTexId, 0)
-                    setFloatsUniform("uOffset", floatArrayOf(0f, 0f))
+                    setFloatsUniformIfPresent("uOffset", floatArrayOf(0f, 0f))
                     bindAttributesAndUniforms()
                 }
                 GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
@@ -378,11 +554,21 @@ internal class UpscalingEffect(
             plan = null
             programs.forEach { runCatching { it.program.delete() } }
             programs.clear()
-            targets.forEach {
+            mrtFbos.forEach { runCatching { GlUtil.deleteFbo(it) } }
+            mrtFbos.clear()
+            targets.values.forEach {
                 runCatching { GlUtil.deleteFbo(it.framebuffer) }
                 runCatching { GlUtil.deleteTexture(it.texture) }
             }
             targets.clear()
+            if (ewaPhaseTexture != 0) runCatching { GlUtil.deleteTexture(ewaPhaseTexture) }
+            ewaPhaseTexture = 0
+            resultTexture = -1
+            resultSize = input
+            clampStats = -1
+            runCatching { clampCopy?.delete() }
+            clampCopy = null
+            ownedTextureBytes = 0L
             staticTextures.values.forEach { runCatching { GlUtil.deleteTexture(it) } }
             staticTextures.clear()
         }
@@ -391,7 +577,11 @@ internal class UpscalingEffect(
             try { super.release() } finally {
                 releaseChain()
                 runCatching { copy?.delete() }
+                runCatching { singleCopy?.delete() }
+                runCatching { clampCopy?.delete() }
                 copy = null
+                singleCopy = null
+                clampCopy = null
             }
         }
 
@@ -409,6 +599,11 @@ internal class UpscalingEffect(
                 attribute vec4 aPosition;
                 varying vec2 vPos;
                 void main(){ gl_Position=aPosition; vPos=aPosition.xy*0.5+0.5; }
+            """
+            private const val SINGLE_COPY_FRAGMENT = """
+                precision highp float;
+                varying vec2 vPos; uniform sampler2D uTex;
+                void main(){ gl_FragColor=texture2D(uTex,vPos); }
             """
             private const val COPY_FRAGMENT = """
                 precision highp float;
