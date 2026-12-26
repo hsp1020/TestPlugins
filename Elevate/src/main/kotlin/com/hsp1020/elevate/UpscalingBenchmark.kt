@@ -6,11 +6,36 @@ import androidx.annotation.OptIn
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
-import androidx.media3.common.PlaybackException
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
+import java.lang.reflect.Proxy
 import java.util.concurrent.atomic.AtomicReference
+
+/**
+ * Media3's Java default listener methods can be desugared to abstract methods in
+ * the host APK. A plugin compiled against the AAR must not depend on those
+ * defaults: the proxy implements every method of the runtime interface.
+ * Unknown/unused callbacks are no-ops; only the modern discontinuity is handled.
+ */
+internal fun benchmarkPlayerListener(event: (String, Array<out Any?>?) -> Unit): Player.Listener =
+    Proxy.newProxyInstance(Player.Listener::class.java.classLoader, arrayOf(Player.Listener::class.java)) { self, method, args ->
+        when (method.name) {
+            "equals" -> self === args?.getOrNull(0)
+            "hashCode" -> System.identityHashCode(self)
+            "toString" -> "ElevateUpscalingBenchmarkListener"
+            "onPositionDiscontinuity" -> {
+                if (args?.size == 3) event(method.name, args)
+                null
+            }
+            "onMediaItemTransition", "onPlayerError", "onPlaybackParametersChanged",
+            "onPlayWhenReadyChanged", "onPlaybackStateChanged" -> {
+                event(method.name, args)
+                null
+            }
+            else -> null
+        }
+    } as Player.Listener
 
 /** Explicit benchmark only; normal playback has no listener, timer, or frame samples. */
 @OptIn(UnstableApi::class)
@@ -68,33 +93,39 @@ internal class UpscalingBenchmark(
             Counts(c.droppedBufferCount, c.skippedOutputBufferCount, c.renderedOutputBufferCount, c.droppedInputBufferCount)
         }
     }.getOrNull()
-    private val listener = object : Player.Listener {
-        override fun onPositionDiscontinuity(oldPosition: Player.PositionInfo, newPosition: Player.PositionInfo, reason: Int) {
-            val r = run ?: return
-            if (!sameMedia(r.anchor)) { cancel("media changed", restorePosition = false); return }
-            if (r.seekPending && reason == Player.DISCONTINUITY_REASON_SEEK) {
-                r.seekPending = false
-            } else if (reason == Player.DISCONTINUITY_REASON_SEEK || reason == Player.DISCONTINUITY_REASON_AUTO_TRANSITION) {
-                cancel("external position change", restorePosition = false)
+    private val listener by lazy {
+        benchmarkPlayerListener { name, args ->
+            when (name) {
+                // ExoPlayer 1.9.3 and 1.11.1 send both the deprecated one-argument
+                // event and the modern three-argument event for one seek. Handle
+                // only the latter so the same seek cannot cancel the benchmark.
+                "onPositionDiscontinuity" -> {
+                    val reason = args?.getOrNull(2) as? Int
+                    run?.let { r ->
+                        if (!sameMedia(r.anchor)) cancel("media changed", restorePosition = false)
+                        else if (r.seekPending && reason == Player.DISCONTINUITY_REASON_SEEK) r.seekPending = false
+                        else if (reason == Player.DISCONTINUITY_REASON_SEEK || reason == Player.DISCONTINUITY_REASON_AUTO_TRANSITION)
+                            cancel("external position change", restorePosition = false)
+                    }
+                }
+                "onMediaItemTransition" -> run?.let { if (!sameMedia(it.anchor)) cancel("media changed", restorePosition = false) }
+                "onPlayerError" -> cancel("player error", restorePosition = false)
+                "onPlaybackParametersChanged" -> {
+                    val value = args?.getOrNull(0) as? PlaybackParameters
+                    if (value != null && value != PlaybackParameters.DEFAULT) run?.let {
+                        finish(it, "playback rate changed", false, restoreSpeed = false)
+                    }
+                }
+                "onPlayWhenReadyChanged" -> if (args?.getOrNull(0) == false && run != null)
+                    cancel("playback paused", restorePosition = false) else Unit
+                "onPlaybackStateChanged" -> {
+                    val state = args?.getOrNull(0) as? Int
+                    if (state == Player.STATE_BUFFERING) run?.current?.let { w ->
+                        synchronized(w) { if (w.measuringFrom != null && !w.finished) w.buffering++ }
+                    }
+                    if (state == Player.STATE_ENDED) cancel("video ended")
+                }
             }
-        }
-        override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
-            run?.let { if (!sameMedia(it.anchor)) cancel("media changed", restorePosition = false) }
-        }
-        override fun onPlayerError(error: PlaybackException) { cancel("player error", restorePosition = false) }
-        override fun onPlaybackParametersChanged(playbackParameters: PlaybackParameters) {
-            if (playbackParameters != PlaybackParameters.DEFAULT) run?.let {
-                finish(it, "playback rate changed", false, restoreSpeed = false)
-            }
-        }
-        override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
-            if (!playWhenReady && run != null) cancel("playback paused", restorePosition = false)
-        }
-        override fun onPlaybackStateChanged(playbackState: Int) {
-            if (playbackState == Player.STATE_BUFFERING) run?.current?.let { w ->
-                synchronized(w) { if (w.measuringFrom != null && !w.finished) w.buffering++ }
-            }
-            if (playbackState == Player.STATE_ENDED) cancel("video ended")
         }
     }
 
