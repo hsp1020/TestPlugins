@@ -200,7 +200,7 @@ internal class ElevatePlaybackTimingHook(private val application: Application) :
     override fun onActivityStarted(activity: Activity) = Unit
     override fun onActivityPaused(activity: Activity) = Unit
     override fun onActivityStopped(activity: Activity) = Unit
-    override fun onActivitySaveInstanceState(activity: Activity, state: Bundle?) = Unit
+    override fun onActivitySaveInstanceState(activity: Activity, outState: Bundle) = Unit
 
     private inline fun guarded(block: () -> Unit) {
         try {
