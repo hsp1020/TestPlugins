@@ -738,6 +738,8 @@ open class StremioC(
     companion object {
         private val animePrefixes = setOf("kitsu", "mal", "anilist")
         private const val tmdbAPI = "https://api.themoviedb.org/3"
+        private const val STREAM_REQUEST_TIMEOUT_SECONDS = 120L
+        private const val SUBTITLE_REQUEST_TIMEOUT_SECONDS = 60L
         private const val TRANSPARENT_PIXEL = "https://upload.wikimedia.org/wikipedia/commons/c/ca/1x1.png"
         private var noActorImage = TRANSPARENT_PIXEL
 
@@ -3085,12 +3087,11 @@ open class StremioC(
             val subtitleRequestUrl =
                 "$cleanSubtitleBase/subtitles/$requestType/${subId.urlEncodeLocal()}.json$subtitleSuffix"
 
-            val animeIdRequest = subId.startsWith("anilist:", ignoreCase = true)
             if (!requestedSubtitleUrls.add(subtitleRequestUrl)) {
                 return
             }
             runSuspendCatching {
-                val response = customSession.get(subtitleRequestUrl, timeout = if (animeIdRequest) 60L else 15L)
+                val response = customSession.get(subtitleRequestUrl, timeout = SUBTITLE_REQUEST_TIMEOUT_SECONDS)
                 val text = response.text
                 val res = if (text.isNotBlank()) parseJson<SubtitlesResponse>(text) else null
                 val addonSource = preferredName?.takeIf { it.isNotBlank() }
@@ -3256,7 +3257,7 @@ open class StremioC(
                             return@withPermit
                         }
                         runSuspendCatching {
-                            val text = customSession.get(requestUrl, timeout = 30L).text
+                            val text = customSession.get(requestUrl, timeout = SUBTITLE_REQUEST_TIMEOUT_SECONDS).text
                             val response = parseStreams(text)
                             response?.streams.orEmpty().forEach { stream ->
                                 if (stream.url == null && stream.infoHash == null &&
@@ -3300,7 +3301,7 @@ open class StremioC(
                             val streamRequestUrl = "$cleanBaseUrl/stream/${route.first}/${route.second.urlEncodeLocal()}.json$querySuffix"
                             val detail = "group=MAIN host=${streamTrace.host(cleanBaseUrl)} type=${streamTrace.type(route.first)} id=${streamTrace.id(route.second)}"
                             streamTrace.log("ADDON_CALL", detail)
-                            val response = customSession.get(streamRequestUrl, timeout = 30L)
+                            val response = customSession.get(streamRequestUrl, timeout = STREAM_REQUEST_TIMEOUT_SECONDS)
                             streamTrace.log("ADDON_HTTP", "$detail code=${response.code}")
                             val text = response.text
                             val res = parseStreams(text)
@@ -3370,7 +3371,7 @@ open class StremioC(
                                             val requestUrl = "$base/stream/${route.first}/${route.second.urlEncodeLocal()}.json$suffix"
                                             val detail = "group=EXTRA host=${streamTrace.host(base)} type=${streamTrace.type(route.first)} id=${streamTrace.id(route.second)}"
                                             streamTrace.log("ADDON_CALL", detail)
-                                            val response = customSession.get(requestUrl, timeout = 30L)
+                                            val response = customSession.get(requestUrl, timeout = STREAM_REQUEST_TIMEOUT_SECONDS)
                                             streamTrace.log("ADDON_HTTP", "$detail code=${response.code}")
                                             val text = response.text
                                             val streams = parseStreams(text)
@@ -4487,7 +4488,7 @@ open class StremioC(
 
                         if (addon.subtitleOnly) {
                             val requestUrl = "$cleanBaseUrl/subtitles/$targetType/${encodedId}.json$querySuffix"
-                            val text = customSession.get(requestUrl, timeout = 15L).text
+                            val text = customSession.get(requestUrl, timeout = SUBTITLE_REQUEST_TIMEOUT_SECONDS).text
                             val res = if (text.isNotBlank()) parseJson<SubtitlesResponse>(text) else null
                             res?.subtitles?.forEachIndexed { position, sub ->
                                 sub.toCloudStreamSubtitle(addon.name)?.let { subFile ->
@@ -4498,7 +4499,7 @@ open class StremioC(
                             val requestUrl = "$cleanBaseUrl/stream/$targetType/${encodedId}.json$querySuffix"
                             val detail = "group=TMDB_FALLBACK host=${streamTrace.host(cleanBaseUrl)} type=${streamTrace.type(targetType)} id=${streamTrace.id(stremioId)}"
                             streamTrace.log("ADDON_CALL", detail)
-                            val response = customSession.get(requestUrl, timeout = 30L)
+                            val response = customSession.get(requestUrl, timeout = STREAM_REQUEST_TIMEOUT_SECONDS)
                             streamTrace.log("ADDON_HTTP", "$detail code=${response.code}")
                             val text = response.text
                             val res = parseStreams(text)
