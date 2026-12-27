@@ -80,6 +80,7 @@ class ElevatePlugin : Plugin() {
     private var externalQueueBridge: ExternalQueueBridge? = null
     private var watchProgressReporter: ElevateWatchProgressReporter? = null
     private var playbackPositionHook: ElevatePlaybackPositionHook? = null
+    private var playbackTimingHook: ElevatePlaybackTimingHook? = null
     private var watchHistoryHook: ElevateWatchHistoryHook? = null
     private var enhancedRatings: ElevateEnhancedRatings? = null
     private var sourcePickerPresentation: SourcePickerPresentationHook? = null
@@ -312,6 +313,9 @@ class ElevatePlugin : Plugin() {
     private fun syncFeatures() {
         val application = app ?: run {
             return
+        }
+        if (playbackTimingHook == null) {
+            playbackTimingHook = ElevatePlaybackTimingHook(application).also { it.start() }
         }
         if (enabled(ElevateFeature.BLOCK_DONATION_POPUPS)) {
             if (donationPopupBlocker == null) {
@@ -642,6 +646,8 @@ class ElevatePlugin : Plugin() {
     }
 
     private fun stopAll() {
+        playbackTimingHook?.stop()
+        playbackTimingHook = null
         upscaling?.stop()
         upscaling = null
         activeSettingsDialog?.dismiss()
