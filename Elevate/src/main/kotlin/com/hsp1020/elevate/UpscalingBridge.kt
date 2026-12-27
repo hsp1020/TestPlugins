@@ -5,6 +5,7 @@ import android.content.ContextWrapper
 import android.content.res.Resources
 import android.os.Handler
 import android.util.Log
+import android.view.Surface
 import androidx.annotation.OptIn
 import androidx.media3.common.ColorInfo
 import androidx.media3.common.Effect
@@ -21,6 +22,7 @@ import androidx.media3.effect.SingleInputVideoGraph
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.Renderer
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
+import androidx.media3.exoplayer.mediacodec.MediaCodecRenderer
 import androidx.media3.exoplayer.video.MediaCodecVideoRenderer
 import androidx.media3.exoplayer.video.PlaybackVideoGraphWrapper
 import androidx.media3.exoplayer.video.VideoFrameReleaseControl
@@ -160,6 +162,15 @@ internal class UpscalingBridge(
         val owned = MediaCodecVideoRenderer::class.java.getDeclaredField("ownsVideoSink").apply { isAccessible = true }
         val videoEffects = MediaCodecVideoRenderer::class.java.getDeclaredField("videoEffects").apply { isAccessible = true }
         val initialized = MediaCodecVideoRenderer::class.java.getDeclaredField("hasSetVideoSink").apply { isAccessible = true }
+        // Media3 1.11.1 calls VideoSink.initialize before creating the decoder.
+        // Resolve the native fields before installing our graph; if the ABI ever
+        // differs, leave native playback untouched instead of partially hooking it.
+        val nativeDisplay = MediaCodecVideoRenderer::class.java.getDeclaredField("displaySurface").apply { isAccessible = true }
+        val nativeFirstFrame = MediaCodecVideoRenderer::class.java.getDeclaredField("nextVideoSinkFirstFrameReleaseInstruction").apply { isAccessible = true }
+        val nativeStart = MediaCodecVideoRenderer::class.java.getDeclaredField("startPositionUs").apply { isAccessible = true }
+        val nativePending = MediaCodecVideoRenderer::class.java.getDeclaredField("pendingVideoSinkInputStreamChange").apply { isAccessible = true }
+        val nativeCodec = MediaCodecRenderer::class.java.getDeclaredField("codec").apply { isAccessible = true }
+        val processedAtStart = MediaCodecRenderer::class.java.getDeclaredField("experimentalEnableProcessedStreamChangedAtStart").apply { isAccessible = true }
         Log.i(TAG, "REFLECTION_OK")
         val clock = player.clock
         player.createMessage { _, _ ->
@@ -174,6 +185,10 @@ internal class UpscalingBridge(
                     updateStatus(reason)
                     return@createMessage
                 }
+                val nativeReleaseControl = timing.get(hw) as VideoFrameReleaseControl
+                val originalProcessedAtStart = processedAtStart.getBoolean(hw)
+                val originalStart = nativeStart.getLong(hw)
+                val originalPending = nativePending.getBoolean(hw)
                 val resourceContext = object : ContextWrapper(hostContext) {
                     override fun getResources(): Resources = this@UpscalingBridge.resources
                     override fun getAssets() = this@UpscalingBridge.resources.assets
@@ -242,7 +257,7 @@ internal class UpscalingBridge(
                         throw failure
                     }
                 }
-                val wrapper = PlaybackVideoGraphWrapper.Builder(hostContext, timing.get(hw) as VideoFrameReleaseControl)
+                val wrapper = PlaybackVideoGraphWrapper.Builder(hostContext, nativeReleaseControl)
                     .setVideoGraphFactory(SingleInputVideoGraph.Factory(scopedFactory))
                     .setEnablePlaylistMode(true)
                     .setClock(clock)
@@ -260,8 +275,50 @@ internal class UpscalingBridge(
                             val format = args?.firstOrNull { it is Format } as? Format
                             if (format != null && unsupported(format)) {
                                 val reason = "FORMAT_UNSUPPORTED mime=${format.sampleMimeType} color=${format.colorInfo} codec=${format.codecs} drm=${format.drmInitData != null}"
-                                val failure = UnsupportedVideo(reason)
                                 Log.w(TAG, reason)
+                                // This is the *initial* MediaCodecRenderer processing-pipeline
+                                // callback, before the decoder exists or any GL input is registered.
+                                // After detaching the sink, the renderer's same initialization call
+                                // proceeds to native getSurfaceForCodec(), without a reload.
+                                if (method.name == "initialize" && !delegated.isInitialized &&
+                                    nativeCodec.get(hw) == null && sink.get(hw) === self &&
+                                    owned.getBoolean(hw) && initialized.getBoolean(hw)) {
+                                    val instruction = nativeFirstFrame.getInt(hw)
+                                    if (instruction == VideoSink.RELEASE_FIRST_FRAME_IMMEDIATELY ||
+                                        instruction == VideoSink.RELEASE_FIRST_FRAME_WHEN_STARTED) {
+                                        val bypassed = runCatching {
+                                            // Mirror MediaCodecVideoRenderer.onEnabled's native branch.
+                                            // The graph has not registered input yet; its default sink
+                                            // already forwards clock, speed, strategy, start/stop.
+                                            nativeReleaseControl.setClock(clock)
+                                            nativeReleaseControl.setOutputSurface(nativeDisplay.get(hw) as? Surface)
+                                            nativeReleaseControl.onStreamChanged(instruction)
+                                            processedAtStart.setBoolean(hw, originalProcessedAtStart)
+                                            nativeStart.setLong(hw, originalStart)
+                                            nativePending.setBoolean(hw, originalPending)
+                                            videoEffects.set(hw, null)
+                                            sink.set(hw, null)
+                                            // Keep hasSetVideoSink true: a later enable in this
+                                            // renderer must not recreate the unsupported graph.
+                                        }.onFailure { Log.w(TAG, "NATIVE_INITIAL_BYPASS_FAILED", it) }.isSuccess
+                                        if (bypassed) {
+                                            installed.set(false)
+                                            pending.set(false)
+                                            renderer = null
+                                            appHandler.removeCallbacks(startupWatchdog)
+                                            // The renderer no longer owns this uninitialized graph.
+                                            runCatching { wrapper.release() }.onFailure { Log.w(TAG, "Native bypass graph cleanup failed", it) }
+                                            processingExecutor?.shutdown()
+                                            updateStatus(reason)
+                                            Log.i(TAG, "NATIVE_BYPASS_BEFORE_CODEC reason=$reason")
+                                            return@newProxyInstance true
+                                        }
+                                    }
+                                }
+                                // A later incompatible track/format may already own a codec
+                                // and GL surface. Keep the existing controlled recovery only
+                                // for that situation or a failed native restoration.
+                                val failure = UnsupportedVideo(reason)
                                 updateStatus(reason)
                                 if (method.name == "initialize") throw VideoSink.VideoSinkException(failure, format)
                                 throw failure
@@ -461,4 +518,5 @@ internal class UpscalingBridge(
         Log.i(TAG, "BRIDGE_STOP without effect re-registration")
     }
 }
+
 
