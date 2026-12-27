@@ -17,7 +17,6 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.async
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
-import com.lagradost.cloudstream3.ui.player.RepoLinkGenerator
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.channels.Channel
@@ -82,6 +81,7 @@ internal class SubtitleLanguageNormalizer(private val application: Application,
     private var fragment: GeneratorPlayer? = null
     private var model: PlayerGeneratorViewModel? = null
     private var removeObserver: (() -> Unit)? = null
+    private val lateSelectionCallbacks = ElevatePlayerCallbacks()
     private var focusTree: ViewTreeObserver? = null
     private val focusListener = ViewTreeObserver.OnWindowFocusChangeListener {
         fragment?.view?.post { inspectSingleOptionDialog() }
@@ -98,7 +98,7 @@ internal class SubtitleLanguageNormalizer(private val application: Application,
     }
 
     private fun attachOnlineNativeFooter(dialog: Dialog,f: GeneratorPlayer,vm: PlayerGeneratorViewModel) {
-        if(!OnlineSubtitleResolver.enabled(application) || ElevateFeaturePrefs.enabled(application,ElevateFeature.PLAYER_PANEL)) {
+        if(!commonSelectionEnabled() || ElevateFeaturePrefs.enabled(application,ElevateFeature.PLAYER_PANEL)) {
             removeOnlineNativeFooter();return
         }
         val list=dialog.findViewById<ListView>(R.id.sort_subtitles) ?: return
@@ -107,14 +107,20 @@ internal class SubtitleLanguageNormalizer(private val application: Application,
         onlineNativeList=list
         fun bind() {
             if(!dialog.isShowing || fragment!==f) return
-            for ((label,first) in listOf(R.string.player_load_subtitles_online to false,
-                R.string.player_load_one_subtitle_online to true)) {
+            for (label in listOf(R.string.player_load_subtitles, R.string.player_load_subtitles_online,
+                R.string.player_load_one_subtitle_online)) {
                 val matches=ArrayList<View>()
                 list.findViewsWithText(matches,dialog.context.getString(label),View.FIND_VIEWS_WITH_TEXT)
                 matches.filterIsInstance<TextView>().filter { it.text.toString()==dialog.context.getString(label) }.forEach { row ->
-                    if(first) { if(!list.removeFooterView(row)) row.visibility=View.GONE; return@forEach }
+                    val first = label == R.string.player_load_one_subtitle_online
+                    val local = label == R.string.player_load_subtitles
+                    if(first && OnlineSubtitleResolver.enabled(application)) {
+                        if(!list.removeFooterView(row)) row.visibility=View.GONE
+                        return@forEach
+                    }
                     row.setOnClickListener {
-                        val media=SubtitleMediaResolver.resolve(vm,presentation,application) ?: return@setOnClickListener
+                        val media=if(local) null else SubtitleMediaResolver.resolve(vm,presentation,application)
+                        if(!local && media==null) return@setOnClickListener
                         val instance=vm.state.instance
                         dialog.dismiss()
                         onlineNativeImports?.close()
@@ -129,8 +135,10 @@ internal class SubtitleLanguageNormalizer(private val application: Application,
                             }
                         }
                         onlineNativeImports=imports
-                        val query=media.query(preferredSubtitleLanguage(application).ifBlank { null },vm.currentSubtitleYear.value)
-                        if(first) imports.first(query) else imports.online(query)
+                        if(local) imports.local() else media?.let {
+                            val query=it.query(preferredSubtitleLanguage(application).ifBlank { null },vm.currentSubtitleYear.value)
+                            if(first) imports.first(query) else imports.online(query)
+                        }
                     }
                 }
             }
@@ -165,8 +173,9 @@ internal class SubtitleLanguageNormalizer(private val application: Application,
             anissiaPicker = ElevateAnissiaPicker(f, request, trace,
                 { fragment === f && vm.state.instance == instance }) { subtitle ->
                 val before = ElevateHostAccess.capturePlaybackIntent(f)
-                runCatching { importNativeSubtitles(f, listOf(subtitle)) }.onSuccess {
+                ElevateSubtitleHook.tryImport(f, listOf(subtitle)) || runCatching {
                     markManualSubtitle(f, instance, subtitle)
+                    importNativeSubtitles(f, listOf(subtitle))
                     ElevateHostAccess.restorePlaybackIntent(f, before)
                 }.onFailure { android.util.Log.w("ElevateAnissia", "Native subtitle import failed", it) }.isSuccess
             }.also { it.open() }
@@ -252,7 +261,7 @@ internal class SubtitleLanguageNormalizer(private val application: Application,
 
         // The host observes currentSubtitles independently. After initial playback it must
         // not select the same late URL again while the panel is ranking/projecting it.
-        private val lateGuard = java.util.WeakHashMap<GeneratorPlayer, Pair<Int, String>>()
+        private val lateGuard = java.util.WeakHashMap<GeneratorPlayer, Pair<Int, String?>>()
 
         // One read-only compatibility path for legacy JSON and Compose literal settings.
         internal fun savedSubtitleLanguage(context: Context?): String? {
@@ -287,7 +296,8 @@ internal class SubtitleLanguageNormalizer(private val application: Application,
             if (manualChoices.containsKey(player) || lateGuard.containsKey(player)) return
             val field = ElevateHostAccess.autoLanguage ?: return
             runCatching {
-                val lang = (field.get(player) as? String)?.takeIf { it.isNotBlank() } ?: return
+                val lang = field.get(player) as? String
+                if (lang == "") return
                 field.set(player, "")
                 lateGuard[player] = instance to lang
                 SubtitleDiagnostics.log("PANEL_AUTO_GUARD", "instance=$instance enabled=true")
@@ -1080,12 +1090,43 @@ internal class SubtitleLanguageNormalizer(private val application: Application,
         val vm = ViewModelProvider(candidate)[PlayerGeneratorViewModel::class.java]
         model = vm
         syncNativeSubtitleLanguage(candidate,vm.state.instance)
+        // The host has already chosen the initial native subtitle when it
+        // publishes PlayerUpdatedEvent. Guard subsequent LiveData registration
+        // before the new ExoPlayer can report tracks or begin preparation.
+        var readyMedia: androidx.media3.common.Player? = null
+        fun guardAttachedPlayer() {
+            if (fragment !== candidate || model !== vm ||
+                !commonSelectionEnabled() || vm.state.loading is Resource.Loading ||
+                candidate.playerView?.player == null) return
+            restoreAutomatic(candidate, vm.state.instance)
+            guardLateSelection(candidate, vm.state.instance)
+            scheduleOnlineSelection(vm, candidate)
+        }
+        ElevatePlayerCallbacks.hostOf(candidate)?.let { playerHost ->
+            runCatching { lateSelectionCallbacks.bind(playerHost) { delegate, method, args ->
+                val result = ElevatePlayerCallbacks.forward(delegate, method, args)
+                if (method.name == "playerUpdated") {
+                    val attached = args?.getOrNull(0)
+                    if (attached == null) readyMedia = null
+                    if (attached is androidx.media3.common.Player && attached === candidate.playerView?.player)
+                        runCatching { guardAttachedPlayer() }
+                } else if (method.name == "playerStatusChanged") {
+                    val media = candidate.playerView?.player
+                    if (fragment === candidate && model === vm && commonSelectionEnabled() &&
+                        media != null && media !== readyMedia && media.playbackState == androidx.media3.common.Player.STATE_READY) {
+                        readyMedia = media
+                        runCatching { scheduleOnlineSelection(vm, candidate) }
+                    }
+                }
+                result
+            } }.onFailure { SubtitleDiagnostics.log("LATE_GUARD_UNAVAILABLE", "type=${it.javaClass.simpleName}") }
+        }
+        guardAttachedPlayer()
         val observer = Observer<VideoLive<Set<SubtitleData>>> { event ->
             if (event != null && event.instance == vm.state.instance &&
                 fragment === candidate) {
                 restoreAutomatic(candidate, event.instance)
                 syncNativeSubtitleLanguage(candidate,event.instance)
-                trackLateDownloadedSubtitles(vm, candidate, event.value, event.instance)
                 normalize(vm)
             }
         }
@@ -1140,12 +1181,11 @@ internal class SubtitleLanguageNormalizer(private val application: Application,
         localPackInstance = null
         removeObserver?.invoke()
         removeObserver = null
+        lateSelectionCallbacks.detach()
         fragment?.let { restoreAutomatic(it) }
         fragment = null
         model = null
         scannedOfflineKey = null
-        trackedSubtitleInstance = -1
-        trackedDownloadedUrls = emptySet()
     }
 
     private var autoTrace: AnissiaTrace? = null
@@ -1166,9 +1206,16 @@ internal class SubtitleLanguageNormalizer(private val application: Application,
         anissiaInstance = null
     }
 
+    private fun commonSelectionEnabled(): Boolean = ElevateSubtitleHook.active()?.noReloadEnabled() == true
+
     fun syncPanel(enabled: Boolean) {
+        if (!commonSelectionEnabled()) fragment?.let { releaseLateGuard(it) }
+        else fragment?.let { f -> model?.let { vm ->
+            if (vm.state.loading !is Resource.Loading && f.playerView?.player != null)
+                guardLateSelection(f, vm.state.instance)
+            scheduleOnlineSelection(vm, f)
+        } }
         if (!enabled) {
-            fragment?.let { releaseLateGuard(it) }
             localPackRestore?.cancel()
             localPackRestore = null
             localPackInstance = null
@@ -1308,7 +1355,7 @@ internal class SubtitleLanguageNormalizer(private val application: Application,
         if (!OnlineSubtitleResolver.enabled(application)) {
             onlineLookup?.cancel(); onlineLookup=null; onlineInstance=null
             ElevateSubtitleCacheHook.pruneOnline(application,false)
-            if (!ElevateFeaturePrefs.enabled(application,ElevateFeature.PLAYER_PANEL)) releaseLateGuard(f)
+            if (!commonSelectionEnabled()) releaseLateGuard(f)
             vm.modifyState {
                 val kept=subtitles.filterNot { ElevateSubtitleCacheHook.isOnline(it.url) }
                 if (kept.size==subtitles.size) this else set(kept)
@@ -1373,14 +1420,14 @@ internal class SubtitleLanguageNormalizer(private val application: Application,
     // language match. Upgrade automatic choices by the shared visible order, never manual imports.
     private fun scheduleOnlineSelection(vm: PlayerGeneratorViewModel, f: GeneratorPlayer) {
         onlineSelection?.cancel()
-        if (vm.state.loading !is Resource.Success) return
+        if (vm.state.loading is Resource.Loading) return
         val panel = ElevateFeaturePrefs.enabled(application, ElevateFeature.PLAYER_PANEL)
         val anissia = ElevateFeaturePrefs.enabled(application, ElevateFeature.ANISSIA_SUBTITLES) &&
             vm.state.subtitles.any { isAnissiaDownloadedSubtitle(application, it) }
         val online = OnlineSubtitleResolver.enabled(application) && vm.state.subtitles.any { ElevateSubtitleCacheHook.isOnline(it.url) }
         val localPack = panel && vm.state.subtitles.any { ElevateSubtitleCacheHook.isLocalPack(it.url) }
-        if (vm.generator !is RepoLinkGenerator && !(vm.generator is DownloadFileGenerator && (anissia || online || localPack))) return
-        if (!anissia && !panel && !online) return
+        val common = commonSelectionEnabled()
+        if (!common) return
         val instance = vm.state.instance
         onlineSelection = f.viewLifecycleOwner.lifecycleScope.launch {
             val trace = autoTrace?.takeIf { anissia && anissiaInstance == instance }
@@ -1390,7 +1437,7 @@ internal class SubtitleLanguageNormalizer(private val application: Application,
             for (attempt in 0 until 36) {
                 if (fragment !== f || model !== vm || vm.state.instance != instance ||
                     manuallyChanged(f, instance) ||
-                    panel != ElevateFeaturePrefs.enabled(application, ElevateFeature.PLAYER_PANEL) ||
+                    !commonSelectionEnabled() || panel != ElevateFeaturePrefs.enabled(application, ElevateFeature.PLAYER_PANEL) ||
                     (anissia && !ElevateFeaturePrefs.enabled(application, ElevateFeature.ANISSIA_SUBTITLES))) return@launch skip("session_or_manual_override")
                 val media = f.playerView?.player
                 if (media == null || media.currentTracks.groups.isEmpty() ||
@@ -1403,11 +1450,11 @@ internal class SubtitleLanguageNormalizer(private val application: Application,
                     (ElevateHostAccess.subtitleDialog?.get(f) as? Dialog)?.isShowing == true) return@launch skip("dialog_or_paused")
                 val preferred = preferredSubtitleLanguage(application).trim().replace('_', '-')
                 if (preferred.isBlank() || preferred.equals("und", true)) return@launch skip("language_disabled")
-                if (panel) guardLateSelection(f, instance)
+                guardLateSelection(f, instance)
                 val current = f.player.getCurrentPreferredSubtitle()
                 val matchingCurrent = current?.takeIf { matchesPreference(it,preferred) }
                 trace?.event("AUTO_EVALUATE", "preferred=${AnissiaTrace.titleKey(preferred)} current=${SubtitleDiagnostics.key(current?.url)} origin=${current?.origin} panel=$panel")
-                if (matchingCurrent != null && matchingCurrent.origin != SubtitleOrigin.URL) return@launch skip("current_track")
+                // Existing native or projected choices still participate in common priority ranking.
                 val ranks = activeStremioRanks(vm)
                 val tracks = textTracks(media.currentTracks)
                 val candidates = vm.state.subtitles.asSequence().filter { sub ->
@@ -1415,7 +1462,7 @@ internal class SubtitleLanguageNormalizer(private val application: Application,
                     else if (ElevateSubtitleCacheHook.isLocalPack(sub.url)) localPack
                     else if (isAnissiaDownloadedSubtitle(application, sub)) anissia
                     else sub.origin == SubtitleOrigin.URL || supportedEmbedded(sub, tracks) ||
-                        (vm.generator is DownloadFileGenerator && sub.origin == SubtitleOrigin.DOWNLOADED_FILE)
+                        sub.origin == SubtitleOrigin.DOWNLOADED_FILE
                 }
                 val best = automaticSubtitle(candidates, preferred, ranks, tracks)
                 val rankMessage = "language=$preferred winner=${SubtitleDiagnostics.key(best?.url)} priority=${best?.let { subtitlePriority(it, ranks, tracks) }} currentPriority=${current?.let { subtitlePriority(it, ranks, tracks) }}"
@@ -1432,7 +1479,7 @@ internal class SubtitleLanguageNormalizer(private val application: Application,
                 // EmbeddedSubtitleController owns the actual Media3 override.
                 val fromAnissia = isAnissiaDownloadedSubtitle(application, best)
                 val fromOnline = ElevateSubtitleCacheHook.isOnline(best.url)
-                if (!fromAnissia && !fromOnline && (!panel || best.origin != SubtitleOrigin.URL)) return@launch skip("managed_elsewhere")
+                if (best.origin == SubtitleOrigin.EMBEDDED_IN_VIDEO) return@launch skip("managed_elsewhere")
                 if (fromOnline && !OnlineSubtitleResolver.enabled(application)) return@launch skip("disabled")
                 val ctx = f.context ?: return@launch skip("no_context")
                 if (fromOnline) {
@@ -1463,6 +1510,7 @@ internal class SubtitleLanguageNormalizer(private val application: Application,
                     }
                     if (prior != null) {
                         restoreAutomatic(f)
+                        guardLateSelection(f, instance)
                         ElevateSubtitleHook.active()?.onSelection(f, instance, best)
                     }
                     val before = ElevateHostAccess.capturePlaybackIntent(f)
@@ -1482,68 +1530,7 @@ internal class SubtitleLanguageNormalizer(private val application: Application,
         }
     }
 
-    private var trackedSubtitleInstance = -1
-    private var trackedDownloadedUrls = emptySet<String>()
-    private fun trackLateDownloadedSubtitles(
-        vm: PlayerGeneratorViewModel, playerFragment: GeneratorPlayer,
-        subtitles: Set<SubtitleData>, instance: Int
-    ) {
-        if (!ElevateFeaturePrefs.enabled(application, ElevateFeature.PLAYER_PANEL) || vm.generator !is DownloadFileGenerator) return
-        if (trackedSubtitleInstance != instance) {
-            trackedSubtitleInstance = instance
-            trackedDownloadedUrls = emptySet()
-        }
-        val urls = subtitles.filter { it.origin == SubtitleOrigin.DOWNLOADED_FILE }
-            .map { it.url }.toSet()
-        val newlyAdded = urls - trackedDownloadedUrls
-        trackedDownloadedUrls = urls
-        if (newlyAdded.isNotEmpty()) playerFragment.view?.postDelayed({
-            selectLateOfflineSubtitle(vm, playerFragment, instance)
-        }, 250L)
-    }
-
     private var scannedOfflineKey: String? = null
-
-    private fun selectLateOfflineSubtitle(
-        vm: PlayerGeneratorViewModel, playerFragment: GeneratorPlayer, instance: Int,
-        attempts: Int = 4
-    ) {
-        if (fragment !== playerFragment || vm.state.instance != instance ||
-            manuallyChanged(playerFragment, instance) ||
-            !ElevateFeaturePrefs.enabled(application, ElevateFeature.PLAYER_PANEL)) return
-
-        val preferred = preferredSubtitleLanguage(application).trim().replace('_', '-')
-        if (preferred.isBlank() || preferred.equals("und", true)) return
-        if (currentSelection(playerFragment, preferred) != null) return
-        val tracks = textTracks(playerFragment.playerView?.player?.currentTracks)
-        val candidates = vm.state.subtitles.asSequence().filter { sub ->
-            sub.origin == SubtitleOrigin.DOWNLOADED_FILE ||
-                supportedEmbedded(sub, tracks)
-        }
-        val chosen = automaticSubtitle(candidates, preferred, null, tracks) ?: return
-        if (chosen.origin == SubtitleOrigin.EMBEDDED_IN_VIDEO) return
-        if (playerFragment.playerView?.player == null) {
-            if (attempts > 0) playerFragment.view?.postDelayed({
-                selectLateOfflineSubtitle(vm, playerFragment, instance, attempts - 1)
-            }, 250L)
-            return
-        }
-        val before = ElevateHostAccess.capturePlaybackIntent(playerFragment)
-        val reload = runCatching {
-            ElevateSubtitleHook.needsReload(playerFragment, chosen, "picker")
-        }.getOrNull() ?: return
-        if (reload) {
-            val player = playerFragment.player
-            player.saveData()
-            player.reloadPlayer(playerFragment.requireContext())
-            ElevateHostAccess.restorePlaybackIntent(playerFragment, before)
-        } else if (attempts > 0 &&
-            playerFragment.player.getCurrentPreferredSubtitle() == null) {
-            playerFragment.view?.postDelayed({
-                selectLateOfflineSubtitle(vm, playerFragment, instance, attempts - 1)
-            }, 250L)
-        }
-    }
 
     /** Supplement the host's offline discovery with supported missing formats. */
     private fun scanOfflineSubtitles(vm: PlayerGeneratorViewModel) {

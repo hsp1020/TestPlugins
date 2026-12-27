@@ -344,8 +344,7 @@ internal object ElevateHostAccess {
 
     fun stageSubtitle(target: GeneratorPlayer, track: SubtitleData): SubtitleStage? = runCatching {
         val media = target.playerView?.player ?: return@runCatching null
-        if (media.playbackState != Player.STATE_READY ||
-            track.getId() in SubtitleLanguageNormalizer.textTracks(media.currentTracks)) return@runCatching null
+        if (track.getId() in SubtitleLanguageNormalizer.textTracks(media.currentTracks)) return@runCatching null
         val helper = subtitleHelper(target) ?: return@runCatching null
         val active = activeSubtitles(helper) ?: return@runCatching null
         val added = track !in active

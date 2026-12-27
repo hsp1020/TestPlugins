@@ -284,8 +284,8 @@ class ElevatePlugin : Plugin() {
             ElevateSubtitleCacheHook.pruneOnline(application,false)
         if (!enabled(ElevateFeature.ANISSIA_SUBTITLES) && subtitleHook != null)
             ElevateSubtitleCacheHook.pruneAnissia(application, include = false)
-        // Other features need the controller for their own work, but only the panel
-        // enables projecting a new subtitle instead of reloading the media source.
+        // All active subtitle-selection features use one late-selection path.
+        // Alignment/retry alone do not change stock selection policy.
         val panel = enabled(ElevateFeature.PLAYER_PANEL)
         if (!panel && subtitleHook != null) ElevateSubtitleCacheHook.pruneLocalPack(application, include = false)
         if (panel || manageEmbedded || enabled(ElevateFeature.AUTOMATIC_SUBTITLE_SYNC) ||
@@ -296,7 +296,8 @@ class ElevatePlugin : Plugin() {
             val hook = existing ?: ElevateSubtitleHook(application,
                 resources ?: application.resources, ::manualSubtitle, ::playerPresentation,
                 { response, season -> actorHook?.playerCharacters(response, season) })
-            hook.enableNoReload(panel)
+            hook.enableNoReload(panel || manageEmbedded || enabled(ElevateFeature.ANISSIA_SUBTITLES) ||
+                enabled(ElevateFeature.ONLINE_SUBTITLES_ENHANCED) || ElevateSubtitleTranslation.translationEnabled(application))
             if (existing == null) {
                 subtitleHook = hook
                 hook.start()
@@ -608,7 +609,7 @@ class ElevatePlugin : Plugin() {
             skipController = null
         }
         if (enabled(ElevateFeature.SUBTITLE_LANGUAGE_NAMES) || panelEnabled || sami ||
-            enabled(ElevateFeature.EXTERNAL_DOWNLOADS) || enabled(ElevateFeature.ANISSIA_SUBTITLES) ||
+            subtitleHook?.noReloadEnabled() == true || enabled(ElevateFeature.EXTERNAL_DOWNLOADS) || enabled(ElevateFeature.ANISSIA_SUBTITLES) ||
             enabled(ElevateFeature.ONLINE_SUBTITLES_ENHANCED)) {
             if (subtitleLanguageNormalizer == null) {
                 subtitleLanguageNormalizer = SubtitleLanguageNormalizer(application, ::playerPresentation).also { it.start() }
@@ -620,7 +621,9 @@ class ElevatePlugin : Plugin() {
             subtitleLanguageNormalizer?.stop()
             subtitleLanguageNormalizer = null
         }
-        if (panelEnabled) {
+        // Native embedded-track selection protects the same post-prepare gate,
+        // independent of whether the optional panel is visible.
+        if (subtitleHook?.noReloadEnabled() == true) {
             if (embeddedSubtitles == null)
                 embeddedSubtitles = EmbeddedSubtitleController(application).also { it.start() }
         } else {

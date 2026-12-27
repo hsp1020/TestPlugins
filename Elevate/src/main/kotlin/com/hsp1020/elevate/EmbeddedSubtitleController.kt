@@ -124,7 +124,7 @@ internal class EmbeddedSubtitleController(private val application: Application) 
     }
 
     private fun readPreferredLanguage(): String? =
-        SubtitleLanguageNormalizer.savedSubtitleLanguage(application)
+        SubtitleLanguageNormalizer.preferredSubtitleLanguage(application)
 
     private fun currentLinkUrl(f: GeneratorPlayer): String? =
         runCatching { (linkField?.get(f.player) as? ExtractorLink)?.url }.getOrNull()
