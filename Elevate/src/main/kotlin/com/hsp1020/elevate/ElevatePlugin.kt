@@ -150,6 +150,7 @@ class ElevatePlugin : Plugin() {
         main.post {
             if (generation.get() != token) return@post
             stopAll()
+            runCatching { ElevatePlaybackHttpDiagnostics.start() }
             app = application
             clearRetiredUpscalingCache(application)
             try {
@@ -645,6 +646,7 @@ class ElevatePlugin : Plugin() {
     }
 
     private fun stopAll() {
+        runCatching { ElevatePlaybackHttpDiagnostics.stop() }
         upscaling?.stop()
         upscaling = null
         activeSettingsDialog?.dismiss()
