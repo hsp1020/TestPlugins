@@ -39,7 +39,7 @@ internal object OnlineSubtitleResolver {
     fun available(candidate: Candidate) = repo(candidate.provider)!=null &&
         !(candidate.provider=="subsource" && candidate.data.startsWith("id:"))
     private fun repo(id: String) = GeneratorPlayer.subsProviders.firstOrNull { it.idPrefix == id && it.isAvailable }
-    private fun log(stage: String, details: String) = SubtitleDiagnostics.log("ONLINE_$stage", details)
+    private fun log(stage: String, details: String) = Unit
     private fun JSONObject.string(key: String) = optString(key).takeUnless { it.isBlank() || it == "null" }
     private fun JSONObject.num(key: String) = optInt(key, -1).takeIf { it >= 0 }
     private fun JSONObject.flag(key: String) = optBoolean(key, false) || optInt(key, 0) == 1

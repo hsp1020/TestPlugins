@@ -56,8 +56,6 @@ internal class ElevatePlaybackConnectionTimeout(private val application: Applica
 
             val visitedSources = Collections.newSetFromMap(IdentityHashMap<MediaSource, Boolean>())
             val visitedFactories = Collections.newSetFromMap(IdentityHashMap<Any, Boolean>())
-            var changed = 0
-            var okHttp = 0
 
             fun visitFactory(factory: Any?) {
                 if (factory == null || !visitedFactories.add(factory)) return
@@ -66,17 +64,12 @@ internal class ElevatePlaybackConnectionTimeout(private val application: Applica
                         // Confirm the runtime exposes the known split timeout API, and leave
                         // the existing body-read timeout strictly untouched.
                         val before = read(factory, "connectTimeoutMs") as? Int ?: return
-                        val readBefore = read(factory, "readTimeoutMs") as? Int ?: return
+                        if (read(factory, "readTimeoutMs") !is Int) return
                         if (before != OPEN_TIMEOUT_MS) {
                             factory.javaClass.getMethod("setConnectionTimeoutMs", Int::class.javaPrimitiveType!!)
                                 .invoke(factory, OPEN_TIMEOUT_MS)
                         }
-                        val after = read(factory, "connectTimeoutMs") as? Int
-                        val readAfter = read(factory, "readTimeoutMs") as? Int
-                        Log.i(TAG, "CRONET_OPEN player=${System.identityHashCode(player)} " +
-                            "before_ms=$before open_ms=$after read_ms=$readAfter " +
-                            "read_unchanged=${readBefore == readAfter}")
-                        if (after == OPEN_TIMEOUT_MS && readBefore == readAfter) changed++
+
                     }
                     "androidx.media3.datasource.cache.CacheDataSource\$Factory" ->
                         visitFactory(read(factory, "upstreamDataSourceFactory"))
@@ -89,7 +82,7 @@ internal class ElevatePlaybackConnectionTimeout(private val application: Applica
                     "androidx.media3.datasource.okhttp.OkHttpDataSource\$Factory" ->
                         // OkHttp's read timeout governs both response headers and body reads.
                         // Do not relax the shared/read timeout to imitate Cronet's split limit.
-                        okHttp++
+                        Unit
                 }
             }
 
@@ -125,8 +118,6 @@ internal class ElevatePlaybackConnectionTimeout(private val application: Applica
             snapshots.forEach { holder ->
                 visitSource(holder?.let { read(it, "mediaSource") } as? MediaSource)
             }
-            if (okHttp > 0) Log.i(TAG, "OKHTTP_UNCHANGED factories=$okHttp")
-            if (changed == 0 && okHttp == 0) Log.d(TAG, "NO_SUPPORTED_HTTP_FACTORY")
         }
     }
 

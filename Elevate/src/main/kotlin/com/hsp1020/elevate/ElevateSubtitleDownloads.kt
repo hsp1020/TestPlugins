@@ -118,10 +118,10 @@ internal object ElevateSubtitleDownloads {
                 if (!status.success) throw IOException("Subtitle writer failed")
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) {
-                SubtitleDiagnostics.log("SUBTITLE_DOWNLOAD_ERROR", "type=${e.javaClass.simpleName}")
+
                 ExternalDownloads.toast(ctx, "Cannot download subtitle")
             } catch (e: LinkageError) {
-                SubtitleDiagnostics.log("SUBTITLE_DOWNLOAD_ERROR", "type=${e.javaClass.simpleName}")
+
                 ExternalDownloads.toast(ctx, "Cannot download subtitle")
             } finally { payload?.let { release(it.url) } }
         }

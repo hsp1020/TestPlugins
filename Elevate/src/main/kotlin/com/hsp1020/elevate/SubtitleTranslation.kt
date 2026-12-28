@@ -371,39 +371,9 @@ internal object SubtitleTranslation {
         val id: Int? get() = key.toIntOrNull()?.takeIf { it >= 0 && it.toString() == key }
     }
 
-    internal class Stream(private val diagnosticSource: ((Int) -> String?)? = null,
-                          private val shape: ResponseShape = ResponseShape.MAP,
+    internal class Stream(private val shape: ResponseShape = ResponseShape.MAP,
                           private val onRows: (List<Entry>) -> Unit) {
         var performanceId: String? = null
-        // Temporary GPT/Antigravity trace: exact generated text before JSON cue parsing.
-        private val rawResponse = diagnosticSource?.let { StringBuilder() }
-        private val diagnosticEngine = if (shape == ResponseShape.ITEMS) "gpt" else "antigravity"
-
-        fun logRawResponse(finishReason: String = reason) {
-            val text = rawResponse ?: return
-            runCatching {
-                SubtitleDiagnostics.translationText(performanceId ?: "-", 0, "$diagnosticEngine-api-raw",
-                    "text" to text.toString(), "finishReason" to finishReason)
-                if (ignoredTailOffset >= 0) SubtitleDiagnostics.translationText(
-                    performanceId ?: "-", 0, "$diagnosticEngine-trailing-ignored",
-                    "text" to text.substring(ignoredTailOffset), "finishReason" to finishReason)
-                // Preserve all complete parser rows even if the stream failed
-                // before finish() could validate the terminal JSON object.
-                entries.forEachIndexed { index, row ->
-                    SubtitleDiagnostics.translationText(performanceId ?: "-", index, "$diagnosticEngine-parsed",
-                        "key" to row.key, "source" to row.id?.let { diagnosticSource?.invoke(it) },
-                        "response" to (row.value as? String ?: row.value?.toString()))
-                }
-            }
-        }
-
-        fun logInvalidEvent(data: String) {
-            if (rawResponse == null) return
-            runCatching {
-                SubtitleDiagnostics.translationText(performanceId ?: "-", 0, "antigravity-sse-error",
-                    "data" to data)
-            }
-        }
         var headersReceived = false
         private val entries = mutableListOf<Entry>()
         private val field = StringBuilder()
@@ -414,8 +384,7 @@ internal object SubtitleTranslation {
         private var opened = false
         private var closed = false
         // Nonnegative once a complete root is followed by non-whitespace text.
-        // When diagnostics are enabled this is also the offset in the raw buffer.
-        private var ignoredTailOffset = -1
+        private var ignoredTail = false
         private val opener = when (shape) {
             ResponseShape.MAP -> "{"
             ResponseShape.ARRAY -> "["
@@ -494,24 +463,20 @@ internal object SubtitleTranslation {
         // label the transport as completed: the reader records the early stop
         // separately. Never override a finish reason already sent by the server.
         fun finishUnexpectedTail(): Boolean {
-            if (ignoredTailOffset < 0 || reason.isNotEmpty()) return false
+            if (!ignoredTail || reason.isNotEmpty()) return false
             check(closed && !quoted && depth == 0)
             reason = "STOP"
             return true
         }
 
         private fun appendText(text: String) {
-            val rawStart = rawResponse?.length ?: 0
-            rawResponse?.append(text)
             for (i in text.indices) {
                 val c = text[i]
                 if (closed) {
                     if (!c.isWhitespace()) {
                         // All subtitle engines may emit stray text after a complete JSON root.
                         // Ignore only this suffix, never data inside the root.
-                        // Signal the reader even when raw diagnostics are disabled.
-                        if (ignoredTailOffset < 0)
-                            ignoredTailOffset = rawStart + i
+                        ignoredTail = true
                     }
                     continue
                 }
@@ -741,22 +706,8 @@ internal object SubtitleTranslation {
             val requestId = "$trace:${++requestNumber}"
             val failures = HashMap<Int, String>()
             val result = translator.translateSubtitleBatch(pending.map { it.text }, target, language, selected, requestId)
-            fun report() {
-                if (selected == TranslationEngine.Google) pending.forEachIndexed { i, cue ->
-                    SubtitleDiagnostics.translationText(requestId, i, "cue-restore",
-                        "cue" to cue.id.toString(), "original" to lines.subList(cue.first, cue.last + 1).joinToString("\n"),
-                        "masked" to cue.text, "final" to values[cue.id], "rejected" to failures[cue.id])
-                }
-                SubtitleDiagnostics.log("BATCH_TRANSLATION_RESULT",
-                    "id=$requestId engine=$selected cues=${pending.size} accepted=${pending.size - failures.size} returned=${result.size} failed=${failures.size}")
-                for ((reason, entries) in failures.entries.groupBy { it.value }) {
-                    for (group in entries.chunked(50)) SubtitleDiagnostics.log("BATCH_CUE_REJECT",
-                        "id=$requestId engine=$selected reason=$reason cues=${group.joinToString(",") { it.key.toString() }}")
-                }
-            }
             if (result.none { !it.isNullOrBlank() }) {
                 for (cue in pending) failures[cue.id] = "no-usable-response"
-                report()
                 return false
             }
             pending.forEachIndexed { i, cue ->
@@ -773,10 +724,8 @@ internal object SubtitleTranslation {
                     values[cue.id] = null
                     failures[cue.id] = "unchanged"
                 }
-                report()
                 return false
             }
-            report()
             return true
         }
 
@@ -790,24 +739,21 @@ internal object SubtitleTranslation {
             }
             // Never switch for a single oversized cue; keep it original.
             if (end == offset) {
-                SubtitleDiagnostics.log("BATCH_CUE_REJECT",
-                    "id=$trace engine=$selected cue=${cues[offset].id} reason=oversized")
+                Unit
                 offset++
                 continue
             }
             val batch = cues.subList(offset, end)
             val received = apply(batch, selected)
             if (run.switchAfterFirstBatch(batch.any { values[it.id] != null })) {
-                SubtitleDiagnostics.log("BATCH_TRANSLATION_RETRY",
-                    "id=$trace from=$selected engine=${run.engine} reason=first-batch-failed cues=${batch.size}")
+                Unit
                 switchedUntil = end
                 kotlinx.coroutines.delay(350L)
                 continue
             }
             val pending = batch.filter { values[it.id] == null }
             if (offset >= switchedUntil && pending.isNotEmpty()) {
-                SubtitleDiagnostics.log("BATCH_TRANSLATION_RETRY",
-                    "id=$trace:${requestNumber + 1} engine=$selected cues=${pending.size}")
+                Unit
                 kotlinx.coroutines.delay(350L)
                 val recovered = apply(pending, selected)
                 // Preserve the existing guard against repeatedly calling an
@@ -824,8 +770,7 @@ internal object SubtitleTranslation {
         }
         val translated = values.count { it != null }
         check(translated > 0) { "No validated subtitle cues" }
-        SubtitleDiagnostics.log("BATCH_TRANSLATION_FINAL",
-            "id=$trace engine=${run.engine} translated=$translated total=${cues.size} failed=${cues.size - translated}")
+
         return Result(render(lines, cues, values, separator, ttml), translated, cues.size)
     }
 
@@ -846,34 +791,17 @@ internal object SubtitleTranslation {
         val trace = started.toString()
         val gpt = engine.isGpt
         val antigravity = engine == TranslationEngine.GeminiAccount
-        val eventPrefix = when {
-            gpt -> "GPT"
-            antigravity -> "ANTIGRAVITY"
-            else -> "GEMINI"
-        }
         val shape = when {
             gpt -> ResponseShape.ITEMS
             antigravity -> ResponseShape.ARRAY
             else -> ResponseShape.MAP
         }
-        val diagnosticEngine = when (shape) {
-            ResponseShape.ITEMS -> "gpt"
-            ResponseShape.ARRAY -> "antigravity"
-            ResponseShape.MAP -> null
-        }
-        android.util.Log.i("ElevateTransPerf",
-            "event=LLM_SUB_START id=$trace engine=${if (gpt) "GPT" else engine.name} parallelism=$parallelism source=$sourceLang target=$target cues=${cues.size}")
+        val rejectCopiedRuns = shape != ResponseShape.MAP
+
         // The exact same context is included in each payload when nonblank.
         // Log once per uncached translation, not once per parallel request/repair.
         runCatching {
-            SubtitleDiagnostics.translationText(trace, 0, "llm-subtitle-context",
-                "engine" to when (shape) {
-                    ResponseShape.ITEMS -> "GPT"
-                    ResponseShape.ARRAY -> "GeminiAccount"
-                    ResponseShape.MAP -> "Gemini"
-                },
-                "source" to sourceLang, "target" to target,
-                "metadata" to promptContext.takeIf { it.isNotBlank() })
+            Unit
         }
         // Preserve the original output-budget estimate for all engines.
         val costs = IntArray(cues.size) { index ->
@@ -919,8 +847,7 @@ internal object SubtitleTranslation {
             val expected = batch.associateBy { it.id }
             val seen = HashSet<Int>()
             var acceptingPreview = true
-            val sourceForLog: ((Int) -> String?)? = if (diagnosticEngine != null) { id -> expected[id]?.text } else null
-            val stream = Stream(sourceForLog, shape) { rows ->
+            val stream = Stream(shape) { rows ->
                 synchronized(previewLock) {
                     if (!acceptingPreview || !previewEnabled()) return@Stream
                     var changed = false
@@ -950,23 +877,7 @@ internal object SubtitleTranslation {
                     if (!stream.headersReceived) throw e
                 }
                 val rows = stream.finish()
-                validated = decode(rows, expected, failures, differentLanguage, rejectCopiedRuns = diagnosticEngine != null)
-                if (diagnosticEngine != null) runCatching {
-                    for (cue in batch) SubtitleDiagnostics.translationText(
-                        performanceId ?: trace, cue.id, "$diagnosticEngine-validated",
-                        "source" to cue.text, "accepted" to validated[cue.id],
-                        "rejection" to failures[cue.id])
-                }
-                if (antigravity) {
-                    val copied = rows.count { row ->
-                        val cue = row.id?.let(expected::get)
-                        cue != null && (row.value as? String)?.trim() == cue.text.trim()
-                    }
-                    val rejected = batch.count { failures[it.id] == "unchanged" }
-                    android.util.Log.i("ElevateTransPerf",
-                        "event=ANTIGRAVITY_SUB_BATCH id=$trace request=$performanceId cues=${batch.size} rows=${rows.size} " +
-                            "accepted=${validated.size} copied=$copied rejectedCopied=$rejected limited=${stream.limited} repair=$repair")
-                }
+                validated = decode(rows, expected, failures, differentLanguage, rejectCopiedRuns = rejectCopiedRuns)
                 return stream.limited
             } finally {
                 // Atomically replace just this request's provisional rows with the
@@ -979,23 +890,18 @@ internal object SubtitleTranslation {
         }
 
         suspend fun processBatch(batch: List<Cue>, boundaryContext: Boolean): Exception? {
-            val batchStarted = System.nanoTime()
             val failures = HashMap<Int, String>()
             var pending = batch
             var split = false
-            var requests = 0
             var failure: Exception? = null
-            var cancelled = false
             try {
                 // Keep the existing per-batch budget for missing/rejected rows and output limits.
                 for (attempt in 0..MAX_REPAIR_REQUESTS) {
                     val part = if (split && attempt < MAX_REPAIR_REQUESTS) pending.take((pending.size + 1) / 2) else pending
-                    requests++
                     val limited = try {
                         generate(part, attempt > 0, failures, boundaryContext,
                             "$trace:${batch.first().id}:$attempt")
                     } catch (e: CancellationException) {
-                        cancelled = true
                         throw e
                     } catch (e: Exception) {
                         failure = e
@@ -1008,21 +914,10 @@ internal object SubtitleTranslation {
                     split = limited && pending.size > 1 && pending.size * 2 > part.size
                 }
                 return failure
-            } finally {
-                if (!antigravity) {
-                    val accepted = synchronized(previewLock) { batch.count { values[it.id] != null } }
-                    android.util.Log.i("ElevateTransPerf", "event=${eventPrefix}_SUB_BATCH id=$trace first=${batch.first().id} " +
-                        "cues=${batch.size} accepted=$accepted failed=${batch.size - accepted} requests=$requests " +
-                        "elapsedMs=${(System.nanoTime() - batchStarted) / 1_000_000L} " +
-                        "outcome=${if (cancelled) "cancelled" else if (failure != null) "error" else if (accepted == batch.size) "complete" else "partial"}")
-                }
-            }
+            } finally { Unit }
         }
 
         var start = 0
-        var batchCount = 0
-        var peakParts = 0
-        var outcome = "error"
         try {
             while (start < cues.size) {
                 var end = start
@@ -1036,11 +931,7 @@ internal object SubtitleTranslation {
                 }
                 check(end > start) { "Single cue exceeds subtitle budget" }
                 val parts = partition(cues.subList(start, end))
-                batchCount += parts.size
-                peakParts = maxOf(peakParts, parts.size)
-                android.util.Log.i("ElevateTransPerf", "event=${eventPrefix}_SUB_PLAN id=$trace " +
-                    "first=$start cues=${end - start} parallelism=$parallelism parts=${parts.size} " +
-                    "partCues=${parts.joinToString(",") { it.size.toString() }}")
+
                 val error = if (parts.size == 1) processBatch(parts.single(), false)
                     else coroutineScope {
                         parts.map { part -> async { processBatch(part, true) } }.awaitAll().firstOrNull { it != null }
@@ -1055,28 +946,9 @@ internal object SubtitleTranslation {
             }
             val translated = values.count { it != null }
             check(translated > 0) { "No validated subtitle cues" }
-            outcome = if (translated == cues.size) "complete" else "partial"
-            if (diagnosticEngine != null) runCatching {
-                // Match the render path exactly, including unchanged original fallback.
-                for (cue in cues) {
-                    val original = lines.subList(cue.first, cue.last + 1).joinToString(separator)
-                    val value = values[cue.id]
-                    val output = value?.let { cue.prefix + it.replace("\n", separator) } ?: original
-                    SubtitleDiagnostics.translationText(trace, cue.id, "$diagnosticEngine-final",
-                        "original" to original, "output" to output,
-                        "fallback" to (value == null).toString())
-                }
-            }
             return Result(render(), translated, cues.size)
         } catch (e: CancellationException) {
-            outcome = "cancelled"
             throw e
-        } finally {
-            val translated = synchronized(previewLock) { values.count { it != null } }
-            val elapsed = (System.nanoTime() - started) / 1_000_000L
-            android.util.Log.i("ElevateTransPerf", "event=${eventPrefix}_SUB_FINAL id=$trace " +
-                "batches=$batchCount parallelism=$parallelism parallelParts=$peakParts translated=$translated cues=${cues.size} " +
-                "elapsedMs=$elapsed outcome=$outcome")
         }
     }
 }

@@ -97,7 +97,7 @@ internal class UpscalingController(private val application: Application, private
     private fun select(choice: UpscalingChoice) {
         val previous = this.choice()
         val selected = choice
-        Log.i("ElevateUpscaling", "PRESET_SELECTED method=${selected.method} mode=${selected.mode} quality=${selected.quality}")
+
         if (previous.method != selected.method || previous.mode != selected.mode || previous.quality != selected.quality) {
             prefs.edit().putString("UPSCALING_METHOD", selected.method.name)
                 .putString("UPSCALING_ANIME4K_MODE", selected.mode.name)
@@ -117,7 +117,7 @@ internal class UpscalingController(private val application: Application, private
 
     fun start() {
         if (running) return
-        Log.i("ElevateUpscaling", "FEATURE_START method=${choice().method} mode=${choice().mode} quality=${choice().quality}")
+        Unit
         running = true
         nativePrefs.registerOnSharedPreferenceChangeListener(nativeSettings)
         application.registerActivityLifecycleCallbacks(this)
@@ -125,7 +125,7 @@ internal class UpscalingController(private val application: Application, private
     }
     fun stop() {
         if (!running) return
-        Log.i("ElevateUpscaling", "FEATURE_STOP reopen video to apply")
+        Unit
         running = false
         application.unregisterActivityLifecycleCallbacks(this)
         nativePrefs.unregisterOnSharedPreferenceChangeListener(nativeSettings)
@@ -180,7 +180,7 @@ internal class UpscalingController(private val application: Application, private
                             currentPlayer = p
                             if (p != null && !nativeFallback && running) {
                                 try {
-                                    Log.i("ElevateUpscaling", "PLAYER_UPDATED fragment=${fragment.javaClass.simpleName}")
+
                                     val surface = fragment.playerView?.videoSurfaceView
                                     val display = UpscalingSize(surface?.width ?: 0, surface?.height ?: 0)
                                     if (UpscalingBridge.supportedRuntime()) {
@@ -191,10 +191,10 @@ internal class UpscalingController(private val application: Application, private
                                             if (currentPlayer === p) dialogRefresh?.invoke()
                                         }) { reason ->
                                             if (running && currentPlayer === p && !nativeFallback) fallbackToNative(reason, null)
-                                        }.also { Log.i("ElevateUpscaling", "INSTALL_QUEUED result=${it.install()}") }
+                                        }.also { it.install() }
                                     } else {
                                         fallbackReason = "Unsupported Media3 version"
-                                        Log.i("ElevateUpscaling", "Unsupported runtime; native playback")
+                                        Unit
                                     }
                                 } catch (failure: Exception) {
                                     val reason = "Connection failed"
@@ -257,7 +257,7 @@ internal class UpscalingController(private val application: Application, private
             awaitingChangedDimensions = false
             try {
                 fragment.setPlayerDimen(size.width to size.height)
-                Log.i("ElevateUpscaling", "SOURCE_RESOLUTION_TRANSITION ${size.width}x${size.height}")
+                Unit
             } catch (failure: Exception) {
                 Log.w("ElevateUpscaling", "Source resolution label unavailable", failure)
             } catch (failure: LinkageError) {
@@ -283,10 +283,10 @@ internal class UpscalingController(private val application: Application, private
                     failedPlayer == null || fragment.playerView?.player !== failedPlayer) return@post
                 try {
                     val intent = ElevateHostAccess.capturePlaybackIntent(fragment)
-                    Log.i("ElevateUpscaling", "NATIVE_RELOAD_START playWhenReady=${intent?.playWhenReady}")
+
                     fragment.player.reloadPlayer(fragment.requireContext())
                     ElevateHostAccess.restorePlaybackIntent(fragment, intent)
-                    Log.i("ElevateUpscaling", "NATIVE_RELOAD_REQUESTED playWhenReady=${fragment.playerView?.player?.playWhenReady}")
+                    Unit
                 } catch (failure: Exception) {
                     Log.e("ElevateUpscaling", "Native reload failed", failure)
                     onReloadFailure()
@@ -341,7 +341,7 @@ internal class UpscalingController(private val application: Application, private
         private fun showDialog() {
             val act = fragment.activity ?: return
             if (dialog?.isShowing == true) return
-            Log.i("ElevateUpscaling", "DIALOG_OPEN method=${choice().method}")
+            Unit
             // Every control is inflated from the host's existing speed dialog.
             data class NativeParts(val root: LinearLayout, val label: TextView, val row: LinearLayout,
                                    val buttons: List<MaterialButton>)
@@ -503,7 +503,6 @@ internal class UpscalingController(private val application: Application, private
             var compact = false
             var standardHeight = 0
             var expanded = 0
-            var lastLayoutLog: String? = null
             val originalParams = body.layoutParams
             refresh()
             val scroll = object : ScrollView(act) {
@@ -545,14 +544,6 @@ internal class UpscalingController(private val application: Application, private
                     // Measure only after the arrangement and actual visible sections are set.
                     // WRAP_CONTENT is preserved even when all Anime4K controls are hidden.
                     super.onMeasure(widthMeasureSpec, heightMeasureSpec)
-                    val detail = "rows=" + methodRows.filter { it.childCount > 0 }.map { it.childCount } +
-                        " modeRows=" + modeRows.filter { it.childCount > 0 }.map { it.childCount } +
-                        " available=$width x $budget standardHeight=$standardHeight expandedHeight=$expanded compact=$compact" +
-                        " contentHeight=${body.measuredHeight} viewportHeight=${measuredHeight - paddingTop - paddingBottom}"
-                    if (lastLayoutLog != detail) {
-                        lastLayoutLog = detail
-                        Log.i("ElevateUpscaling", "DIALOG_LAYOUT $detail")
-                    }
                 }
             }.apply {
                 layoutParams = LinearLayout.LayoutParams(originalParams as LinearLayout.LayoutParams).apply { height = -2 }
@@ -574,7 +565,7 @@ internal class UpscalingController(private val application: Application, private
                     window.attributes = params
                 }
             }
-            Log.i("ElevateUpscaling", "DIALOG_SHOWN method=${choice().method}")
+
             methodButtons[choice().method]?.requestFocus()
         }
 

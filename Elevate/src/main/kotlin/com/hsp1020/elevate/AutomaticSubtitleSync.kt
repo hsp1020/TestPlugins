@@ -117,16 +117,13 @@ internal object AutomaticSubtitleSync {
         return false
     }
 
-    suspend fun choose(raw: LongArray, refs: List<ElevateHostAccess.SyncTrack>,
-                       trace: (String) -> Unit): Pair<ElevateHostAccess.SyncTrack, Fit>? {
+    suspend fun choose(raw: LongArray, refs: List<ElevateHostAccess.SyncTrack>): Pair<ElevateHostAccess.SyncTrack, Fit>? {
         val target = onsets(raw)
         if (target.size !in 40..10000) {
-            trace("reason=target-onsets")
             return null
         }
         val span = (target.last() - target.first()).coerceAtLeast(1L).toDouble()
         if (span < 90_000) {
-            trace("reason=target-duration")
             return null
         }
         val context = currentCoroutineContext()
@@ -159,9 +156,7 @@ internal object AutomaticSubtitleSync {
         val groups = mutableListOf<Candidate>()
         for (candidate in ranked) {
             context.ensureActive()
-            if (groups.any { sameSource(it.track.onsets, candidate.track.onsets) }) {
-                trace("track=${candidate.track.id} reason=duplicate-source")
-            } else groups += candidate
+            if (!groups.any { sameSource(it.track.onsets, candidate.track.onsets) }) groups += candidate
         }
 
         val regular = groups.filter { it.tier == 0 }
@@ -182,7 +177,6 @@ internal object AutomaticSubtitleSync {
         val rejected = if (regular.size >= 3 && confirmed.size >= 2)
             regular.filter { it.track.id !in confirmed }.mapTo(hashSetOf()) { it.track.id }
         else emptySet()
-        rejected.forEach { trace("track=$it reason=reference-outlier") }
 
         for (tier in 0..2) {
             val candidates = groups.filter { it.tier == tier && it.track.id !in rejected }
@@ -191,7 +185,6 @@ internal object AutomaticSubtitleSync {
             // decisions in original candidate order, independent of job completion order.
             val cpu = Runtime.getRuntime().availableProcessors().coerceAtLeast(1)
             val parallelism = (cpu - 1).coerceAtLeast(1).coerceAtMost(candidates.size.coerceAtLeast(1))
-            trace("tier=$tier candidates=${candidates.size} cpu=$cpu parallelism=$parallelism")
             coroutineScope {
                 // Fixed workers claim the next ranked candidate as soon as
                 // their previous calculation completes. No batch barrier.
@@ -204,12 +197,7 @@ internal object AutomaticSubtitleSync {
                             val index = next.getAndIncrement()
                             if (index >= candidates.size) break
                             val track = candidates[index].track
-                            val begun = System.nanoTime()
-                            trace("track=${track.id} computeStart=true")
-                            val fit = alignPrepared(raw, target, track.onsets) { reason ->
-                                trace("track=${track.id} rejected=$reason")
-                            }
-                            trace("track=${track.id} computeMs=${(System.nanoTime() - begun) / 1_000_000}")
+                            val fit = alignPrepared(raw, target, track.onsets) {}
                             results[index].complete(fit)
                         }
                     }
@@ -223,7 +211,6 @@ internal object AutomaticSubtitleSync {
                         val fit = job.await() ?: continue
                         val candidate = candidates[index]
                         val track = candidate.track
-                        trace("track=${track.id} tier=$tier sdh=${track.info.sdh} score=${fit.score} rate=${fit.rate}")
                         fits += candidate to fit
                         if (fit.score >= .90 && index < candidates.lastIndex && !track.info.sdh) {
                             val mapped = onsets(LongArray(raw.size) { fit.time(raw[it], it) })
@@ -244,7 +231,6 @@ internal object AutomaticSubtitleSync {
                 .thenBy { !it.first.track.info.sdh }.thenBy { it.first.suitability }) ?: continue
             return best.first.track to best.second
         }
-        trace("reason=no-match")
         return null
     }
 

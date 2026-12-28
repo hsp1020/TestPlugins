@@ -98,7 +98,6 @@ class StremioCPlugin : Plugin() {
             if (canonical != rawSubtitleLanguage &&
                 subtitlePrefs.getString(SUBTITLE_AUTO_SELECT_KEY, null) == rawSubtitleLanguage) {
                 subtitlePrefs.edit().putString(SUBTITLE_AUTO_SELECT_KEY, canonical).apply()
-                android.util.Log.i("StremioC", "SUBTITLE_PREF_FORMAT compose=$composeSettings language=$language")
             }
         }
 

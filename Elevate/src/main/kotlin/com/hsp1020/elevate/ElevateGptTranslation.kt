@@ -249,7 +249,6 @@ internal object ElevateGptTranslation {
                         timing.log(outcome)
                         // Run on the response reader thread after the final delta, even on failure.
                         // Metadata never supplies a subtitle trace.
-                        subtitleStream?.logRawResponse(outcome)
                     }
                 }
             })

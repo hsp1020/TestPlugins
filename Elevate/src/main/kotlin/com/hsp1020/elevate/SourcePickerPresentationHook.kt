@@ -369,17 +369,14 @@ internal class SourcePickerPresentationHook(private val app: Application,
 
         fun finish(popup: SelectPopup.SelectText, extra: List<SubtitleData> = emptyList(), deferred: Boolean = false) {
             val revised = runCatching { updatedPopup(fragment, model, popup, extra) }
-                .onFailure { SubtitleDiagnostics.log("DL_POPUP_ERROR",
-                    "popup=${System.identityHashCode(popup)} type=${it.javaClass.simpleName}") }.getOrNull()
+                .getOrNull()
             val ctx = fragment.context
             if (ctx != null && popup.getTitle(ctx) == ctx.getString(R.string.episode_action_download_subtitle)) {
                 val array = revised as? SelectPopup.SelectArray
                 val finalRows = array?.options ?: popup.options.mapIndexed { i, label -> label to i }
-                SubtitleDiagnostics.log("DL_POPUP_FINAL",
-                    "popup=${System.identityHashCode(popup)} applied=${array != null} count=${finalRows.size}")
+
                 finalRows.forEachIndexed { i, (label, original) ->
-                    SubtitleDiagnostics.log("DL_POPUP_FINAL_ROW",
-                        "popup=${System.identityHashCode(popup)} position=$i originalIndex=$original title=[${SubtitleDiagnostics.dlText(label.asString(ctx))}]")
+                    Unit
                 }
             }
             if (revised != null && mutable != null) {
@@ -441,7 +438,7 @@ internal class SourcePickerPresentationHook(private val app: Application,
                                 if(deferredPopup===popup && loading.value!==progress &&
                                     runCatching { nativeJobField.get(model)===self }.getOrDefault(false)) {
                                     loading.value=progress
-                                    SubtitleDiagnostics.log("DL_POPUP_WAIT","popup=${System.identityHashCode(popup)} links=${progress.linksLoaded} rows=${captured.size}")
+                                    Unit
                                 }
                             }
                             try {
@@ -464,7 +461,7 @@ internal class SourcePickerPresentationHook(private val app: Application,
                                     // Native Skip cancels children only; dismiss/back cancels
                                     // the parent. The persistent index retains completed rows.
                                     if (!isActive) throw e
-                                    SubtitleDiagnostics.log("DL_POPUP_SKIP","popup=${System.identityHashCode(popup)}")
+                                    Unit
                                     emptyList()
                                 } catch (e: Exception) {
                                     android.util.Log.w("ElevateAnissia", "Download subtitle search failed", e)

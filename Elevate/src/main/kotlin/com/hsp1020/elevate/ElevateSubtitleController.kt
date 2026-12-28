@@ -148,7 +148,6 @@ internal class ElevateSubtitleController(
     private var pendingExternal: PendingExternal? = null
     private var pickerStage: ElevateHostAccess.SubtitleStage? = null
     private var pickerStageDialog: Dialog? = null
-    private val switchProbe = SubtitleDiagnostics.Probe()
     private val refreshedCues = linkedMapOf<String, ElevateSubtitleLoader.Prepared>()
     private var drawingReparseJob: Job? = null
     private fun cachedCues(url: String, analysis: Boolean = false) =
@@ -236,23 +235,20 @@ internal class ElevateSubtitleController(
                 mirrorSelection = chosen
             } else if (chosen?.origin == SubtitleOrigin.EMBEDDED_IN_VIDEO) {
                 val extraction = embedded.portableSelection(chosen.url)
-                if (extraction == null) SubtitleDiagnostics.log("MIRROR_SELECTION_SKIP",
-                    "reason=index-not-captured track=${SubtitleDiagnostics.key(chosen.url)}")
+                if (extraction == null) Unit
                 if (extraction != null) mirrorAwait = refreshScope.launch {
                     try {
                         val file = extraction.await()
                         mirrorSelection = file
-                        SubtitleDiagnostics.log("MIRROR_SELECTION_READY",
-                            "instance=${vm.state.instance} file=${SubtitleDiagnostics.key(file.url)}")
+
                         applyMirrorSelection()
                     } catch (e: CancellationException) { throw e }
                     catch (e: Exception) {
-                        SubtitleDiagnostics.log("MIRROR_SELECTION_SKIP", "reason=extraction-failed")
+                        Unit
                     }
                 }
             }
-            SubtitleDiagnostics.log("MIRROR_SELECTION_CAPTURE",
-                "instance=${vm.state.instance} generation=${embedded.generation} chosen=${SubtitleDiagnostics.key(chosen?.url)} pending=${mirrorAwait?.isActive == true} file=${SubtitleDiagnostics.key(mirrorSelection?.url)}")
+            Unit
         }
         releaseOverlaySelection()
         refreshedOverlay.detach()
@@ -267,7 +263,7 @@ internal class ElevateSubtitleController(
             mirrorReady = true
             mirrorPreviousPlayer = null
             cancelMirrorSelection()
-            SubtitleDiagnostics.log("MIRROR_SELECTION_SKIP", "reason=no-source-change")
+            Unit
         }
     }
 
@@ -303,13 +299,12 @@ internal class ElevateSubtitleController(
                 if (vm.state.subtitles.none { it.url == restored.url && it.mimeType == restored.mimeType })
                     vm.modifyState { set(subtitles.filterNot { it.url == restored.url } + restored) }
                 selectImported(target, restored, prepared = prepared)
-                SubtitleDiagnostics.log("MIRROR_RESELECT",
-                    "instance=$instance generation=$epoch file=${SubtitleDiagnostics.key(sub.url)} selected=${SubtitleDiagnostics.key(selected(target))} preferred=${SubtitleDiagnostics.key(target.player.getCurrentPreferredSubtitle()?.url)}")
+                Unit
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) {
                 mirrorSelection = null
                 pendingTranslation = false
-                SubtitleDiagnostics.log("MIRROR_SELECTION_SKIP", "reason=apply-failed file=${SubtitleDiagnostics.key(sub.url)}")
+                Unit
             } finally {
                 if (mirrorApply === coroutineContext[Job]) mirrorApply = null
             }
@@ -372,8 +367,7 @@ internal class ElevateSubtitleController(
     }
 
     private fun resetAlignment(sourceChanged: Boolean = false) {
-        if (corrected != null) SubtitleDiagnostics.log("AUTO_SYNC_RESET",
-            "id=${SubtitleDiagnostics.key(attemptedUrl)} sourceChanged=$sourceChanged")
+        if (corrected != null) Unit
         autoJob?.cancel()
         autoJob = null
         autoDownload = null
@@ -387,7 +381,7 @@ internal class ElevateSubtitleController(
     }
 
     fun enableAlignment(enabled: Boolean) {
-        SubtitleDiagnostics.changed("AUTO_SYNC_SETTING", "alignment", "enabled=$enabled")
+
         if (enabled == autoEnabled) return
         autoEnabled = enabled
         val restore = corrected != null
@@ -404,8 +398,7 @@ internal class ElevateSubtitleController(
 
     private fun alignSelected(f: GeneratorPlayer) {
         fun skip(reason: String) {
-            SubtitleDiagnostics.changed("AUTO_SYNC_SKIP", "selection",
-                "id=${SubtitleDiagnostics.key(selectedUrl)} generation=${embedded.generation} reason=$reason")
+            Unit
         }
         if (!autoEnabled) return
         if (mirrorTransition) return skip("mirror")
@@ -423,10 +416,6 @@ internal class ElevateSubtitleController(
         val instance = vm.state.instance
         val epoch = embedded.generation
         val entry = ElevateSubtitleLoader.entryFor(sub) ?: return skip("no-entry")
-        val started = SystemClock.elapsedRealtime()
-        val key = SubtitleDiagnostics.key(url)
-        fun trace(event: String, data: String) = SubtitleDiagnostics.log("AUTO_SYNC_$event",
-            "id=$key generation=$epoch elapsedMs=${SystemClock.elapsedRealtime() - started} $data")
         val tracks = SubtitleLanguageNormalizer.textTracks(media.currentTracks)
         val ids = tracks.mapNotNull { (id, track) -> id.toIntOrNull()?.let {
                 val format = track.first.getTrackFormat(track.second)
@@ -442,9 +431,9 @@ internal class ElevateSubtitleController(
                 EmbeddedTextSession.originalMime(group.getTrackFormat(i)) == "application/ttml+xml"
             } == true
         }
-        trace("START", "lang=${sub.languageCode} cachedRefs=${references != null} tracks=$ids")
+        Unit
         attemptedUrl = url
-        if (references == null && ids.isEmpty()) return trace("STOP", "reason=no-tracks")
+        if (references == null && ids.isEmpty()) return Unit
         fun current() = autoEnabled && fragment === f && model === vm && vm.state.instance == instance &&
             embedded.generation == epoch && f.playerView?.player === media && !mirrorTransition &&
             selected(f) == url && f.player.getCurrentPreferredSubtitle()?.url == url
@@ -453,10 +442,10 @@ internal class ElevateSubtitleController(
                 val refs = references ?: ElevateHostAccess.subtitleStarts(media, location, ids)?.let { arrays ->
                     kotlinx.coroutines.withContext(Dispatchers.Default) { arrays.onEach { it.starts.sort() } }
                         .also { if (current()) references = it }
-                } ?: return@launch trace("STOP", "reason=index-unavailable")
-                if (!current()) return@launch trace("STOP", "reason=stale-index")
-                if (refs.isEmpty() && ttmlIds.isEmpty()) return@launch trace("STOP", "reason=no-eligible-tracks")
-                trace("REFS", "tracks=" + refs.joinToString { "${it.id}:${it.language}:${it.starts.size}" })
+                } ?: return@launch Unit
+                if (!current()) return@launch Unit
+                if (refs.isEmpty() && ttmlIds.isEmpty()) return@launch Unit
+                Unit
                 val cached = cachedCues(url, analysis = true)
                 val raw = cached ?: run {
                     // Publish only this selected HTTP load, including decoding.
@@ -475,10 +464,10 @@ internal class ElevateSubtitleController(
                         if (autoDownload === pending) autoDownload = null
                     }
                 }
-                trace("INPUT", "cues=${raw.cues.size} cached=${cached != null}")
+                Unit
                 if (!current() || cachedCues(url, analysis = true) !== cached)
-                    return@launch trace("STOP", "reason=stale-input")
-                if (raw.cues.size !in 40..10000) return@launch trace("STOP", "reason=cue-count")
+                    return@launch Unit
+                if (raw.cues.size !in 40..10000) return@launch Unit
                 if (cached == null) cacheResult(url, raw)
                 val starts = LongArray(raw.cues.size) { raw.cues[it].startTimeMs }
                 suspend fun choose(candidates: List<ElevateHostAccess.SyncTrack>) =
@@ -488,17 +477,15 @@ internal class ElevateSubtitleController(
                         val savedFit = ElevateMetadataDiskCache.read("subtitle_sync", cacheKey)
                             ?.let { AutomaticSubtitleSync.decodeFit(it.body, starts, candidates) }
                         if (savedFit != null) {
-                            trace("CACHE_HIT", "track=${savedFit.first.id} score=${savedFit.second.score}")
+                            Unit
                             savedFit
                         } else {
-                            trace("CACHE_MISS", "tracks=${candidates.size}")
-                            AutomaticSubtitleSync.choose(starts, candidates) { trace("TRACK", it) }?.also { (ref, fit) ->
+                            Unit
+                            AutomaticSubtitleSync.choose(starts, candidates)?.also { (ref, fit) ->
                                 val body = AutomaticSubtitleSync.encodeFit(ref, fit)
                                 ElevateMetadataDiskCache.write("subtitle_sync", cacheKey, body,
                                     ElevateSubtitleTranslation.CACHE_TTL_MS)
-                                val saved = ElevateMetadataDiskCache.read("subtitle_sync", cacheKey)?.body == body
-                                trace(if (saved) "CACHE_SAVE" else "CACHE_SAVE_FAILED",
-                                    "track=${ref.id} score=${fit.score}")
+                                Unit
                             }
                         }
                     }
@@ -506,7 +493,7 @@ internal class ElevateSubtitleController(
                 // TTML sample times identify documents, not actual dialogue. Read
                 // only when timestamp-only candidates could not produce a valid fit.
                 if (match == null && ttmlIds.isNotEmpty() && current()) {
-                    trace("TTML_FALLBACK", "tracks=${ttmlIds.keys}")
+                    Unit
                     fun cachedTtml() = ttmlReferences.filterKeys { it in ttmlIds }.values.toList()
                     match = choose(cachedTtml())
                     for ((id, info) in ttmlIds) {
@@ -525,26 +512,20 @@ internal class ElevateSubtitleController(
                                 times.sort()
                                 ttmlReferences[id] = ElevateHostAccess.SyncTrack(id, info, times)
                             }
-                            trace("TTML_REFERENCE", "track=$id cues=${parsed.cues.size}")
+                            Unit
                         } catch (e: CancellationException) { throw e }
-                        catch (e: Exception) { trace("TTML_FAILED", "track=$id " + SubtitleDiagnostics.failure(e)) }
-                        catch (e: LinkageError) { trace("TTML_FAILED", "track=$id " + SubtitleDiagnostics.failure(e)) }
+                        catch (e: Exception) { Unit }
+                        catch (e: LinkageError) { Unit }
                         if (!current()) return@launch
                         if (id in ttmlReferences) match = choose(cachedTtml())
                     }
                 }
-                val (reference, fit) = match ?: return@launch trace("STOP", "reason=no-fit")
+                val (reference, fit) = match ?: return@launch Unit
                 val nativeAss = ElevateLibassOverlay.support(f.player) != null
                 val result = kotlinx.coroutines.withContext(Dispatchers.Default) {
-                    val chosen = reference.id
-                    val sections = buildString {
-                        for (i in starts.indices) if (i == 0 || fit.shifts[i] != fit.shifts[i - 1]) {
-                            append(" ${starts[i]}:${fit.shifts[i]}")
-                        }
-                    }
-                    trace("FIT", "track=$chosen score=${fit.score} rate=${fit.rate} sourceMs:shiftMs=$sections")
+                    Unit
                     if (fit.rate == 1.0 && fit.shifts.all { kotlin.math.abs(it) < 250 }) {
-                        trace("STOP", "reason=within-tolerance")
+                        Unit
                         return@withContext null
                     }
                     val cues = raw.cues.mapIndexed { i, cue ->
@@ -553,7 +534,7 @@ internal class ElevateSubtitleController(
                     val ass = if (nativeAss) raw.assScript?.let { script ->
                         val retimed = AssOverlayTiming.retime(script, starts, fit::time)
                         if (retimed == null) {
-                            trace("STOP", "reason=ass-retime-unsupported")
+                            Unit
                             return@withContext null
                         }
                         retimed
@@ -563,21 +544,20 @@ internal class ElevateSubtitleController(
                 } ?: return@launch
                 val prepared = result
                 if (!current() || cachedCues(url, analysis = true) !== raw || !prepared.matchesDrawingPolicy())
-                    return@launch trace("STOP", "reason=stale-result")
+                    return@launch Unit
                 correctedFit = fit
                 corrected = prepared
                 applyOutput(f, url, prepared)
-                trace("OUTPUT", "timelineActive=${refreshedOverlay.usesTimeline(f, url, prepared.timeline)} " +
-                    "positionMs=${media.currentPosition} manualMs=${f.player.getSubtitleOffset()}")
+                Unit
                 panelListener?.invoke(f, url)
                 refreshedOffsetDialog?.takeIf { it.isShowing }?.let(::showRefreshedCuesInOffsetDialog)
             } catch (e: CancellationException) {
-                trace("STOP", "reason=cancelled")
+                Unit
                 throw e
             } catch (e: Exception) {
-                trace("STOP", SubtitleDiagnostics.failure(e))
+                Unit
             } catch (e: LinkageError) {
-                trace("STOP", SubtitleDiagnostics.failure(e))
+                Unit
             }
         }
     }
@@ -631,11 +611,6 @@ internal class ElevateSubtitleController(
                         ?.let { it.auto.takeIf { _ -> it.active } }
                     if (previous != next) showRefreshedCuesInOffsetDialog(dialog)
                 }
-                switchProbe.sample("EVENTS")
-                null
-            }
-            "onCues" -> {
-                switchProbe.sample("CUES")
                 null
             }
             "onMediaItemTransition" -> {
@@ -653,7 +628,6 @@ internal class ElevateSubtitleController(
                 }
                 applyMirrorSelection()
                 verifySelection?.invoke()
-                switchProbe.sample("TRACKS")
                 null
             }
             "onPlaybackStateChanged" -> {
@@ -673,109 +647,13 @@ internal class ElevateSubtitleController(
                 applyPendingExternal()
                 null
             }
-            "onPlayerError" -> {
-                try {
-                    logAnilifeHttpError(args?.getOrNull(0) as? Throwable)
-                } catch (e: Exception) {
-                    android.util.Log.w("AnilifePlaybackTrace", "PLAYER_HTTP_DIAG_FAILED type=${e.javaClass.simpleName}")
-                } catch (e: LinkageError) {
-                    android.util.Log.w("AnilifePlaybackTrace", "PLAYER_HTTP_DIAG_INCOMPATIBLE type=${e.javaClass.simpleName}")
-                }
-                null
-            }
+
             "equals" -> proxy === args?.getOrNull(0)
             "hashCode" -> System.identityHashCode(proxy)
             "toString" -> "ElevateSubtitlePlayerListener"
             else -> null
         }
     } as Player.Listener
-
-    // Read the actual failed native request; no new network requests or retries.
-    private fun logAnilifeHttpError(error: Throwable?) {
-        val target = fragment ?: return
-        val link = ElevateHostAccess.currentLink(target)?.first ?: return
-        if (!link.name.equals("Anilife", ignoreCase = true)) return
-        val causes = generateSequence(error) { it.cause }.take(12).toList()
-        val http = causes.filterIsInstance<HttpDataSource.InvalidResponseCodeException>().firstOrNull()
-        if (http == null) {
-            android.util.Log.i("AnilifePlaybackTrace",
-                "stage=PLAYER_ERROR causes=${causes.joinToString("/") { it.javaClass.simpleName }}")
-            return
-        }
-        val spec = http.dataSpec
-        val uri = spec.uri
-        val ext = uri.path.orEmpty().substringAfterLast('.', "").lowercase()
-            .takeIf { it in setOf("m3u8", "ts", "m4s", "mp4", "vtt", "srt") } ?: "-"
-        val responseHeaders = http.headerFields
-        fun header(name: String): String = responseHeaders.entries.firstOrNull {
-            it.key.equals(name, ignoreCase = true)
-        }?.value?.joinToString(",")?.take(100) ?: "-"
-        val body = http.responseBody
-        // Cronet may expose compressed error bytes. Decode a bounded sample only.
-        val gzip = body.size >= 2 && body[0] == 0x1f.toByte() && body[1] == 0x8b.toByte()
-        val decoded = if (gzip) runCatching {
-            java.util.zip.GZIPInputStream(java.io.ByteArrayInputStream(body)).use { input ->
-                val output = java.io.ByteArrayOutputStream()
-                val buffer = ByteArray(1024)
-                while (output.size() < 16384) {
-                    val count = input.read(buffer, 0, minOf(buffer.size, 16384 - output.size()))
-                    if (count <= 0) break
-                    output.write(buffer, 0, count)
-                }
-                output.toByteArray()
-            }
-        }.getOrDefault(ByteArray(0)) else body.copyOf(minOf(body.size, 16384))
-        val bodyText = decoded.toString(Charsets.UTF_8)
-        val sample = bodyText.lowercase()
-        val hint = when {
-            sample.contains("expired") -> "expired"
-            sample.contains("signature") -> "signature"
-            sample.contains("access denied") || sample.contains("accessdenied") -> "access_denied"
-            sample.contains("forbidden") -> "forbidden"
-            sample.contains("challenge") -> "challenge"
-            sample.contains("unauthorized") -> "unauthorized"
-            sample.isBlank() -> "empty"
-            else -> "other"
-        }
-        android.util.Log.i("AnilifePlaybackTrace", "stage=PLAYER_HTTP_ERROR code=${http.responseCode} " +
-            "host=${uri.host ?: "-"} ext=$ext id=${uri.toString().hashCode().toUInt().toString(16)} " +
-            "position=${spec.position} length=${spec.length} method=${spec.httpMethod} " +
-            "requestHeaderNames=${spec.httpRequestHeaders.keys.sorted().joinToString(",")} " +
-            "responseHeaderNames=${responseHeaders.keys.filterNotNull().sorted().joinToString(",")} " +
-            "server=${header("Server")} contentType=${header("Content-Type")} " +
-            "cache=${header("X-Cache")} bodyBytes=${body.size} bodyHint=$hint")
-
-        if (http.responseCode == 403) {
-            val readable = bodyText.isNotBlank() &&
-                bodyText.count { it == '\uFFFD' || (it.isISOControl() && !it.isWhitespace()) } <
-                maxOf(1, bodyText.length / 20)
-            fun redact(value: String): String = value
-                .replace(Regex("""(?i)https?://[^\s<>"']+"""), "[url]")
-                .replace(Regex("""[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}"""), "[email]")
-                .replace(Regex("""\b(?:\d{1,3}\.){3}\d{1,3}\b"""), "[ip]")
-                .replace(Regex("""(?i)\b(?:[0-9a-f]{0,4}:){2,}[0-9a-f:]*\b"""), "[ip]")
-                .replace(Regex("""(?i)\b(?:token|signature|cookie|authorization|session|secret|api[_-]?key)\s*[:=]\s*\S+"""), "[redacted]")
-                .replace(Regex("""[A-Za-z0-9_+/=-]{32,}"""), "[redacted]")
-                .replace(Regex("""\s+"""), " ").trim()
-            fun visibleText(markup: String): String {
-                val clean = markup.replace(Regex("""(?is)<(script|style|noscript|svg|head)\b[^>]*>.*?</\1\s*>"""), " ")
-                return redact(androidx.core.text.HtmlCompat.fromHtml(
-                    clean, androidx.core.text.HtmlCompat.FROM_HTML_MODE_LEGACY
-                ).toString())
-            }
-            val title = if (readable) Regex("""(?is)<title\b[^>]*>(.*?)</title\s*>""")
-                .find(bodyText)?.groupValues?.get(1)?.let(::visibleText)?.take(200) ?: "-" else "-"
-            val excerpt = if (readable) visibleText(bodyText).take(1500) else "-"
-            val cfCode = Regex("""(?i)\b(?:error|code)[\s:]+(10\d{2}|11\d{2})\b""")
-                .find(excerpt)?.groupValues?.get(1) ?: "-"
-            android.util.Log.i("AnilifePlaybackTrace", "stage=PLAYER_HTTP_DETAIL " +
-                "reason=${redact(http.responseMessage.orEmpty()).take(100)} encoding=${header("Content-Encoding")} " +
-                "gzip=$gzip decodedBytes=${decoded.size} readable=$readable " +
-                "cfRay=${header("CF-Ray")} cfMitigated=${header("CF-Mitigated")} " +
-                "date=${header("Date")} cfCode=$cfCode title=$title")
-            android.util.Log.i("AnilifePlaybackTrace", "stage=PLAYER_HTTP_BODY text=$excerpt")
-        }
-    }
 
     // Only the current HTTP subtitle owns a native error subscription.
     // No polling, map of other subtitles or global HTTP interceptor.
@@ -830,7 +708,7 @@ internal class ElevateSubtitleController(
         nativeRetryAttempt = sub.url
         val shared = autoDownload?.takeIf { attemptedUrl == sub.url && autoJob?.isActive == true }
         if (shared == null) resetAlignment()
-        else SubtitleDiagnostics.log("REFERER_RETRY_JOIN", "id=${SubtitleDiagnostics.key(sub.url)} owner=auto-sync")
+        else Unit
         fun current() = fragment === target && model === vm &&
             vm.state.instance == instance && embedded.generation == epoch &&
             target.playerView?.player === media && ElevateHostAccess.currentLink(target) == source &&
@@ -858,16 +736,13 @@ internal class ElevateSubtitleController(
                 if (!current()) return@launch
                 showResult(target, sub.url, prepared)
                 recovered = true
-                SubtitleDiagnostics.log("REFERER_NATIVE_RESTORED",
-                    "id=${SubtitleDiagnostics.key(sub.url)} cues=${prepared.cues.size}")
+                Unit
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                if (current()) SubtitleDiagnostics.log("REFERER_NATIVE_FAILED",
-                    "id=${SubtitleDiagnostics.key(sub.url)} " + SubtitleDiagnostics.failure(e))
+                if (current()) Unit
             } catch (e: LinkageError) {
-                if (current()) SubtitleDiagnostics.log("REFERER_NATIVE_FAILED",
-                    "id=${SubtitleDiagnostics.key(sub.url)} " + SubtitleDiagnostics.failure(e))
+                if (current()) Unit
             } finally {
                 if (lateSelectionJob === coroutineContext[Job]) {
                     lateSelectionJob = null
@@ -930,11 +805,10 @@ internal class ElevateSubtitleController(
 
     fun onSelection(target: GeneratorPlayer, instance: Int, sub: SubtitleData?) {
         if (target !== fragment || model?.state?.instance != instance) {
-            SubtitleDiagnostics.log("SELECT_IGNORED", "instance=$instance bound=${target === fragment} modelInstance=${model?.state?.instance} " + SubtitleDiagnostics.sub(sub))
+            Unit
             return
         }
-        SubtitleDiagnostics.log("SELECT", "instance=$instance " + SubtitleDiagnostics.sub(sub) +
-            " preferred=${SubtitleDiagnostics.key(target.player.getCurrentPreferredSubtitle()?.url)}")
+
         val url = sub?.url
         if (pendingExternal?.track?.url != url) pendingExternal = null
         val previous = target.player.getCurrentPreferredSubtitle()
@@ -1109,14 +983,11 @@ internal class ElevateSubtitleController(
         stopVerification()
         cancelLateSelection()
         embedded.cancelWaitingExcept(url)
-        SubtitleDiagnostics.log("SWITCH", "old=${SubtitleDiagnostics.key(selectedUrl)} new=${SubtitleDiagnostics.key(url)} " +
-            "active=${SubtitleDiagnostics.key(foregroundTask?.source)}")
-        fragment?.let { switchProbe.begin(it, url) }
+
         releaseOverlaySelection(url, clearNative = true)
         refreshedOverlay.detach(clearPreviousCues = true)
         selectedUrl = url
         updateSubtitleErrorWatch()
-        switchProbe.sample("AFTER_DETACH")
     }
 
     private fun clearRefreshState() {
@@ -1207,9 +1078,7 @@ internal class ElevateSubtitleController(
         watchSubtitleErrors(null)
         nativeRetryAttempt = null
         resetPlayerOutput()
-        SubtitleDiagnostics.log("PLAYER_BIND", "fragment=${System.identityHashCode(fragment)} " +
-            "instance=$lastInstance old=${System.identityHashCode(observedPlayer)} new=${System.identityHashCode(current)} " +
-            "lifecycle=${fragment?.lifecycle?.currentState} source=${embedded.generation} autoSync=$autoEnabled")
+
         observedPlayer = current
         current?.addListener(playerListener)
         updateSubtitleErrorWatch()
@@ -1263,9 +1132,7 @@ internal class ElevateSubtitleController(
         val currentUrl = target.player.getCurrentPreferredSubtitle()?.url
         refreshPickerIcons(currentUrl)
         val requested = selected(target, currentUrl)
-        SubtitleDiagnostics.changed("SELECTION_STATE", System.identityHashCode(target).toString(),
-            "instance=${model?.state?.instance} preferred=${SubtitleDiagnostics.key(currentUrl)} requested=${SubtitleDiagnostics.key(requested)} " +
-                "stored=${SubtitleDiagnostics.key(selectedUrl)} active=${SubtitleDiagnostics.key(foregroundTask?.source)}")
+
         changeSelection(requested)
         preview?.let {
             if (it.allowed() && refreshedOverlay.isAttached(target, it.url)) {
@@ -1511,7 +1378,7 @@ internal class ElevateSubtitleController(
     }
 
     private fun reloadExternal(target: GeneratorPlayer) {
-        SubtitleDiagnostics.log("EXTERNAL_RELOAD_FALLBACK", "id=${SubtitleDiagnostics.key(selected(target))}")
+
         val before = ElevateHostAccess.capturePlaybackIntent(target)
         val link = ElevateHostAccess.currentLink(target)
         if (link != null) ElevateHostAccess.loadLink.invoke(target, link, true)
@@ -1557,7 +1424,7 @@ internal class ElevateSubtitleController(
         if (SubtitleLanguageNormalizer.manualChoice(target, vm.state.instance)?.subtitle?.url != sub.url)
             onManualSubtitle(target, vm.state.instance, sub)
         pendingExternal = PendingExternal(vm.state.instance, vm.state.generatorState?.id, media, sub, prepared)
-        SubtitleDiagnostics.log("EXTERNAL_DEFERRED", "instance=${vm.state.instance} id=${SubtitleDiagnostics.key(sub.url)} state=${media?.playbackState}")
+
         return true
     }
 
@@ -1605,8 +1472,7 @@ internal class ElevateSubtitleController(
         if (!attachProjected(target, sub, cached ?: empty)) return false
         if (cached != null) {
             showResult(target, sub.url, cached)
-            SubtitleDiagnostics.log("EXTERNAL_NO_RELOAD",
-                "id=${SubtitleDiagnostics.key(sub.url)} cache=true")
+
             return true
         }
         fun current() = fragment === target && model === vm &&
@@ -1626,12 +1492,11 @@ internal class ElevateSubtitleController(
                 if (!refreshedOverlay.isAttached(target, sub.url) &&
                     preview?.let { it.allowed() && refreshedOverlay.isAttached(target, it.url) } != true)
                     error("External subtitle output unavailable")
-                SubtitleDiagnostics.log("EXTERNAL_NO_RELOAD",
-                    "id=${SubtitleDiagnostics.key(sub.url)} cache=false cues=${result.cues.size}")
+                Unit
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                SubtitleDiagnostics.log("EXTERNAL_OUTPUT_FAILED", "id=${SubtitleDiagnostics.key(sub.url)} type=${e.javaClass.simpleName} current=${current()}")
+
                 AnissiaTrace.track(sub.url)?.failure("PLAYER_OUTPUT_FAILED", e, "current=${current()}")
                 if (current()) {
                     releaseOverlaySelection()
@@ -1640,7 +1505,7 @@ internal class ElevateSubtitleController(
                     }
                 }
             } catch (e: LinkageError) {
-                SubtitleDiagnostics.log("EXTERNAL_OUTPUT_FAILED", "id=${SubtitleDiagnostics.key(sub.url)} type=${e.javaClass.simpleName} current=${current()}")
+
                 AnissiaTrace.track(sub.url)?.failure("PLAYER_OUTPUT_FAILED", e, "current=${current()}")
                 if (current()) {
                     releaseOverlaySelection()
@@ -1757,7 +1622,7 @@ internal class ElevateSubtitleController(
             return false
         }
         val engine = ElevateSubtitleTranslation.engine(context)
-        SubtitleDiagnostics.log("TRANSLATION_START", "engine=$engine retranslate=$retranslate embedded=$internalTrack")
+
         val promptContext = if (engine.isLlm) translationContext(vm) else ""
         val task = Translation(sub.url, retranslate, epoch, language)
         val job = refreshScope.launch(start = kotlinx.coroutines.CoroutineStart.LAZY) {
@@ -1872,7 +1737,7 @@ internal class ElevateSubtitleController(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                SubtitleDiagnostics.log("TRANSLATION_FAILED", "engine=$engine error=${e.javaClass.simpleName}")
+
                 if (current() || (applying && fragment === target &&
                         vm.state.instance == instance && selected(target) == requestedTranslation))
                     CommonActivity.showToast(target.activity, "Subtitle translation failed", android.widget.Toast.LENGTH_SHORT)
@@ -2382,10 +2247,7 @@ internal class ElevateSubtitleController(
 
     fun detach(candidate: Fragment? = null) {
         if (candidate != null && candidate !== fragment) return
-        fragment?.let { SubtitleDiagnostics.log("PLAYER_DETACH",
-            "fragment=${System.identityHashCode(it)} instance=$lastInstance player=${System.identityHashCode(observedPlayer)} " +
-                "lifecycle=${it.lifecycle.currentState} config=${it.activity?.isChangingConfigurations}") }
-        switchProbe.stop()
+        fragment?.let { Unit }
         ElevateJavaAllocationProfile.traceHook("SubtitleController", "DETACH", fragment?.activity, fragment)
         focusTree?.takeIf { it.isAlive }?.removeOnWindowFocusChangeListener(focusListener)
         focusTree = null

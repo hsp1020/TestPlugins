@@ -151,7 +151,6 @@ class ElevatePlugin : Plugin() {
         main.post {
             if (generation.get() != token) return@post
             stopAll()
-            runCatching { ElevatePlaybackHttpDiagnostics.start() }
             app = application
             runCatching {
                 playbackConnectionTimeout = ElevatePlaybackConnectionTimeout(application)
@@ -653,7 +652,6 @@ class ElevatePlugin : Plugin() {
     private fun stopAll() {
         runCatching { playbackConnectionTimeout?.stop() }
         playbackConnectionTimeout = null
-        runCatching { ElevatePlaybackHttpDiagnostics.stop() }
         upscaling?.stop()
         upscaling = null
         activeSettingsDialog?.dismiss()

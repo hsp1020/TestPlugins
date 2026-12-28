@@ -193,7 +193,7 @@ internal class AssDrawingFix(private val application: Application) : Application
                             view.setCues(cues)
                             if (!logged) {
                                 logged = true
-                                SubtitleDiagnostics.log("NATIVE_SRT_LAYOUT", "preserved=true cues=${cues.size}")
+                                Unit
                             }
                             return
                         }
@@ -250,7 +250,7 @@ internal class AssDrawingFix(private val application: Application) : Application
                 }
                 if (textRendererPresent && !installed && (enabled || ElevateSami.enabled)) warn("external factory")
                 if (textRendererPresent && SrtLayoutFix.enabled) {
-                    SubtitleDiagnostics.log("NATIVE_SRT_LAYOUT_HOOK", "installed=$layoutInstalled")
+                    Unit
                     if (!layoutInstalled) warn("SRT layout output")
                 }
             } catch (failure: Exception) { warn("external factory", failure) }

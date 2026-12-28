@@ -66,12 +66,6 @@ internal class ElevatePlayerCallbacks {
                     else -> forward(delegate, method, args)
                 }
             }
-            // Existing player attachment, before host prepare; diagnostics must never affect forwarding.
-            if (method.name == "playerUpdated") {
-                try { ElevatePlaybackHttpDiagnostics.playerUpdated(args?.getOrNull(0)) }
-                catch (_: Exception) { /* optional diagnostic */ }
-                catch (_: LinkageError) { /* optional host API */ }
-            }
             val handler = intercept
             return if (handler != null) handler(delegate, method, args)
             else forward(delegate, method, args)

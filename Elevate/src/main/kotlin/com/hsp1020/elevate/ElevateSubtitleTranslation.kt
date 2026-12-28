@@ -155,7 +155,6 @@ internal object ElevateSubtitleTranslation {
                                         timing.sseEvent { stream.event(data, timing) }
                                         if (continuation.isActive) stoppedAfterTail = stream.finishUnexpectedTail()
                                     } catch (e: Exception) {
-                                        stream.logInvalidEvent(data)
                                         throw e
                                     }
                                 }
@@ -189,10 +188,8 @@ internal object ElevateSubtitleTranslation {
                         outcome = if (!continuation.isActive) "cancelled"
                             else if (stoppedAfterTail) "trailing-output-stopped"
                             else if (stream.limited) "limited" else "received"
-                        if (stoppedAfterTail) stream.logRawResponse(outcome) else stream.logRawResponse()
                         if (continuation.isActive) continuation.resume(Unit)
                     } catch (e: Exception) {
-                        stream.logRawResponse()
                         if (!continuation.isActive) outcome = "cancelled"
                         else if (outcome == "failed") outcome = "stream-failure"
                         if (continuation.isActive) continuation.resumeWithException(e)

@@ -122,87 +122,22 @@ private suspend fun requestGeminiMetadata(request: Request, timing: TranslationP
     }
 }
 
-// Request-local diagnostics only: no text, credentials, extra requests or event parsing.
+// No diagnostic clocks or counters in the streaming hot path.
+@Suppress("UNUSED_PARAMETER")
 internal class TranslationPerformance(
-    private val engine: TranslationEngine, private val purpose: String, private val streaming: Boolean,
-    private val requestChars: Int, private val clock: () -> Long = System::nanoTime
+    engine: TranslationEngine, purpose: String, streaming: Boolean,
+    requestChars: Int
 ) {
-    private val started = clock()
-    private fun elapsed() = (clock() - started) / 1_000_000L
-    private var headerMs = -1L
-    private var firstMs = -1L
-    private var lastMs = -1L
-    private var terminalMs = -1L
-    private var eofMs = -1L
-    private var outputChars = 0L
-    private var inputTokens = -1L
-    private var outputTokens = -1L
-    private var reasoningTokens = -1L
     var performanceId: String? = null
-    private var sseReadNanos = 0L
-    private var sseEventNanos = 0L
-
-    // The read phase includes blocking for SSE bytes and UTF-8 line decoding;
-    // event processing includes JSON parsing, cue validation and preview callbacks.
-    fun <T> sseRead(block: () -> T): T {
-        val start = clock()
-        return try { block() } finally { sseReadNanos += clock() - start }
-    }
-
-    fun <T> sseEvent(block: () -> T): T {
-        val start = clock()
-        return try { block() } finally { sseEventNanos += clock() - start }
-    }
-
-    fun headers() { headerMs = elapsed() }
-    fun text(chars: Int) {
-        if (chars <= 0) return
-        outputChars += chars
-        if (streaming) {
-            val now = elapsed()
-            if (firstMs < 0) firstMs = now
-            lastMs = now
-        }
-    }
-    fun terminal() { if (terminalMs < 0) terminalMs = elapsed() }
-    fun eof() { eofMs = elapsed() }
-
-    fun gptUsage(usage: JSONObject?) {
-        if (usage == null) return
-        usage.optLong("input_tokens", -1).takeIf { it >= 0 }?.let { inputTokens = it }
-        usage.optLong("output_tokens", -1).takeIf { it >= 0 }?.let { outputTokens = it }
-        usage.optJSONObject("output_tokens_details")?.optLong("reasoning_tokens", -1)
-            ?.takeIf { it >= 0 }?.let { reasoningTokens = it }
-    }
-
-    fun geminiUsage(usage: JSONObject?) {
-        if (usage == null) return
-        usage.optLong("promptTokenCount", -1).takeIf { it >= 0 }?.let { inputTokens = it }
-        usage.optLong("candidatesTokenCount", -1).takeIf { it >= 0 }?.let { outputTokens = it }
-        usage.optLong("thoughtsTokenCount", -1).takeIf { it >= 0 }?.let { reasoningTokens = it }
-    }
-
-    fun summary(outcome: String): String {
-        val totalMs = if (eofMs >= 0) eofMs else elapsed()
-        val textWindowMs = if (firstMs >= 0 && lastMs >= 0) lastMs - firstMs else -1L
-        val visibleTokens = if (engine.isGpt && outputTokens >= 0 && reasoningTokens >= 0)
-            (outputTokens - reasoningTokens).coerceAtLeast(0) else outputTokens
-        // Provider usage can include non-visible formatting tokens. Rate is approximate,
-        // and unavailable for buffered or single-event results.
-        val tps = if (textWindowMs > 0 && visibleTokens >= 0) visibleTokens * 1000 / textWindowMs else -1L
-        val cps = if (textWindowMs > 0) outputChars * 1000 / textWindowMs else -1L
-        val postTerminalMs = if (terminalMs >= 0 && eofMs >= 0) eofMs - terminalMs else -1L
-        val unfinishedTailMs = if (terminalMs >= 0 && eofMs < 0) totalMs - terminalMs else -1L
-        return "engine=$engine purpose=$purpose mode=${if (streaming) "sse" else "buffered"} outcome=$outcome " +
-            "requestChars=$requestChars headerMs=$headerMs ttftMs=$firstMs lastTextMs=$lastMs textWindowMs=$textWindowMs " +
-            "terminalMs=$terminalMs eofMs=$eofMs postTerminalMs=$postTerminalMs unfinishedTailMs=$unfinishedTailMs totalMs=$totalMs " +
-            "inputTokens=$inputTokens outputTokens=$outputTokens reasoningTokens=$reasoningTokens chars=$outputChars tpsApprox=$tps charsPerSec=$cps " +
-            "sseReadMs=${if (streaming) sseReadNanos / 1_000_000L else -1L} " +
-            "sseEventMs=${if (streaming) sseEventNanos / 1_000_000L else -1L}" +
-            (performanceId?.let { " batchId=$it" } ?: "")
-    }
-
-    fun log(outcome: String) { android.util.Log.i("ElevateTransPerf", summary(outcome)) }
+    inline fun <T> sseRead(block: () -> T): T = block()
+    inline fun <T> sseEvent(block: () -> T): T = block()
+    inline fun headers() = Unit
+    inline fun text(chars: Int) = Unit
+    inline fun terminal() = Unit
+    inline fun eof() = Unit
+    inline fun gptUsage(usage: JSONObject?) = Unit
+    inline fun geminiUsage(usage: JSONObject?) = Unit
+    inline fun log(outcome: String) = Unit
 }
 
 internal fun geminiTextSchema() = JSONObject().put("type", "ARRAY").put("items",
@@ -570,8 +505,7 @@ internal class ElevateTranslation(
     }
 
     private fun logSubtitleHttp(trace: String?, actual: TranslationEngine, chars: Int, started: Long, outcome: String) {
-        if (trace != null) SubtitleDiagnostics.log("BATCH_TRANSLATION_HTTP",
-            "id=$trace engine=$actual chars=$chars ms=${(System.nanoTime() - started) / 1_000_000L} $outcome")
+        if (trace != null) Unit
     }
 
     private suspend fun requestGoogle(chunks: List<Chunk>, target: String,
@@ -591,8 +525,7 @@ internal class ElevateTranslation(
             val translations = json.optJSONArray(0)
             val detected = json.optJSONArray(1)
             if (translations == null || translations.length() != chunks.size) {
-                if (trace != null) SubtitleDiagnostics.log("BATCH_RESPONSE_REJECT",
-                    "id=$trace engine=Google reason=response-count expected=${chunks.size} actual=${translations?.length() ?: -1}")
+                if (trace != null) Unit
                 return@withPermit emptyList()
             }
             chunks.mapIndexed { index, chunk ->
@@ -601,9 +534,7 @@ internal class ElevateTranslation(
                     else if (detected?.optString(index)?.let { sameLanguage(it, target) } == true) chunk.text
                     else if ('<' in value || '&' in value) value.html().toString()
                     else value
-                if (trace != null) SubtitleDiagnostics.translationText(trace, index, "google-response",
-                    "sent" to texts.getString(index), "raw" to value,
-                    "detected" to detected?.optString(index), "decoded" to translated)
+                if (trace != null) Unit
                 translated
             }
         } catch (cancelled: CancellationException) { throw cancelled }
@@ -619,8 +550,7 @@ internal class ElevateTranslation(
         httpGate.withPermit {
             val started = if (trace != null) System.nanoTime() else 0L
             fun reject(reason: String): PapagoReply? {
-                if (trace != null) SubtitleDiagnostics.log("BATCH_RESPONSE_REJECT",
-                    "id=$trace engine=Papago reason=$reason")
+                if (trace != null) Unit
                 return null
             }
             try {
@@ -660,8 +590,7 @@ internal class ElevateTranslation(
         if (chunks.isEmpty()) return emptyList()
         if (chunks.size == 1) return listOf(papagoSingle(chunks.first(), target, trace))
         fun reject(reason: String): List<String?> {
-            if (trace != null) SubtitleDiagnostics.log("BATCH_RESPONSE_REJECT",
-                "id=$trace engine=Papago reason=$reason")
+            if (trace != null) Unit
             return emptyList()
         }
         val language = chunks.first().language

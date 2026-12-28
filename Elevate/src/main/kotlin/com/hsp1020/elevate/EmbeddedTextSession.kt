@@ -171,8 +171,7 @@ internal class EmbeddedTextSession(
         generation++
         session++
         val tasks = pending.values.toList()
-        if (tasks.isNotEmpty()) SubtitleDiagnostics.log("MKV_SESSION_RESET",
-            "instance=$episode reason=session-reset canceled=${pending.keys.joinToString(",") { "${SubtitleDiagnostics.key(it.source)}:${it.track}" }}")
+        if (tasks.isNotEmpty()) Unit
         pending.clear()
         indexEvent = null
         translationOnly.clear()
@@ -217,8 +216,7 @@ internal class EmbeddedTextSession(
         val updated = vm.state.subtitles.filterNot { it.url in urls }.toSet() + portable
         if (updated != vm.state.subtitles) {
             vm.modifyState { set(updated) }
-            SubtitleDiagnostics.log("MKV_PORTABLE_PUBLISH",
-                "instance=$episode generation=$generation files=${portable.joinToString(",") { SubtitleDiagnostics.key(it.url) }}")
+            Unit
         }
     }
 
@@ -240,10 +238,7 @@ internal class EmbeddedTextSession(
         val abandoned = pending.filterKeys { it !in captured }
         abandoned.keys.forEach { pending.remove(it) }
         abandoned.values.forEach { it.cancel() }
-        SubtitleDiagnostics.log("MKV_SOURCE_SWITCH",
-            "instance=$episode generation=$generation from=${SubtitleDiagnostics.key(previous)} to=${SubtitleDiagnostics.key(next)} " +
-                "retained=${pending.keys.joinToString(",") { "${SubtitleDiagnostics.key(it.source)}:${it.track}" }} " +
-                "canceledBeforeIndex=${abandoned.keys.joinToString(",") { "${SubtitleDiagnostics.key(it.source)}:${it.track}" }}")
+
         if (enabled && managingOffsets) {
             offsets[previous] = f.player.getSubtitleOffset()
             val offset = offsets[next] ?: 0L
@@ -268,7 +263,7 @@ internal class EmbeddedTextSession(
             read()
         } catch (pending: ElevateHostAccess.IndexPending) {
             if (!waitForIndexUpdates) throw pending
-            SubtitleDiagnostics.log("MKV_INDEX_WAIT", "track=${key.track} generation=$generation")
+            Unit
             if (withTimeoutOrNull(10_000L) { signal.await() } == null) throw pending
             read()
         }
@@ -323,11 +318,11 @@ internal class EmbeddedTextSession(
         val key = Key(uri, sub.url.toInt())
         if (enabled && !analysisOnly) managingOffsets = true
         ready[key]?.let {
-            SubtitleDiagnostics.log("MKV_HIT", "track=${key.track} source=session")
+
             return CompletableDeferred(it)
         }
         pending[key]?.takeIf { it.isActive }?.let {
-            SubtitleDiagnostics.log("MKV_HIT", "track=${key.track} source=inflight")
+
             if (!translation) translationOnly.remove(it)
             return it
         }
@@ -380,8 +375,7 @@ internal class EmbeddedTextSession(
                         val diskKey = sourceReader.request?.let { cacheKey(it, key.track, native) }
                         val stored = diskKey?.let { readStored(ctx, it, native.extension) }
                         val beforeRead = elapsed()
-                        SubtitleDiagnostics.log("MKV_SOURCE", "$id points=${native.count} indexMs=$indexMs " +
-                            "queueMs=$queueMs diskMs=${beforeRead - indexMs - queueMs} diskHit=${stored != null} remote=${remote != null}")
+
                         stage = "extract"
                         val bytes = if (stored != null) {
                             report(100)
@@ -423,30 +417,23 @@ internal class EmbeddedTextSession(
                         headers = emptyMap()).also {
                         stage = "ready"
                         ready[key] = it
-                        SubtitleDiagnostics.log("DL_EXTRACT_READY",
-                            "episode=$media hash=${registeredKey?.take(12)} extension=${native.extension} ${SubtitleDiagnostics.dlRow(it)}")
+
                         if (media != null) registeredKey?.let { hash ->
                             runCatching { ElevateSubtitleCacheHook.bindEmbedded(ctx, media, hash, native.extension, it) }
-                                .onFailure { error -> SubtitleDiagnostics.log("DL_BIND_ERROR",
-                                    "episode=$media hash=${hash.take(12)} type=${error.javaClass.simpleName}") }
+                                
                         }
-                        SubtitleDiagnostics.log("MKV_PORTABLE_READY",
-                            "$id file=${SubtitleDiagnostics.key(it.url)} currentGeneration=$generation carried=${source != uri}")
+
                         if (source != uri) publishPortable(f, vm)
                     }
                 }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: LinkageError) {
-                runCatching { SubtitleDiagnostics.log("MKV_FAILED",
-                    "$id stage=$stage ms=${elapsed()} " + SubtitleDiagnostics.failure(e)) }
                 throw IOException("Embedded subtitle extractor unavailable", e)
             } catch (e: Exception) {
-                runCatching { SubtitleDiagnostics.log("MKV_FAILED",
-                    "$id stage=$stage ms=${elapsed()} " + SubtitleDiagnostics.failure(e)) }
                 throw e
             } finally {
-                SubtitleDiagnostics.log("MKV_END", "$id stage=$stage ms=${elapsed()} cancelled=${!isActive}")
+
                 if (epoch == session && pending[key] === task) {
                     pending.remove(key)
                     captured.remove(key)

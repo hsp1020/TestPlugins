@@ -287,7 +287,7 @@ internal class SubtitleLanguageNormalizer(private val application: Application,
             runCatching {
                 if (field.get(player) != language) {
                     field.set(player,language)
-                    SubtitleDiagnostics.log("AUTO_LANGUAGE_COMPAT","instance=$instance language=${language.ifEmpty { "none" }}")
+                    Unit
                 }
             }
         }
@@ -300,7 +300,7 @@ internal class SubtitleLanguageNormalizer(private val application: Application,
                 if (lang == "") return
                 field.set(player, "")
                 lateGuard[player] = instance to lang
-                SubtitleDiagnostics.log("PANEL_AUTO_GUARD", "instance=$instance enabled=true")
+                Unit
             }
         }
 
@@ -308,7 +308,7 @@ internal class SubtitleLanguageNormalizer(private val application: Application,
             val saved = lateGuard.remove(player) ?: return
             val field = ElevateHostAccess.autoLanguage ?: return
             runCatching { if (field.get(player) == "") field.set(player, saved.second) }
-            SubtitleDiagnostics.log("PANEL_AUTO_GUARD", "instance=${saved.first} enabled=false")
+            Unit
         }
 
         internal fun markManualSubtitle(player: GeneratorPlayer, instance: Int, subtitle: SubtitleData?) {
@@ -326,7 +326,7 @@ internal class SubtitleLanguageNormalizer(private val application: Application,
             // CloudStream accepts ANY active track when this is null. Empty disables
             // language matching for this episode without writing the account preference.
             runCatching { field?.set(player, "") }
-            SubtitleDiagnostics.log("MANUAL_CHOICE", "instance=$instance hook=${ElevateSubtitleHook.active() != null} " + SubtitleDiagnostics.sub(subtitle))
+
             ElevateSubtitleHook.active()?.onSelection(player, instance, subtitle)
         }
 
@@ -759,8 +759,8 @@ internal class SubtitleLanguageNormalizer(private val application: Application,
                 if (isSelectable(sub)) true else {
                     if (includeUnclassified) {
                         unclassified.add(SubtitleChoice(sub, displayName(sub.name), index))
-                        SubtitleDiagnostics.log("DL_SORT_UNCLASSIFIED", "index=$index ${SubtitleDiagnostics.dlRow(sub)}")
-                    } else SubtitleDiagnostics.log("DL_SORT_SKIP", "index=$index reason=NOT_SELECTABLE ${SubtitleDiagnostics.dlRow(sub)}")
+                        Unit
+                    } else Unit
                     false
                 }
             }
@@ -787,7 +787,7 @@ internal class SubtitleLanguageNormalizer(private val application: Application,
                         val originalIndex = group[index]
                         val sub = subs[originalIndex]
                         val rank = subtitlePriority(rankRows[index], ranks)
-                        SubtitleDiagnostics.log("DL_SORT_INPUT", "index=$originalIndex rank=$rank localized=${picker.enabled} label=[${SubtitleDiagnostics.dlText(language)}] ${SubtitleDiagnostics.dlRow(sub)}")
+
                         val detail = externalDetail(context, sub)
                         val title = if (localImportDetail(context, sub) != null && detail == language)
                             "${number + 1}($detail)"
@@ -1119,7 +1119,7 @@ internal class SubtitleLanguageNormalizer(private val application: Application,
                     }
                 }
                 result
-            } }.onFailure { SubtitleDiagnostics.log("LATE_GUARD_UNAVAILABLE", "type=${it.javaClass.simpleName}") }
+            } }
         }
         guardAttachedPlayer()
         val observer = Observer<VideoLive<Set<SubtitleData>>> { event ->
@@ -1251,7 +1251,7 @@ internal class SubtitleLanguageNormalizer(private val application: Application,
                 scheduleOnlineSelection(vm, f)
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) {
-                SubtitleDiagnostics.log("LOCAL_PACK_RESTORE_ERROR", "type=${e.javaClass.simpleName}")
+                Unit
             }
         }
     }
@@ -1410,7 +1410,7 @@ internal class SubtitleLanguageNormalizer(private val application: Application,
                 val searched=found.await()
                 if(current()) publish(OnlineSubtitleResolver.register(application,key,searched))
             } catch(e: CancellationException) { throw e }
-            catch(e: Exception) { SubtitleDiagnostics.log("ONLINE_AUTO_ERROR","type=${e.javaClass.simpleName}") }
+            catch(e: Exception) { Unit }
         }
     }
 
@@ -1467,7 +1467,7 @@ internal class SubtitleLanguageNormalizer(private val application: Application,
                 val best = automaticSubtitle(candidates, preferred, ranks, tracks)
                 val rankMessage = "language=$preferred winner=${SubtitleDiagnostics.key(best?.url)} priority=${best?.let { subtitlePriority(it, ranks, tracks) }} currentPriority=${current?.let { subtitlePriority(it, ranks, tracks) }}"
                 trace?.event("AUTO_RANK", rankMessage)
-                if (online) SubtitleDiagnostics.changed("ONLINE_AUTO_RANK", "instance=$instance", rankMessage)
+                if (online) Unit
                 if (best == null) return@launch skip("no_matching_track")
                 // Keep automatic selections consistent with the visible order even on ties.
                 val currentRow = matchingCurrent?.let { active ->
@@ -1490,7 +1490,7 @@ internal class SubtitleLanguageNormalizer(private val application: Application,
                     } catch(e: CancellationException) { throw e }
                     catch(e: Exception) {
                         failedOnline.add(best.url)
-                        SubtitleDiagnostics.log("ONLINE_AUTO_REJECT","type=${e.javaClass.simpleName}")
+
                         scheduleOnlineSelection(vm,f)
                         return@launch
                     }

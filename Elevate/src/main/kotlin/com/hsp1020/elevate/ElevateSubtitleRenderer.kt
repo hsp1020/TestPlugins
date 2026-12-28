@@ -259,8 +259,7 @@ internal object ElevateSubtitleLoader {
         }
         if (!retryEnabled()) throw failure
         val id = SubtitleDiagnostics.key(request.url.toString())
-        SubtitleDiagnostics.log("REFERER_RETRY_START",
-            "id=$id http=403 candidates=${referers.size} native=$afterForbidden")
+
         for ((index, referer) in referers.withIndex()) {
             currentCoroutineContext().ensureActive()
             if (!retryEnabled()) break
@@ -268,14 +267,12 @@ internal object ElevateSubtitleLoader {
             val host = referer.toHttpUrlOrNull()?.host
             try {
                 val bytes = download(request.newBuilder().header("Referer", referer).build())
-                SubtitleDiagnostics.log("REFERER_RETRY_RESULT",
-                    "id=$id attempt=${index + 1} host=$host result=success bytes=${length(bytes)} ms=${android.os.SystemClock.elapsedRealtime() - started}")
+
                 return bytes
             } catch (e: IOException) {
                 currentCoroutineContext().ensureActive()
                 failure = e
-                SubtitleDiagnostics.log("REFERER_RETRY_RESULT",
-                    "id=$id attempt=${index + 1} host=$host result=${(e as? HttpFailure)?.status ?: e.javaClass.simpleName} ms=${android.os.SystemClock.elapsedRealtime() - started}")
+                Unit
             }
         }
         throw failure
@@ -586,7 +583,7 @@ internal class ElevateSubtitleOverlay {
         host?.addOnPictureInPictureModeChangedListener(pipListener)
         SubtitlesFragment.applyStyleEvent += styleListener
         configureOutput(prepared)
-        SubtitleDiagnostics.log("OVERLAY_ATTACH", "id=${SubtitleDiagnostics.key(subtitleUrl)} nativeAlpha=${nativeOutput.alpha} libass=$nativeMode")
+        Unit
     }
 
     private fun configureOutput(prepared: ElevateSubtitleLoader.Prepared) {
@@ -734,8 +731,7 @@ internal class ElevateSubtitleOverlay {
         host?.removeOnPictureInPictureModeChangedListener(pipListener)
         if (original != null) SubtitlesFragment.applyStyleEvent -= styleListener
         val view = overlay
-        if (view != null || nativeMode) SubtitleDiagnostics.log("OVERLAY_DETACH", "id=${SubtitleDiagnostics.key(targetUrl)} " +
-            "overlayCues=${SubtitleDiagnostics.viewCues(view)} nativeCues=${SubtitleDiagnostics.viewCues(original)} restoreAlpha=$originalOutputAlpha")
+        if (view != null || nativeMode) Unit
         // Clear native cues before restoring alpha only while the previous track is still
         // selected. Same-track refresh/style/sync and already-switched tracks
         // must keep their current native cues.

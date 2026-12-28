@@ -443,9 +443,7 @@ internal class ElevatePlayerPanel(
                 }
                 isClickable = value.refresh != null
                 isLongClickable = value.retranslate != null
-                SubtitleDiagnostics.changed("PANEL_BUTTON_BIND", "${System.identityHashCode(fragment)}:${SubtitleDiagnostics.key(value.refreshUrl)}",
-                    "id=${SubtitleDiagnostics.key(value.refreshUrl)} position=$position selected=${value.selected} " +
-                        "visible=${visibility == View.VISIBLE} enabled=$isEnabled clickable=$isClickable longClickable=$isLongClickable")
+                Unit
             }
         }
 
@@ -491,7 +489,7 @@ internal class ElevatePlayerPanel(
         if (!fragment.isAdded || vm.state.instance != importInstance) return false
         val before = ElevateHostAccess.capturePlaybackIntent(fragment)
         val projected = ElevateSubtitleHook.tryImport(fragment, rows)
-        SubtitleDiagnostics.log("PANEL_IMPORT", "instance=$importInstance id=${SubtitleDiagnostics.key(sub.url)} count=${rows.size} handled=$projected")
+
         val imported = projected || run {
             // Guard the host observer before the native fallback publishes its list.
             onManualSubtitle(importInstance, sub)
@@ -1090,7 +1088,6 @@ internal class ElevatePlayerPanel(
     }
 
     fun onTracksChanged() {
-        ElevateAudioSelectionTrace.tracks(fragment.playerView?.player, vm.state.instance)
         updateAvailableTabs()
         fallbackFromHiddenTab()
         if (tab == Tab.AUDIO && overlay.isShown) renderTracks()
@@ -1212,7 +1209,6 @@ internal class ElevatePlayerPanel(
     }
 
     fun detach() {
-        ElevateAudioSelectionTrace.boundary(fragment.playerView?.player, "PANEL_DETACH")
         restoreNativeSpeedup?.invoke()
         restoreNativeSpeedup = null
         ElevateJavaAllocationProfile.traceHook("ElevatePlayerPanel", "DETACH", fragment.activity, fragment)
@@ -1509,7 +1505,6 @@ internal class ElevatePlayerPanel(
                     val loadLink = ElevateHostAccess.loadLink
                     if (link != currentLink()) EmbeddedSubtitleController.beforeSourceChange(fragment, link)
                     try {
-                        ElevateAudioSelectionTrace.boundary(fragment.playerView?.player, "SOURCE_REQUEST")
                         loadLink.invoke(fragment, link, true)
                     } finally {
                         EmbeddedSubtitleController.afterSourceChange(fragment)
@@ -1580,15 +1575,11 @@ internal class ElevatePlayerPanel(
                 ).joinToString(" • ")
                 items += Row(label, {
                     val media = fragment.playerView?.player
-                    val attempt = ElevateAudioSelectionTrace.request(media, vm.state.instance, index + 1, item)
-                    var applied = false
                     try {
                         if (trackInstance == vm.state.instance)
-                            applied = ElevateManualAudioTracks.select(snapshot, media, item)
+                            ElevateManualAudioTracks.select(snapshot, media, item)
                     } catch (e: Exception) {
                         android.util.Log.w("ElevateAudioSelection", "Could not apply audio track", e)
-                    } finally {
-                        ElevateAudioSelectionTrace.after(attempt, media, applied)
                     }
                     renderTracks()
                 }, selected = item.selected)
@@ -1605,8 +1596,7 @@ internal class ElevatePlayerPanel(
                     else index.toString()
                 items += Row(title, {
                     if (width > 0 && height > 0) {
-                        ElevateAudioSelectionTrace.note(fragment.playerView?.player,
-                            "VIDEO_REQUEST", "height=$height width=$width")
+                        Unit
                         fragment.player.setMaxVideoSize(width, height, item.id)
                         chosenVideo = item
                         renderTracks()
@@ -1628,15 +1618,13 @@ internal class ElevatePlayerPanel(
             return
         }
         val before = ElevateHostAccess.capturePlaybackIntent(fragment)
-        SubtitleDiagnostics.log("PANEL_SELECT", "instance=${vm.state.instance} " + SubtitleDiagnostics.sub(sub) +
-            " previous=${SubtitleDiagnostics.key(fragment.player.getCurrentPreferredSubtitle()?.url)}")
+
         onManualSubtitle(vm.state.instance, sub)
         pendingSubtitleUrl = sub?.url
         pendingSubtitleInstance = vm.state.instance
         runCatching {
             val requiresReload = ElevateSubtitleHook.needsReload(fragment, sub, "manual") == true
-            SubtitleDiagnostics.log("PANEL_SELECT_RESULT", "id=${SubtitleDiagnostics.key(sub?.url)} reload=$requiresReload " +
-                "preferred=${SubtitleDiagnostics.key(fragment.player.getCurrentPreferredSubtitle()?.url)}")
+
             if (requiresReload) {
                 currentLink()?.let { link ->
                     ElevateHostAccess.loadLink.invoke(fragment, link, true)
@@ -1714,12 +1702,7 @@ internal class ElevatePlayerPanel(
             val entry = if (refreshHook != null && ElevateSubtitleTranslation.canTranslate(ctx, sub, fragment.playerView?.player))
                 ElevateSubtitleLoader.entryFor(sub) else null
             val refreshable = entry != null
-            SubtitleDiagnostics.changed("PANEL_OPTION", "${System.identityHashCode(fragment)}:${SubtitleDiagnostics.key(sub.url)}",
-                SubtitleDiagnostics.sub(sub) + " position=$number selected=$selected group=$selectedGroup " +
-                    "visibleSelection=${SubtitleDiagnostics.key(current)} preferred=${SubtitleDiagnostics.key(fragment.player.getCurrentPreferredSubtitle()?.url)} " +
-                    "pending=${SubtitleDiagnostics.key(pendingSubtitleUrl)} hook=${refreshHook != null} entry=${entry != null} refreshable=$refreshable" +
-                    " provider=${ElevateSubtitleCacheHook.onlineInfo(ctx, sub.url)?.provider ?: "-"}" +
-                    " rank=${SubtitleLanguageNormalizer.subtitlePriority(sub, ranks, tracks)}")
+
             Row(label, { setSubtitle(sub) },
                 if (refreshable) ({ button: ImageButton ->
                     val accepted = ElevateSubtitleHook.active()?.refreshSelected(retranslate = false, button = button, expectedUrl = sub.url)

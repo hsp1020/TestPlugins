@@ -26,7 +26,7 @@ internal class UpscalingAssets(private val resources: Resources) {
         val id = resources.getIdentifier(name, "raw", "com.example")
         require(id != 0) { "Missing $name" }
         resources.openRawResource(id).bufferedReader().use { it.readText() }.also {
-            Log.i("ElevateUpscaling", "SHADER_ASSET_OK name=$name bytes=${it.length}")
+            Unit
         }
     }
     fun lut(asset: UpscalingPlan.StaticTexture): ByteBuffer {
@@ -51,10 +51,10 @@ internal class UpscalingEffect(
     private val onFirstFrame: (UpscalingSize) -> Unit,
 ) : GlEffect {
     override fun toGlShaderProgram(context: Context, useHdr: Boolean): GlShaderProgram {
-        Log.i("ElevateUpscaling", "Creating GL shader program: ${choice.method}/${choice.mode}/${choice.quality}")
+
         return try {
             Program(assets, choice, generation, display, useHdr, status, onFirstFrame).also {
-                Log.i("ElevateUpscaling", "Created GL shader program")
+                Unit
             }
         } catch (failure: LinkageError) {
             Log.e("ElevateUpscaling", "GL program linkage failure", failure)
@@ -109,11 +109,11 @@ internal class UpscalingEffect(
             input = UpscalingSize(inputWidth, inputHeight)
             configuredDisplay = display()
             resultSize = input
-            Log.i(TAG, "Configure shader: ${input.width}x${input.height}, display=${configuredDisplay.width}x${configuredDisplay.height}")
+
             try {
-                Log.i(TAG, "GL_CAPABILITIES version=${GLES20.glGetString(GLES20.GL_VERSION)} renderer=${GLES20.glGetString(GLES20.GL_RENDERER)}")
+
                 if (copy == null) copy = GlProgram(COPY_VERTEX, COPY_FRAGMENT).also(::setQuad)
-                Log.i(TAG, "COPY_SHADER_OK")
+                Unit
                 if (hdr || !isGles3()) {
                     status(if (hdr) "HDR bypass" else "GLES3 unavailable")
                     return Size(inputWidth, inputHeight)
@@ -237,7 +237,7 @@ internal class UpscalingEffect(
                 GLES30.glTexImage2D(GLES20.GL_TEXTURE_2D, 0, GLES30.GL_RGBA16F, asset.size.width, asset.size.height,
                     0, GLES20.GL_RGBA, GLES20.GL_FLOAT, assets.lut(asset))
                 GlUtil.checkGlError()
-                Log.i(TAG, "LUT_OK asset=${asset.asset} size=${asset.size}")
+                Unit
             }
             if (optimized && optimizedCopy) ensureSingleCopy()
             val floatIntermediates = choice.method !in setOf(UpscalingMethod.EWA, UpscalingMethod.SGSR, UpscalingMethod.BICUBIC)
@@ -252,7 +252,7 @@ internal class UpscalingEffect(
             val canMrt = drawBuffers >= 2 && max[0] >= 2
             if (optimized && choice.method == UpscalingMethod.RAVU && candidate.passes.isNotEmpty())
                 require(gather) { "RAVU gather requires GLES 3.1" }
-            if (optimized && choice.method == UpscalingMethod.SGSR && !gather) Log.i(TAG, "SGSR_GATHER_FALLBACK reason=GLES31_unavailable")
+            if (optimized && choice.method == UpscalingMethod.SGSR && !gather) Unit
 
             val passes = candidate.passes
             fun targetFor(index: Int, pass: UpscalingPlan.Pass): Target {
@@ -296,7 +296,7 @@ internal class UpscalingEffect(
                 require(candidateShaders == 1) { "Optimized shader not applicable" }
             resultTexture = if (candidate.resultSlot >= 0) active.getValue(candidate.resultSlot).texture else -1
             resultSize = candidate.resultSize
-            Log.i(TAG, "SHADER_PLAN_OK generation=$generation method=${choice.method} optimized=$optimized passes=${programs.size} originalPasses=${candidate.passes.size} result=${candidate.resultSize}")
+
 
         }
 
@@ -350,7 +350,7 @@ internal class UpscalingEffect(
                     firstFrame = false
                     if (current != null && current.passes.isNotEmpty()) {
                         status("Active")
-                        Log.i(TAG, "First processed frame: ${choice.method}/${choice.mode}/${choice.quality}")
+                        Unit
                     }
                     onFirstFrame(configuredDisplay)
                 }

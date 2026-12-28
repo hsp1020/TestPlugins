@@ -48,7 +48,7 @@ internal object ElevateHostAccess {
                 if (!clearMp4Track(table)) return@readEmbeddedIndex indexReject(track, "stage=mp4 reason=encrypted-or-transformed-track")
                 Mp4Text.snapshot(table) { reason -> indexReject(track, "stage=mp4 reason=$reason") }
                     ?.also {
-                        SubtitleDiagnostics.log("MP4_INDEX", "track=$track mime=${it.codec} samples=${it.count}")
+                        Unit
                     }
             } else snapshotMatroska(extractor, track)
         }
@@ -86,7 +86,7 @@ internal object ElevateHostAccess {
     // Timestamp-only automatic sync shares the reader but does not emit extraction diagnostics.
     private fun indexReject(track: Int?, reason: String): Nothing? {
         if (track != null) runCatching {
-            SubtitleDiagnostics.log("MKV_INDEX_REJECT", "track=$track $reason")
+            Unit
         }
         return null
     }
@@ -113,22 +113,11 @@ internal object ElevateHostAccess {
         return snapshot.getOrElse {
             if (it is IndexPending) throw it
             if (track != null) runCatching {
-                SubtitleDiagnostics.log("MKV_INDEX_REJECT",
-                    "track=$track stage=reader " + SubtitleDiagnostics.failure(it))
+                Unit
             }
             null
         }
     }
-
-    // Diagnostics only: use an existing host Cronet engine; never create or
-    // shut down an engine, change the playback datasource, or log a signed URL.
-    internal fun cronetConnection(url: java.net.URL): java.net.HttpURLConnection? = runCatching {
-        val engine = field(com.lagradost.cloudstream3.ui.player.CS3IPlayer::class.java, "cronetEngine")
-            ?.get(null) ?: return@runCatching null
-        val type = Class.forName("org.chromium.net.CronetEngine", false, engine.javaClass.classLoader)
-        type.getMethod("openConnection", java.net.URL::class.java).invoke(engine, url)
-            as? java.net.HttpURLConnection
-    }.getOrNull()
 
     // CloudStream builds CacheDataSource with its default URI key and no custom
     // cache-key factory. Only read complete existing spans; never lock a hole,
@@ -140,7 +129,7 @@ internal object ElevateHostAccess {
     fun cachedMkvRanges(location: String, ranges: List<LongRange>): List<ByteArray?> {
         if (ranges.isEmpty()) return emptyList()
         fun miss(reason: String): List<ByteArray?> {
-            if (ranges.size > 1) SubtitleDiagnostics.log("MKV_CACHE", "reason=$reason ranges=${ranges.size}")
+            if (ranges.size > 1) Unit
             return List(ranges.size) { null }
         }
         val cacheField = mkvCacheField ?: return miss("field")
@@ -182,7 +171,7 @@ internal object ElevateHostAccess {
                 bytes
             }.getOrNull()
         }.also { results ->
-            if (ranges.size > 1 && results.all { it == null }) SubtitleDiagnostics.log("MKV_CACHE", "reason=uncovered spans=${spans.size}")
+            if (ranges.size > 1 && results.all { it == null }) Unit
         }
     }
 
@@ -392,7 +381,7 @@ internal object ElevateHostAccess {
                 projected = next
                 snapshot.set(host, next)
                 if (previousId != null && previousId != id)
-                    SubtitleDiagnostics.log("PROJECT_REBIND", "id=${SubtitleDiagnostics.key(track.url)}")
+                    Unit
             }
             target.player.getCurrentPreferredSubtitle()?.url == track.url
         }.getOrDefault(false)
@@ -447,8 +436,7 @@ internal object ElevateHostAccess {
                     params.overrides[group.mediaTrackGroup]?.trackIndices == listOf(index)
             }.getOrDefault(false)
         val reload = if (skip) false else setSubtitles.invoke(player, sub, false) as? Boolean
-        SubtitleDiagnostics.log("HOST_SELECT", "reason=$reason player=${System.identityHashCode(media)} " +
-            "id=${SubtitleDiagnostics.key(sub?.url)} skipped=$skip reload=$reload")
+
         return reload
     }
 
@@ -471,7 +459,7 @@ internal object ElevateHostAccess {
         if (player === before.player || player.playWhenReady == before.playWhenReady) return
         runCatching {
             player.playWhenReady = before.playWhenReady
-            SubtitleDiagnostics.log("RELOAD_PLAYBACK_RESTORED", "playWhenReady=${before.playWhenReady} state=${player.playbackState}")
+            Unit
         }.onFailure {
             android.util.Log.w("ElevatePlayback", "Playback intent restore failed", it)
         }

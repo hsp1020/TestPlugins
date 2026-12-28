@@ -92,7 +92,7 @@ internal class UpscalingBridge(
                     field to resources.getIdentifier(field.name, "raw", "com.example").also { require(it != 0) }
                 }
                 ids.forEach { (field, id) -> field.setInt(null, id) }
-                Log.i(TAG, "RESOURCES_OK count=${ids.size}")
+
                 true
             }.getOrElse { Log.w(TAG, "Effect resource binding failed", it); false }
         }
@@ -125,20 +125,19 @@ internal class UpscalingBridge(
     @Volatile private var effectGeneration = 0L
     private data class EffectStatus(val generation: Long, val value: String)
     private val effectStatus = AtomicReference(EffectStatus(0L, "Preparing"))
-    private var loggedInputAttempt = false
-    private var loggedInputAccepted = false
+    private var startupWatchdogStarted = false
     private val looper = player.playbackLooper
     private val handler = Handler(looper)
 
     private fun updateStatus(value: String) {
         if (state.getAndSet(value) != value) {
-            Log.i(TAG, "STATUS $value")
+            Unit
             appHandler.post { if (live.get()) onStatusChanged() }
         }
     }
 
     fun install(): Boolean {
-        Log.i(TAG, "INSTALL_START method=${requested.get().method} mode=${requested.get().mode} quality=${requested.get().quality} display=${outputSize.get()} runtime=${MediaLibraryInfo::class.java.getField("VERSION").get(null)}")
+
         fun skip(reason: String): Boolean {
             updateStatus(reason)
             Log.w(TAG, "INSTALL_SKIP reason=$reason")
@@ -155,7 +154,7 @@ internal class UpscalingBridge(
         val hw = (0 until player.rendererCount).map { player.getRenderer(it) }
             .firstOrNull { it.javaClass == MediaCodecVideoRenderer::class.java } as? MediaCodecVideoRenderer
             ?: return skip("Hardware renderer unavailable")
-        Log.i(TAG, "RENDERER_OK ${hw.javaClass.name}")
+
         if (!bindSymbols(resources)) return skip("Effect resources unavailable")
         val sink = MediaCodecVideoRenderer::class.java.getDeclaredField("videoSink").apply { isAccessible = true }
         val timing = MediaCodecVideoRenderer::class.java.getDeclaredField("videoFrameReleaseControl").apply { isAccessible = true }
@@ -171,7 +170,7 @@ internal class UpscalingBridge(
         val nativePending = MediaCodecVideoRenderer::class.java.getDeclaredField("pendingVideoSinkInputStreamChange").apply { isAccessible = true }
         val nativeCodec = MediaCodecRenderer::class.java.getDeclaredField("codec").apply { isAccessible = true }
         val processedAtStart = MediaCodecRenderer::class.java.getDeclaredField("experimentalEnableProcessedStreamChangedAtStart").apply { isAccessible = true }
-        Log.i(TAG, "REFLECTION_OK")
+
         val clock = player.clock
         player.createMessage { _, _ ->
             var graph: PlaybackVideoGraphWrapper? = null
@@ -195,29 +194,22 @@ internal class UpscalingBridge(
                     override fun getApplicationContext(): Context = this
                 }
                 val scopedFactory = VideoFrameProcessor.Factory { _, debug, color, auto, executor, listener ->
-                    Log.i(TAG, "Creating Media3 frame processor")
+                    Unit
                     // Media3 submits GL work as Futures and catches Exception, but a LinkageError
                     // in any submitted task is otherwise silent. Use the supported executor API
                     // to make such a failure visible and route it to the normal player fallback.
                     val reported = AtomicBoolean(false)
-                    val outputLogged = AtomicBoolean(false)
                     val tracedListener = Proxy.newProxyInstance(VideoFrameProcessor.Listener::class.java.classLoader,
                         arrayOf(VideoFrameProcessor.Listener::class.java)) trace@{ _, method, args ->
                         when (method.name) {
                             "onInputStreamRegistered" -> {
-                                Log.i(TAG, "PROCESSOR_INPUT_REGISTERED")
+
                                 // SingleInputVideoGraph intentionally inherits this no-op default.
                                 // Its host DEX desugars the interface; reflective dispatch of the
                                 // non-overridden default raises AbstractMethodError. Observe only.
                                 return@trace null
                             }
-                            "onOutputSizeChanged" -> Log.i(TAG, "PROCESSOR_OUTPUT_SIZE ${args?.getOrNull(0)}x${args?.getOrNull(1)}")
-                            "onOutputFrameAvailableForRendering" -> {
-                                if (outputLogged.compareAndSet(false, true)) Log.i(TAG, "PROCESSOR_FIRST_OUTPUT")
-
-                            }
                             "onError" -> Log.e(TAG, "PROCESSOR_ERROR", args?.getOrNull(0) as? Throwable)
-                            "onEnded" -> Log.i(TAG, "PROCESSOR_ENDED")
                         }
                         try { if (args.isNullOrEmpty()) method.invoke(listener) else method.invoke(listener, *args) }
                         catch (failure: InvocationTargetException) { throw failure.targetException }
@@ -251,7 +243,7 @@ internal class UpscalingBridge(
                             .setSdrWorkingColorSpace(DefaultVideoFrameProcessor.WORKING_COLOR_SPACE_ORIGINAL)
                             .setExecutorService(worker)
                             .build()
-                        factory.create(resourceContext, debug, color, auto, executor, tracedListener).also { Log.i(TAG, "PROCESSOR_CREATED") }
+                        factory.create(resourceContext, debug, color, auto, executor, tracedListener)
                     } catch (failure: Throwable) {
                         worker.shutdown()
                         throw failure
@@ -265,7 +257,7 @@ internal class UpscalingBridge(
                 graph = wrapper
                 wrapper.setTotalVideoInputCount(1)
                 val delegated = wrapper.getSink(0)
-                Log.i(TAG, "GRAPH_CREATED")
+
                 proxy = Proxy.newProxyInstance(VideoSink::class.java.classLoader, arrayOf(VideoSink::class.java)) { self, method, args ->
                     when (method.name) {
                         "equals" -> return@newProxyInstance self === args?.getOrNull(0)
@@ -310,7 +302,7 @@ internal class UpscalingBridge(
                                             runCatching { wrapper.release() }.onFailure { Log.w(TAG, "Native bypass graph cleanup failed", it) }
                                             processingExecutor?.shutdown()
                                             updateStatus(reason)
-                                            Log.i(TAG, "NATIVE_BYPASS_BEFORE_CODEC reason=$reason")
+
                                             return@newProxyInstance true
                                         }
                                     }
@@ -325,20 +317,20 @@ internal class UpscalingBridge(
                             }
                             if (format != null && format.width > 0 && format.height > 0)
                                 selectedInput = UpscalingSize(format.width, format.height)
-                            Log.i(TAG, "${method.name}: ${format?.width}x${format?.height} sourceFps=${format?.frameRate}")
+                            Unit
                         }
                         "setOutputSurfaceInfo" -> {
                             (args?.getOrNull(1) as? Size)?.let {
                                 if (it.width > 0 && it.height > 0) {
                                     val next = UpscalingSize(it.width, it.height)
-                                    if (outputSize.getAndSet(next) != next) Log.i(TAG, "Output surface: ${next.width}x${next.height}")
+                                    outputSize.set(next)
                                 }
                             }
                             // React only to the native surface size event; no per-frame polling.
                             queueUpdate()
                         }
                         "release" -> {
-                            Log.i(TAG, "SINK_RELEASE")
+
                             appHandler.removeCallbacks(startupWatchdog)
                             live.set(false)
                             installed.set(false)
@@ -346,15 +338,11 @@ internal class UpscalingBridge(
                             renderer = null
                         }
                     }
-                    if (method.name == "handleInputFrame" && !loggedInputAttempt) {
-                        Log.i(TAG, "DECODER_FIRST_BUFFER_START")
+                    if (method.name == "handleInputFrame" && !startupWatchdogStarted) {
                         appHandler.postDelayed(startupWatchdog, 15000L)
                     }
                     try {
                         val result = if (args.isNullOrEmpty()) method.invoke(delegated) else method.invoke(delegated, *args)
-                        when (method.name) {
-                            "initialize", "onInputStreamChanged", "getInputSurface", "setOutputSurfaceInfo", "release" -> Log.i(TAG, "SINK_${method.name}_OK")
-                        }
                         if (method.name == "onInputStreamChanged") {
                             // Only report a real decoded size transition, not the initial stream.
                             // Media3 supplies the cropped/rotation-adjusted input format here.
@@ -370,16 +358,7 @@ internal class UpscalingBridge(
                                 }
                             }
                         }
-                        if (method.name == "handleInputFrame") {
-                            if (!loggedInputAttempt) {
-                                loggedInputAttempt = true
-                                Log.i(TAG, "First decoder buffer offered: result=$result")
-                            }
-                            if (result == true && !loggedInputAccepted) {
-                                loggedInputAccepted = true
-                                Log.i(TAG, "First decoder buffer accepted by graph")
-                            }
-                        }
+                        if (method.name == "handleInputFrame") startupWatchdogStarted = true
                         result
                     } catch (failure: InvocationTargetException) {
                         Log.e(TAG, "SINK_${method.name}_ERROR", failure.targetException)
@@ -392,7 +371,7 @@ internal class UpscalingBridge(
                 applyEffect(force = true)
                 installed.set(true)
                 updateStatus("Waiting for video")
-                Log.i(TAG, "VideoSink attached")
+                Unit
             } catch (failure: Exception) {
                 if (proxy != null && runCatching { sink.get(hw) === proxy }.getOrDefault(false)) runCatching {
                     videoEffects.set(hw, null)
@@ -476,10 +455,10 @@ internal class UpscalingBridge(
             // the requested preset eligible and re-register it then.
             lastTarget = target
             publishSelectionStatus(noOp)
-            Log.i(TAG, "EFFECT_REUSE_PASS_THROUGH method=${choice.method} input=$input display=$display")
+
             return
         }
-        Log.i(TAG, "EFFECT_APPLY method=${choice.method} mode=${choice.mode} quality=${choice.quality} target=$target initial=$force")
+
         val generation = ++effectGeneration
         effectStatus.set(EffectStatus(generation, "Preparing"))
         firstFrameSeen = false
@@ -515,7 +494,7 @@ internal class UpscalingBridge(
         appHandler.removeCallbacks(startupWatchdog)
         // Renderer owns and releases the graph. Re-registering effects while an
         // input is still being configured can deadlock the playback thread.
-        Log.i(TAG, "BRIDGE_STOP without effect re-registration")
+        Unit
     }
 }
 

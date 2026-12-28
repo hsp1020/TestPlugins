@@ -287,13 +287,13 @@ internal class ElevatePanelImports(
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: SubtitleArchiveResolver.RejectedArchive) {
-                    SubtitleDiagnostics.log("LOCAL_IMPORT_ERROR", "reason=${e.reason}")
+
                     if (active()) CommonActivity.showToast(player.activity, e.notice, Toast.LENGTH_SHORT)
                 } catch (e: SubtitleArchiveResolver.SizeLimit) {
-                    SubtitleDiagnostics.log("LOCAL_IMPORT_ERROR", "reason=resource_limit")
+
                     if (active()) CommonActivity.showToast(player.activity, "Insufficient storage or memory for subtitle", Toast.LENGTH_SHORT)
                 } catch (e: Exception) {
-                    SubtitleDiagnostics.log("LOCAL_IMPORT_ERROR", "type=${e.javaClass.simpleName}")
+
                     empty()
                 } finally {
                     withContext(NonCancellable + Dispatchers.IO) { staging?.deleteRecursively() }
@@ -319,7 +319,7 @@ internal class ElevatePanelImports(
                     OnlineSubtitleResolver.resolve(ctx,item)
                     return@withContext OnlineSubtitleResolver.register(ctx,key,listOf(item))
                 } catch(e: CancellationException) { throw e }
-                catch(e: Exception) { SubtitleDiagnostics.log("ONLINE_MANUAL_ERROR","type=${e.javaClass.simpleName}");return@withContext emptyList() }
+                catch(e: Exception) { Unit;return@withContext emptyList() }
             }
             val resource = provider.resource(entry).getOrNull() ?: return@withContext emptyList()
             resource.getSubtitles().map {

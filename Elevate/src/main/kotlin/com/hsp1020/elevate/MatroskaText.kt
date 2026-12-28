@@ -423,8 +423,7 @@ internal class MatroskaText(
                     val c = plan(ranges, ordered, 256 * 1024L, 1024 * 1024, 8 * 1024 * 1024L)
                     val d = plan(ranges, ordered, 512 * 1024L, 2 * 1024 * 1024, 32 * 1024 * 1024L)
                     val e = plan(ranges, ordered, 1024 * 1024L, 4 * 1024 * 1024, 64 * 1024 * 1024L)
-                    SubtitleDiagnostics.log("RANGE_FILM_PLAN",
-                        "reader=${System.identityHashCode(this@HttpRanges)} input=${ordered.size} calls:bytes base=${summary(spans)} a=${summary(a)} b=${summary(b)} c=${summary(c)} d=${summary(d)} e=${summary(e)}")
+                    Unit
                 }
                 var group = ArrayList<Span>()
                 var groupBytes = 0L
@@ -523,15 +522,7 @@ internal class MatroskaText(
                 results.close()
             } finally {
                 backoff()
-                SubtitleDiagnostics.log("MKV_RANGES", "reader=${System.identityHashCode(this@HttpRanges)} " +
-                    "ms=${now() - started} cacheMs=$cacheMs hits=${ranges.size - missing.size}/${ranges.size} " +
-                    "batch=$batch limit=$limit peak=${stats.peak} calls=${stats.requests} extra=${stats.followUps} " +
-                    "fallbacks=${stats.fallbacks} first=${stats.firstReason.get() ?: "-"} " +
-                    "payloadBytes=${stats.payload} busy=${stats.busy} timeouts=${stats.timeouts} maxMs=${stats.slowest} " +
-                    "completed=$completed resumeHits=${stats.resumeHits} retained=${memoSummary()} " +
-                    "redirects=${stats.redirects} redirectCalls=${stats.redirectCalls} redirectMs=${stats.redirectMs} directCalls=${stats.directCalls} directFallbacks=${stats.directFallbacks} " +
-                    "original429=${stats.original429} original503=${stats.original503} direct429=${stats.direct429} direct503=${stats.direct503} " +
-                    "retries=${stats.retries} recovered=${stats.recovered} exhausted=${stats.exhausted}")
+                Unit
             }
         }
 
@@ -612,12 +603,7 @@ internal class MatroskaText(
                                         (it.startsWith("bytes */") && it.substringAfter('/').toLongOrNull() != null))
                                         it else "invalid"
                                 } ?: "missing"
-                                SubtitleDiagnostics.log("MKV_HTTP_REJECT",
-                                    "reader=${System.identityHashCode(this@HttpRanges)} status=${response.code} " +
-                                        "ranges=${group.size} requested=${group.firstOrNull()} " +
-                                        "contentRange=$range ifRange=${req.header("If-Range") != null} " +
-                                        "etagPresent=${response.header("ETag") != null} " +
-                                        SubtitleDiagnostics.failure(error))
+                                Unit
                             }
                         }
                     }
@@ -939,8 +925,7 @@ internal class MatroskaText(
             require(out.length <= MAX)
         }
         require(count > 0) { "no-valid-text-cues" }
-        SubtitleDiagnostics.log("MKV_TEXT", "track=$track cues=$count/${points.size} tails=$tails " +
-            "clusterCacheMs=$headerMs clusters=${clusters.size} blocksBytes=$payload")
+
         return out.toString().toByteArray().also { require(it.size in 1..MAX) { "no-valid-text-cues" } }
     }
 }

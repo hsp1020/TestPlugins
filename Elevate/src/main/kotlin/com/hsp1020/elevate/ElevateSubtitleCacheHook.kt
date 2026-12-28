@@ -137,8 +137,7 @@ internal object ElevateSubtitleCacheHook {
                                     if (!seen.add(row.url)) continue
                                     val prior = existing[row.url]
                                     val changed = prior != null && changedLocalRow(prior, row)
-                                    if (isEmbedded(row.url)) SubtitleDiagnostics.log("DL_RESTORE_ROW",
-                                        "episode=$key direct=true output=${prior == null || prior == row || changed} changed=$changed old=[${SubtitleDiagnostics.dlRow(prior)}] new=[${SubtitleDiagnostics.dlRow(row)}]")
+                                    if (isEmbedded(row.url)) Unit
                                     if (changed && prior != null) captured.subtitleCache.remove(prior)
                                     if (prior == null || changed) captured.subtitleCache.add(row)
                                     if (prior == null || prior == row || changed) output(row)
@@ -147,14 +146,13 @@ internal object ElevateSubtitleCacheHook {
                         } else for (row in rows) {
                             ensureActive()
                             if (!seen.add(row.url)) continue
-                            if (isEmbedded(row.url)) SubtitleDiagnostics.log("DL_RESTORE_ROW",
-                                "episode=$key direct=false ${SubtitleDiagnostics.dlRow(row)}")
+                            if (isEmbedded(row.url)) Unit
                             subtitleCallback(newSubtitleFile(row.originalName, row.url) { headers = row.headers })
                         }
                     }
                     if (!isCasting) {
                         val rows = registered(ctx, key)
-                        SubtitleDiagnostics.log("DL_RESTORE", "episode=$key rows=${rows.size} embedded=${rows.count { isEmbedded(it.url) }} captured=${captured != null} output=${output != null}")
+
                         publish(if(gen.page==null) rows else rows.filterNot { isOnline(it.url) })
                         if (gen.page == null && OnlineSubtitleResolver.enabled(ctx)) {
                             val resolved=SourcePickerPresentationHook.mediaForDownload(ep)
@@ -180,11 +178,11 @@ internal object ElevateSubtitleCacheHook {
                         }
                     }
                 } catch (e: CancellationException) {
-                    SubtitleDiagnostics.log("DL_RESTORE_CANCEL", "provider=${source.name}")
+
                     throw e
                 }
                 catch (e: Exception) {
-                    SubtitleDiagnostics.log("DL_RESTORE_ERROR", "provider=${source.name} type=${e.javaClass.simpleName}")
+                    Unit
                 }
             }
             source.loadLinks(data, isCasting, subtitleCallback, callback)
@@ -199,15 +197,14 @@ internal object ElevateSubtitleCacheHook {
         val current = cache(key)
         if (current == null) {
             for (row in rows) if (isEmbedded(row.url))
-                SubtitleDiagnostics.log("DL_RAM", "episode=$key action=NO_CACHE ${SubtitleDiagnostics.dlRow(row)}")
+                Unit
             return
         }
         synchronized(current) {
             val existing = current.subtitleCache.associateBy { it.url }.toMutableMap()
             for (row in rows) {
                 val prior = existing[row.url]
-                if (isEmbedded(row.url)) SubtitleDiagnostics.log("DL_RAM",
-                    "episode=$key saturated=${current.saturated} size=${current.subtitleCache.size} action=${if (prior == null) "ADD" else if (changedLocalRow(prior, row)) "REPLACE" else "KEEP"} old=[${SubtitleDiagnostics.dlRow(prior)}] new=[${SubtitleDiagnostics.dlRow(row)}]")
+                if (isEmbedded(row.url)) Unit
                 if (prior == null) {
                     current.subtitleCache.add(row)
                     existing[row.url] = row
@@ -295,7 +292,7 @@ internal object ElevateSubtitleCacheHook {
             it.episode?.let { ep -> it.localEpisode?.let { local -> ep-local } }) }
             .mapNotNull { OnlineSubtitleResolver.cachedSibling(ctx,it,scope) }.toList()
         val rows = candidates.map { bindOnline(ctx,key,it) }
-        SubtitleDiagnostics.log("ONLINE_PACK_RESTORE","episode=${scope.episode} matches=${rows.size}")
+
         return (direct+rows).distinctBy { it.url }
     }
 
@@ -321,8 +318,7 @@ internal object ElevateSubtitleCacheHook {
             .put("lang", track.languageCode).put(key.toString(), true)
         index(ctx).edit().putString(name, meta.toString()).apply()
         val row = track.copy(url = LOCAL + name, origin = SubtitleOrigin.URL)
-        if (isEmbedded(row.url)) SubtitleDiagnostics.log("DL_INDEX_WRITE",
-            "episode=$key extension=${meta.optString("extension")} ${SubtitleDiagnostics.dlRow(row)}")
+        if (isEmbedded(row.url)) Unit
         addToCache(key, listOf(row))
         return row
     }
@@ -337,14 +333,14 @@ internal object ElevateSubtitleCacheHook {
     @Synchronized
     fun bindEmbedded(ctx: Context, key: Pair<String, Int>, hash: String, extension: String, track: SubtitleData) {
         if (!embeddedEnabled(ctx) || EmbeddedTextSession.cachedFile(ctx, hash, extension) == null) {
-            SubtitleDiagnostics.log("DL_BIND_SKIP", "episode=$key enabled=${embeddedEnabled(ctx)} extension=$extension hash=${hash.take(12)} reason=DISABLED_OR_FILE_MISSING")
+            Unit
             return
         }
         // The host downloader chooses only srt/vtt from the URL. The actual
         // cached file and HTTP payload retain the native format.
         val name = EMBEDDED + hash + ".srt"
         val meta = JSONObject(index(ctx).getString(name, null) ?: "{}").put("extension", extension)
-        SubtitleDiagnostics.log("DL_BIND_INPUT", "episode=$key alias=${SubtitleDiagnostics.key(LOCAL + name)} extension=$extension oldName=[${SubtitleDiagnostics.dlText(meta.optString("target"))}] oldSuffix=[${SubtitleDiagnostics.dlText(meta.optString("suffix"))}] ${SubtitleDiagnostics.dlRow(track)}")
+
         bindCached(ctx, key, name, track, meta)
     }
 
@@ -483,7 +479,7 @@ internal object ElevateSubtitleCacheHook {
             if (!name.startsWith(EMBEDDED)) continue
             val meta = runCatching { JSONObject(raw as String) }.getOrNull()
             if (meta == null || embeddedFile(ctx, name, meta) == null) {
-                SubtitleDiagnostics.log("DL_PRUNE_INDEX", "alias=${SubtitleDiagnostics.key(LOCAL + name)} reason=${if (meta == null) "INVALID_META" else "EXPIRED_OR_MISSING"}")
+                Unit
                 edit.remove(name)
                 changed = true
             } else if (include) valid.add(LOCAL + name)
@@ -493,7 +489,7 @@ internal object ElevateSubtitleCacheHook {
         for (cache in caches) synchronized(cache) {
             cache.subtitleCache.removeAll {
                 val remove = isEmbedded(it.url) && it.url !in valid
-                if (remove) SubtitleDiagnostics.log("DL_PRUNE_RAM", "include=$include ${SubtitleDiagnostics.dlRow(it)}")
+                if (remove) Unit
                 remove
             }
         }
@@ -522,8 +518,7 @@ internal object ElevateSubtitleCacheHook {
                 if (!localPack) return@mapNotNull null
             } else if (!translate || !ElevateSubtitleTranslation.validConfig(meta.optString("config"))) return@mapNotNull null
             val row = localTrack(ctx, LOCAL + name, meta)?.copy(url = LOCAL + name, origin = SubtitleOrigin.URL)
-            if (name.startsWith(EMBEDDED)) SubtitleDiagnostics.log("DL_INDEX_READ",
-                "episode=$key alias=${SubtitleDiagnostics.key(LOCAL + name)} restored=${row != null} name=[${SubtitleDiagnostics.dlText(meta.optString("target"))}] suffix=[${SubtitleDiagnostics.dlText(meta.optString("suffix"))}] ${SubtitleDiagnostics.dlRow(row)}")
+            if (name.startsWith(EMBEDDED)) Unit
             row
         }
     }
