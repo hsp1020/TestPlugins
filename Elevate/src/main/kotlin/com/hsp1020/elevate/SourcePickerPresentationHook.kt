@@ -233,28 +233,7 @@ internal class SourcePickerPresentationHook(private val app: Application,
                         .distinctBy { it.url }
                 else emptyList()
                 val subs = baseSubs?.let { rows -> rows + supplements.filter { extra -> rows.none { it.url == extra.url } } }
-                val diag = SubtitleDiagnostics
-                val popupId = System.identityHashCode(popup)
-                diag.log("DL_POPUP_INPUT", "popup=$popupId episode=${episode?.let { it.apiName to it.id }} external=$external localize=$localize options=${popup.options.size} captured=${captured?.size} callback=${popup.callback.javaClass.name}")
-                popup.options.forEachIndexed { i, option ->
-                    diag.log("DL_POPUP_RAW", "popup=$popupId index=$i title=[${diag.dlText(option.asString(ctx))}] ${diag.dlRow(baseSubs?.getOrNull(i))}")
-                }
-                if (subs == null) captured?.forEachIndexed { i, row ->
-                    diag.log("DL_POPUP_CAPTURED", "popup=$popupId index=$i ${diag.dlRow(row)}")
-                }
-                episode?.let { ep ->
-                    val key = ep.apiName to ep.id
-                    val cache = synchronized(RepoLinkGenerator.cache) { RepoLinkGenerator.cache[key] }
-                    if (cache != null) synchronized(cache) {
-                        diag.log("DL_POPUP_CACHE", "popup=$popupId episode=$key saturated=${cache.saturated} rows=${cache.subtitleCache.size}")
-                        cache.subtitleCache.forEachIndexed { i, row ->
-                            if (ElevateSubtitleCacheHook.isLocal(row.url))
-                                diag.log("DL_POPUP_CACHE_ROW", "popup=$popupId index=$i ${diag.dlRow(row)}")
-                        }
-                    } else diag.log("DL_POPUP_CACHE", "popup=$popupId episode=$key missing=true")
-                }
                 if (subs == null) {
-                    diag.log("DL_POPUP_ROUTE", "popup=$popupId route=NATIVE_LABELS external=$external aligned=false episodeKnown=${episode != null}")
                     if (!panel && !localize) return null
                     val options = popup.options.mapIndexed { index, label ->
                         val raw = label.asString(ctx)
@@ -281,11 +260,9 @@ internal class SourcePickerPresentationHook(private val app: Application,
                         val label = if (localize) SubtitleLanguageNormalizer.localized(sub).name else null
                         (label?.let { txt(it) } ?: popup.options[index]) to index
                     }
-                    diag.log("DL_POPUP_ROUTE", "popup=$popupId route=COMMON_CHOICES external=$external episodeKnown=${episode != null} count=${options.size}")
                     SelectPopup.SelectArray(
                         popup.text, options
                     ) { originalIndex ->
-                        diag.log("DL_POPUP_SELECT", "popup=$popupId originalIndex=$originalIndex ${diag.dlRow(originalIndex?.let { subs.getOrNull(it) })}")
                         val subtitle = originalIndex?.let(subs::getOrNull)
                         val label = fileChoices.firstOrNull { it.originalIndex == originalIndex }?.title
                         val target = if (external && ElevateFeaturePrefs.enabled(ctx, ElevateFeature.EXTERNAL_DOWNLOADS))

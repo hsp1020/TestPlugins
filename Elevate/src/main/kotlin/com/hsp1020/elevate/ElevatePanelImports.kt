@@ -252,7 +252,7 @@ internal class ElevatePanelImports(
                         }.getOrNull() ?: uri.lastPathSegment ?: uri.toString()
                         val mime = runCatching { resolver.getType(uri) }.getOrNull()
                         resolver.openInputStream(uri)?.let {
-                            LocalSubtitleImport.prepare(it, display, mime, work, SubtitleDiagnostics::log)
+                            LocalSubtitleImport.prepare(it, display, mime, work)
                         }
                     }
                     if (!active()) return@launch
