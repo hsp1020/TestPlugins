@@ -246,7 +246,7 @@ class StremioCPlugin : Plugin() {
         val url = stremioManifestUrl(source)
         stremioReadManifest(prefs, source, requireFresh = true)?.let { return it }
         return runSuspendCatching {
-            val response = StremioC.customSession.get(url, timeout = 15L)
+            val response = StremioC.customSession.get(url, timeout = 20L)
             if (response.code !in 200..299) return@runSuspendCatching null
             val raw = response.text
             val parsed = JSONObject(raw)

@@ -1980,7 +1980,7 @@ open class StremioC(
             return cachedManifest
         }
         val manifestResponse = runSuspendCatching {
-            customSession.get(currentUrl, timeout = 15L)
+            customSession.get(currentUrl, timeout = 20L)
         }.getOrNull()
         val resText = manifestResponse?.takeIf { it.code in 200..299 }?.text
 
