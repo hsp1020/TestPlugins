@@ -117,12 +117,20 @@ internal object ElevatePlaybackHttpDiagnostics {
         }
     }
 
+    // Older compile-only Cronet places these methods on ExperimentalCronetEngine,
+    // while runtime implementations may expose them on CronetEngine itself.
+    private fun updateRequestListener(target: CronetEngine, add: Boolean) {
+        val name = if (add) "addRequestFinishedListener" else "removeRequestFinishedListener"
+        target.javaClass.getMethod(name, RequestFinishedInfo.Listener::class.java)
+            .apply { isAccessible = true }.invoke(target, requestListener)
+    }
+
     private fun attachEngine() {
         val current = engineField.get(null) as? CronetEngine ?: return
         if (engine.get() === current) return
-        engine.get()?.let { old -> guarded { old.removeRequestFinishedListener(requestListener) } }
+        engine.get()?.let { old -> guarded { updateRequestListener(old, false) } }
         engine = WeakReference(null)
-        current.addRequestFinishedListener(requestListener)
+        updateRequestListener(current, true)
         engine = WeakReference(current)
     }
 
@@ -197,7 +205,7 @@ internal object ElevatePlaybackHttpDiagnostics {
         val previous = active
         active = null
         detachAnalytics(previous)
-        engine.get()?.let { old -> guarded { old.removeRequestFinishedListener(requestListener) } }
+        engine.get()?.let { old -> guarded { updateRequestListener(old, false) } }
         engine.clear()
     }
 }
