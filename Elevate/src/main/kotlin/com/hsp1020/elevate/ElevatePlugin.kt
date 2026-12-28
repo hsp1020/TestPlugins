@@ -80,6 +80,7 @@ class ElevatePlugin : Plugin() {
     private var externalQueueBridge: ExternalQueueBridge? = null
     private var watchProgressReporter: ElevateWatchProgressReporter? = null
     private var playbackPositionHook: ElevatePlaybackPositionHook? = null
+    private var playbackConnectionTimeout: ElevatePlaybackConnectionTimeout? = null
     private var watchHistoryHook: ElevateWatchHistoryHook? = null
     private var enhancedRatings: ElevateEnhancedRatings? = null
     private var sourcePickerPresentation: SourcePickerPresentationHook? = null
@@ -152,6 +153,10 @@ class ElevatePlugin : Plugin() {
             stopAll()
             runCatching { ElevatePlaybackHttpDiagnostics.start() }
             app = application
+            runCatching {
+                playbackConnectionTimeout = ElevatePlaybackConnectionTimeout(application)
+                playbackConnectionTimeout?.start()
+            }
             clearRetiredUpscalingCache(application)
             try {
                 val preferences = application.getSharedPreferences(ElevateFeaturePrefs.FILE, Context.MODE_PRIVATE)
@@ -646,6 +651,8 @@ class ElevatePlugin : Plugin() {
     }
 
     private fun stopAll() {
+        runCatching { playbackConnectionTimeout?.stop() }
+        playbackConnectionTimeout = null
         runCatching { ElevatePlaybackHttpDiagnostics.stop() }
         upscaling?.stop()
         upscaling = null
