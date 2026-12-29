@@ -41,6 +41,36 @@ internal object OnlineSubtitleIcons {
         override fun setColorFilter(filter:ColorFilter?){paint.colorFilter=filter;ear?.colorFilter=filter}
         @Deprecated("Deprecated in Android") override fun getOpacity()=PixelFormat.TRANSLUCENT
     }
+    // Center the inline flag on the font's own line metrics, including descenders.
+    // Unlike ALIGN_CENTER (API 29+), this also works on older Android versions.
+    private class CenteredFlagsSpan(private val flags: Drawable) : ImageSpan(flags) {
+        private fun iconTop(paint: Paint): Float =
+            (paint.ascent() + paint.descent() - flags.bounds.height()) / 2f
+
+        override fun getSize(paint: Paint, text: CharSequence, start: Int, end: Int,
+                             fm: Paint.FontMetricsInt?): Int {
+            if (fm != null) {
+                paint.getFontMetricsInt(fm)
+                val top = iconTop(paint)
+                val iconAscent = kotlin.math.floor(top).toInt()
+                val iconDescent = kotlin.math.ceil(top + flags.bounds.height()).toInt()
+                fm.ascent = minOf(fm.ascent, iconAscent)
+                fm.descent = maxOf(fm.descent, iconDescent)
+                fm.top = minOf(fm.top, fm.ascent)
+                fm.bottom = maxOf(fm.bottom, fm.descent)
+            }
+            return flags.bounds.width()
+        }
+
+        override fun draw(canvas: Canvas, text: CharSequence, start: Int, end: Int,
+                          x: Float, top: Int, y: Int, bottom: Int, paint: Paint) {
+            canvas.save()
+            canvas.translate(x - flags.bounds.left, y + iconTop(paint) - flags.bounds.top)
+            flags.draw(canvas)
+            canvas.restore()
+        }
+    }
+
     private fun icon(ctx:Context,sdh:Boolean,ai:Boolean,color:Int, size:Int?=null):Drawable? {
         if(!sdh&&!ai)return null
         val ear=if(sdh)ContextCompat.getDrawable(ctx,R.drawable.ic_baseline_hearing_24)?.mutate()?.apply{setTint(color)}else null
@@ -62,7 +92,7 @@ internal object OnlineSubtitleIcons {
             (view.textSize*1.15f).toInt().coerceAtLeast(1)) ?: return
         val label=SpannableStringBuilder(view.text)
         label.append(" \uFFFC")
-        label.setSpan(ImageSpan(flags, ImageSpan.ALIGN_BASELINE),label.length-1,label.length,
+        label.setSpan(CenteredFlagsSpan(flags),label.length-1,label.length,
             Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
         view.text=label
     }
