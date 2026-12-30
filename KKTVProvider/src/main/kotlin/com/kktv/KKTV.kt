@@ -19,6 +19,7 @@ import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.time.format.ResolverStyle
 import javax.crypto.spec.SecretKeySpec
+import javax.crypto.spec.IvParameterSpec
 
 class KKTVProvider : MainAPI() {
     override var mainUrl = "https://www.goli.tv"
@@ -34,7 +35,51 @@ class KKTVProvider : MainAPI() {
     private val userAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
 
     private val playerReferer = "https://player.fkwdsvop.com/"
-    private val cdnHost = "scdn.mkoitr.com"
+    private val defaultCdnDomain = "mkoitr.com"
+    @Volatile private var currentCdnDomain = defaultCdnDomain
+    private val streamUrlPattern = Regex("""^https://([ksw]cdn)\.([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.com)(/bigwinsoft/(\d+)/(?:playlist|chunklist)\.m3u8\?t=(\d+)&ds=(\d+))$""")
+    private val resolvedMarker = "&kktv_resolved=1"
+
+    // The original player obtains its URL from the existing match video field.
+    private fun decodePlayerValue(value: String): String? = try {
+        if (value.length < 64 || value.length > 32768) null
+        else {
+            val iv = value.substring(0, 16)
+            val key = value.takeLast(16)
+            val encrypted = value.substring(16, value.length - 16)
+            if (iv.any { it.code > 127 } || key.any { it.code > 127 } ||
+                encrypted.length % 32 != 0 || !encrypted.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }) null
+            else {
+                val bytes = ByteArray(encrypted.length / 2) { i ->
+                    encrypted.substring(i * 2, i * 2 + 2).toInt(16).toByte()
+                }
+                val cipher = Cipher.getInstance("AES/CBC/PKCS5Padding")
+                cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(key.toByteArray(Charsets.UTF_8), "AES"),
+                    IvParameterSpec(iv.toByteArray(Charsets.UTF_8)))
+                String(cipher.doFinal(bytes), Charsets.UTF_8)
+            }
+        }
+    } catch (_: Exception) {
+        null
+    }
+
+    private fun resolveMatchStream(video: String, channel: String, timestamp: Long, seq: String): String? {
+        val html = decodePlayerValue(video) ?: return null
+        for (frame in Jsoup.parse(html).select("iframe[src]")) {
+            val src = frame.attr("src")
+            if (src.substringBefore('?') != "https://player.fkwdsvop.com/player") continue
+            val encoded = src.substringAfter('?', "").substringBefore('#').split('&')
+                .singleOrNull { it.substringBefore('=') == "v" }?.substringAfter('=', "") ?: continue
+            val value = try { URLDecoder.decode(encoded, "UTF-8") } catch (_: Exception) { continue }
+            val url = decodePlayerValue(value) ?: continue
+            val match = streamUrlPattern.matchEntire(url) ?: continue
+            if (match.groupValues[4] != channel || match.groupValues[5] != timestamp.toString() ||
+                match.groupValues[6] != seq) continue
+            currentCdnDomain = match.groupValues[2]
+            return url
+        }
+        return null
+    }
     private val matchDateFormat = DateTimeFormatter.ofPattern("uuuu-MM-dd HH:mm")
         .withResolverStyle(ResolverStyle.STRICT)
     private val matchZone = ZoneId.of("Asia/Seoul")
@@ -46,27 +91,30 @@ class KKTVProvider : MainAPI() {
             null
         }
 
-    private suspend fun selectStream(path: String): String? = coroutineScope {
-        val candidates = listOf("wcdn", "scdn", "kcdn").map { "https://$it.${cdnHost.substringAfter('.')}$path" }
+    private suspend fun probeStream(url: String): Boolean = try {
+        withTimeoutOrNull(4000L) {
+            val response = app.get(url, headers = mapOf(
+                "Referer" to playerReferer,
+                "User-Agent" to userAgent
+            ))
+            val body = response.text.trimStart()
+            response.code == 200 && body.startsWith("#EXTM3U") &&
+                (body.contains("#EXT-X-STREAM-INF:") || body.contains("#EXTINF:"))
+        } == true
+    } catch (e: CancellationException) {
+        throw e
+    } catch (_: Exception) {
+        false
+    }
+
+    private suspend fun selectStream(path: String, domain: String, preferredUrl: String? = null): String? = coroutineScope {
+        if (preferredUrl != null && probeStream(preferredUrl)) return@coroutineScope preferredUrl
+        val candidates = listOf("wcdn", "scdn", "kcdn").map { "https://$it.$domain$path" }
+            .filter { it != preferredUrl }
         val results = Channel<String?>(candidates.size)
         val jobs = candidates.map { url ->
             launch {
-                val valid = try {
-                    withTimeoutOrNull(4000L) {
-                        val response = app.get(url, headers = mapOf(
-                            "Referer" to playerReferer,
-                            "User-Agent" to userAgent
-                        ))
-                        val body = response.text.trimStart()
-                        response.code == 200 && body.startsWith("#EXTM3U") &&
-                            (body.contains("#EXT-X-STREAM-INF:") || body.contains("#EXTINF:"))
-                    } == true
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (_: Exception) {
-                    false
-                }
-                results.send(if (valid) url else null)
+                results.send(if (probeStream(url)) url else null)
             }
         }
         try {
@@ -284,7 +332,9 @@ class KKTVProvider : MainAPI() {
                         val timestamp = matchTimestamp(match.get("date")?.asText().orEmpty())
                         if (!channelId.matches(Regex("""\d+""")) ||
                             !seq.matches(Regex("""\d+""")) || timestamp == null) return@forEach
-                        val m3u8Url = "https://$cdnHost/bigwinsoft/$channelId/playlist.m3u8?t=$timestamp&ds=$seq"
+                        val resolved = resolveMatchStream(match.get("video")?.asText().orEmpty(), channelId, timestamp, seq)
+                        val m3u8Url = if (resolved != null) resolved + resolvedMarker
+                            else "https://scdn.$currentCdnDomain/bigwinsoft/$channelId/playlist.m3u8?t=$timestamp&ds=$seq"
 
                         val encodedTitle = URLEncoder.encode(displayTitle, "UTF-8")
                         val encodedPoster = URLEncoder.encode(posterUrlFromJson, "UTF-8")
@@ -349,11 +399,15 @@ class KKTVProvider : MainAPI() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ): Boolean {
-        // Old cached CDN links with match parameters can be migrated to the current endpoints.
-        val match = Regex("""^https://[ksw]cdn\.(?:krelxo|ehfkdowl|mkoitr)\.com/bigwinsoft/(\d+)/(?:playlist|chunklist)\.m3u8\?t=(\d+)&ds=(\d+)$""")
-            .matchEntire(data) ?: return false
-        val (channel, timestamp, seq) = match.destructured
-        val streamUrl = selectStream("/bigwinsoft/$channel/playlist.m3u8?t=$timestamp&ds=$seq") ?: return false
+        val resolved = data.endsWith(resolvedMarker)
+        val url = if (resolved) data.removeSuffix(resolvedMarker) else data
+        val match = streamUrlPattern.matchEntire(url) ?: return false
+        val domain = if (resolved) match.groupValues[2] else currentCdnDomain
+        val path = if (resolved) match.groupValues[3] else
+            "/bigwinsoft/" + match.groupValues[4] + "/playlist.m3u8?t=" + match.groupValues[5] + "&ds=" + match.groupValues[6]
+        val streamUrl = selectStream(path, domain, if (resolved) url else null)
+            ?: (if (resolved && domain != currentCdnDomain) selectStream(path, currentCdnDomain) else null)
+            ?: return false
 
         callback.invoke(
             newExtractorLink(
