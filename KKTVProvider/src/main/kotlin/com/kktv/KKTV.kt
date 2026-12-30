@@ -145,7 +145,7 @@ class KKTVProvider : MainAPI() {
     private suspend fun fetchHighlightedMatches(): List<HighlightedMatch> =
         try {
             withTimeoutOrNull(2000L) {
-                val pageUrl = "$mainUrl/live/sportstv"
+                val pageUrl = "https://www.kingkongspotv.com/live/sportstv"
                 val headers = mapOf("User-Agent" to "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
                 val main = app.get(pageUrl, headers = headers)
                 if (main.code != 200) return@withTimeoutOrNull emptyList<HighlightedMatch>()
