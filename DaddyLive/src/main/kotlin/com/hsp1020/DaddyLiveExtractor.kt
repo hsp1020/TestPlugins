@@ -98,7 +98,45 @@ class DaddyLiveExtractor : ExtractorApi() {
 
     // Temporary diagnostics; no URL queries, cookies, headers or response bodies.
     private object DLiveTrace {
+        private val requestIds = java.util.concurrent.atomic.AtomicLong()
+        fun requestId(): Long = requestIds.incrementAndGet()
         fun now(): Long = android.os.SystemClock.elapsedRealtime()
+
+        // Log only format classifications, never bytes, URLs, keys or payloads.
+        fun media(bytes: ByteArray?, length: Int = bytes?.size ?: 0): String {
+            val n = minOf(length, bytes?.size ?: 0).coerceAtLeast(0)
+            if (bytes == null || n == 0) return "size=$n format=empty"
+            fun ascii(offset: Int, count: Int): String =
+                if (n >= offset + count) String(bytes, offset, count, Charsets.US_ASCII) else ""
+            val ts = (0..2).count { it * 188 < n && bytes[it * 188] == 0x47.toByte() }
+            val first = ascii(0, minOf(n, 32)).trimStart()
+            val format = when {
+                ts >= 2 -> "ts"
+                ascii(4, 4) in setOf("ftyp", "styp", "moof", "moov") -> "mp4"
+                ascii(0, 3) == "GIF" -> "gif"
+                n >= 3 && bytes[0] == 0xff.toByte() && bytes[1] == 0xd8.toByte() && bytes[2] == 0xff.toByte() -> "jpeg"
+                n >= 4 && bytes[0] == 0x89.toByte() && ascii(1, 3) == "PNG" -> "png"
+                first.startsWith("#EXTM3U", true) -> "hls"
+                first.startsWith("<") -> "html"
+                first.startsWith("{") || first.startsWith("[") -> "json"
+                else -> "unknown"
+            }
+            return "size=$n format=$format tsSync=$ts"
+        }
+
+        fun mime(value: String?): String = value?.substringBefore(';')?.trim()
+            ?.takeIf { it.matches(Regex("[A-Za-z0-9.+_-]+/[A-Za-z0-9.+_-]+")) } ?: "-"
+
+        fun playlist(text: String): String {
+            val lines = text.lineSequence().map { it.trim() }.toList()
+            fun has(tag: String) = lines.any { it.startsWith(tag, true) }
+            val sequence = lines.firstOrNull { it.startsWith("#EXT-X-MEDIA-SEQUENCE:", true) }
+                ?.substringAfter(':')?.trim()?.toLongOrNull()
+            return "entries=${lines.count { it.isNotEmpty() && !it.startsWith("#") }} sequence=$sequence " +
+                "key=${has("#EXT-X-KEY:")} map=${has("#EXT-X-MAP:")} range=${has("#EXT-X-BYTERANGE:")} " +
+                "variant=${has("#EXT-X-STREAM-INF:")} end=${has("#EXT-X-ENDLIST")} discontinuity=${has("#EXT-X-DISCONTINUITY")}"
+        }
+
         fun log(stage: String, address: String, detail: String, started: Long? = null) {
             val host = runCatching { Uri.parse(address).host }.getOrNull() ?: "-"
             val ms = started?.let { now() - it } ?: -1L
@@ -2105,6 +2143,10 @@ class DaddyLiveExtractor : ExtractorApi() {
                     null
                 } else {
                     val playlist = decodePlaylist(body, session)
+                    DLiveTrace.log("HLS_MANIFEST_DIAG", actual,
+                        "session=${session.id.take(8)} phase=entry inputChars=${body.length} " +
+                            "outputChars=${playlist?.length ?: 0} " +
+                            (playlist?.let { DLiveTrace.playlist(it) } ?: "result=invalid"), started)
                     if (playlist == null || !playlist.trimStart().startsWith("#EXTM3U")) {
                         DLiveTrace.log("WEBVIEW_MANIFEST", actual, "result=INVALID_HLS", started)
                         session.close()
@@ -2213,6 +2255,11 @@ class DaddyLiveExtractor : ExtractorApi() {
                     null
                 }
                 val prefix = ByteArray(576)
+                val diagId = DLiveTrace.requestId()
+                val diag = "session=${session.id.take(8)} request=$diagId phase=probe index=$index source=${UrlKey.pathKey(target)}"
+                DLiveTrace.log("HLS_SEGMENT_DIAG", requestUrl,
+                    "$diag http=${client?.code ?: -1} contentType=${DLiveTrace.mime(client?.headers?.get("Content-Type"))} " +
+                        "contentLength=${client?.headers?.get("Content-Length")?.toLongOrNull() ?: -1}", segmentStarted)
                 val n = if (session.sealedPlaylist) {
                     val raw = runCatching {
                         client?.takeIf { it.isSuccessful }?.body?.byteStream()?.use { input ->
@@ -2220,6 +2267,8 @@ class DaddyLiveExtractor : ExtractorApi() {
                         }
                     }.getOrNull()
                     val media = raw?.let { runCatching { unwrapMedia(it) }.getOrNull() }
+                    DLiveTrace.log("HLS_DATA_DIAG", requestUrl,
+                        "$diag input=${DLiveTrace.media(raw)} output=${DLiveTrace.media(media)}", segmentStarted)
                     val size = minOf(media?.size ?: 0, prefix.size)
                     if (size > 0) media!!.copyInto(prefix, 0, 0, size)
                     size
@@ -2228,7 +2277,10 @@ class DaddyLiveExtractor : ExtractorApi() {
                         ?.use { readMediaPrefix(it, prefix) } ?: 0
                 } catch (_: Exception) { 0 }
                 DLiveTrace.log("WEBVIEW_SEGMENT", requestUrl, "http=${client?.code} bytes=$n", segmentStarted)
-                if (client?.isSuccessful == true && validMediaPrefix(prefix, n, playlist)) {
+                val accepted = client?.isSuccessful == true && validMediaPrefix(prefix, n, playlist)
+                DLiveTrace.log("HLS_PROBE_DIAG", requestUrl,
+                    "$diag sample=${DLiveTrace.media(prefix, n)} accepted=$accepted", segmentStarted)
+                if (accepted) {
                     if (stableLive && index == 0 && target == available[1])
                         session.skipInitialTail = true
                     session.segmentTransport = "client"
@@ -2249,8 +2301,12 @@ class DaddyLiveExtractor : ExtractorApi() {
                             trial?.takeIf { it.isSuccessful }?.body?.byteStream()
                                 ?.use { readMediaPrefix(it, tokenPrefix) } ?: 0
                         } catch (_: Exception) { 0 }
-                        if (trial?.isSuccessful == true &&
-                            validMediaPrefix(tokenPrefix, tokenBytes, playlist)) {
+                        val trialAccepted = trial?.isSuccessful == true &&
+                            validMediaPrefix(tokenPrefix, tokenBytes, playlist)
+                        DLiveTrace.log("HLS_PROBE_DIAG", signedSegment,
+                            "$diag transport=client phase=retry http=${trial?.code ?: -1} " +
+                                "sample=${DLiveTrace.media(tokenPrefix, tokenBytes)} accepted=$trialAccepted", segmentStarted)
+                        if (trialAccepted) {
                             session.segmentTokenMode = true
                             session.segmentTransport = "client"
                             session.directAllowed = false
@@ -2261,8 +2317,12 @@ class DaddyLiveExtractor : ExtractorApi() {
                 val browser = session.browserRequest("segment", requestUrl)
                 val chunk = browser?.bytes
                 DLiveTrace.log("WEBVIEW_SEGMENT_BROWSER", requestUrl, "http=${browser?.status} bytes=${chunk?.size ?: 0}", segmentStarted)
-                if (browser?.status in 200..299 && chunk != null &&
-                    validMediaPrefix(chunk, chunk.size, playlist)) {
+                val browserAccepted = browser?.status in 200..299 && chunk != null &&
+                    validMediaPrefix(chunk, chunk.size, playlist)
+                DLiveTrace.log("HLS_PROBE_DIAG", requestUrl,
+                    "$diag transport=browser http=${browser?.status ?: -1} sample=${DLiveTrace.media(chunk)} accepted=$browserAccepted",
+                    segmentStarted)
+                if (browserAccepted) {
                     session.segmentTransport = "browser"
                     return true
                 }
@@ -2741,6 +2801,8 @@ class DaddyLiveExtractor : ExtractorApi() {
         }
 
         private suspend fun serve(client: Socket) {
+            val requestId = DLiveTrace.requestId()
+            val requestStarted = DLiveTrace.now()
             try {
                 client.use { socket ->
                     socket.soTimeout = 12000
@@ -2778,10 +2840,15 @@ class DaddyLiveExtractor : ExtractorApi() {
                     val session = sessions[id] ?: if (root) recoverSession(id) else null
                     var data: ByteArray? = null
                     var type = "application/octet-stream"
+                    val diag = "session=${id.take(8)} request=$requestId phase=proxy"
+                    var diagAddress = session?.url.orEmpty()
                     if (fields.firstOrNull() == "GET" && session != null && parts.size == 2) {
                         val start = android.os.SystemClock.elapsedRealtime()
                         session.lastUse = android.os.SystemClock.elapsedRealtime()
                         val resource = session.resources[parts[1]]
+                        diagAddress = resource?.url ?: session.url
+                        DLiveTrace.log("HLS_PROXY_REQUEST", diagAddress,
+                            "$diag root=$root resource=${UrlKey.pathKey(diagAddress)} transport=${session.segmentTransport}", requestStarted)
                         when {
                             parts[1] == "index.m3u8" || resource?.playlist == true -> {
                                 val first = if (resource == null) session.firstPlaylist else null
@@ -2805,14 +2872,19 @@ class DaddyLiveExtractor : ExtractorApi() {
                                     }
                                     data = rewrite(mediaPlaylist, manifest.first, session).toByteArray()
                                     type = "application/vnd.apple.mpegurl"
+                                    DLiveTrace.log("HLS_MANIFEST_DIAG", manifest.first,
+                                        "$diag first=${first != null} recent=${recent != null} " +
+                                            "bytes=${data?.size ?: 0} ${DLiveTrace.playlist(mediaPlaylist)}", requestStarted)
                                 }
 
                             }
                             resource != null -> {
                                 val retryAfter = session.failedSegments[resource.url] ?: 0L
                                 if (start < retryAfter) {
+                                    DLiveTrace.log("HLS_PROXY_SEGMENT", diagAddress, "$diag result=backoff", requestStarted)
                                 } else {
                                     val actual = session.actualSegment(resource.url)
+                                    val segmentDiag = "$diag original=${UrlKey.pathKey(resource.url)} effective=${UrlKey.pathKey(actual)}"
                                     var browser = if (session.segmentTransport == "browser")
                                         session.browserRequest("segment", actual) else null
                                     var bytes = browser?.takeIf { it.status in 200..299 }?.bytes
@@ -2823,10 +2895,20 @@ class DaddyLiveExtractor : ExtractorApi() {
                                         }.getOrNull()
                                         clientHttp = response?.code ?: -1
                                         if (response?.isSuccessful == true) bytes = response.body.bytes()
+                                        DLiveTrace.log("HLS_PROXY_SEGMENT", actual,
+                                            "$segmentDiag transport=client http=$clientHttp " +
+                                                "contentType=${DLiveTrace.mime(response?.headers?.get("Content-Type"))} " +
+                                                "contentLength=${response?.headers?.get("Content-Length")?.toLongOrNull() ?: -1} " +
+                                                "received=${DLiveTrace.media(bytes)}", requestStarted)
                                     }
                                     if (bytes == null && browser == null) {
                                         browser = session.browserRequest("segment", actual)
                                         bytes = browser?.takeIf { it.status in 200..299 }?.bytes
+                                    }
+                                    if (browser != null) {
+                                        DLiveTrace.log("HLS_PROXY_SEGMENT", actual,
+                                            "$segmentDiag transport=browser http=${browser.status} received=${DLiveTrace.media(browser.bytes)}",
+                                            requestStarted)
                                     }
                                     if (bytes != null) {
                                         val decoded = if (session.sealedPlaylist) unwrapMedia(bytes) else bytes
@@ -2835,6 +2917,9 @@ class DaddyLiveExtractor : ExtractorApi() {
                                         }
                                         type = if (data?.firstOrNull() == 0x47.toByte()) "video/mp2t"
                                             else "application/octet-stream"
+                                        DLiveTrace.log("HLS_DATA_DIAG", actual,
+                                            "$segmentDiag input=${DLiveTrace.media(bytes)} output=${DLiveTrace.media(decoded)} " +
+                                                "accepted=${data != null} keyTag=${session.encryptedMedia}", requestStarted)
                                     } else {
                                         val http = clientHttp.takeIf { it in 400..599 }
                                             ?: browser?.status?.takeIf { it != 0 } ?: clientHttp
@@ -2851,6 +2936,8 @@ class DaddyLiveExtractor : ExtractorApi() {
                     }
                     val status = if (data == null) "502 Bad Gateway" else "200 OK"
                     val payload = data ?: ByteArray(0)
+                    DLiveTrace.log("HLS_PROXY_RETURN", diagAddress,
+                        "$diag status=${status.substringBefore(' ')} mime=$type payload=${DLiveTrace.media(payload)}", requestStarted)
                     val header = "HTTP/1.1 $status\r\nContent-Type: $type\r\n" +
                         "Connection: close\r\nCache-Control: no-store\r\nContent-Length: ${payload.size}\r\n\r\n"
                     socket.getOutputStream().apply {
@@ -2858,8 +2945,10 @@ class DaddyLiveExtractor : ExtractorApi() {
                         write(payload)
                         flush()
                     }
+                    DLiveTrace.log("HLS_PROXY_SENT", diagAddress, "$diag bytes=${payload.size}", requestStarted)
                 }
             } catch (e: Exception) {
+                DLiveTrace.log("HLS_PROXY_ERROR", "", "request=$requestId error=${e.javaClass.simpleName}", requestStarted)
                 runCatching { client.close() }
             }
         }
