@@ -1653,6 +1653,8 @@ internal class ElevatePlayerPanel(
         val tracks = SubtitleLanguageNormalizer.textTracks(fragment.playerView?.player?.currentTracks)
         subtitleGroups = SubtitleLanguageNormalizer.playerGroups(ctx, vm.state.subtitles, tracks, ranks)
         if (pendingSubtitleInstance != vm.state.instance || pendingSubtitleUrl == current?.url ||
+            pendingSubtitleUrl?.let { url -> ElevateSubtitleCacheHook.isOnline(url) &&
+                vm.state.subtitles.none { it.url == url } } == true ||
             ElevateSubtitleHook.active()?.isOverlaySelection(fragment) == true) pendingSubtitleUrl = null
         if (browsingSubtitleGroup) {
             // A late search result may insert a group before the one being browsed.
