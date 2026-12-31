@@ -2318,7 +2318,7 @@ class DaddyLiveExtractor : ExtractorApi() {
                 val chunk = browser?.bytes
                 DLiveTrace.log("WEBVIEW_SEGMENT_BROWSER", requestUrl, "http=${browser?.status} bytes=${chunk?.size ?: 0}", segmentStarted)
                 val browserAccepted = browser?.status in 200..299 && chunk != null &&
-                    validMediaPrefix(chunk, chunk.size, playlist)
+                    validMediaPrefix(chunk, chunk.size, playlist, complete = true)
                 DLiveTrace.log("HLS_PROBE_DIAG", requestUrl,
                     "$diag transport=browser http=${browser?.status ?: -1} sample=${DLiveTrace.media(chunk)} accepted=$browserAccepted",
                     segmentStarted)
@@ -2607,9 +2607,8 @@ class DaddyLiveExtractor : ExtractorApi() {
                 ((bytes[at + 1].toInt() and 255) shl 16) or
                 ((bytes[at + 2].toInt() and 255) shl 8) or (bytes[at + 3].toInt() and 255)
 
-        private fun isTs(bytes: ByteArray, at: Int = 0) =
-            at >= 0 && at + 188 < bytes.size &&
-                bytes[at] == 0x47.toByte() && bytes[at + 188] == 0x47.toByte()
+        private fun isTs(bytes: ByteArray, at: Int = 0): Boolean =
+            isCompleteTs(bytes, at)
 
         private fun readLimited(input: InputStream, max: Int): ByteArray? {
             val output = ByteArrayOutputStream()
@@ -2913,7 +2912,8 @@ class DaddyLiveExtractor : ExtractorApi() {
                                     if (bytes != null) {
                                         val decoded = if (session.sealedPlaylist) unwrapMedia(bytes) else bytes
                                         data = decoded?.takeIf {
-                                            validMediaPrefix(it, it.size, if (session.encryptedMedia) "#EXT-X-KEY" else "")
+                                            validMediaPrefix(it, it.size, if (session.encryptedMedia) "#EXT-X-KEY" else "",
+                                                complete = !session.sealedPlaylist)
                                         }
                                         type = if (data?.firstOrNull() == 0x47.toByte()) "video/mp2t"
                                             else "application/octet-stream"
@@ -2967,11 +2967,31 @@ private fun readMediaPrefix(stream: InputStream, target: ByteArray): Int {
     return read
 }
 
-private fun validMediaPrefix(bytes: ByteArray, length: Int, manifest: String): Boolean {
-    if (length < 8) return false
+// Partial probes must not use the same predicate as complete media responses.
+private fun hasTsPrefix(bytes: ByteArray, at: Int, length: Int): Boolean {
+    if (at < 0 || length <= 188 || at > bytes.size || length > bytes.size - at) return false
+    if (bytes[at] != 0x47.toByte() || bytes[at + 188] != 0x47.toByte()) return false
+    return length <= 376 || bytes[at + 376] == 0x47.toByte()
+}
+
+private fun isCompleteTs(bytes: ByteArray, at: Int = 0): Boolean {
+    if (at < 0 || at > bytes.size) return false
+    val length = bytes.size - at
+    // Cheap size and sync checks before walking the packet positions.
+    if (length < 376 || length % 188 != 0 || !hasTsPrefix(bytes, at, length)) return false
+    var offset = at + minOf(length, 564)
+    while (offset < bytes.size) {
+        if (bytes[offset] != 0x47.toByte()) return false
+        offset += 188
+    }
+    return true
+}
+
+private fun validMediaPrefix(bytes: ByteArray, length: Int, manifest: String, complete: Boolean = false): Boolean {
+    if (length < 8 || length > bytes.size) return false
     val prefix = String(bytes, 0, minOf(length, 32), Charsets.US_ASCII).trimStart().lowercase()
     if (prefix.startsWith("<") || prefix.startsWith("{") || prefix.startsWith("#extm3u")) return false
-    if (length > 188 && bytes[0] == 0x47.toByte() && bytes[188] == 0x47.toByte()) return true
+    if (hasTsPrefix(bytes, 0, length)) return !complete || (length == bytes.size && isCompleteTs(bytes))
     if (String(bytes, 4, 4, Charsets.US_ASCII).let { it == "ftyp" || it == "styp" || it == "moof" || it == "moov" }) return true
     return manifest.contains("#EXT-X-KEY", true) && length >= 16
 }
