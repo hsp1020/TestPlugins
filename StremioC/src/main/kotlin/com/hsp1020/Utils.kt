@@ -124,6 +124,11 @@ import com.lagradost.cloudstream3.ui.player.SubtitleOffsetItemAdapter
 import com.lagradost.cloudstream3.ui.player.SubtitleData
 import com.lagradost.cloudstream3.ui.player.SubtitleOrigin
 import com.lagradost.cloudstream3.utils.AppContextUtils.sortSubs
+/** Copy the native provider list while holding the registry lock; never hold it during UI work. */
+internal fun stremioProviderSnapshot(): List<MainAPI> = APIHolder.allProviders.withLock {
+    APIHolder.allProviders.toList()
+}
+
 /** Reuse CloudStream's font family while preserving the view's original weight and size. */
 internal fun TextView.applyStremioCNativeFont(
     bold: Boolean = typeface?.isBold == true,
@@ -280,7 +285,7 @@ internal class RatingPlotImageHook(
     private fun syncHomeHooks() {
         val activity = host
         val selected = activity?.let { ViewModelProvider(it)[HomeViewModel::class.java].apiName.value }
-        if (selected != null && APIHolder.allProviders.any {
+        if (selected != null && stremioProviderSnapshot().any {
                 it is StremioC && it.hasMainPage && it.name == selected
             }) {
             homeRoot?.let { root ->
@@ -298,13 +303,14 @@ internal class RatingPlotImageHook(
         val requested = args.getStringArray(QuickSearchFragment.PROVIDER_KEY) ?: return
         if (requested.size != 1) return
 
-        val home = APIHolder.allProviders.filterIsInstance<StremioC>()
+        val providers = stremioProviderSnapshot().filterIsInstance<StremioC>()
+        val home = providers
             .firstOrNull { it.hasMainPage && it.name == requested[0] && it.addonId != null }
             ?: return
         val currentHome = host?.let { ViewModelProvider(it)[HomeViewModel::class.java].apiName.value }
         if (currentHome != home.name) return
 
-        val catalogs = APIHolder.allProviders.filterIsInstance<StremioC>()
+        val catalogs = providers
             .filter { !it.hasMainPage && it.addonId == home.addonId &&
                 it.sourcePlugin == home.sourcePlugin }
             .map { it.name }.distinct()
@@ -468,7 +474,7 @@ internal class RatingPlotImageHook(
                 "com.lagradost.cloudstream3.ui.result.ResultFragmentTv"
             )) return
         val apiName = f.arguments?.getString("apiName")
-        val isNative = apiName == "StremioC" || APIHolder.allProviders.any {
+        val isNative = apiName == "StremioC" || stremioProviderSnapshot().any {
             it is StremioC && it.name.equals(apiName, ignoreCase = true)
         }
         if (!isNative && root.findViewById<ChipGroup>(R.id.result_tag) == null) return

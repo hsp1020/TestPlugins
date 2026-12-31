@@ -211,7 +211,7 @@ class StremioCPlugin : Plugin() {
             target.copy(addonUrl = "https://v3-cinemeta.strem.io/manifest.json")
         else target
         browser = CatalogBrowserDialog(host, pluginResources, prefs, { url ->
-            APIHolder.allProviders.filterIsInstance<StremioC>().firstOrNull {
+            stremioProviderSnapshot().filterIsInstance<StremioC>().firstOrNull {
                 stremioManifestUrl(it.mainUrl.fixSourceUrl()) == stremioManifestUrl(url.fixSourceUrl())
             }
         }, catalogTarget, snapshot)
@@ -296,7 +296,7 @@ class StremioCPlugin : Plugin() {
                             .filter { it.supportsSearch() && !it.id.isNullOrBlank() && !it.type.isNullOrBlank() }
                             .distinctBy { it.id to it.type }
 
-                        val providers = APIHolder.allProviders
+                        val providers = stremioProviderSnapshot()
                         val collision = (reserveCineStream && item.name.equals("CineStream", ignoreCase = true)) ||
                             providers.any { it !is StremioC && it.name.equals(item.name, ignoreCase = true) }
                         val homeLabel = if (!collision) item.name else {
@@ -319,7 +319,7 @@ class StremioCPlugin : Plugin() {
                         registerMainAPI(homeProvider)
                         registeredProviders.add(homeProvider)
 
-                        val occupied = APIHolder.allProviders.mapTo(HashSet()) { it.name }
+                        val occupied = stremioProviderSnapshot().mapTo(HashSet()) { it.name }
                         searchCatalogs.forEach { catalog ->
                             val catalogName = catalog.name?.trim().orEmpty()
                                 .ifBlank { catalog.id.orEmpty() }

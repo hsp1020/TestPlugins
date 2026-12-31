@@ -947,7 +947,7 @@ internal class CatalogBrowserDialog(
         val saved = SettingsRepository.loadLinks(prefs).asSequence()
             .filter { it.enabled && it.link.isNotBlank() && StremioC.isCatalogAddonEnabled(it.link) }
             .map { stremioManifestUrl(it.link.fixSourceUrl()) }.toSet()
-        return APIHolder.allProviders.filterIsInstance<StremioC>()
+        return stremioProviderSnapshot().filterIsInstance<StremioC>()
             .filter { !it.hasMainPage && it.mainUrl.isNotBlank() &&
                 stremioManifestUrl(it.mainUrl.fixSourceUrl()) in saved }
             .map { it.name }.distinct()
@@ -1240,7 +1240,7 @@ internal class CatalogBrowserDialog(
                 (suspendedForNavigation || entryId != originEntryId) -> {
                 cancelDestinationCheck()
                 val selected = ViewModelProvider(activity)[HomeViewModel::class.java].apiName.value
-                if (selected != null && APIHolder.allProviders.none {
+                if (selected != null && stremioProviderSnapshot().none {
                         it is StremioC && it.hasMainPage && it.name == selected
                     }) dismiss()
                 else {
@@ -2870,7 +2870,7 @@ internal class CatalogHomeEntryHook(
         val position = holder.bindingAdapterPosition - adapter.headers
         val title = adapter.getItemOrNull(position)?.list?.name ?: return null
         val apiName = cards.firstOrNull()?.apiName ?: return null
-        val provider = APIHolder.allProviders.filterIsInstance<StremioC>()
+        val provider = stremioProviderSnapshot().filterIsInstance<StremioC>()
             .firstOrNull { it.name == apiName } ?: return null
         val path = provider.mainPage.firstOrNull { it.name == title }?.data ?: return null
         val route = path.substringAfter("/catalog/", "")
@@ -2911,7 +2911,7 @@ internal class CatalogHomeEntryHook(
 
         private fun openTarget(target: CatalogShortcutTarget) {
             val cards = adapter.immutableCurrentList
-            val providers = APIHolder.allProviders.filterIsInstance<StremioC>()
+            val providers = stremioProviderSnapshot().filterIsInstance<StremioC>()
             val provider = providers.firstOrNull { it.mainUrl == target.addonUrl }
             val cursor = provider?.homeCursorFor(target, cards)
             val snapshot = cursor?.let {
