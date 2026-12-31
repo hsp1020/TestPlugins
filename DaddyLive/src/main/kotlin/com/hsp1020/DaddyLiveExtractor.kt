@@ -2626,6 +2626,14 @@ class DaddyLiveExtractor : ExtractorApi() {
         /** Original unwrap(): recover TS from WebP EXIF, PNG IEND / pixels,
          * TIKTIKRAW / TIKTIKTSGZ, or raw sync-byte embedded data. */
         private fun unwrapMedia(bytes: ByteArray): ByteArray? {
+            // GIF is a distinct container, not a raw TS byte sequence.
+            if (GifMedia.isGif(bytes)) {
+                val compressed = GifMedia.compressedPayload(bytes) ?: return null
+                val ts = runCatching {
+                    GZIPInputStream(compressed).use { readLimited(it, 12 * 1024 * 1024) }
+                }.getOrNull()
+                return ts?.takeIf { isTs(it) }
+            }
             if (isTs(bytes)) return bytes
             if (at(bytes, 0, "RIFF") && at(bytes, 8, "WEBP")) {
                 var i = 12
