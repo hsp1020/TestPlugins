@@ -1399,30 +1399,6 @@ internal class ElevateSubtitleController(
         ElevateHostAccess.restorePlaybackIntent(target, before)
     }
 
-    // This removes only the rejected online row. Selecting None with the native
-    // load flag disabled clears the request; no MediaSource or decoder is rebuilt.
-    private fun discardRejectedOnline(target: GeneratorPlayer, vm: PlayerGeneratorViewModel,
-                                      sub: SubtitleData, clearSelection: Boolean) {
-        if (clearSelection) {
-            releaseOverlaySelection(clearNative = true)
-            onManualSubtitle(target, vm.state.instance, null)
-            runCatching { ElevateHostAccess.select(target, null, "onlineEpisodeMismatch") }
-                .onFailure { android.util.Log.w("ElevateSubReload", "Invalid subtitle selection clear failed", it) }
-        }
-        target.context?.let { ElevateSubtitleCacheHook.removeOnline(it,vm,setOf(sub.url)) }
-        if (clearSelection) CommonActivity.showToast(target.activity, R.string.no_subtitles, android.widget.Toast.LENGTH_SHORT)
-    }
-
-    fun rejectKnownOnline(target: GeneratorPlayer, sub: SubtitleData): Boolean {
-        if (!ElevateSubtitleCacheHook.isOnline(sub.url)) return false
-        val vm = model ?: return false
-        val ctx = target.context ?: return false
-        if (fragment !== target || !ElevateSubtitleCacheHook.rejectedOnline(ctx,sub.url)) return false
-        discardRejectedOnline(target,vm,sub,selected(target) == sub.url)
-        traceSubtitleReload("REJECTED_NO_RELOAD", sub, "reason=known_invalid")
-        return true
-    }
-
     // Shared by the integrated panel and the native popup after Apply. Keep
     // the old text hidden while the one selected file is fetched and decoded.
     private suspend fun loadExternal(target: GeneratorPlayer, sub: SubtitleData,
@@ -1543,15 +1519,19 @@ internal class ElevateSubtitleController(
                 AnissiaTrace.track(sub.url)?.failure("PLAYER_OUTPUT_FAILED", e, "current=${current()}")
                 traceSubtitleReload("DECODE_FAILED", sub, "type=${e.javaClass.simpleName} current=${current()}")
                 if (ElevateSubtitleCacheHook.isOnline(sub.url) && OnlineSubtitleResolver.isEpisodeMismatch(e)) {
-                    // A verified absence cannot be repaired by recreating Media3.
-                    // Clear only the same requested track; never touch a newer selection.
                     val wasCurrent = current()
                     if (fragment === target && model === vm && vm.state.instance == instance &&
                         vm.state.generatorState?.id == videoId) {
-                        // Clearing this selection normally cancels lateSelectionJob.
-                        // The failing job is completing; keep it able to remove its alias.
-                        if (wasCurrent && lateSelectionJob === coroutineContext[Job]) lateSelectionJob = null
-                        discardRejectedOnline(target,vm,sub,wasCurrent)
+                        if (wasCurrent) {
+                            releaseOverlaySelection(clearNative = true)
+                            if (lateSelectionJob === coroutineContext[Job]) lateSelectionJob = null
+                            onManualSubtitle(target, instance, null)
+                            // setSubtitles(null, false) clears the request without loading the video.
+                            runCatching { ElevateHostAccess.select(target, null, "onlineEpisodeMismatch") }
+                                .onFailure { android.util.Log.w("ElevateSubReload", "Invalid subtitle selection clear failed", it) }
+                        }
+                        target.context?.let { ElevateSubtitleCacheHook.removeOnline(it,vm,sub.url) }
+                        if (wasCurrent) CommonActivity.showToast(target.activity, R.string.no_subtitles, android.widget.Toast.LENGTH_SHORT)
                     }
                     traceSubtitleReload("REJECTED_NO_RELOAD", sub, "reason=episode_mismatch current=$wasCurrent")
                 } else if (current()) {
@@ -2448,7 +2428,6 @@ internal class ElevateSubtitleHook(
             val controller = current?.controller
             if (reason != "trackChange" && reason != "verify")
                 traceSubtitleReload("SELECT", sub, "reason=$reason controller=${controller != null} prepared=${prepared != null}")
-            if (sub != null && controller?.rejectKnownOnline(player, sub) == true) return false
             if (sub != null && controller?.deferExternal(player, sub, prepared) == true) return false
             val reload = ElevateHostAccess.select(player, sub, reason)
             AnissiaTrace.track(sub?.url)?.event("PLAYER_SELECT", "reason=$reason nativeReload=$reload")

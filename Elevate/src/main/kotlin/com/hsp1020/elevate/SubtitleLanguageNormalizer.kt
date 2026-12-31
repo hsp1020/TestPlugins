@@ -1176,7 +1176,6 @@ internal class SubtitleLanguageNormalizer(private val application: Application,
         onlineLookup?.cancel()
         onlineLookup = null
         onlineInstance = null
-        checkedOnline.clear()
         localPackRestore?.cancel()
         localPackRestore = null
         localPackInstance = null
@@ -1347,7 +1346,6 @@ internal class SubtitleLanguageNormalizer(private val application: Application,
     private var onlineLookup: Job? = null
     private var failedOnlineInstance = -1
     private val failedOnline = hashSetOf<String>()
-    private val checkedOnline = hashSetOf<String>()
     private var onlineInstance: Pair<Int,String>? = null
 
     fun syncOnlineSubtitles() {
@@ -1365,21 +1363,7 @@ internal class SubtitleLanguageNormalizer(private val application: Application,
             return
         }
         val instance=vm.state.instance
-        if (failedOnlineInstance!=instance) {
-            failedOnlineInstance=instance;failedOnline.clear();checkedOnline.clear()
-        }
-        // Observe each alias once per player instance, including rows replayed from
-        // the native link cache after the search has already started.
-        val rejected = vm.state.subtitles.asSequence().filter { ElevateSubtitleCacheHook.isOnline(it.url) }
-            .filter {
-                if (checkedOnline.add(it.url)) ElevateSubtitleCacheHook.rejectedOnline(application,it.url)
-                else ElevateSubtitleCacheHook.onlineInfo(application,it.url) == null
-            }
-            .map { it.url }.toSet()
-        if(rejected.isNotEmpty()) {
-            failedOnline.addAll(rejected)
-            ElevateSubtitleCacheHook.removeOnline(application,vm,rejected)
-        }
+        if (failedOnlineInstance!=instance) { failedOnlineInstance=instance;failedOnline.clear() }
         val key=ElevateSubtitleCacheHook.mediaKey(application,vm) ?: return
         val media=SubtitleMediaResolver.resolve(vm,presentation,application) ?: return
         if (!media.movie && media.episode==null) return
@@ -1412,7 +1396,7 @@ internal class SubtitleLanguageNormalizer(private val application: Application,
                 }
                 val found=async(Dispatchers.IO) {
                     if (preferredEnabled && availableNetwork)
-                        OnlineSubtitleResolver.search(application,media.resolvedQuery(language,year))
+                        OnlineSubtitleResolver.search(media.resolvedQuery(language,year))
                     else emptyList()
                 }
                 // Search overlaps video startup, but don't suppress native initial track selection.
@@ -1505,10 +1489,10 @@ internal class SubtitleLanguageNormalizer(private val application: Application,
                         withContext(Dispatchers.IO) { OnlineSubtitleResolver.resolve(application,item) }
                     } catch(e: CancellationException) { throw e }
                     catch(e: Exception) {
-                        if (fragment!==f || model!==vm || vm.state.instance!=instance) return@launch
                         failedOnline.add(best.url)
-                        if (OnlineSubtitleResolver.isEpisodeMismatch(e))
-                            ElevateSubtitleCacheHook.removeOnline(application,vm,setOf(best.url))
+                        if (OnlineSubtitleResolver.isEpisodeMismatch(e) &&
+                            fragment === f && model === vm && vm.state.instance == instance)
+                            ElevateSubtitleCacheHook.removeOnline(application,vm,best.url)
 
                         scheduleOnlineSelection(vm,f)
                         return@launch

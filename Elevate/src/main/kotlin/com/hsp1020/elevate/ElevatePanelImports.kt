@@ -69,7 +69,7 @@ internal class ElevatePanelImports(
             current.resolvedQuery(query.lang,query.year)
         else OnlineSubtitleResolver.Query(query.copy(imdbId=null,tmdbId=null,malId=null,aniListId=null),
             scope=current?.packScope(vm.state.generatorState?.response?.year))
-        return OnlineSubtitleResolver.search(ctx,request)
+        return OnlineSubtitleResolver.search(request)
     }
 
     private fun active() = !closed && player.isAdded && player.view != null && vm.state.instance == instance
@@ -458,19 +458,8 @@ internal class ElevatePanelImports(
             job = scope.launch {
                 val rows = resolve(provider, entry)
                 if (!active() || !d.isShowing) return@launch
-                val item = enhanced[entry]
-                val rejected = rows.isEmpty() && item != null &&
-                    withContext(Dispatchers.IO) { OnlineSubtitleResolver.rejected(ctx,item) }
-                if (!active() || !d.isShowing) return@launch
                 busy(false)
-                if (rows.isEmpty()) {
-                    if (rejected) {
-                        enhanced.remove(entry)
-                        adapter.remove(entry)
-                        list.clearChoices()
-                    }
-                    empty()
-                } else {
+                if (rows.isEmpty()) empty() else {
                     d.dismiss()
                     deliver(rows)
                 }

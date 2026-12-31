@@ -270,29 +270,22 @@ internal object ElevateSubtitleCacheHook {
         val caches=synchronized(RepoLinkGenerator.cache) { RepoLinkGenerator.cache.values.toList() }
         caches.forEach { cache ->
             synchronized(cache) { cache.subtitleCache.removeAll { row ->
-                isOnline(row.url) && (!include || onlineInfo(ctx,row.url)?.let {
-                    OnlineSubtitleResolver.available(it) && !OnlineSubtitleResolver.rejected(ctx,it)
-                }!=true)
+                isOnline(row.url) && (!include || onlineInfo(ctx,row.url)?.let(OnlineSubtitleResolver::available)!=true)
             } }
         }
     }
 
-    fun rejectedOnline(ctx: Context, url: String): Boolean =
-        isOnline(url) && (onlineInfo(ctx,url)?.let { OnlineSubtitleResolver.rejected(ctx,it) } != false)
-
-    // Remove just the proven-invalid alias, never the shared archive or sibling episodes.
-    fun removeOnline(ctx: Context, vm: PlayerGeneratorViewModel, urls: Set<String>) {
-        val rejected = urls.filter(::isOnline).toSet()
-        if (rejected.isEmpty()) return
-        val edit = index(ctx).edit()
-        rejected.forEach { edit.remove(it.removePrefix(LOCAL)) }
-        edit.apply()
+    // A failed online candidate is removed by its exact alias; the archive and
+    // other episode bindings remain untouched.
+    fun removeOnline(ctx: Context, vm: PlayerGeneratorViewModel, url: String) {
+        if (!isOnline(url)) return
+        index(ctx).edit().remove(url.removePrefix(LOCAL)).apply()
         val caches = synchronized(RepoLinkGenerator.cache) { RepoLinkGenerator.cache.values.toList() }
         caches.forEach { cache ->
-            synchronized(cache) { cache.subtitleCache.removeAll { it.url in rejected } }
+            synchronized(cache) { cache.subtitleCache.removeAll { it.url == url } }
         }
         vm.modifyState {
-            val kept = subtitles.filterNot { it.url in rejected }
+            val kept = subtitles.filterNot { it.url == url }
             if (kept.size == subtitles.size) this else set(kept)
         }
     }
@@ -321,7 +314,7 @@ internal object ElevateSubtitleCacheHook {
     private fun onlineRow(ctx: Context,name: String,meta: JSONObject): SubtitleData? {
         if (System.currentTimeMillis()-meta.optLong("at") !in 0 until ElevateSubtitleTranslation.CACHE_TTL_MS) return null
         val item = meta.optJSONObject("online")?.let(OnlineSubtitleResolver.Candidate::parse) ?: return null
-        if(!OnlineSubtitleResolver.available(item) || OnlineSubtitleResolver.rejected(ctx,item)) return null
+        if(!OnlineSubtitleResolver.available(item)) return null
         return SubtitleData(com.lagradost.cloudstream3.utils.SubtitleHelper.fromTagToEnglishLanguageName(item.lang)
             ?: item.lang,item.detail(),LOCAL+name,SubtitleOrigin.URL,"application/x-subrip",emptyMap(),item.lang)
     }

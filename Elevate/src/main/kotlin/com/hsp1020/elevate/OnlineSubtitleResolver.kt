@@ -36,15 +36,12 @@ internal object OnlineSubtitleResolver {
                     SubtitleLanguageNormalizer.preferredSubtitleLanguage())) else emptyList()
             }
 
-    private fun seasonCompatible(candidate: Candidate) =
-        SubtitleEpisodeEvidence.matchesSeason(candidate.release, candidate.season)
+    fun available(candidate: Candidate) = repo(candidate.provider)!=null &&
+        !(candidate.provider=="subsource" && (candidate.data.startsWith("id:") ||
+            // Pre-fix aliases for other seasons may contain season-one results.
+            (candidate.season != null && candidate.season != 1 && !candidate.sourceSeasonScoped)))
 
-    fun available(candidate: Candidate) = repo(candidate.provider)!=null && seasonCompatible(candidate) &&
-        !(candidate.provider=="subsource" && candidate.data.startsWith("id:"))
-
-    // A verified absence is not a transport or decoder failure.
     class EpisodeMismatch : IllegalStateException("No verified subtitle for episode")
-
     fun isEpisodeMismatch(error: Throwable): Boolean =
         generateSequence(error) { it.cause?.takeUnless { cause -> cause === it } }
             .take(16).any { it is EpisodeMismatch }
@@ -79,7 +76,8 @@ internal object OnlineSubtitleResolver {
     data class Candidate(val provider: String, val data: String, val release: String, val lang: String,
         val sdh: Boolean, val ai: Boolean, val title: String, val year: Int?,
         val season: Int?, val episode: Int?, val exactEpisode: Boolean, val pack: Boolean,
-        val scopeId: String? = null, val localEpisode: Int? = null) {
+        val scopeId: String? = null, val localEpisode: Int? = null,
+        val sourceSeasonScoped: Boolean = false) {
         val source get() = when(provider) { "opensubtitles" -> "OpenSubtitles"; "subdl" -> "SubDL"; else -> "SubSource" }
         val rank: Long get() = (if (ai) 1L shl 36 else if (sdh) 1L shl 35 else SubtitleLanguageNormalizer.ONLINE_PRIORITY) + ids.indexOf(provider).coerceAtLeast(0)
         fun entity() = SubtitleEntity(provider, release, lang, data, if (episode == null && season == null) TvType.Movie else TvType.TvSeries,
@@ -98,6 +96,7 @@ internal object OnlineSubtitleResolver {
             .put("season", season ?: JSONObject.NULL).put("episode", episode ?: JSONObject.NULL)
             .put("exact", exactEpisode).put("pack", pack)
             .put("scope", scopeId ?: JSONObject.NULL).put("localEpisode", localEpisode ?: JSONObject.NULL)
+            .apply { if (provider == "subsource") put("sourceSeasonScoped", sourceSeasonScoped) }
         companion object {
             fun parse(obj: JSONObject): Candidate? = runCatching {
                 Candidate(obj.getString("provider"), obj.getString("data"), obj.getString("release"), obj.getString("lang"),
@@ -105,7 +104,7 @@ internal object OnlineSubtitleResolver {
                     obj.optInt("year",-1).takeIf { it >= 0 }, obj.optInt("season",-1).takeIf { it >= 0 },
                     obj.optInt("episode",-1).takeIf { it >= 0 }, obj.optBoolean("exact"), obj.optBoolean("pack"),
                     obj.optString("scope").takeIf { it.isNotBlank() && it != "null" },
-                    obj.optInt("localEpisode",-1).takeIf { it >= 0 })
+                    obj.optInt("localEpisode",-1).takeIf { it >= 0 },obj.optBoolean("sourceSeasonScoped"))
                     .takeIf { it.provider in ids && it.data.isNotBlank() }
             }.getOrNull()
         }
@@ -122,23 +121,21 @@ internal object OnlineSubtitleResolver {
     private val pending = mutableMapOf<SearchKey,SearchFlight>()
     private val scope = CoroutineScope(SupervisorJob()+Dispatchers.IO)
 
-    suspend fun search(ctx: Context, query: Query, reuseEmpty:Boolean = false, onWait:suspend ()->Unit = {}): List<Candidate> {
+    suspend fun search(query: Query, reuseEmpty:Boolean = false, onWait:suspend ()->Unit = {}): List<Candidate> {
         val providers = ids.mapNotNull(::repo)
         val key=SearchKey(query, providers.map { it.idPrefix to it.authData()?.user?.id })
-        var remembered: List<Candidate>? = null
         val task = searchLock.withLock {
             searchCache[key]?.takeIf {
                 // Empty successful results share the stock 20-minute link-cache lifetime.
                 val ttl=if(it.second.isEmpty()) 20*60_000L else 120*60_000L
                 (it.second.isNotEmpty() || reuseEmpty) && System.currentTimeMillis()-it.first in 0 until ttl
-            }?.let { remembered = it.second }
-            if (remembered != null) return@withLock null
+            }?.let { return it.second }
             pending.getOrPut(key) {
                 SearchFlight(scope.async(start=CoroutineStart.LAZY) {
                     try {
                         val responses = supervisorScope {
                             providers.map { provider -> async {
-                                try { searchProvider(ctx,provider,query) to true }
+                                try { searchProvider(provider,query) to true }
                                 catch (e: CancellationException) { throw e }
                                 catch (e: Exception) {
                                     log("SEARCH_ERROR","provider=${provider.idPrefix} type=${e.javaClass.simpleName}")
@@ -158,12 +155,7 @@ internal object OnlineSubtitleResolver {
                 })
             }.also { it.users++ }
         }
-        if (task == null) return withContext(Dispatchers.IO) { remembered.orEmpty().filterNot { rejected(ctx,it) } }
-        try {
-            onWait()
-            val rows = task.job.await()
-            return withContext(Dispatchers.IO) { rows.filterNot { rejected(ctx,it) } }
-        }
+        try { onWait(); return task.job.await() }
         finally {
             val cancel=withContext(NonCancellable) { searchLock.withLock {
                 if(--task.users==0) {
@@ -175,7 +167,7 @@ internal object OnlineSubtitleResolver {
         }
     }
 
-    private suspend fun searchProvider(ctx: Context, repo: SubtitleRepo, request: Query): List<Candidate> {
+    private suspend fun searchProvider(repo: SubtitleRepo, request: Query): List<Candidate> {
         val q=request.search
         val attempts = buildList {
             q.imdbId?.let { add(q.copy(tmdbId=null)) }
@@ -190,12 +182,10 @@ internal object OnlineSubtitleResolver {
                 "opensubtitles" -> openSearch(attempt)
                 "subdl" -> subdlSearch(repo,attempt)
                 else -> sourceSearch(attempt)
-            }.filter { matchesLanguage(it.lang, q.lang) && !rejected(ctx,it) }
+            }.filter { matchesLanguage(it.lang, q.lang) }
             log("SEARCH_RESULT","provider=${repo.idPrefix} mode=${if (attempt.imdbId!=null) "imdb" else if(attempt.tmdbId!=null) "tmdb" else "title"} count=${rows.size}")
             if(repo.idPrefix=="subdl" && attempt.epNumber!=null && rows.none { it.pack }) {
-                val packs=subdlSearch(repo,attempt,seasonOnly=true).filter {
-                    matchesLanguage(it.lang,q.lang) && !rejected(ctx,it)
-                }
+                val packs=subdlSearch(repo,attempt,seasonOnly=true).filter { matchesLanguage(it.lang,q.lang) }
                 if(packs.isNotEmpty() || rows.isNotEmpty()) return (rows+packs).distinctBy { it.data }
             }
             if(rows.isNotEmpty()) return rows
@@ -304,6 +294,17 @@ internal object OnlineSubtitleResolver {
         return results
     }
 
+    // The parent series endpoint defaults to season one. Route to the requested
+    // season, including specials, without appending a second season segment.
+    internal fun sourceSubtitlePath(link: String, season: Int?): String? {
+        if (!link.startsWith("/") || link.startsWith("//") || link.contains("..")) return null
+        val path = if (link.startsWith("/series/")) "/subtitles/" + link.removePrefix("/series/") else link
+        if (season == null) return path
+        val base = path.substringBefore('?').substringBefore('#').trimEnd('/')
+        if (!base.startsWith("/subtitles/") || season < 0) return null
+        return base.replace(Regex("/season-\\d+$"), "") + "/season-" + season
+    }
+
     private suspend fun sourceSearch(q: SubtitleSearch): List<Candidate> {
         // Reuse the normal, unauthenticated native provider protocol. Do not access addon credentials.
         val response=app.post("$SOURCE/movie/search",json=mapOf("includeSeasons" to (q.seasonNumber!=null),
@@ -315,8 +316,8 @@ internal object OnlineSubtitleResolver {
             (q.year==null || it.num("releaseYear")==q.year) }
         // An IMDb query with one result is authoritative; text queries must identify the work.
         val work=matched.singleOrNull() ?: candidates.singleOrNull()?.takeIf { q.imdbId!=null } ?: return emptyList()
-        val link=work.string("link")?.takeIf { it.startsWith("/") && !it.contains("..") } ?: return emptyList()
-        return json(SOURCE+link.replace("series","subtitles")).array("subtitles").mapNotNull { a ->
+        val path=sourceSubtitlePath(work.string("link") ?: return emptyList(),q.seasonNumber) ?: return emptyList()
+        return json(SOURCE+path).array("subtitles").mapNotNull { a ->
             val raw=a.string("language") ?: return@mapNotNull null
             val lang=language(raw) ?: return@mapNotNull null
             val name=a.string("release_info") ?: return@mapNotNull null
@@ -328,13 +329,13 @@ internal object OnlineSubtitleResolver {
             val data=a.string("link")?.substringBefore('?')?.substringBefore('#')?.takeIf { it.isNotBlank() && !it.contains("..") && !it.startsWith("http") } ?: return@mapNotNull null
             Candidate("subsource",data,name,lang,a.flag("hearing_impaired"),
                 a.string("production_type").equals("machine",true),q.query,q.year,q.seasonNumber,q.epNumber,
-                q.epNumber==null || exact,q.epNumber!=null && !exact)
+                q.epNumber==null || exact,q.epNumber!=null && !exact,
+                sourceSeasonScoped = q.seasonNumber != null)
         }
     }
 
     fun register(ctx: Context,key: Pair<String,Int>, rows: List<Candidate>): List<SubtitleData> =
-        if(!enabled(ctx)) emptyList() else rows.filterNot { rejected(ctx,it) }
-            .map { ElevateSubtitleCacheHook.bindOnline(ctx,key,it) }
+        if(!enabled(ctx)) emptyList() else rows.map { ElevateSubtitleCacheHook.bindOnline(ctx,key,it) }
 
     /** The native download link loader and its saturated-cache fallback share this lookup. */
     suspend fun loadForDownload(ctx:Context,key:Pair<String,Int>,media:SubtitleMediaResolver.Media,
@@ -347,7 +348,7 @@ internal object OnlineSubtitleResolver {
         if (subtitleNetworkAvailable(ctx)) for (lang in languages.distinct()) {
             // A registered manual pack is not proof that all providers were searched.
             // search() owns the positive and confirmed-empty lookup cache.
-            val rows=register(ctx,key,search(ctx,media.resolvedQuery(lang,year),reuseEmpty=true,onWait=onWait))
+            val rows=register(ctx,key,search(media.resolvedQuery(lang,year),reuseEmpty=true,onWait=onWait))
             result.addAll(rows)
             publish(rows)
         }
@@ -357,43 +358,22 @@ internal object OnlineSubtitleResolver {
     private val archiveLocks=Array(16){ Mutex() }
     private fun archiveFolder(ctx:Context)=File(ctx.cacheDir,"elevate-online-subtitles").apply { mkdirs() }
     private fun archiveId(item: Candidate)=SubtitleArchiveResolver.digest((item.provider+"|"+item.data).toByteArray())
-    private data class CachedBundle(val entries: List<SubtitleArchiveResolver.ArchiveEntry>, val complete: Boolean)
-
-    private fun cachedBundle(folder: File,id: String): CachedBundle? {
+    private fun cachedBundle(folder: File,id: String): List<SubtitleArchiveResolver.ArchiveEntry>? {
         val manifest=File(folder,"$id.json")
         if(!manifest.isFile || System.currentTimeMillis()-manifest.lastModified() !in 0 until ElevateSubtitleTranslation.CACHE_TTL_MS) return null
-        return runCatching {
-            val manifestRows=JSONArray(manifest.readText())
-            val entries=manifestRows.objects().mapNotNull { a ->
-                val path=a.string("path") ?: return@mapNotNull null
-                val name=a.string("file")?.takeIf { it.matches(Regex("payload-[a-f0-9]{64}\\.[a-z]+")) } ?: return@mapNotNull null
-                val file=File(folder,name)
-                if(!file.isFile || file.length() == 0L) null else SubtitleArchiveResolver.ArchiveEntry(path,file.extension to file)
-            }
-            // An evicted/incomplete archive cannot prove an episode is absent.
-            entries.takeIf { it.isNotEmpty() }?.let { CachedBundle(it,it.size == manifestRows.length()) }
-        }.getOrNull()
+        return runCatching { JSONArray(manifest.readText()).objects().mapNotNull { a ->
+            val path=a.string("path") ?: return@mapNotNull null
+            val name=a.string("file")?.takeIf { it.matches(Regex("payload-[a-f0-9]{64}\\.[a-z]+")) } ?: return@mapNotNull null
+            val file=File(folder,name)
+            if(!file.isFile) null else SubtitleArchiveResolver.ArchiveEntry(path,file.extension to file)
+        } }.getOrNull()
     }
-    private fun matchedEntries(entries: List<SubtitleArchiveResolver.ArchiveEntry>,candidate: Candidate,
-                               complete: Boolean = true): List<SubtitleArchiveResolver.ArchiveEntry> {
-        if (candidate.episode == null) return entries
-        val spans = entries.map { SubtitleEpisodeEvidence.fileSpans(it.path) }
-        if (complete && candidate.exactEpisode && !candidate.pack && spans.all { it.isEmpty() }) return entries
-        return entries.filterIndexed { index, _ ->
-            SubtitleEpisodeEvidence.verifiedEpisode(spans[index],candidate.season)==candidate.episode
-        }
+    private fun matchedEntries(entries: List<SubtitleArchiveResolver.ArchiveEntry>,candidate: Candidate) = entries.filter {
+        candidate.episode==null || SubtitleEpisodeEvidence.verifiedEpisode(SubtitleEpisodeEvidence.fileSpans(it.path),candidate.season)==candidate.episode ||
+            (candidate.exactEpisode && !candidate.pack && entries.all { row -> SubtitleEpisodeEvidence.fileSpans(row.path).isEmpty() })
     }
     fun cached(ctx:Context,candidate:Candidate):Boolean =
-        seasonCompatible(candidate) &&
-            cachedBundle(archiveFolder(ctx),archiveId(candidate))?.let { matchedEntries(it.entries,candidate,it.complete).isNotEmpty() }==true
-
-    // No archive request here. Uncached or partially evicted packs remain unknown.
-    fun rejected(ctx: Context, candidate: Candidate): Boolean {
-        if (!seasonCompatible(candidate)) return true
-        if (candidate.episode == null) return false
-        val bundle = cachedBundle(File(ctx.cacheDir,"elevate-online-subtitles"),archiveId(candidate)) ?: return false
-        return bundle.complete && matchedEntries(bundle.entries,candidate).isEmpty()
-    }
+        cachedBundle(archiveFolder(ctx),archiveId(candidate))?.let { matchedEntries(it,candidate).isNotEmpty() }==true
     // Restore a sibling only when both file names prove their respective episode.
     // The scope comes from the displayed season's stable metadata identity, not a filename.
     fun cachedSibling(ctx: Context, candidate: Candidate, scope: PackScope): Candidate? {
@@ -401,28 +381,23 @@ internal object OnlineSubtitleResolver {
             candidate.episode == null || !available(candidate)) return null
         val target = candidate.episode + (scope.episode - candidate.localEpisode)
         if (target < 0 || scope.episode == candidate.localEpisode) return null
-        val entries = cachedBundle(archiveFolder(ctx),archiveId(candidate))?.entries ?: return null
+        val entries = cachedBundle(archiveFolder(ctx),archiveId(candidate)) ?: return null
         val season = candidate.season ?: scope.season
         val episodes = entries.mapNotNull {
             SubtitleEpisodeEvidence.verifiedEpisode(SubtitleEpisodeEvidence.fileSpans(it.path),season)
         }.toSet()
         if (candidate.episode !in episodes || target !in episodes) return null
         return candidate.copy(season=season,episode=target,exactEpisode=false,pack=true,localEpisode=scope.episode)
-            .takeIf(::seasonCompatible)
     }
 
     suspend fun resolve(ctx: Context, candidate: Candidate): File = withContext(Dispatchers.IO) {
         check(enabled(ctx))
-        if (!seasonCompatible(candidate)) throw EpisodeMismatch()
         val folder=archiveFolder(ctx)
         val id=archiveId(candidate)
         archiveLocks[(id.hashCode() and Int.MAX_VALUE)%archiveLocks.size].withLock {
             val manifest=File(folder,"$id.json")
             val old=cachedBundle(folder,id)
-            // Reuse existing verified files even if a different episode was evicted.
-            // Only re-download an incomplete archive when the requested file is absent.
-            val reusable=old?.takeIf { it.complete || matchedEntries(it.entries,candidate,false).isNotEmpty() }
-            val entries=reusable?.entries ?: run {
+            val entries=old?.takeIf { it.isNotEmpty() } ?: run {
                 val download=when(candidate.provider) {
                     "subdl" -> "https://dl.subdl.com"+candidate.data
                     "subsource" -> {
@@ -452,8 +427,8 @@ internal object OnlineSubtitleResolver {
                     bundle.entries
                 } finally { temp.delete() }
             }
-            val matched=matchedEntries(entries,candidate,reusable?.complete ?: true)
-            android.util.Log.i("ElevateSubReload", "ARCHIVE_MATCH provider=${candidate.provider} season=${candidate.season} episode=${candidate.episode} releaseSeasons=${SubtitleEpisodeEvidence.seasons(candidate.release)} pack=${candidate.pack} cached=${reusable != null} entries=${entries.size} matched=${matched.size}")
+            val matched=matchedEntries(entries,candidate)
+            android.util.Log.i("ElevateSubReload", "ARCHIVE_MATCH provider=${candidate.provider} season=${candidate.season} episode=${candidate.episode} releaseSeasons=${SubtitleEpisodeEvidence.seasons(candidate.release)} pack=${candidate.pack} cached=${old?.isNotEmpty() == true} entries=${entries.size} matched=${matched.size}")
             if (matched.isEmpty()) throw EpisodeMismatch()
             val best=matched.getOrNull(SubtitleVariantResolver.preferredIndex(matched.map { it.name },listOf(candidate.release)))
                 ?: error("No verified subtitle for episode")
