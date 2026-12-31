@@ -1410,7 +1410,7 @@ internal class ElevateSubtitleController(
                 .onFailure { android.util.Log.w("ElevateSubReload", "Invalid subtitle selection clear failed", it) }
         }
         target.context?.let { ElevateSubtitleCacheHook.removeOnline(it,vm,setOf(sub.url)) }
-        if (clearSelection) CommonActivity.showToast(target.activity, R.string.no_subtitles, Toast.LENGTH_SHORT)
+        if (clearSelection) CommonActivity.showToast(target.activity, R.string.no_subtitles, android.widget.Toast.LENGTH_SHORT)
     }
 
     fun rejectKnownOnline(target: GeneratorPlayer, sub: SubtitleData): Boolean {
