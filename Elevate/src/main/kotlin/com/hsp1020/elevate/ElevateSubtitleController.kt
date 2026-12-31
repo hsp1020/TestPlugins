@@ -115,6 +115,11 @@ import com.lagradost.cloudstream3.ui.player.SubtitleOrigin
 private const val SUBTITLE_SPIN_MS = 1_200L
 private const val SUBTITLE_CYCLE_MS = SUBTITLE_SPIN_MS + 300L
 
+// Temporary selection diagnostics: do not log subtitle URLs, headers or credentials.
+internal fun traceSubtitleReload(stage: String, sub: SubtitleData?, detail: String = "") {
+    android.util.Log.i("ElevateSubReload", "$stage track=${sub?.url?.hashCode()?.toString(16)} origin=${sub?.origin} mime=${sub?.mimeType} $detail")
+}
+
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 internal class ElevateSubtitleController(
     private val pluginResources: Resources,
@@ -1365,7 +1370,10 @@ internal class ElevateSubtitleController(
         target: GeneratorPlayer, sub: SubtitleData,
         prepared: ElevateSubtitleLoader.Prepared
     ): Boolean {
-        if (target.subView?.getChildAt(0) == null) return false
+        if (target.subView?.getChildAt(0) == null) {
+            traceSubtitleReload("ATTACH_SKIP", sub, "reason=no_sub_view")
+            return false
+        }
         val projection = overlaySelection?.takeIf { it.track.url == sub.url && it.matches(target) }
             ?: ElevateHostAccess.projectSubtitle(target, sub) ?: return false
         overlaySelection = projection
@@ -1373,11 +1381,13 @@ internal class ElevateSubtitleController(
                 refreshedOverlay.attach(target, sub.url, prepared)
                 refreshedOverlay.isAttached(target, sub.url)
             }.getOrDefault(false)) return true
+        traceSubtitleReload("ATTACH_SKIP", sub, "reason=overlay_not_attached")
         releaseOverlaySelection()
         return false
     }
 
     private fun reloadExternal(target: GeneratorPlayer) {
+        traceSubtitleReload("RELOAD_EXTERNAL", runCatching { nativeSelectedSubtitleField?.get(target) as? SubtitleData }.getOrNull())
 
         val before = ElevateHostAccess.capturePlaybackIntent(target)
         val link = ElevateHostAccess.currentLink(target)
@@ -1424,6 +1434,7 @@ internal class ElevateSubtitleController(
         if (SubtitleLanguageNormalizer.manualChoice(target, vm.state.instance)?.subtitle?.url != sub.url)
             onManualSubtitle(target, vm.state.instance, sub)
         pendingExternal = PendingExternal(vm.state.instance, vm.state.generatorState?.id, media, sub, prepared)
+        traceSubtitleReload("DEFER", sub, "state=${media?.playbackState} prepared=${prepared != null}")
 
         return true
     }
@@ -1450,14 +1461,19 @@ internal class ElevateSubtitleController(
 
     fun selectLateExternal(target: GeneratorPlayer, sub: SubtitleData,
         prepared: ElevateSubtitleLoader.Prepared? = null): Boolean {
-        if (fragment !== target || !externalEnabled(target, sub)) return false
-        val vm = model ?: return false
-        val media = target.playerView?.player ?: return false
-        if (media.playbackState != Player.STATE_READY) return false
+        fun skip(reason: String): Boolean {
+            traceSubtitleReload("LATE_SKIP", sub, "reason=$reason")
+            return false
+        }
+        if (fragment !== target) return skip("fragment_mismatch")
+        if (!externalEnabled(target, sub)) return skip("external_disabled text=${externalText(sub)} noReload=$noReloadEnabled online=${ElevateSubtitleCacheHook.isOnline(sub.url)}")
+        val vm = model ?: return skip("no_model")
+        val media = target.playerView?.player ?: return skip("no_player")
+        if (media.playbackState != Player.STATE_READY) return skip("not_ready state=${media.playbackState}")
         if (prepared != null) return attachProjected(target, sub, prepared)
-        if (sub.getId() in SubtitleLanguageNormalizer.textTracks(media.currentTracks)) return false
+        if (sub.getId() in SubtitleLanguageNormalizer.textTracks(media.currentTracks)) return skip("native_track_present")
         if (isOverlaySelection(target) && overlaySelection?.track?.url == sub.url) return true
-        val entry = ElevateSubtitleLoader.entryFor(sub) ?: return false
+        val entry = ElevateSubtitleLoader.entryFor(sub) ?: return skip("no_loader_entry")
         val instance = vm.state.instance
         val videoId = vm.state.generatorState?.id
         val epoch = embedded.generation
@@ -1469,7 +1485,8 @@ internal class ElevateSubtitleController(
         }
         val empty = ElevateSubtitleLoader.Prepared(
             emptyList(), SubtitleTimeline(longArrayOf(), longArrayOf()))
-        if (!attachProjected(target, sub, cached ?: empty)) return false
+        if (!attachProjected(target, sub, cached ?: empty)) return skip("projection_or_attach_failed")
+        traceSubtitleReload("LATE_ATTACHED", sub, "cached=${cached != null}")
         if (cached != null) {
             showResult(target, sub.url, cached)
 
@@ -1482,7 +1499,9 @@ internal class ElevateSubtitleController(
         val job = refreshScope.launch(start = kotlinx.coroutines.CoroutineStart.LAZY) {
             try {
                 AnissiaTrace.track(sub.url)?.event("PLAYER_DECODE_START", "mime=${sub.mimeType} instance=$instance")
+                traceSubtitleReload("DECODE_START", sub)
                 val result = loadExternal(target, sub, entry)
+                traceSubtitleReload("DECODE_DONE", sub)
                 if (!current()) {
                     AnissiaTrace.track(sub.url)?.event("PLAYER_DECODE_DROP", "reason=stale_selection")
                     return@launch
@@ -1498,7 +1517,9 @@ internal class ElevateSubtitleController(
             } catch (e: Exception) {
 
                 AnissiaTrace.track(sub.url)?.failure("PLAYER_OUTPUT_FAILED", e, "current=${current()}")
+                traceSubtitleReload("DECODE_FAILED", sub, "type=${e.javaClass.simpleName} current=${current()}")
                 if (current()) {
+                    traceSubtitleReload("FALLBACK", sub, "reason=decode_exception")
                     releaseOverlaySelection()
                     runCatching { reloadExternal(target) }.onFailure {
                         android.util.Log.w("ElevateSubtitleOverlay", "External subtitle fallback failed", it)
@@ -1507,7 +1528,9 @@ internal class ElevateSubtitleController(
             } catch (e: LinkageError) {
 
                 AnissiaTrace.track(sub.url)?.failure("PLAYER_OUTPUT_FAILED", e, "current=${current()}")
+                traceSubtitleReload("DECODE_FAILED", sub, "type=${e.javaClass.simpleName} current=${current()}")
                 if (current()) {
+                    traceSubtitleReload("FALLBACK", sub, "reason=linkage_error")
                     releaseOverlaySelection()
                     runCatching { reloadExternal(target) }.onFailure {
                         android.util.Log.w("ElevateSubtitleOverlay", "External subtitle fallback failed", it)
@@ -1843,6 +1866,7 @@ internal class ElevateSubtitleController(
         val projectedAtOpen = overlaySelection?.takeIf { it.matches(target) }?.track?.url
         val selectionAtOpen = target.player.getCurrentPreferredSubtitle()?.url
         val sourceAtOpen = ElevateHostAccess.currentLink(target)
+        traceSubtitleReload("PICKER_HOOK", target.player.getCurrentPreferredSubtitle(), "instance=$popupInstance")
         fun stageCheckedSubtitle() {
             if (fragment !== target || model?.state?.instance != popupInstance || !dialog.isShowing) return
             releasePickerStage()
@@ -1851,6 +1875,9 @@ internal class ElevateSubtitleController(
             if (sub.url != selectionAtOpen && externalEnabled(target, sub)) {
                 pickerStage = ElevateHostAccess.stageSubtitle(target, sub)
                 if (pickerStage != null) pickerStageDialog = dialog
+                traceSubtitleReload("PICKER_STAGE", sub, "staged=${pickerStage != null}")
+            } else {
+                traceSubtitleReload("PICKER_STAGE_SKIP", sub, "sameSelection=${sub.url == selectionAtOpen}")
             }
         }
         dialog.window?.decorView?.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
@@ -1859,6 +1886,8 @@ internal class ElevateSubtitleController(
                 view.removeOnAttachStateChangeListener(this)
                 val stage = pickerStage.takeIf { pickerStageDialog === dialog }
                 if (pickerStageDialog === dialog) releasePickerStage()
+                traceSubtitleReload("PICKER_DISMISS", stage?.track,
+                    "staged=${stage != null} samePlayer=${stage != null && target.playerView?.player === stage.media} sameInstance=${model?.state?.instance == popupInstance}")
                 if (fragment === target && model?.state?.instance == popupInstance) {
                     refreshOverlaySelection(target)
                     if (stage != null && target.playerView?.player === stage.media &&
@@ -2381,16 +2410,26 @@ internal class ElevateSubtitleHook(
         fun needsReload(player: GeneratorPlayer, sub: SubtitleData?, reason: String,
             prepared: ElevateSubtitleLoader.Prepared? = null): Boolean? {
             val controller = current?.controller
+            if (reason != "trackChange" && reason != "verify")
+                traceSubtitleReload("SELECT", sub, "reason=$reason controller=${controller != null} prepared=${prepared != null}")
             if (sub != null && controller?.deferExternal(player, sub, prepared) == true) return false
             val reload = ElevateHostAccess.select(player, sub, reason)
             AnissiaTrace.track(sub?.url)?.event("PLAYER_SELECT", "reason=$reason nativeReload=$reload")
+            if (reload == true || reason != "trackChange" && reason != "verify")
+                traceSubtitleReload("NATIVE_RESULT", sub, "reason=$reason reload=$reload")
             if (reload != true || sub == null) return reload
-            if (controller == null) return true
+            if (controller == null) {
+                traceSubtitleReload("FALLBACK", sub, "reason=no_controller")
+                return true
+            }
             return try {
-                !controller.selectLateExternal(player, sub, prepared)
+                (!controller.selectLateExternal(player, sub, prepared)).also {
+                    traceSubtitleReload("LATE_RESULT", sub, "reason=$reason reload=$it")
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
+                traceSubtitleReload("FALLBACK", sub, "reason=selection_exception type=${e.javaClass.simpleName}")
                 android.util.Log.w("ElevateSubtitleOverlay", "Using native subtitle reload", e)
                 true
             }

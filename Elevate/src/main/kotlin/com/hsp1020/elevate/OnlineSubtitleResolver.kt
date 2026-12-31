@@ -407,6 +407,7 @@ internal object OnlineSubtitleResolver {
                 } finally { temp.delete() }
             }
             val matched=matchedEntries(entries,candidate)
+            android.util.Log.i("ElevateSubReload", "ARCHIVE_MATCH provider=${candidate.provider} season=${candidate.season} episode=${candidate.episode} releaseSeasons=${SubtitleEpisodeEvidence.seasons(candidate.release)} pack=${candidate.pack} cached=${old?.isNotEmpty() == true} entries=${entries.size} matched=${matched.size}")
             if (matched.isEmpty()) error("No verified subtitle for episode")
             val best=matched.getOrNull(SubtitleVariantResolver.preferredIndex(matched.map { it.name },listOf(candidate.release)))
                 ?: error("No verified subtitle for episode")

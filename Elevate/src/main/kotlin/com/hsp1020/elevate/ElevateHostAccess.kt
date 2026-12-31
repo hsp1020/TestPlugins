@@ -332,14 +332,19 @@ internal object ElevateHostAccess {
     }
 
     fun stageSubtitle(target: GeneratorPlayer, track: SubtitleData): SubtitleStage? = runCatching {
-        val media = target.playerView?.player ?: return@runCatching null
-        if (track.getId() in SubtitleLanguageNormalizer.textTracks(media.currentTracks)) return@runCatching null
-        val helper = subtitleHelper(target) ?: return@runCatching null
-        val active = activeSubtitles(helper) ?: return@runCatching null
+        fun skip(reason: String): SubtitleStage? {
+            traceSubtitleReload("STAGE_SKIP", track, "reason=$reason")
+            return null
+        }
+        val media = target.playerView?.player ?: return@runCatching skip("no_player")
+        if (track.getId() in SubtitleLanguageNormalizer.textTracks(media.currentTracks)) return@runCatching skip("native_track_present")
+        val helper = subtitleHelper(target) ?: return@runCatching skip("no_helper")
+        val active = activeSubtitles(helper) ?: return@runCatching skip("no_active_set")
         val added = track !in active
         if (added) helper.setActiveSubtitles(active + track)
+        traceSubtitleReload("STAGE_OK", track, "added=$added")
         SubtitleStage(media, track, helper, added)
-    }.getOrNull()
+    }.onFailure { traceSubtitleReload("STAGE_FAILED", track, "type=${it.javaClass.simpleName}") }.getOrNull()
 
     private val selectedSubtitleTracks by lazy {
         field(com.lagradost.cloudstream3.ui.player.CS3IPlayer::class.java, "playerSelectedSubtitleTracks")
@@ -401,17 +406,21 @@ internal object ElevateHostAccess {
     }
 
     fun projectSubtitle(target: GeneratorPlayer, sub: SubtitleData): SubtitleProjection? {
-        val media = target.playerView?.player ?: return null
-        val snapshot = selectedSubtitleTracks ?: return null
+        fun skip(reason: String): SubtitleProjection? {
+            traceSubtitleReload("PROJECT_SKIP", sub, "reason=$reason")
+            return null
+        }
+        val media = target.playerView?.player ?: return skip("no_player")
+        val snapshot = selectedSubtitleTracks ?: return skip("no_snapshot_field")
         val host = target.player
-        if (!snapshot.declaringClass.isInstance(host) || media.playbackState != Player.STATE_READY) return null
+        if (!snapshot.declaringClass.isInstance(host) || media.playbackState != Player.STATE_READY) return skip("host_or_state state=${media.playbackState}")
         // Manual selection must already have disabled the host's automatic
         // language matching, or a late subtitle-list update could reload it.
-        if (runCatching { autoLanguage?.get(target) as? String }.getOrNull() != "") return null
+        if (runCatching { autoLanguage?.get(target) as? String }.getOrNull() != "") return skip("auto_language_not_cleared")
         val projection = SubtitleProjection(media, sub, host, snapshot)
         if (projection.refresh(target)) return projection
         projection.release()
-        return null
+        return skip("snapshot_refresh_failed")
     }
     val quality by lazy { field(FullScreenPlayer::class.java, "currentQualityProfile") }
     val loadLink by lazy {
