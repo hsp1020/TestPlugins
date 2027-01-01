@@ -36,8 +36,17 @@ internal class ElevatePlaybackPositionHook(private val application: Application)
     private var rememberPlaybackEnabled = false
     private val owners = LinkedHashSet<FragmentActivity>()
     private val sessions = LinkedHashMap<GeneratorPlayer, Session>()
+    private val preparedSources = LinkedHashMap<GeneratorPlayer, ElevateRememberPlayback>()
 
     private val fragments = object : FragmentManager.FragmentLifecycleCallbacks() {
+        override fun onFragmentCreated(fm: FragmentManager, fragment: Fragment, savedInstanceState: Bundle?) {
+            prepareSource(fragment)
+        }
+
+        override fun onFragmentDestroyed(fm: FragmentManager, fragment: Fragment) {
+            (fragment as? GeneratorPlayer)?.let { preparedSources.remove(it)?.disable() }
+        }
+
         override fun onFragmentViewCreated(
             fm: FragmentManager, fragment: Fragment, view: android.view.View, savedInstanceState: Bundle?
         ) = bind(fragment)
@@ -49,7 +58,10 @@ internal class ElevatePlaybackPositionHook(private val application: Application)
         }
 
         override fun onFragmentViewDestroyed(fm: FragmentManager, fragment: Fragment) {
-            (fragment as? GeneratorPlayer)?.let { sessions.remove(it)?.detach() }
+            (fragment as? GeneratorPlayer)?.let {
+                sessions.remove(it)?.detach()
+                preparedSources[it]?.viewDestroyed()
+            }
         }
     }
 
@@ -60,6 +72,10 @@ internal class ElevatePlaybackPositionHook(private val application: Application)
         openingSkipEnabled = openingSkip
         progressSyncEnabled = progressSync
         rememberPlaybackEnabled = rememberPlayback
+        if (!rememberPlayback) {
+            preparedSources.values.toList().forEach { it.disable() }
+            preparedSources.clear()
+        }
         sessions.values.forEach {
             it.configureSourceMemory()
             if (resetWatch) it.resetWatch()
@@ -71,21 +87,36 @@ internal class ElevatePlaybackPositionHook(private val application: Application)
         if (started) return
         started = true
         application.registerActivityLifecycleCallbacks(this)
-        (CommonActivity.activity as? FragmentActivity)?.let(::use)
+        (CommonActivity.activity as? FragmentActivity)?.let { use(it) }
     }
 
-    private fun use(activity: FragmentActivity) {
+    private fun use(activity: FragmentActivity, scanExisting: Boolean = true, rescan: Boolean = false) {
         if (activity !is MainActivity &&
             activity !is com.lagradost.cloudstream3.ui.player.DownloadedPlayerActivity) return
-        if (!owners.add(activity)) return
-        activity.supportFragmentManager.registerFragmentLifecycleCallbacks(fragments, true)
+        val added = owners.add(activity)
+        if (added) {
+            try { activity.supportFragmentManager.registerFragmentLifecycleCallbacks(fragments, true) }
+            catch (_: Exception) { owners.remove(activity); return }
+        }
+        if (!scanExisting || (!added && !rescan)) return
         fun scan(fm: FragmentManager) {
             fm.fragments.forEach { fragment ->
                 if (fragment.view != null) bind(fragment)
+                else if (fragment.isAdded) prepareSource(fragment)
                 if (fragment.isAdded) scan(fragment.childFragmentManager)
             }
         }
         scan(activity.supportFragmentManager)
+    }
+
+    private fun prepareSource(fragment: Fragment) {
+        if (!rememberPlaybackEnabled || fragment !is GeneratorPlayer || fragment.view != null ||
+            preparedSources.containsKey(fragment)) return
+        val model = runCatching { ViewModelProvider(fragment)[PlayerGeneratorViewModel::class.java] }
+            .getOrNull() ?: return
+        val memory = ElevateRememberPlayback(fragment, model)
+        if (memory.installBeforeView()) preparedSources[fragment] = memory
+        else memory.disable()
     }
 
     private fun bind(fragment: Fragment) {
@@ -102,13 +133,7 @@ internal class ElevatePlaybackPositionHook(private val application: Application)
         private var sourceMemory: ElevateRememberPlayback? = null
 
         fun configureSourceMemory() {
-            if (rememberPlaybackEnabled) {
-                if (sourceMemory == null) sourceMemory = ElevateRememberPlayback(fragment, model)
-                sourceMemory?.attach()
-            } else {
-                sourceMemory?.disable()
-                sourceMemory = null
-            }
+            sourceMemory = if (rememberPlaybackEnabled) preparedSources[fragment] else null
         }
 
         fun bind(host: PlayerView) {
@@ -318,7 +343,6 @@ internal class ElevatePlaybackPositionHook(private val application: Application)
         fun detach() {
             finish()
             detached = true
-            sourceMemory?.disable()
             sourceMemory = null
             callbackHook.detach()
         }
@@ -338,7 +362,7 @@ internal class ElevatePlaybackPositionHook(private val application: Application)
     }
 
     override fun onActivityResumed(activity: Activity) {
-        (activity as? FragmentActivity)?.let(::use)
+        (activity as? FragmentActivity)?.let { use(it) }
     }
 
     override fun onActivityPaused(activity: Activity) {
@@ -353,10 +377,22 @@ internal class ElevatePlaybackPositionHook(private val application: Application)
             sessions.filterKeys { it.activity === activity }.keys.toList().forEach { fragment ->
                 sessions.remove(fragment)?.detach()
             }
+            preparedSources.filterKeys { it.activity === activity }.keys.toList().forEach {
+                preparedSources.remove(it)?.disable()
+            }
         }
     }
 
-    override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) = Unit
+    // DownloadedPlayerActivity creates its GeneratorPlayer during onCreate.
+    // Register before the fragment's view so native observer registration is
+    // intercepted even when its window attaches after RESUMED.
+    override fun onActivityPreCreated(activity: Activity, savedInstanceState: Bundle?) {
+        if (rememberPlaybackEnabled && activity is FragmentActivity) use(activity, scanExisting = false)
+    }
+
+    override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) {
+        if (rememberPlaybackEnabled && activity is FragmentActivity) use(activity, rescan = true)
+    }
     override fun onActivityStarted(activity: Activity) = Unit
     override fun onActivityStopped(activity: Activity) = Unit
     override fun onActivitySaveInstanceState(activity: Activity, outState: Bundle) = Unit

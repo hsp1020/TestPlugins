@@ -1,7 +1,6 @@
 package com.hsp1020.elevate
 
 import android.util.Log
-import androidx.core.view.doOnAttach
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.LiveData
@@ -95,9 +94,10 @@ private object PlaybackSourceStore {
 }
 
 /**
- * Wrap only the two existing native initial-selection observers. No new observation
- * of playback positions and no global priority changes. If the host ABI or observer
- * ownership cannot be established before STARTED, leave the host untouched.
+ * Intercept the registration of the two native initial-selection observers before
+ * the fragment creates its view. A player window may attach after RESUMED, when
+ * LiveData.observe immediately dispatches the cached links. Leaving this until
+ * doOnAttach or onResume therefore misses the initial selection.
  */
 internal class ElevateRememberPlayback(
     private val fragment: GeneratorPlayer,
@@ -112,7 +112,8 @@ internal class ElevateRememberPlayback(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var enabled = true
     private var installed = false
-    private var attachScheduled = false
+    private var restoreFields: (() -> Unit)? = null
+    private var releaseViewObservers: (() -> Unit)? = null
     private var target: Target? = null
     private var preference: Preference? = null
     private var readJob: Job? = null
@@ -149,65 +150,113 @@ internal class ElevateRememberPlayback(
             episode.parentId, episode.id, episode.tvType.isEpisodeBased()))
     }
 
-    fun attach() {
-        if (!enabled || attachScheduled || installed || active() == null || metadataMethod == null ||
-            firstRenderField == null || runCatching { ElevateHostAccess.loadLink }.getOrNull() == null ||
-            ElevateHostAccess.quality == null) return
-        val view = fragment.view ?: return
-        attachScheduled = true
-        view.doOnAttach {
-            if (!enabled || fragment.view !== view) return@doOnAttach
-            install()
-        }
-    }
+    /**
+     * Facade delegates all observers and values to the original LiveData. Only
+     * native player observers in the current fragment/view lifecycle are wrapped.
+     * The ViewModel's private MutableLiveData producers remain untouched.
+     */
+    private class SelectionLiveData<T>(
+        private val backing: LiveData<T>,
+        private val interceptOwner: (LifecycleOwner, Observer<in T>) -> Boolean,
+        private val intercept: (T?, () -> Unit) -> Unit
+    ) : LiveData<T>() {
+        private data class Bound<T>(val owner: LifecycleOwner, val wrapper: Observer<T?>)
+        private val wrapped = HashMap<Observer<in T>, Bound<T>>()
 
-    private fun install() {
-        val owner = runCatching { fragment.viewLifecycleOwner }.getOrNull() ?: return
-        if (owner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) return
-        val links = nativeObserver(model.currentLinks, owner) ?: return
-        val loading = nativeObserver(model.loadingLinks, owner) ?: return
-        // Both are discovered before touching either. Use the normal LiveData API
-        // so observer versions, lifecycle disposal and callback order remain valid.
-        val first = Observer<VideoLive<Set<VideoLink>>?> { event ->
-            if (event == null || !enabled) links.onChanged(event)
-            else onLinks(event) { links.onChanged(event) }
-        }
-        val second = Observer<VideoLive<Resource<Unit>>?> { event ->
-            if (event == null || !enabled) loading.onChanged(event)
-            else onLoading(event) { loading.onChanged(event) }
-        }
-        try {
-            model.currentLinks.removeObserver(links)
-            model.loadingLinks.removeObserver(loading)
-            model.loadingLinks.observe(owner, second)
-            model.currentLinks.observe(owner, first)
-            installed = true
-        } catch (e: Exception) {
-            enabled = false
-            runCatching {
-                model.currentLinks.removeObserver(first)
-                model.loadingLinks.removeObserver(second)
-                model.loadingLinks.observe(owner, loading)
-                model.currentLinks.observe(owner, links)
+        override fun observe(owner: LifecycleOwner, observer: Observer<in T>) {
+            if (owner.lifecycle.currentState == Lifecycle.State.DESTROYED ||
+                !interceptOwner(owner, observer)) {
+                backing.observe(owner, observer)
+                return
             }
-            Log.w("ElevateSourceMemory", "Native observer binding unavailable: " + e.javaClass.simpleName)
+            val previous = wrapped[observer]
+            if (previous != null) {
+                backing.observe(owner, previous.wrapper)
+                return
+            }
+            @Suppress("UNCHECKED_CAST")
+            val original = observer as Observer<T?>
+            val wrapper = Observer<T?> { value -> intercept(value) { original.onChanged(value) } }
+            wrapped[observer] = Bound(owner, wrapper)
+            try { backing.observe(owner, wrapper) }
+            catch (error: Exception) { wrapped.remove(observer); throw error }
+        }
+
+        override fun observeForever(observer: Observer<in T>) = backing.observeForever(observer)
+        override fun removeObserver(observer: Observer<in T>) {
+            val bound = wrapped.remove(observer)
+            if (bound != null) backing.removeObserver(bound.wrapper) else backing.removeObserver(observer)
+        }
+        override fun removeObservers(owner: LifecycleOwner) {
+            backing.removeObservers(owner)
+            wrapped.entries.removeAll { it.value.owner === owner }
+        }
+        override fun getValue(): T? = backing.value
+        override fun isInitialized(): Boolean = backing.isInitialized
+        override fun hasObservers(): Boolean = backing.hasObservers()
+        override fun hasActiveObservers(): Boolean = backing.hasActiveObservers()
+
+        fun releaseDestroyedOwners() {
+            wrapped.entries.removeAll { it.value.owner.lifecycle.currentState == Lifecycle.State.DESTROYED }
         }
     }
 
-    @Suppress("UNCHECKED_CAST")
-    private fun <T> nativeObserver(live: LiveData<T>, owner: LifecycleOwner): Observer<T?>? = runCatching {
-        val field = LiveData::class.java.getDeclaredField("mObservers").apply { isAccessible = true }
-        val entries = field.get(live) as? Iterable<*> ?: return null
-        val matches = entries.mapNotNull { value ->
-            val entry = value as? Map.Entry<*, *> ?: return@mapNotNull null
-            val wrapper = entry.value ?: return@mapNotNull null
-            val boundOwner = runCatching {
-                wrapper.javaClass.getDeclaredField("mOwner").apply { isAccessible = true }.get(wrapper)
-            }.getOrNull()
-            if (boundOwner === owner) entry.key as? Observer<T?> else null
+    private fun nativeOwner(owner: LifecycleOwner, observer: Observer<*>): Boolean {
+        if (!enabled || observer.javaClass.classLoader !== GeneratorPlayer::class.java.classLoader) return false
+        return owner === fragment || runCatching { fragment.viewLifecycleOwner === owner }.getOrDefault(false)
+    }
+
+    /** Called from onFragmentCreated, before GeneratorPlayer.onBindingCreated. */
+    fun installBeforeView(): Boolean {
+        if (installed) return true
+        if (!enabled || fragment.view != null || active() == null || metadataMethod == null ||
+            firstRenderField == null || runCatching { ElevateHostAccess.loadLink }.getOrNull() == null ||
+            ElevateHostAccess.quality == null) return false
+        val links = model.currentLinks
+        val loading = model.loadingLinks
+        val linksGate = SelectionLiveData(links, ::nativeOwner) { event, native ->
+            if (event == null || !enabled) native() else onLinks(event, native)
         }
-        matches.singleOrNull()
-    }.getOrNull()
+        val loadingGate = SelectionLiveData(loading, ::nativeOwner) { event, native ->
+            if (event == null || !enabled) native() else onLoading(event, native)
+        }
+        var restore: (() -> Unit)? = null
+        try {
+            val cls = PlayerGeneratorViewModel::class.java
+            val linksField = cls.getDeclaredField("currentLinks").apply { isAccessible = true }
+            val loadingField = cls.getDeclaredField("loadingLinks").apply { isAccessible = true }
+            restore = {
+                runCatching { if (linksField.get(model) === linksGate) linksField.set(model, links) }
+                runCatching { if (loadingField.get(model) === loadingGate) loadingField.set(model, loading) }
+                Unit
+            }
+            linksField.set(model, linksGate)
+            loadingField.set(model, loadingGate)
+            check(model.currentLinks === linksGate && model.loadingLinks === loadingGate)
+            restoreFields = restore
+            releaseViewObservers = {
+                linksGate.releaseDestroyedOwners(); loadingGate.releaseDestroyedOwners()
+            }
+            installed = true
+            Log.i("ElevateSourceMemory", "BIND before_view=true")
+            return true
+        } catch (error: Exception) {
+            runCatching { restore?.invoke() }
+            enabled = false
+            scope.cancel()
+            Log.w("ElevateSourceMemory", "BIND unavailable: " + error.javaClass.simpleName)
+            return false
+        }
+    }
+
+    /** On rotation the model remains; the next view registers its own native observers. */
+    fun viewDestroyed() {
+        readJob?.cancel(); readJob = null
+        target = null; preference = null; deferredLoading = null; deferredLinks = null
+        frame = null; saved = null; autoSelected = null; errorMirror = null
+        identities.clear(); nativeLoadingInstance = null; rememberedStart = false
+        releaseViewObservers?.invoke()
+    }
 
     private fun prepare(): Target? {
         val next = currentTarget()
@@ -230,6 +279,7 @@ internal class ElevateRememberPlayback(
             catch (_: Exception) { Preference(null, null) }
             if (!enabled || target != next || currentTarget() != next) return@launch
             preference = result
+            Log.i("ElevateSourceMemory", "READ episode=${next.key.episode} file=${result.episode != null} series=${result.series != null}")
             val finish = deferredLoading
             val links = deferredLinks
             deferredLoading = null; deferredLinks = null
@@ -268,7 +318,10 @@ internal class ElevateRememberPlayback(
     private fun rememberInitial(native: () -> Unit) {
         val wasActive = active()?.get() == true
         native()
-        if (!wasActive && active()?.get() == true) autoSelected = ElevateHostAccess.currentLink(fragment)
+        if (!wasActive && active()?.get() == true) {
+            autoSelected = ElevateHostAccess.currentLink(fragment)
+            target?.let { Log.i("ElevateSourceMemory", "PICK episode=${it.key.episode} match=STOCK") }
+        }
     }
 
     private fun onLinks(event: VideoLive<Set<VideoLink>>, native: () -> Unit) {
@@ -276,15 +329,25 @@ internal class ElevateRememberPlayback(
         val t = prepare()
         if (t == null || active()?.get() != false) { native(); return }
         val p = preference
-        if (p != null && !p.exists) { rememberInitial(native); return }
         val canStart = runCatching { isAutoSkip() }.getOrDefault(false)
-        val winner = if (canStart && nativeLoadingInstance == t.instance)
-            p?.let { runCatching { candidates(t, it) }.getOrNull() } else null
+        // Cached links may arrive before the native Loading callback. If native
+        // starts now, that callback releases the new player and starts it again.
+        if (nativeLoadingInstance != t.instance) {
+            suppressAutoStart(native)
+            if (canStart) deferLinks(t, event, native)
+            return
+        }
+        if (p != null && !p.exists) { rememberInitial(native); return }
+        val winner = if (canStart) p?.let { runCatching { candidates(t, it) }.getOrNull() } else null
         suppressAutoStart(native)
         if (winner != null && winner.second.early &&
             (p?.episode == null || winner.second == Match.EXACT) &&
-            start(t, winner.first)) return
-        if (p == null && canStart) deferredLinks = {
+            start(t, winner.first, winner.second)) return
+        if (p == null && canStart) deferLinks(t, event, native)
+    }
+
+    private fun deferLinks(t: Target, event: VideoLive<Set<VideoLink>>, native: () -> Unit) {
+        deferredLinks = {
             if (currentTarget() == t && active()?.get() == false) onLinks(event, native)
         }
     }
@@ -295,6 +358,11 @@ internal class ElevateRememberPlayback(
         if (event.value is Resource.Loading) {
             native()
             nativeLoadingInstance = event.instance
+            if (preference != null) {
+                val pending = deferredLinks
+                deferredLinks = null
+                pending?.invoke()
+            }
             return
         }
         if (t == null || active()?.get() != false) { native(); return }
@@ -306,11 +374,12 @@ internal class ElevateRememberPlayback(
             return
         }
         val winner = runCatching { candidates(t, p) }.getOrNull()
-        if (winner != null && start(t, winner.first)) native()
+        deferredLinks = null
+        if (winner != null && start(t, winner.first, winner.second)) native()
         else rememberInitial(native)
     }
 
-    private fun start(t: Target, link: VideoLink): Boolean {
+    private fun start(t: Target, link: VideoLink, match: Match): Boolean {
         if (!enabled || currentTarget() != t || link !in model.state.links) return false
         val gate = active() ?: return false
         if (!gate.compareAndSet(false, true)) return false
@@ -328,6 +397,7 @@ internal class ElevateRememberPlayback(
             }
         }
         runCatching { metadataMethod?.invoke(fragment) }
+        Log.i("ElevateSourceMemory", "PICK episode=${t.key.episode} match=$match")
         return true
     }
 
@@ -388,7 +458,9 @@ internal class ElevateRememberPlayback(
         if (explicit) rememberedStart = false
         saved = t to pending.link
         PlaybackSourceStore.save(PlaybackSourceMemory.EPISODE_KIND, t.key.episodeKey, value)
-        if (t.key.series && (explicit || (previous?.series == null && previous != null))) {
+        val updateSeries = t.key.series && (explicit || (previous?.series == null && previous != null))
+        Log.i("ElevateSourceMemory", "SAVE episode=${t.key.episode} explicit=$explicit series=$updateSeries")
+        if (updateSeries) {
             PlaybackSourceStore.save(PlaybackSourceMemory.SERIES_KIND, t.key.seriesKey, value)
         }
     }
@@ -396,6 +468,10 @@ internal class ElevateRememberPlayback(
     fun disable() {
         if (!enabled) return
         enabled = false
+        runCatching { restoreFields?.invoke() }
+        restoreFields = null
+        releaseViewObservers?.invoke()
+        releaseViewObservers = null
         readJob?.cancel()
         val finish = deferredLoading
         val links = deferredLinks
