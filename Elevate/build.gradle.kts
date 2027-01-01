@@ -174,7 +174,7 @@ fun guardExternalTextureQueue(bytes: ByteArray): ByteArray {
         }
         val field = generateSequence(call.previous) { it.previous }
             .first { it.opcode >= 0 } as? FieldInsnNode
-        check(field?.owner == node.name && field.name == "pendingFrames")
+        check(field != null && field.owner == node.name && field.name == "pendingFrames")
         return method to call
     }
     // The original method already consumes the SurfaceTexture and decrements
