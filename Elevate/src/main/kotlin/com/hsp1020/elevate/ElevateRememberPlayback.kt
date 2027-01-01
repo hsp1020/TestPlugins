@@ -76,6 +76,7 @@ private object PlaybackSourceStore {
         put("group", id.releaseGroup); put("resolution", id.resolution); put("quality", id.quality)
         put("codec", id.codec); put("generic", id.generic)
         put("displayFilename", id.displayFilename)
+        put("sourceLabel", id.sourceLabel)
     }.toString()
 
     private fun decode(body: String): Remembered? = runCatching {
@@ -90,7 +91,7 @@ private object PlaybackSourceStore {
             j.optLong("size", -1).takeIf { it > 0 },
             hash("binge"), string("group"), string("resolution"), string("quality"),
             string("codec"), j.optBoolean("generic", false),
-            PlaybackSourceMemory.fileName(string("displayFilename"))))
+            PlaybackSourceMemory.fileName(string("displayFilename")), hash("sourceLabel")))
     }.getOrNull()
 }
 
@@ -125,6 +126,7 @@ internal class ElevateRememberPlayback(
     private var frame: Frame? = null
     private var saved: Pair<Target, VideoLink>? = null
     private val identities = IdentityHashMap<ExtractorLink, Identity>()
+    private var metadataReader: ((String, String) -> Map<String, String>?)? = null
     private var nativeLoadingInstance: Int? = null
     private var rememberedStart = false
     private var errorDepth = 0
@@ -255,7 +257,7 @@ internal class ElevateRememberPlayback(
         readJob?.cancel(); readJob = null
         target = null; preference = null; deferredLoading = null; deferredLinks = null
         frame = null; saved = null; autoSelected = null; errorMirror = null
-        identities.clear(); nativeLoadingInstance = null; rememberedStart = false
+        identities.clear(); metadataReader = null; nativeLoadingInstance = null; rememberedStart = false
         releaseViewObservers?.invoke()
     }
 
@@ -266,7 +268,7 @@ internal class ElevateRememberPlayback(
         deferredLoading = null; deferredLinks = null
         preference = null; autoSelected = null; errorMirror = null
         frame = null; saved = null
-        identities.clear(); nativeLoadingInstance = null; rememberedStart = false
+        identities.clear(); metadataReader = null; nativeLoadingInstance = null; rememberedStart = false
         target = next
         if (next != null) readJob = scope.launch {
             val key = next.key
@@ -447,13 +449,14 @@ internal class ElevateRememberPlayback(
         if (saved == (t to pending.link)) return
         val link = pending.link.first ?: return
         val value = runCatching { Remembered(t.key.episode, identity(t.key.api, link)) }.getOrNull() ?: return
-        val previous = preference
         val automatic = pending.link == autoSelected || pending.link == errorMirror
         val explicit = !automatic && (saved?.first == t || autoSelected != null)
         if (explicit) rememberedStart = false
         saved = t to pending.link
         PlaybackSourceStore.save(PlaybackSourceMemory.EPISODE_KIND, t.key.episodeKey, value)
-        val updateSeries = t.key.series && (explicit || (previous?.series == null && previous != null))
+        // Remember what actually rendered, including a successful automatic mirror.
+        // A failed launch without a rendered first frame never reaches this store.
+        val updateSeries = t.key.series
         Log.i("ElevateSourceMemory", "SAVE episode=${t.key.episode} explicit=$explicit series=$updateSeries")
         if (updateSeries) {
             PlaybackSourceStore.save(PlaybackSourceMemory.SERIES_KIND, t.key.seriesKey, value)
@@ -482,10 +485,9 @@ internal class ElevateRememberPlayback(
     }
 
     private fun identity(api: String, link: ExtractorLink): Identity {
-        val stremio = ElevateHostAccess.isStremio(api)
-        val metadata = if (stremio) ElevateHostAccess.stremioMap("streamIdentityByLink")
-            ?.get(link.url + "\u0000" + link.name) as? Map<*, *> else null
-        fun field(key: String) = (metadata?.get(key) as? String)?.takeIf { it.length <= 1024 }
+        val reader = metadataReader ?: ElevateHostAccess.playbackMetadataReader().also { metadataReader = it }
+        val metadata = reader(link.url, link.name)
+        fun field(key: String) = metadata?.get(key)?.takeIf { it.length <= 1024 }
         val descriptionFile = ExternalDownloads.filenameInDescription(link.name)
         val displayed = PlaybackSourceMemory.namedFile(descriptionFile)
         // Validate each fallback independently; an unusable behaviorHints filename
@@ -493,7 +495,6 @@ internal class ElevateRememberPlayback(
         // remain available to the existing final-list fallback, not early playback.
         val filenames = listOfNotNull(
             PlaybackSourceMemory.fileName(field("filename")),
-            PlaybackSourceMemory.fileName(ExternalDownloads.stremioFilename(link)),
             PlaybackSourceMemory.fileName(descriptionFile),
             PlaybackSourceMemory.fileName(ExternalDownloads.filenameInUrl(link.url))
         )
@@ -513,12 +514,19 @@ internal class ElevateRememberPlayback(
             "x264", "h264", "avc" -> "avc"
             else -> rawCodec
         }
+        val magnet = PlaybackSourceMemory.magnetIdentity(link.url)
+        val providedHash = PlaybackSourceMemory.infoHash(field("infoHash"))
+        val hash = magnet.infoHash ?: providedHash
+        val index = magnet.fileIdx ?: field("fileIdx")?.toIntOrNull()?.takeIf {
+            it >= 0 && (magnet.infoHash == null || providedHash == null || magnet.infoHash == providedHash)
+        }
+        val videoHash = PlaybackSourceMemory.videoHash(field("videoHash"))
+        val generic = PlaybackSourceMemory.genericSource(filename, displayed, hash, index, videoHash, group)
         return Identity(PlaybackSourceMemory.digest(link.url), source, filename,
-            PlaybackSourceMemory.infoHash(field("infoHash")),
-            field("fileIdx")?.toIntOrNull()?.takeIf { it >= 0 },
-            PlaybackSourceMemory.videoHash(field("videoHash")),
+            hash, index, videoHash,
             field("videoSize")?.toLongOrNull()?.takeIf { it > 0 },
             field("bingeGroup")?.takeIf { it.isNotBlank() }?.let(PlaybackSourceMemory::digest),
-            group, resolution, quality, codec, !stremio && filename == null && group == null, displayed)
+            group, resolution, quality, codec, generic, displayed,
+            if (generic) PlaybackSourceMemory.sourceLabel(link.name) else null)
     }
 }

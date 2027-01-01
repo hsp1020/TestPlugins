@@ -26,7 +26,9 @@ internal object PlaybackSourceMemory {
         val generic: Boolean = false,
         // A formatter can expose the real file even when behaviorHints supplies
         // a synthetic filename. Keep both; never treat opaque URL tokens as names.
-        val displayFilename: String? = null
+        val displayFilename: String? = null,
+        // Fingerprint only: stable source/variant label, never a playback URL.
+        val sourceLabel: String? = null
     )
 
     data class Remembered(val episodeId: Int, val identity: Identity)
@@ -36,7 +38,7 @@ internal object PlaybackSourceMemory {
 
     enum class Match(val strength: Int) {
         NONE(0), SOURCE(10), BINGE(20), GROUP(30), GROUP_FORMAT(40),
-        RELEASE_FILENAME(50), PACK(60), FILE_NAME(70), EXACT(80)
+        RELEASE_FILENAME(50), PACK(60), GENERIC_SOURCE(65), FILE_NAME(70), EXACT(80)
     }
 
     fun digest(value: String): String {
@@ -77,7 +79,65 @@ internal object PlaybackSourceMemory {
 
     private val hash40 = Regex("[a-f0-9]{40}")
     private val hash16 = Regex("[a-f0-9]{16}")
-    fun infoHash(value: String?): String? = normalized(value)?.takeIf(hash40::matches)
+    fun infoHash(value: String?): String? {
+        val value = normalized(value) ?: return null
+        if (hash40.matches(value)) return value
+        // BitTorrent's standard base32 BTIH representation encodes the same 20 bytes.
+        if (!Regex("[a-z2-7]{32}").matches(value)) return null
+        val alphabet = "abcdefghijklmnopqrstuvwxyz234567"
+        val bytes = ByteArray(20)
+        var bits = 0
+        var accumulator = 0
+        var out = 0
+        for (c in value) {
+            accumulator = (accumulator shl 5) or alphabet.indexOf(c)
+            bits += 5
+            if (bits >= 8) {
+                bits -= 8
+                bytes[out++] = (accumulator shr bits).toByte()
+                accumulator = accumulator and ((1 shl bits) - 1)
+            }
+        }
+        val hex = "0123456789abcdef"
+        return String(CharArray(40) { i ->
+            val b = bytes[i / 2].toInt() and 255
+            hex[if (i % 2 == 0) b ushr 4 else b and 15]
+        })
+    }
+
+    data class MagnetIdentity(val infoHash: String?, val fileIdx: Int?)
+
+    // Read only a standard magnet URI. Arbitrary HTTP query/path tokens are not torrent hashes.
+    fun magnetIdentity(url: String): MagnetIdentity {
+        if (!url.startsWith("magnet:?", ignoreCase = true) || url.length > 32768)
+            return MagnetIdentity(null, null)
+        val values = url.substringAfter('?').substringBefore('#').split('&').mapNotNull { parameter ->
+            val key = parameter.substringBefore('=').lowercase(Locale.ROOT)
+            if (key != "xt" && key != "index") return@mapNotNull null
+            val raw = parameter.substringAfter('=', "")
+            val value = runCatching { java.net.URLDecoder.decode(raw, "UTF-8") }.getOrNull()
+                ?: return@mapNotNull null
+            key to value
+        }
+        val hashes = values.filter { it.first == "xt" }.mapNotNull {
+            it.second.takeIf { value -> value.startsWith("urn:btih:", true) }
+                ?.substring(9)?.let(::infoHash)
+        }.distinct()
+        val indices = values.filter { it.first == "index" }.mapNotNull {
+            it.second.toIntOrNull()?.takeIf { index -> index >= 0 }
+        }.distinct()
+        val hash = hashes.singleOrNull()
+        return MagnetIdentity(hash, if (hash != null) indices.singleOrNull() else null)
+    }
+
+    fun genericSource(filename: String?, displayFilename: String?, infoHash: String?,
+                      fileIdx: Int?, videoHash: String?, releaseGroup: String?): Boolean =
+        namedFile(filename) == null && namedFile(displayFilename) == null &&
+            infoHash == null && fileIdx == null && videoHash == null && releaseGroup == null
+
+    fun sourceLabel(value: String?): String? =
+        normalized(value)?.takeIf { it.isNotBlank() && "://" !in it && it.any(Char::isLetter) }
+            ?.let(::digest)
     fun videoHash(value: String?): String? = normalized(value)?.takeIf(hash16::matches)
 
     private val tech = Regex("(?i)(?:2160p|1080p|720p|480p|web[ ._-]?dl|webrip|bluray|x26[45]|h[ .]?26[45]|hevc|av1)")
@@ -104,6 +164,17 @@ internal object PlaybackSourceMemory {
 
     private fun equal(a: String?, b: String?) = a != null && a == b
     private fun conflict(a: String?, b: String?) = a != null && b != null && a != b
+
+    private fun compatibleGeneric(old: Identity, new: Identity): Boolean =
+        old.generic && new.generic && old.source == new.source &&
+            genericSource(old.filename, old.displayFilename, old.infoHash, old.fileIdx, old.videoHash, old.releaseGroup) &&
+            genericSource(new.filename, new.displayFilename, new.infoHash, new.fileIdx, new.videoHash, new.releaseGroup) &&
+            !conflict(old.resolution, new.resolution) && !conflict(old.quality, new.quality) &&
+            !conflict(old.codec, new.codec) && !conflict(old.bingeGroup, new.bingeGroup)
+
+    private fun sameGenericSource(old: Identity, new: Identity): Boolean =
+        compatibleGeneric(old, new) && (equal(old.bingeGroup, new.bingeGroup) ||
+            equal(old.sourceLabel, new.sourceLabel))
 
     private fun exact(old: Identity, new: Identity): Match {
         if (conflict(old.infoHash, new.infoHash) || conflict(old.videoHash, new.videoHash)) return Match.NONE
@@ -145,7 +216,10 @@ internal object PlaybackSourceMemory {
             // as a group match either.
             return Match.NONE
         }
-        if (!sameEpisode && (old.urlId == new.urlId || sameNamedFile(old, new) || equal(old.filename, new.filename))) return Match.NONE
+        if (!sameEpisode && (old.urlId == new.urlId || sameNamedFile(old, new))) return Match.NONE
+        if (!sameEpisode && sameGenericSource(old, new)) return Match.GENERIC_SOURCE
+        if (!sameEpisode && equal(old.filename, new.filename) &&
+            !compatibleGeneric(old, new)) return Match.NONE
         val oldPatterns = names(old).mapNotNull(::releaseFilename)
         val newPatterns = names(new).mapNotNull(::releaseFilename)
         if (!sameEpisode && oldPatterns.any { it in newPatterns } && !conflict(old.releaseGroup, new.releaseGroup))
@@ -158,8 +232,9 @@ internal object PlaybackSourceMemory {
         }
         if (equal(old.bingeGroup, new.bingeGroup) && !conflict(old.releaseGroup, new.releaseGroup))
             return Match.BINGE
-        if (old.generic && new.generic && old.source == new.source &&
-            !conflict(old.resolution, new.resolution)) return Match.SOURCE
+        // Legacy records without the source label still have a conservative final-list
+        // fallback. Different known source labels are never silently treated as one.
+        if (compatibleGeneric(old, new) && !conflict(old.sourceLabel, new.sourceLabel)) return Match.SOURCE
         return Match.NONE
     }
 
@@ -167,10 +242,14 @@ internal object PlaybackSourceMemory {
         preference.episode?.takeIf { it.episodeId == episodeId }?.let {
             val matched = exact(it.identity, candidate)
             if (matched != Match.NONE) return matched
+            if (sameGenericSource(it.identity, candidate)) return Match.GENERIC_SOURCE
         }
         val series = preference.series ?: preference.episode ?: return Match.NONE
         val same = series.episodeId == episodeId
-        if (same) exact(series.identity, candidate).takeIf { it != Match.NONE }?.let { return it }
+        if (same) {
+            exact(series.identity, candidate).takeIf { it != Match.NONE }?.let { return it }
+            if (sameGenericSource(series.identity, candidate)) return Match.GENERIC_SOURCE
+        }
         return continuation(series.identity, candidate, same)
     }
 
@@ -185,6 +264,8 @@ internal object PlaybackSourceMemory {
             Match.EXACT -> sameEpisode && exact(prior.identity, candidate) == Match.EXACT
             Match.FILE_NAME -> sameEpisode && sameNamedFile(prior.identity, candidate) &&
                 exact(prior.identity, candidate) == Match.FILE_NAME
+            Match.GENERIC_SOURCE -> sameGenericSource(prior.identity, candidate) &&
+                (sameEpisode || candidate.urlId != prior.identity.urlId)
             Match.PACK -> episode == null && !sameEpisode
             Match.RELEASE_FILENAME -> episode == null && !sameEpisode && prior.identity.infoHash == null
             else -> false

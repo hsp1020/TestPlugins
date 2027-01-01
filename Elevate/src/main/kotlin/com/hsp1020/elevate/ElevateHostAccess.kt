@@ -484,6 +484,32 @@ internal object ElevateHostAccess {
         }.getOrDefault(false)
     }
 
+    // Optional provider capability. Discover once per player target, not for every
+    // link. The provider returns standard stream identity fields for its own link;
+    // the consumer need not know the provider's name or implementation class.
+    fun playbackMetadataReader(): (String, String) -> Map<String, String>? {
+        val providers = runCatching { APIHolder.allProviders.toList().distinctBy { it.javaClass } }
+            .getOrDefault(emptyList())
+        val readers = providers.mapNotNull { provider ->
+            runCatching {
+                val method = provider.javaClass.getMethod("streamPlaybackMetadata", String::class.java, String::class.java)
+                if (!Map::class.java.isAssignableFrom(method.returnType)) return@runCatching null
+                provider to method
+            }.getOrNull()
+        }
+        return { url, name ->
+            val found = readers.mapNotNull { (provider, method) ->
+                runCatching {
+                    val raw = method.invoke(provider, url, name) as? Map<*, *> ?: return@runCatching null
+                    raw.entries.mapNotNull { (key, value) ->
+                        if (key is String && value is String && key.length <= 64 && value.length <= 1024) key to value else null
+                    }.toMap().takeIf { it.isNotEmpty() }
+                }.getOrNull()
+            }.distinct()
+            found.singleOrNull()
+        }
+    }
+
     fun stremioMap(name: String): Map<*, *>? = runCatching {
         val provider = APIHolder.allProviders.firstOrNull { it.javaClass.name == STREMIO }
             ?: return@runCatching null
