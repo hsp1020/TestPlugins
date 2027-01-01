@@ -40,10 +40,51 @@ internal class SyncConfiguration(private val context: Context) {
         preferences.contains("github_account_id") &&
         preferences.contains("secret")
 
+    fun isDeviceRevoked(accountId: String? = preferences.getString("github_account_id", null)): Boolean =
+        accountId != null &&
+            preferences.getString("github_revoked_account_id", null) == accountId &&
+            preferences.getString("github_revoked_device_id", null) == deviceId
+
+    fun requireSyncDeviceActive() {
+        if (isDeviceRevoked()) throw SyncDeviceRevoked()
+    }
+
+    fun markDeviceRevoked(accountId: String) {
+        check(preferences.edit()
+            .putString("github_revoked_device_id", deviceId)
+            .putString("github_revoked_account_id", accountId)
+            .remove("github_device_verified_revision")
+            .commit())
+    }
+
+    /** Fast path only after we verified registration at this exact Git cursor. */
+    fun deviceRegistrationVerified(): Boolean {
+        val revision = preferences.getString("github_base_revision", null) ?: return false
+        val accountId = preferences.getString("github_account_id", null) ?: return false
+        return !isDeviceRevoked() &&
+            preferences.getString("github_device_verified_revision", null) == revision &&
+            preferences.getString("github_device_verified_id", null) == deviceId &&
+            preferences.getString("github_device_verified_account", null) == accountId &&
+            preferences.getString("github_device_verified_name", null) == deviceName
+    }
+
+    fun recordVerifiedDeviceRegistration(revision: String, accountId: String, verifiedId: String,
+                                         verifiedName: String) {
+        // Do not record a stale in-flight registration for a changed session.
+        if (preferences.getString("github_account_id", null) != accountId ||
+            deviceId != verifiedId || deviceName != verifiedName || isDeviceRevoked()) return
+        check(preferences.edit()
+            .putString("github_device_verified_revision", revision)
+            .putString("github_device_verified_id", verifiedId)
+            .putString("github_device_verified_account", accountId)
+            .putString("github_device_verified_name", verifiedName).commit())
+    }
+
     fun clearAccount() {
         val editor = preferences.edit()
         for (key in preferences.all.keys) {
-            if (key.startsWith("modified/") || key.startsWith("file_")) editor.remove(key)
+            if (key.startsWith("modified/") || key.startsWith("file_") ||
+                key.startsWith(SyncWatchChange.MARKER_PREFIX)) editor.remove(key)
         }
         for (key in listOf(
             "secret", "base", "pending_plugins", "plugin_baseline",
@@ -60,7 +101,11 @@ internal class SyncConfiguration(private val context: Context) {
             "github_token_issued_at", "github_refresh_expires_at",
             "github_rejected_token_hash", "github_rejected_token_reason",
             "github_rejected_refresh_hash", "github_refresh_retry_after",
-            "github_auth_diagnostic_history"
+            "github_auth_diagnostic_history",
+            "github_device_verified_revision", "github_device_verified_id",
+            "github_device_verified_account", "github_device_verified_name"
+            // Revoked IDs intentionally survive local logout. Explicit relink
+            // checks the current registry and creates a new ID only if approved.
         )) editor.remove(key)
         check(editor.commit())
         // Local SQLite baselines belong to this GitHub account, not to CloudStream.

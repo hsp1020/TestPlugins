@@ -159,7 +159,7 @@ internal object LocalOriginalBackup {
         val values = parsed.getJSONObject("nativeValues")
         val map = linkedMapOf<String, String>()
         for (key in values.keys()) {
-            if (SyncData.legacyUltimaDerivedPath(key)) continue
+            if (SyncData.legacyExcludedPath(key)) continue
             check(SyncData.isTracked(key)) { "Unsafe key in original backup: $key" }
             map[key] = values.getString(key)
         }

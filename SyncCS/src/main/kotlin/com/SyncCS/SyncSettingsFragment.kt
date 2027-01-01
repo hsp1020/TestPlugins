@@ -270,6 +270,14 @@ class SyncSettingsFragment : DialogFragment() {
 
         body.addView(settingRow(
             context,
+            "Manage devices",
+            "Connected devices, last data upload and remote disconnection"
+        ) {
+            showDeviceManagement()
+        })
+
+        body.addView(settingRow(
+            context,
             "Disconnect this device",
             "Remove this device's sync session only"
         ) {
@@ -308,7 +316,9 @@ class SyncSettingsFragment : DialogFragment() {
     }
 
     private fun statusText(config: SyncConfiguration): String {
-        val status = if (SyncAuthGuard.needsReauthentication(config)) {
+        val status = if (config.isDeviceRevoked()) {
+            SyncDeviceRevoked().message.orEmpty()
+        } else if (SyncAuthGuard.needsReauthentication(config)) {
             if (SyncAuthGuard.mayRecover(config))
                 "GitHub authorization rejected (HTTP 401); automatic recovery pending."
             else "GitHub authorization rejected (HTTP 401); open Sync account to reauthorize."
@@ -529,6 +539,107 @@ class SyncSettingsFragment : DialogFragment() {
             .setNegativeButton("Cancel", null).show()
     }
 
+    private fun showDeviceManagement() {
+        val host = requireActivity()
+        val config = SyncConfiguration(host)
+        if (!config.active()) {
+            AlertDialog.Builder(host).setTitle("Manage devices")
+                .setMessage("Connect GitHub to view devices.")
+                .setPositiveButton("Close", null).show()
+            return
+        }
+        val currentId = config.deviceId
+        val accountId = config.preferences.getString("github_account_id", null)
+        lifecycleScope.launch {
+            val progress = showSyncProgress()
+            try {
+                val devices = withContext(Dispatchers.IO) {
+                    val store = GithubBackupStore(GithubOAuthSession.accessToken(config),
+                        config.preferences.getString("github_login", null)
+                            ?: error("Missing GitHub login"),
+                        deviceName = config.deviceName, deviceId = currentId,
+                        recoverUnauthorized = { rejected -> GithubOAuthSession.recoverAfter401(config, rejected) })
+                    store.devices(SyncCipher.saved(config))
+                }
+                progress.dialog.dismiss()
+                if (!isAdded || config.deviceId != currentId ||
+                    config.preferences.getString("github_account_id", null) != accountId) return@launch
+                val selfRevoked = config.isDeviceRevoked() ||
+                    devices.any { it.id == currentId && it.revoked }
+                val rows = devices.toMutableList()
+                if (rows.none { it.id == currentId })
+                    rows.add(0, SyncDevice(currentId, SyncDeviceRegistry.displayName(config.deviceName),
+                        registered = false, revoked = selfRevoked))
+                val body = column(host)
+                body.addView(secondary(host,
+                    "Last data upload, not live presence. Disconnection stops updated " +
+                    "SyncCS clients; it does not revoke GitHub authorization or erase device data."))
+                val picker = AlertDialog.Builder(host).setTitle("Manage devices")
+                    .setView(scroll(host, body)).setNegativeButton("Close", null).create()
+                val formatter = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss z",
+                    java.util.Locale.getDefault())
+                for (device in rows.sortedWith(compareBy<SyncDevice> { it.id != currentId }
+                    .thenBy { it.revoked }.thenByDescending { it.lastUpload })) {
+                    val isCurrent = device.id == currentId
+                    val title = device.name + if (isCurrent) " (This device)" else ""
+                    val state = when {
+                        device.revoked -> "Disconnected"
+                        !device.registered -> "Not registered with this version"
+                        else -> "Registered"
+                    }
+                    val last = if (device.lastUpload > 0L)
+                        formatter.format(java.util.Date(device.lastUpload)) else "No upload recorded"
+                    val subtitle = "$state · Last data upload: $last"
+                    val row = settingRow(host, title, subtitle) {
+                        AlertDialog.Builder(host).setTitle("Disconnect ${device.name}?")
+                            .setMessage("This records a disconnection in the encrypted GitHub " +
+                                "device registry. It does not delete CloudStream data or revoke " +
+                                "GitHub credentials. Updated clients stop syncing when they " +
+                                "observe it; older clients must be updated.")
+                            .setPositiveButton("Disconnect") { _, _ ->
+                                picker.dismiss()
+                                lifecycleScope.launch {
+                                    val operation = showSyncProgress()
+                                    try {
+                                        check(config.active() && config.deviceId == currentId &&
+                                            config.preferences.getString("github_account_id", null) == accountId) {
+                                            "Sync account changed. Reload the device list."
+                                        }
+                                        withContext(Dispatchers.IO) {
+                                            SyncCoordinator.revokeDevice(host.applicationContext, device.id, accountId, currentId)
+                                        }
+                                        operation.dialog.dismiss()
+                                        statusLabel?.text = statusText(config)
+                                        showDeviceManagement()
+                                    } catch (cancel: CancellationException) {
+                                        operation.dialog.dismiss()
+                                        throw cancel
+                                    } catch (error: Exception) {
+                                        operation.dialog.dismiss()
+                                        if (isAdded) AlertDialog.Builder(host)
+                                            .setTitle("Disconnection not confirmed")
+                                            .setMessage(error.message.orEmpty().take(300))
+                                            .setPositiveButton("Close", null).show()
+                                    }
+                                }
+                            }.setNegativeButton("Cancel", null).show()
+                    }
+                    row.isEnabled = !selfRevoked && !device.revoked
+                    body.addView(row)
+                }
+                picker.show()
+            } catch (cancel: CancellationException) {
+                progress.dialog.dismiss()
+                throw cancel
+            } catch (error: Exception) {
+                progress.dialog.dismiss()
+                if (isAdded) AlertDialog.Builder(host).setTitle("Device list unavailable")
+                    .setMessage(error.message.orEmpty().take(300))
+                    .setPositiveButton("Close", null).show()
+            }
+        }
+    }
+
     private fun showBackupHistory() {
         val host = requireActivity()
         if (LocalSyncJournal.pending(host)) {
@@ -562,7 +673,9 @@ class SyncSettingsFragment : DialogFragment() {
                             try {
                                 remote = store.history(current.branch, 30)
                                     .filter { it.id != current.revision &&
-                                        it.summary.startsWith("SyncCS ") }
+                                        it.summary.startsWith("SyncCS ") &&
+                                        !it.summary.startsWith("SyncCS device registration") &&
+                                        !it.summary.startsWith("SyncCS device disconnection") }
                             } catch (error: Exception) {
                                 historyError = error.message ?: error.javaClass.simpleName
                             }
@@ -708,6 +821,7 @@ class SyncSettingsFragment : DialogFragment() {
                     val progress = showSyncProgress()
                     try {
                         val result = withContext(Dispatchers.IO) {
+                            config.requireSyncDeviceActive()
                             check(config.preferences.edit()
                                 .putBoolean("github_recovery_in_progress", true).commit())
                             try {
@@ -735,7 +849,7 @@ class SyncSettingsFragment : DialogFragment() {
                                     "pending_plugins", "list_baselines", "pending_conflicts"
                                 )) editor.remove(key)
                                 for (key in config.preferences.all.keys) {
-                                    if (key.startsWith("modified/")) editor.remove(key)
+                                    if (key.startsWith("modified/") || key.startsWith(SyncWatchChange.MARKER_PREFIX)) editor.remove(key)
                                 }
                                 check(editor.commit())
                             } finally {
@@ -925,6 +1039,32 @@ class SyncSettingsFragment : DialogFragment() {
                             }
                         }
 
+                        val replaceDeviceIdentity =
+                            existingBackup?.devices?.isRevoked(config.deviceId) == true ||
+                                config.isDeviceRevoked(profile.id)
+                        if (replaceDeviceIdentity) {
+                            val approved = suspendCancellableCoroutine<Boolean> { continuation ->
+                                val confirmation = AlertDialog.Builder(host)
+                                    .setTitle("Re-link this disconnected device?")
+                                    .setMessage("This device was disconnected. Re-linking registers " +
+                                        "a new device identity with the same GitHub account. The old " +
+                                        "identity remains disconnected. Continue only if you intend " +
+                                        "this device to resume normal synchronization.")
+                                    .setPositiveButton("Re-link as new device") { _, _ ->
+                                        if (continuation.isActive) continuation.resume(true)
+                                    }
+                                    .setNegativeButton("Cancel") { _, _ ->
+                                        if (continuation.isActive) continuation.resume(false)
+                                    }
+                                    .setOnCancelListener {
+                                        if (continuation.isActive) continuation.resume(false)
+                                    }.create()
+                                continuation.invokeOnCancellation { confirmation.dismiss() }
+                                confirmation.show()
+                            }
+                            check(approved) { "Re-link canceled. Device remains disconnected." }
+                        }
+
                         val createFirst = if (existingBackup == null) {
                             suspendCancellableCoroutine<Boolean> { continuation ->
                                 val approval = AlertDialog.Builder(host)
@@ -974,6 +1114,15 @@ class SyncSettingsFragment : DialogFragment() {
                                 .putString("device_name", name)
                                 .remove("account_switch_blocked")
                                 .remove("github_pending_token").remove("github_pending_client")
+                            if (replaceDeviceIdentity) {
+                                edit.putString("device_id", java.util.UUID.randomUUID().toString())
+                                    .remove("github_revoked_device_id")
+                                    .remove("github_revoked_account_id")
+                                    .remove("github_device_verified_revision")
+                                    .remove("github_device_verified_id")
+                                    .remove("github_device_verified_account")
+                                    .remove("github_device_verified_name")
+                            }
                             if (previous == null || oldFormat) {
                                 edit.remove("base").remove("remote_cursor")
                                     .remove("remote_versions").remove("plugin_baseline")
@@ -981,7 +1130,7 @@ class SyncSettingsFragment : DialogFragment() {
                                     .remove("plugin_remote_snapshot").remove("list_baselines")
                                     .remove("pending_plugins").remove("pending_conflicts")
                                 for (key in config.preferences.all.keys) {
-                                    if (key.startsWith("modified/")) edit.remove(key)
+                                    if (key.startsWith("modified/") || key.startsWith(SyncWatchChange.MARKER_PREFIX)) edit.remove(key)
                                 }
                             }
                             check(edit.commit()) { "Could not store GitHub session." }

@@ -4,6 +4,7 @@ import android.app.Activity
 import android.content.Context
 import android.util.Log
 import com.lagradost.cloudstream3.MainActivity
+import com.lagradost.cloudstream3.utils.DataStore
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import org.json.JSONObject
@@ -76,12 +77,47 @@ internal object SyncCoordinator {
             "/result_subscribed_state_data/" in key
         )
 
+    private data class AppliedPosition(val raw: String?, val token: Any)
+    private val appliedPositions = java.util.concurrent.ConcurrentHashMap<String, AppliedPosition>()
+
+    // SharedPreferences may notify its listeners on the main queue after an
+    // IO-thread commit has returned. Protect only timestamp evidence for the
+    // exact applied value; preserve the original dirty-marker behavior.
+    internal fun suppressAppliedPositions(changes: Map<String, String?>): () -> Unit {
+        if (changes.isEmpty()) return {}
+        val token = Any()
+        val expected = changes.mapValues { AppliedPosition(it.value, token) }
+        appliedPositions.putAll(expected)
+        return {
+            val release = Runnable {
+                expected.forEach { (key, value) -> appliedPositions.remove(key, value) }
+            }
+            if (!android.os.Handler(android.os.Looper.getMainLooper()).post(release)) release.run()
+        }
+    }
+
     fun markChanged(context: Context, path: String) {
         if (applying) return
         val config = SyncConfiguration(context)
         val remotePath = ProfileIdentity.remotePathForChange(context, path)
         val key = "modified/" + remotePath
-        config.preferences.edit().putLong(key, System.currentTimeMillis()).apply()
+        val timestamp = System.currentTimeMillis()
+        val edit = config.preferences.edit().putLong(key, timestamp)
+        if (SyncWatchChange.isPosition(remotePath)) {
+            // Read this one native string, not a full preference snapshot on
+            // the player callback. The proof must match the value later read.
+            val proof = runCatching {
+                with(DataStore) { context.getSharedPrefs() }
+                    .getString(path.removePrefix("d/"), null)
+                    ?.let {
+                        if (appliedPositions[path]?.raw == SyncWatchChange.wrapNative(it)) null
+                        else SyncWatchChange.marker(timestamp, it)
+                    }
+            }.getOrNull()
+            val proofKey = SyncWatchChange.MARKER_PREFIX + remotePath
+            if (proof == null) edit.remove(proofKey) else edit.putString(proofKey, proof)
+        }
+        edit.apply()
     }
 
     suspend fun synchronize(context: Context, activity: Activity? = null): String = lock.withLock {
@@ -134,6 +170,10 @@ internal object SyncCoordinator {
         if (!config.active()) {
             return@withLock pause("not-authenticated", "Sign in to enable sync")
         }
+        if (config.isDeviceRevoked()) {
+            return@withLock pause("device-revoked",
+                SyncDeviceRevoked().message.orEmpty())
+        }
         if (SyncAuthGuard.needsReauthentication(config)) {
 
             if (!GithubOAuthSession.resumeRejected(config))
@@ -152,6 +192,7 @@ internal object SyncCoordinator {
         val pendingPlugins = config.preferences.contains("pending_plugins")
         val restoreActivity = activity?.takeIf { !it.isFinishing && !it.isDestroyed }
         if (!needsLocalAudit(context, config) && SyncBaselineStore.isCurrent(context, config) &&
+            config.deviceRegistrationVerified() &&
             (!pendingPlugins || restoreActivity == null) &&
             config.preferences.all.keys.none { it.startsWith("modified/") }) {
             val known = config.preferences.getString("github_base_revision", null)
@@ -231,6 +272,37 @@ internal object SyncCoordinator {
                     (error.message ?: error.javaClass.simpleName).take(160), error)
             }
             throw error
+        }
+    }
+
+    /** Same local transaction lease as automatic synchronization. No device
+     * management action may race another SyncCS writer on this installation. */
+    suspend fun revokeDevice(context: Context, targetId: String, expectedAccount: String?, expectedDevice: String): Unit = lock.withLock {
+        val lease = transactionLease(context)
+            ?: error("Another SyncCS instance is updating local data.")
+        try {
+            val config = SyncConfiguration(context)
+            check(config.active()) { "Sign in to GitHub first." }
+            config.requireSyncDeviceActive()
+            val accountId = config.preferences.getString("github_account_id", null)
+                ?: error("Missing GitHub account")
+            val currentId = config.deviceId
+            check(accountId == expectedAccount && currentId == expectedDevice) {
+                "Sync account changed. Reload the device list."
+            }
+            val store = GithubBackupStore(GithubOAuthSession.accessToken(config),
+                config.preferences.getString("github_login", null) ?: error("Missing GitHub login"),
+                deviceName = config.deviceName, deviceId = currentId,
+                recoverUnauthorized = { rejected -> GithubOAuthSession.recoverAfter401(config, rejected) })
+            store.revokeDevice(SyncCipher.saved(config), targetId)
+            if (targetId == currentId &&
+                config.preferences.getString("github_account_id", null) == accountId &&
+                config.deviceId == currentId) {
+                config.markDeviceRevoked(accountId)
+                lastStatus = SyncDeviceRevoked().message.orEmpty()
+            }
+        } finally {
+            lease.close()
         }
     }
 
@@ -425,6 +497,7 @@ internal object SyncCoordinator {
                                         syncId: String, attempt: Int): String {
         val config = SyncConfiguration(context)
         val backend: SyncStorage = GithubSyncAdapter(context)
+        val startedDevice = config.deviceId
         val dirtyBarrier = System.currentTimeMillis()
         var stage = "loading cloud state"
         fun stageTo(next: String) {
@@ -458,6 +531,7 @@ internal object SyncCoordinator {
             fun verifyAccount() {
                 check(config.active() &&
                     config.preferences.getString("github_account_id", null) == startedUser &&
+                    config.deviceId == startedDevice &&
                     !config.preferences.getBoolean("account_switch_blocked", false)) {
                     "Sync account changed during operation"
                 }
@@ -483,7 +557,9 @@ internal object SyncCoordinator {
             val previousCursor = if (config.preferences.contains("remote_cursor"))
                 config.preferences.getLong("remote_cursor", 0L) else null
             val pull = backend.pull(previousCursor)
-
+            // The registry was checked at the pinned remote revision. Refuse
+            // a stale pull before any profile, plug-in or preference apply.
+            (backend as GithubSyncAdapter).verifyPinnedDeviceRevision()
 
             stageTo("decrypting remote changes")
             val remoteValues = pull.entries.associate { item ->
@@ -603,7 +679,8 @@ internal object SyncCoordinator {
 
             stageTo("reading local preferences")
 
-            val marked = config.preferences.all.keys.asSequence()
+            val markerSnapshot = config.preferences.all
+            val marked = markerSnapshot.keys.asSequence()
                 .filter { it.startsWith("modified/") }
                 .map { it.removePrefix("modified/") }.toSet()
             val oldRoster = ProfileSync.decode(profileLocal)
@@ -637,6 +714,15 @@ internal object SyncCoordinator {
                     SyncData.snapshotSelected(context, selectedRemote), profileMerge.target)
             }
 
+            val watchNow = System.currentTimeMillis()
+            val localWatchTimes = marked.mapNotNull { key ->
+                SyncWatchChange.localPositionTime(key, local[key],
+                    (markerSnapshot["modified/" + key] as? Number)?.toLong(),
+                    markerSnapshot[SyncWatchChange.MARKER_PREFIX + key] as? String,
+                    watchNow)?.let { key to it }
+            }.toMap()
+            val remoteWatchTimes = SyncWatchChange.remotePositionTimes(
+                remoteValues, remoteByKey, watchNow, localWatchTimes.keys)
             val currentPlugins = PluginInventory.snapshot(context)
             stageTo("comparing changed settings")
             val savedLists = if (priorBaseline == null) null
@@ -647,7 +733,7 @@ internal object SyncCoordinator {
             var planned = SyncPreferencePlanner.reconcile(
                 remoteValues, local, base, profileMerge.target, activeProfiles,
                 replacedProfileUuids, marked, priorLists, firstRemoteRestore,
-                pull.full, completeLocal)
+                pull.full, completeLocal, localWatchTimes, remoteWatchTimes, watchNow)
 
             // New locally discovered settings can expand beyond the initial
             // selected SQLite keys. Read only those additional keys and replan
@@ -679,7 +765,7 @@ internal object SyncCoordinator {
                     planned = SyncPreferencePlanner.reconcile(
                         remoteValues, local, base, profileMerge.target, activeProfiles,
                         replacedProfileUuids, marked, priorLists, firstRemoteRestore,
-                        pull.full, completeLocal)
+                        pull.full, completeLocal, localWatchTimes, remoteWatchTimes, watchNow)
                 }
             }
             SyncData.excludeUnreferencedHeaderRestores(local, planned.apply, planned.upload)
@@ -821,6 +907,8 @@ internal object SyncCoordinator {
             // write rejects this batch, do not overwrite local state before retry.
             stageTo("uploading settings changes")
             verifyAccount()
+            (backend as GithubSyncAdapter).stageWatchChangeTimes(
+                localWatchTimes.filterKeys { it in upload && upload[it] != null })
             backend.upload(upload, cipher, versions)
             for (key in upload.keys) versions[key] = (versions[key] ?: 0L) + 1L
 
@@ -859,7 +947,8 @@ internal object SyncCoordinator {
             persistCommittedBaseline(context, config, priorBaseline, next, versions, priorLists,
                 completeLocal, savedLists, local, apply, marked, remoteValues.keys,
                 upload, pull.cursor, githubRevision, githubGeneration, serverPluginManifest)
-
+            runCatching { storage.recordVerifiedRegistration() }
+                .onFailure { Log.w("SyncCS", "Device registration cursor not saved", it) }
 
 
             if ((backend as GithubSyncAdapter).createdFreshBackup) {
@@ -927,6 +1016,17 @@ internal object SyncCoordinator {
         } catch (error: Exception) {
             val rollbackError = undoIfNeeded()
 
+            if (error is SyncDeviceRevoked) {
+                if (config.preferences.getString("github_account_id", null) == backend.userId() &&
+                    config.deviceId == startedDevice) {
+                    runCatching { config.markDeviceRevoked(backend.userId()) }
+                        .onFailure { Log.w("SyncCS", "Device revocation marker not saved", it) }
+                }
+                lastStatus = error.message.orEmpty() +
+                    (rollbackError?.let { "; " + it } ?: "")
+                Log.w("SyncCS", "SYNC_FAILED syncId=$syncId reason=device-revoked")
+                return lastStatus
+            }
             if (error is GithubBackupStore.ApiException && error.code == 401) {
                 SyncAuthGuard.reject(config, 401)
                 lastStatus = SyncAuthGuard.MESSAGE +

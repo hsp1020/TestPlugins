@@ -34,13 +34,16 @@ internal class GithubSyncAdapter(private val context: Context) : SyncStorage {
         ?: error("Missing GitHub login")
     private val accountId = preferences.getString("github_account_id", null)
         ?: error("Missing GitHub account identifier")
+    private val syncDeviceId = config.deviceId
+    private val syncDeviceName = config.deviceName
     private val github by lazy {
         GithubBackupStore(token, login,
-            deviceName = config.deviceName, deviceId = config.deviceId,
+            deviceName = syncDeviceName, deviceId = syncDeviceId,
             recoverUnauthorized = { rejected ->
                 GithubOAuthSession.recoverAfter401(config, rejected)
             })
     }
+    private var registrationNeeded = false
     private var latest: GithubBackupStore.Snapshot? = null
     private var verifiedState: Pair<String, Int>? = null
     var createdFreshBackup: Boolean = false
@@ -52,11 +55,36 @@ internal class GithubSyncAdapter(private val context: Context) : SyncStorage {
 
     fun remoteHead(): String = github.remoteHead()
 
+    private fun requireCurrentDeviceSession() {
+        check(config.active() && config.deviceId == syncDeviceId &&
+            preferences.getString("github_account_id", null) == accountId) {
+            "Sync device or account changed during operation"
+        }
+        config.requireSyncDeviceActive()
+    }
+
+    fun verifyPinnedDeviceRevision() {
+        requireCurrentDeviceSession()
+        val (known, _) = verifiedRevision()
+        if (github.remoteHead() != known)
+            throw IOException("Sync conflict: remote revision changed.")
+    }
+
+    fun recordVerifiedRegistration() {
+        config.recordVerifiedDeviceRegistration(verifiedRevision().first, accountId,
+            syncDeviceId, syncDeviceName)
+    }
+
     fun verifiedRevision(): Pair<String, Int> =
         verifiedState ?: latest?.let { it.revision to it.generation }
             ?: error("GitHub backup not loaded")
     private val archives = linkedMapOf<String, ByteArray>()
     private val stagedChanges = linkedMapOf<String, String?>()
+    private val watchChangeTimes = linkedMapOf<String, Long>()
+
+    fun stageWatchChangeTimes(times: Map<String, Long>) {
+        watchChangeTimes.putAll(times)
+    }
     private val verifiedDeletionPaths = linkedSetOf<String>()
     fun allowVerifiedDeletions(paths: Set<String>) {
         verifiedDeletionPaths.addAll(paths)
@@ -125,13 +153,16 @@ internal class GithubSyncAdapter(private val context: Context) : SyncStorage {
     }
 
     override fun pull(previousCursor: Long?): SyncBackend.PullResult {
+        requireCurrentDeviceSession()
         val cipher = cipher()
         val current = SyncBaselineStore.isCurrent(context, config)
         val baseRevision = if (current) preferences.getString("github_base_revision", null) else null
         val generation = if (current) preferences.getInt("github_generation", 0) else 0
         if (baseRevision != null && generation > 0) {
-            val delta = github.incrementalSince(baseRevision, cipher, generation)
+            val delta = github.incrementalSince(baseRevision, cipher, generation,
+                config.deviceRegistrationVerified())
             if (delta != null) {
+                registrationNeeded = delta.registrationNeeded
                 verifiedState = delta.revision to delta.generation
                 latest = null
                 val rows = delta.encryptedChanges.map { (key, sealed) ->
@@ -174,6 +205,10 @@ internal class GithubSyncAdapter(private val context: Context) : SyncStorage {
             checkGeneration(snapshot)
             preserveUnlinkedDeviceState()
         }
+        check(!config.deviceRegistrationVerified() || snapshot.devices.registered(syncDeviceId)) {
+            "Verified device registry entry missing"
+        }
+        registrationNeeded = snapshot.devices.needsRegistration(syncDeviceId, syncDeviceName)
         latest = snapshot
         verifiedState = snapshot.revision to snapshot.generation
 
@@ -224,7 +259,11 @@ internal class GithubSyncAdapter(private val context: Context) : SyncStorage {
     override fun flush(cipher: SyncCipher) {
         lastFlushPublished = false
         lastFlushMode = "no_changes"
-        if (stagedChanges.isEmpty() && archives.isEmpty()) {
+        requireCurrentDeviceSession()
+        if (stagedChanges.isEmpty() && archives.isEmpty() && !registrationNeeded) {
+            // A remote revoke during a local-only restore must cause rollback
+            // and retry, even when this pass would not publish a Git commit.
+            verifyPinnedDeviceRevision()
             return
         }
         val current = latest
@@ -232,13 +271,15 @@ internal class GithubSyncAdapter(private val context: Context) : SyncStorage {
             lastFlushMode = "incremental"
             val (known, generation) = verifiedRevision()
             val published = github.publishPartial(known, generation, cipher,
-                stagedChanges, verifiedDeletionPaths, archives)
+                stagedChanges, verifiedDeletionPaths, archives, watchChangeTimes = watchChangeTimes)
             check(github.remoteHead() == published) {
                 "Published GitHub revision was not verified"
             }
             verifiedState = published to generation
             lastFlushPublished = published != known
+            registrationNeeded = false
             stagedChanges.clear()
+            watchChangeTimes.clear()
             archives.clear()
             verifiedDeletionPaths.clear()
             return
@@ -267,20 +308,26 @@ internal class GithubSyncAdapter(private val context: Context) : SyncStorage {
         val allowed = deletions + nested
 
 
-        val published = github.update(current, cipher, target, allowed, archives)
+        val published = github.update(current, cipher, target, allowed, archives, watchChangeTimes = watchChangeTimes)
         // The writer has already checked the changed shard digests and the
         // Git CAS. Re-validate the authenticated manifest, not 30k+ values.
         github.verifyPublishedRoot(published, current.generation, cipher)
         latest = null // Any subsequent full read must fetch this new revision.
         verifiedState = published to current.generation
         lastFlushPublished = published != current.revision
+        registrationNeeded = false
         stagedChanges.clear()
+        watchChangeTimes.clear()
         archives.clear()
         verifiedDeletionPaths.clear()
     }
 
     override fun getEntry(key: String): RemoteEntry? {
         val snapshot = github.current(cipher()) ?: return null
+        check(!config.deviceRegistrationVerified() || snapshot.devices.registered(syncDeviceId)) {
+            "Verified device registry entry missing"
+        }
+        registrationNeeded = snapshot.devices.needsRegistration(syncDeviceId, syncDeviceName)
         latest = snapshot
         verifiedState = snapshot.revision to snapshot.generation
         return snapshot.values[key]?.let {

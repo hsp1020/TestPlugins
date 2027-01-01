@@ -246,7 +246,7 @@ internal object LocalSyncJournal {
             }
             for (key in metadata.getJSONObject("values").keys()) {
                 if (key.startsWith("p/") && key !in nativeBefore &&
-                    !SyncData.legacyUltimaDerivedPath(key)) {
+                    !SyncData.legacyExcludedPath(key)) {
                     postJournalEdits[key] = null
                 }
             }
@@ -263,7 +263,7 @@ internal object LocalSyncJournal {
         val original = metadata.getJSONObject("values")
         val backup = linkedMapOf<String, String>()
         for (key in original.keys()) {
-            if (!SyncData.legacyUltimaDerivedPath(key)) backup[key] = original.getString(key)
+            if (!SyncData.legacyExcludedPath(key)) backup[key] = original.getString(key)
         }
         // The prior roster is applied before attempting to restore its data.
         ProfileSync.apply(context, ProfileSync.decode(metadata.getString("profiles")))

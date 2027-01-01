@@ -29,7 +29,10 @@ internal object SyncPreferencePlanner {
         priorLists: JSONObject,
         firstRemoteRestore: Boolean,
         fullSnapshot: Boolean,
-        completeLocalSnapshot: Boolean = true
+        completeLocalSnapshot: Boolean = true,
+        localWatchTimes: Map<String, Long> = emptyMap(),
+        remoteWatchTimes: Map<String, Long> = emptyMap(),
+        watchNow: Long = System.currentTimeMillis()
     ): Plan {
         val apply = mutableMapOf<String, String?>()
         val upload = mutableMapOf<String, String?>()
@@ -134,6 +137,13 @@ internal object SyncPreferencePlanner {
                             upload[key] = collectionMerge
                             apply[key] = collectionMerge
                             next[key] = fingerprint(collectionMerge)
+                        } else if (collectionMerge == null && SyncWatchChange.preferLocal(
+                                key, current, remote, localWatchTimes, remoteWatchTimes, watchNow)) {
+                            // A verified newer playback change may be a rewind.
+                            // Do not lose the remote candidate or change tombstone policy.
+                            if (remote != null) conflicts[key] = remote
+                            upload[key] = current
+                            next[key] = currentHash
                         } else {
                             // Single-valued keys: the committed server version
                             // wins; retain the losing local value for recovery.

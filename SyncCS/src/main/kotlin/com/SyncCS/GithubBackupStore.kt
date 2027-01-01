@@ -61,7 +61,8 @@ internal class GithubBackupStore(
         val revision: String, val tree: String, val branch: String,
         val generation: Int, val values: Map<String, String>, val encrypted: Map<String, String>,
         val shardHashes: List<String>,
-        val overlayHashes: List<String> = List(16) { "" }
+        val overlayHashes: List<String> = List(16) { "" },
+        val devices: SyncDeviceRegistry = SyncDeviceRegistry()
     )
     private val apiRoot = "https://api.github.com/repos/$owner/$repository"
     internal class ApiException(val code: Int, text: String) : IOException(text)
@@ -395,6 +396,20 @@ internal class GithubBackupStore(
         return Root(manifest.getInt("generation"), hashes, overlays)
     }
 
+    private fun registryAt(files: Map<String, String>, cipher: SyncCipher): SyncDeviceRegistry {
+        val sha = files[SyncDeviceRegistry.PATH] ?: return SyncDeviceRegistry()
+        return SyncDeviceRegistry.decode(cipher.decrypt(SyncDeviceRegistry.CIPHER_KEY,
+            String(blob(sha), Charsets.UTF_8)))
+    }
+
+    private fun registryBytes(registry: SyncDeviceRegistry, cipher: SyncCipher): ByteArray =
+        cipher.encrypt(SyncDeviceRegistry.CIPHER_KEY, registry.encode()).toByteArray(Charsets.UTF_8)
+
+    private fun auditAt(files: Map<String, String>, cipher: SyncCipher): JSONObject? =
+        files["synccs/audit.enc"]?.let { sha ->
+            JSONObject(cipher.decrypt("synccs/audit", String(blob(sha), Charsets.UTF_8)))
+        }
+
     private fun rootAt(files: Map<String, String>, cipher: SyncCipher): Root {
         val sha = files["synccs/manifest.json"] ?: error("Missing v3 backup root")
         return verifiedRoot(JSONObject(String(blob(sha), Charsets.UTF_8)), cipher)
@@ -410,6 +425,7 @@ internal class GithubBackupStore(
         check(this.revision(branch) == revision) { "Published GitHub revision was not verified" }
         val (_, entries) = index(revision)
         val root = rootAt(entries, cipher)
+        registryAt(entries, cipher).requireActive(deviceId)
         check(root.generation == expectedGeneration) {
             "Published GitHub generation was not verified"
         }
@@ -461,7 +477,8 @@ internal class GithubBackupStore(
         return result
     }
 
-    private fun readAt(rev: String, branch: String, cipher: SyncCipher): Snapshot? {
+    private fun readAt(rev: String, branch: String, cipher: SyncCipher,
+                       enforceDevice: Boolean = false): Snapshot? {
         val (tree, entries) = index(rev)
         val manifestSha = entries["synccs/manifest.json"] ?: run {
             check(entries.keys.none { it.startsWith("synccs/") }) {
@@ -470,6 +487,9 @@ internal class GithubBackupStore(
             return null
         }
         val root = rootAt(entries, cipher)
+        val devices = if (enforceDevice) registryAt(entries, cipher)
+            else SyncDeviceRegistry()
+        if (enforceDevice) devices.requireActive(deviceId)
         val workers = Executors.newFixedThreadPool(4) { task ->
             Thread(task, "SyncCS-GitHub-v3-shard").apply { isDaemon = true }
         }
@@ -501,13 +521,14 @@ internal class GithubBackupStore(
             workers.shutdownNow()
         }
         return Snapshot(rev, tree, branch, root.generation, values,
-            encrypted, root.hashes, root.overlays)
+            encrypted, root.hashes, root.overlays, devices)
     }
 
 
     /** Encrypted per-commit changes; old GitHub revisions remain full-snapshot compatible. */
     data class Incremental(
-        val revision: String, val generation: Int, val encryptedChanges: Map<String, String?>
+        val revision: String, val generation: Int, val encryptedChanges: Map<String, String?>,
+        val registrationNeeded: Boolean = false
     )
 
     private fun changeJournal(cipher: SyncCipher, entries: Map<String, String?>): ByteArray {
@@ -525,17 +546,29 @@ internal class GithubBackupStore(
      * Compaction may change ciphertext layout, but never creates phantom
      * additions/deletions. No intervening history replay is necessary.
      */
-    fun incrementalSince(base: String, cipher: SyncCipher, generation: Int): Incremental? {
+    fun incrementalSince(base: String, cipher: SyncCipher, generation: Int,
+                         registrationVerified: Boolean = false): Incremental? {
         if (!base.matches(Regex("[0-9a-f]{40}")) || generation <= 0) return null
         val branch = ensurePrivateRepository()
         val head = revision(branch)
-        if (head == base) return Incremental(head, generation, emptyMap())
+        if (head == base) {
+            if (registrationVerified) return Incremental(head, generation, emptyMap())
+            val (_, files) = index(head)
+            if (rootAt(files, cipher).generation != generation) return null
+            val registry = registryAt(files, cipher)
+            registry.requireActive(deviceId)
+            return Incremental(head, generation, emptyMap(),
+                registry.needsRegistration(deviceId, deviceName))
+        }
         val comparison = get("/compare/$base...$head?per_page=1")
         if (comparison.optString("status") != "ahead") return null
         val (_, beforeFiles) = index(base)
         val (_, afterFiles) = index(head)
         val beforeRoot = rootAt(beforeFiles, cipher)
         val afterRoot = rootAt(afterFiles, cipher)
+        val registry = registryAt(afterFiles, cipher)
+        registry.requireActive(deviceId)
+        check(!registrationVerified || registry.registered(deviceId)) { "Verified device registry entry missing" }
         if (beforeRoot.generation != generation || afterRoot.generation != generation)
             return null
         val result = linkedMapOf<String, String?>()
@@ -555,8 +588,13 @@ internal class GithubBackupStore(
                 }
             }
         }
-        SyncSafety.validateChanges(result.size)
-        return Incremental(head, generation, result)
+        // Optional watch proofs must not reduce the established bound for
+        // actual user changes; both groups remain independently bounded.
+        val proofCount = result.keys.count { it.startsWith(SyncWatchChange.REMOTE_PREFIX) }
+        SyncSafety.validateChanges(result.size - proofCount)
+        SyncSafety.validateChanges(proofCount)
+        return Incremental(head, generation, result,
+            registry.needsRegistration(deviceId, deviceName))
     }
 
     /**
@@ -566,13 +604,16 @@ internal class GithubBackupStore(
     fun publishPartial(
         expectedRevision: String, expectedGeneration: Int, cipher: SyncCipher,
         requested: Map<String, String?>, approvedDeletes: Set<String>,
-        archives: Map<String, ByteArray> = emptyMap()
+        archives: Map<String, ByteArray> = emptyMap(),
+        watchChangeTimes: Map<String, Long> = emptyMap()
     ): String {
         val branch = ensurePrivateRepository()
         if (revision(branch) != expectedRevision)
             throw IOException("Sync conflict: remote revision changed.")
         val (tree, existing) = index(expectedRevision)
         val root = rootAt(existing, cipher)
+        val registry = registryAt(existing, cipher)
+        registry.requireActive(deviceId)
         check(root.generation == expectedGeneration) {
             "Backup recovery generation changed; re-link before uploading"
         }
@@ -613,6 +654,21 @@ internal class GithubBackupStore(
                     val encrypted = cipher.encrypt(key, raw)
                     visible[key] = encrypted
                     delta.put(key, encrypted)
+                    // Publish optional position evidence only when this exact
+                    // native value really changes. The companion uses the same
+                    // bucket and never causes a separate metadata-only write.
+                    val time = watchChangeTimes[key]
+                    if (time != null && SyncWatchChange.validPosition(raw)) {
+                        val companion = SyncWatchChange.companionKey(key)
+                        if (companion != null) {
+                            check(bucket(companion) == index)
+                            val proof = SyncWatchChange.proof(time, encrypted)
+                            val sealedProof = cipher.encrypt(companion, proof)
+                            visible[companion] = sealedProof
+                            delta.put(companion, sealedProof)
+                            changed[companion] = proof
+                        }
+                    }
                 }
                 changed[key] = raw
                 altered = true
@@ -645,7 +701,18 @@ internal class GithubBackupStore(
         }
         SyncSafety.validateDeletes(deletes, approvedDeletes, 0)
         val newArchives = archiveChanges(existing, archives)
-        if (patches.isEmpty() && newArchives.isEmpty()) return expectedRevision
+        val dataUploaded = changed.isNotEmpty() || newArchives.isNotEmpty()
+        val nextRegistry = registry.withUploadOrRegistration(deviceId, deviceName,
+            System.currentTimeMillis().takeIf { dataUploaded })
+        if (nextRegistry !== registry)
+            patches[SyncDeviceRegistry.PATH] = registryBytes(nextRegistry, cipher)
+        if (!dataUploaded) {
+            // Enrollment/name edit alone does not rewrite the authenticated
+            // user-data manifest, audit, delta, archives or preference shards.
+            return if (patches.isEmpty()) expectedRevision
+                else commit(expectedRevision, tree, branch, patches,
+                    reason = "SyncCS device registration")
+        }
         patches.putAll(newArchives)
         val journal = if (changed.size <= 1000) changeJournal(cipher, changed) else null
         if (journal != null) patches["synccs/delta.enc"] = journal
@@ -663,11 +730,62 @@ internal class GithubBackupStore(
 
     fun current(cipher: SyncCipher): Snapshot? {
         val branch = ensurePrivateRepository()
-        return readAt(revision(branch), branch, cipher)
+        return readAt(revision(branch), branch, cipher, enforceDevice = true)
     }
 
     fun previous(revision: String, branch: String, cipher: SyncCipher): Snapshot? =
         readAt(revision, branch, cipher)
+
+    /** Read only the current encrypted device registry and the bounded legacy audit. */
+    fun devices(cipher: SyncCipher): List<SyncDevice> {
+        val branch = ensurePrivateRepository()
+        val (_, files) = index(revision(branch))
+        rootAt(files, cipher)
+        val registry = registryAt(files, cipher)
+        // Listing is allowed even when this client has been disconnected;
+        // revoking another device or uploading/restoring are guarded below.
+        return registry.list(auditAt(files, cipher))
+    }
+
+    /** Record explicit disconnection using the same non-force Git CAS. */
+    fun revokeDevice(cipher: SyncCipher, targetId: String): String {
+        require(SyncDeviceRegistry.tracked(targetId))
+        for (attempt in 0 until 3) {
+            val branch = ensurePrivateRepository()
+            val head = revision(branch)
+            val (tree, files) = index(head)
+            rootAt(files, cipher)
+            val registry = registryAt(files, cipher)
+            registry.requireActive(deviceId)
+            val current = registry.list(auditAt(files, cipher))
+            val target = current.firstOrNull { it.id == targetId }
+                ?: if (targetId == deviceId)
+                    SyncDevice(deviceId, SyncDeviceRegistry.displayName(deviceName))
+                else error("The selected device is no longer registered.")
+            if (target.revoked) return head
+            val updated = registry.revoke(target)
+            try {
+                val published = commit(head, tree, branch, mapOf(
+                    SyncDeviceRegistry.PATH to registryBytes(updated, cipher)),
+                    reason = "SyncCS device disconnection")
+                // A later commit may already have advanced HEAD; verify the
+                // exact immutable published revision and current revocation.
+                val (_, publishedFiles) = index(published)
+                check(registryAt(publishedFiles, cipher).isRevoked(targetId)) {
+                    "Disconnection did not verify."
+                }
+                val (_, latestFiles) = index(revision(branch))
+                check(registryAt(latestFiles, cipher).isRevoked(targetId)) {
+                    "Disconnection was not retained."
+                }
+                return published
+            } catch (error: IOException) {
+                if (attempt == 2 || !error.message.orEmpty().contains("Sync conflict", true))
+                    throw error
+            }
+        }
+        error("Sync conflict: device list changed repeatedly")
+    }
 
     data class Revision(val id: String, val summary: String, val timestamp: String)
     private val manualRefPrefix = "refs/tags/synccs/manual/"
@@ -722,6 +840,9 @@ internal class GithubBackupStore(
         check(revision(snapshot.branch) == snapshot.revision) {
             "GitHub backup changed after syncing. Sync again before creating a user backup."
         }
+        // The snapshot was obtained through current(), which checked the
+        // registry at this same, still-current revision.
+        snapshot.devices.requireActive(deviceId)
         val date = java.text.SimpleDateFormat("yyyyMMdd'T'HHmmss'Z'", java.util.Locale.US)
             .apply { timeZone = java.util.TimeZone.getTimeZone("UTC") }
             .format(java.util.Date())
@@ -850,7 +971,7 @@ internal class GithubBackupStore(
 
     private fun commit(
         parent: String, baseTree: String, branch: String,
-        changes: Map<String, ByteArray>
+        changes: Map<String, ByteArray>, reason: String = "SyncCS encrypted snapshot"
     ): String {
         val paths = JSONArray()
         for ((path, bytes) in changes) paths.put(JSONObject()
@@ -859,7 +980,7 @@ internal class GithubBackupStore(
         val newTree = write("/git/trees", "POST",
             JSONObject().put("base_tree", baseTree).put("tree", paths)).getString("sha")
         val next = write("/git/commits", "POST", JSONObject()
-            .put("message", "SyncCS encrypted snapshot · " +
+            .put("message", reason + " · " +
                 deviceName.take(50).replace("\n", " ") + " · " + deviceId.take(8))
             .put("tree", newTree).put("parents", JSONArray().put(parent))).getString("sha")
         try {
@@ -912,6 +1033,11 @@ internal class GithubBackupStore(
         changes.putAll(archiveChanges(entries, archives))
         changes["synccs/audit.enc"] = auditBlob(if (replaceLegacy) emptyMap() else entries,
             cipher, initial.keys.sorted(), emptySet())
+        if (SyncDeviceRegistry.tracked(deviceId)) {
+            val registry = SyncDeviceRegistry().withUploadOrRegistration(deviceId,
+                deviceName, System.currentTimeMillis().takeIf { initial.isNotEmpty() || archives.isNotEmpty() })
+            changes[SyncDeviceRegistry.PATH] = registryBytes(registry, cipher)
+        }
         changes["synccs/manifest.json"] = sealedManifest(cipher, 1,
             hashes, List(16) { "" })
         return commit(old, tree, branch, changes)
@@ -923,7 +1049,8 @@ internal class GithubBackupStore(
      */
     fun update(
         previous: Snapshot, cipher: SyncCipher, target: Map<String, String>,
-        explicitDeletes: Set<String>, archives: Map<String, ByteArray> = emptyMap()
+        explicitDeletes: Set<String>, archives: Map<String, ByteArray> = emptyMap(),
+        watchChangeTimes: Map<String, Long> = emptyMap()
     ): String {
         val changed = (previous.values.keys + target.keys)
             .filter { previous.values[it] != target[it] }
@@ -931,7 +1058,7 @@ internal class GithubBackupStore(
         SyncSafety.validateDeletes(deleted, explicitDeletes, previous.values.size)
         val changes = changed.associateWith { target[it] }
         return publishPartial(previous.revision, previous.generation, cipher,
-            changes, explicitDeletes, archives)
+            changes, explicitDeletes, archives, watchChangeTimes = watchChangeTimes)
     }
 
     /** Restore a v3 logical snapshot in a new CAS commit and generation. */
@@ -943,6 +1070,9 @@ internal class GithubBackupStore(
             ?: error("Recovery revision does not contain a complete v3 backup")
         val (_, oldFiles) = index(targetRevision)
         val (_, currentFiles) = index(current.revision)
+        registryAt(currentFiles, cipher).requireActive(deviceId)
+        // Device registry is intentionally absent from restored paths. The
+        // existing current.tree base retains revocations across data rollback.
         val paths = JSONArray()
         val restoredOverlays = old.overlayHashes.toMutableList()
         for (i in 0 until 16) {

@@ -52,6 +52,8 @@ internal object SyncDirtyMarkerCleaner {
             }
             if (settled) {
                 editor.remove(tag)
+                if (SyncWatchChange.isPosition(key))
+                    editor.remove(SyncWatchChange.MARKER_PREFIX + key)
                 removed++
             }
         }

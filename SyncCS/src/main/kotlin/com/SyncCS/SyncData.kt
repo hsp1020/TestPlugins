@@ -34,6 +34,10 @@ internal object SyncData {
             (path.startsWith("d/") &&
                 path.removePrefix("d/").substringAfterLast('/') == ULTIMA_BACKUP)
 
+    // Legacy backups may still carry a device-local external download queue.
+    internal fun legacyExcludedPath(path: String): Boolean =
+        legacyUltimaDerivedPath(path) || path == "p/ElevateExternalDownloads/pending"
+
     private val dataPrefixes = listOf(
         "result_resume_watching_2/", "result_watch_state/",
         "result_watch_state_data/", "result_favorites_state_data/",
@@ -196,6 +200,8 @@ internal object SyncData {
                 "stremio_c_last_applied_backup_hash", "streamplay_restore_complete",
                 "streamplay_last_applied_backup_hash")) return false
         if (file == ULTIMA_PREFS && ultimaDerivedPreference(key)) return false
+        // Pending file handoffs belong to this device, not its synced settings.
+        if (file == "ElevateExternalDownloads" && key == "pending") return false
         // StreamPlay telemetry depends on the current device and isn't a setting.
         if (file.equals("StreamPlay", true) &&
             (key == "STREAMPLAY_TELEMETRY_V2" || key.startsWith("provider_stats_"))) return false
@@ -578,6 +584,7 @@ internal object SyncData {
         val data = with(DataStore) { context.getSharedPrefs() }
         val defaults = PreferenceManager.getDefaultSharedPreferences(context)
         val dataEdit = data.edit()
+        val watchApplies = mutableMapOf<String, String?>()
         val defaultEdit = defaults.edit()
         val pluginEditors = mutableMapOf<String, SharedPreferences.Editor>()
         var accountsChanged = false
@@ -591,6 +598,7 @@ internal object SyncData {
                     if (!dataAllowed(original) ||
                         !belongsToInstalledProfile(original, profileIndices)) continue
                     edit(dataEdit, original, value)
+                    if (SyncWatchChange.isNativePosition(key)) watchApplies[key] = value
                     if (original.contains("video_source_priority/") ||
                         original.contains("video_quality_priority/")) priorityChanged = true
                     if (original.contains("auth_tokens/") || original.contains("auth_ids/")) accountsChanged = true
@@ -620,7 +628,12 @@ internal object SyncData {
                 }
             }
         }
-        check(dataEdit.commit()) { "CloudStream settings restore failed" }
+        val releaseWatchCallbacks = SyncCoordinator.suppressAppliedPositions(watchApplies)
+        try {
+            check(dataEdit.commit()) { "CloudStream settings restore failed" }
+        } finally {
+            releaseWatchCallbacks()
+        }
         check(defaultEdit.commit()) { "Default settings restore failed" }
         pluginEditors.values.forEach { check(it.commit()) { "Plugin settings restore failed" } }
         // Keep native import snapshots consistent with restored plugin settings.
