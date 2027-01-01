@@ -654,7 +654,7 @@ internal object SyncCoordinator {
             }
             val pluginsReady = SyncRuntime.refreshLoadedState()
             check(pluginsReady) {
-                "CloudStream plugins have not finished loading. No backup was published; retry Sync now after loading completes."
+                "CloudStream plugins have not finished loading. No backup was published; retry Sync Now after loading completes."
             }
             stageTo("loading cloud state")
 

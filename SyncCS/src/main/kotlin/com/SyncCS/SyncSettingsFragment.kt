@@ -223,7 +223,7 @@ class SyncSettingsFragment : DialogFragment() {
 
         body.addView(settingRow(
             context,
-            "GitHub login",
+            "GitHub Login",
             "Direct encrypted backup in your private GitHub repository"
         ) {
             showAccountDialog()
@@ -231,7 +231,7 @@ class SyncSettingsFragment : DialogFragment() {
 
         body.addView(settingRow(
             context,
-            "Sync now",
+            "Sync Now",
             "Synchronize library, accounts and extensions"
         ) { row ->
             val host = requireActivity()
@@ -260,7 +260,7 @@ class SyncSettingsFragment : DialogFragment() {
 
         body.addView(settingRow(
             context,
-            "Restore backups",
+            "Restore Backup",
             "Device originals and GitHub backup history"
         ) {
             showBackupHistory()
@@ -268,7 +268,7 @@ class SyncSettingsFragment : DialogFragment() {
 
         body.addView(settingRow(
             context,
-            "Manage devices",
+            "Manage Devices",
             "Connected devices, last data upload and remote disconnection"
         ) {
             showDeviceManagement()
@@ -295,7 +295,7 @@ class SyncSettingsFragment : DialogFragment() {
         } else if (SyncAuthGuard.needsReauthentication(config)) {
             if (SyncAuthGuard.mayRecover(config))
                 "GitHub authorization rejected (HTTP 401); automatic recovery pending."
-            else "GitHub authorization rejected (HTTP 401); open GitHub login to reauthorize."
+            else "GitHub authorization rejected (HTTP 401); open GitHub Login to reauthorize."
         } else if (config.preferences.getBoolean("github_recovery_in_progress", false)) {
             "Backup revision recovery in progress"
         } else if (config.active()) {
@@ -470,7 +470,7 @@ class SyncSettingsFragment : DialogFragment() {
                 // Inflate the actual main SyncCS dialog's positive Close button XML
                 // with its already-installed AppCompat/Material inflater factory.
                 // This retains the host's WhiteButton.Dialog style, not the nested
-                // Manage devices dialog's negative Close style.
+                // Manage Devices dialog's negative Close style.
                 val settingsDialog = requireDialog() as AlertDialog
                 val liveClose = checkNotNull(settingsDialog.getButton(AlertDialog.BUTTON_POSITIVE))
                 val themed = settingsDialog.context
@@ -549,7 +549,7 @@ class SyncSettingsFragment : DialogFragment() {
     private fun showLocalDeviceManagement(host: Activity, config: SyncConfiguration, message: String) {
         val expectedAccount = config.preferences.getString("github_account_id", null)
         val expectedDevice = config.preferences.getString("device_id", null)
-        val builder = AlertDialog.Builder(host).setTitle("Manage devices")
+        val builder = AlertDialog.Builder(host).setTitle("Manage Devices")
         val body = column(host)
         body.addView(dialogIntro(host, message))
         val picker = builder.setView(scroll(host, body))
@@ -607,7 +607,7 @@ class SyncSettingsFragment : DialogFragment() {
                 if (rows.none { it.id == currentId })
                     rows.add(0, SyncDevice(currentId, SyncDeviceRegistry.displayName(config.deviceName),
                         registered = false, revoked = selfRevoked))
-                val builder = AlertDialog.Builder(host).setTitle("Manage devices")
+                val builder = AlertDialog.Builder(host).setTitle("Manage Devices")
                 val body = column(host)
                 body.addView(dialogIntro(host,
                     "Last data upload, not live presence. Disconnection stops updated " +

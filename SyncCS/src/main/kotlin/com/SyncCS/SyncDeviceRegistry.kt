@@ -11,7 +11,7 @@ internal data class SyncDevice(
 )
 
 internal class SyncDeviceRevoked : IOException(
-    "This device was disconnected in SyncCS. Re-link explicitly in GitHub login."
+    "This device was disconnected in SyncCS. Re-link explicitly in GitHub Login."
 )
 
 internal class SyncDeviceRegistry(private val entries: Map<String, SyncDevice> = emptyMap()) {
