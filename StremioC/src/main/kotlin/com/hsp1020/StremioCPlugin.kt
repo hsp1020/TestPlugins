@@ -28,6 +28,7 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -269,10 +270,22 @@ class StremioCPlugin : Plugin() {
     }
 
     fun reload(context: Context) {
-        if (isUnloaded) return
+        enqueueReload(context)
+    }
+
+    // Called only after SyncCS commits changed addon settings. Keep the same
+    // registration and native home notification as the settings UI.
+    fun reloadFromSync(context: Context): Job? {
+        if (isUnloaded) return null
+        StremioC.invalidateSyncSettingsCache()
+        return enqueueReload(context)
+    }
+
+    private fun enqueueReload(context: Context): Job? {
+        if (isUnloaded) return null
         val appContext = context.applicationContext
         val requestGeneration = ++reloadGeneration
-        reloadScope.launch {
+        return reloadScope.launch {
             reloadMutex.withLock {
                 if (isUnloaded || requestGeneration != reloadGeneration) return@withLock
                 try {

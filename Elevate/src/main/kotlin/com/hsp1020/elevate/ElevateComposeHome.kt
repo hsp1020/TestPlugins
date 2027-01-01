@@ -27,10 +27,18 @@ internal class ElevateComposeHome(
     private var plot: ElevatePlotTranslationHook?,
     private var heroConfig: List<Any?>,
 ) : Closeable {
+    // This cache API is present in the installed host, but not in the plugin compile API.
+    // Resolve the exact host method once without calling load() again.
+    private val findHeroCache by lazy {
+        runCatching {
+            APIRepository.Companion.javaClass.getMethod("findCache", String::class.java, String::class.java)
+        }.getOrNull()
+    }
+
     private fun cachedHero(response: ImmutableSearchResponse): LoadResponse? =
         runCatching {
             getApiFromNameNull(response.apiName)?.let { api ->
-                APIRepository.findCache(api.name, api.fixUrl(response.url))
+                findHeroCache?.invoke(APIRepository.Companion, api.name, api.fixUrl(response.url)) as? LoadResponse
             }
         }.getOrNull()
 

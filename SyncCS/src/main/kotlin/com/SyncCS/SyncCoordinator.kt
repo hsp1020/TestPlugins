@@ -5,6 +5,8 @@ import android.content.Context
 import android.util.Log
 import com.lagradost.cloudstream3.APIHolder
 import com.lagradost.cloudstream3.MainActivity
+import com.lagradost.cloudstream3.plugins.PluginManager
+import kotlinx.coroutines.Job
 import com.lagradost.cloudstream3.utils.DataStore
 import com.lagradost.cloudstream3.utils.DataStoreHelper
 import kotlinx.coroutines.sync.Mutex
@@ -56,6 +58,18 @@ internal object SyncCoordinator {
     private const val LOCAL_AUDIT_INTERVAL_MS = 60L * 60L * 1000L
     private const val LAST_AUDIT_AT = "synccs_last_verified_local_audit_wall"
     private const val LAST_AUDIT_ACCOUNT = "synccs_last_verified_local_audit_account"
+    private const val STREMIO_LINKS = "p/StremioC/stremio_saved_links"
+
+    private suspend fun reloadStremioProviders(context: Context) {
+        val plugin = synchronized(PluginManager.plugins) {
+            PluginManager.plugins.values.firstOrNull {
+                it.javaClass.name == "com.hsp1020.StremioCPlugin"
+            }
+        } ?: return // A plugin not yet loaded reads the committed preferences on startup.
+        val job = plugin.javaClass.getMethod("reloadFromSync", Context::class.java)
+            .invoke(plugin, context.applicationContext) as? Job
+        job?.join()
+    }
 
     // A successful restore may alter the catalog layout of the current Evo
     // instance. Reload via CloudStream's own home event, never the player.
@@ -998,6 +1012,8 @@ internal object SyncCoordinator {
             verifyAccount()
             if (apply.isNotEmpty()) ensureUndo()
             val nativeApply = ProfileIdentity.toNative(apply, profileMerge.target)
+            val stremioChanged = STREMIO_LINKS in nativeApply &&
+                SyncData.snapshotSelected(context, listOf(STREMIO_LINKS))[STREMIO_LINKS] != nativeApply[STREMIO_LINKS]
             applying = true
             try {
                 SyncData.apply(context, nativeApply)
@@ -1074,6 +1090,21 @@ internal object SyncCoordinator {
             }
             // Dispatch only after the journal and verified baseline are committed.
             // A failed or rolled-back restore never schedules a home reload.
+            if (stremioChanged) {
+                try {
+                    kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+                        reloadStremioProviders(context)
+                    }
+                } catch (cancel: CancellationException) {
+                    throw cancel
+                } catch (error: Exception) {
+                    uiRefreshFailed = true
+                    Log.w("SyncCS", "StremioC provider registration dispatch failed", error)
+                } catch (error: LinkageError) {
+                    uiRefreshFailed = true
+                    Log.w("SyncCS", "StremioC provider registration API unavailable", error)
+                }
+            }
             if (nativeApply.keys.any { it.startsWith("p/${SyncData.ULTIMA_PREFS}/") }) {
                 try {
                     kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
