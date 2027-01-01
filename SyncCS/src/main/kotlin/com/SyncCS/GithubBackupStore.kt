@@ -845,65 +845,108 @@ internal class GithubBackupStore(
         } finally { conn.disconnect() }
     }
 
+    /** A pin or history browse never reads or decrypts preference shards.
+     * Authenticate the root and check the referenced paths are present.
+     * Full data integrity is still verified by readAt() when restoring/syncing.
+     */
+    private fun verifyBackupIndex(files: Map<String, String>, cipher: SyncCipher) {
+        val root = rootAt(files, cipher)
+        for (bucket in 0 until 16) {
+            check(files.containsKey(shard(bucket))) { "Selected backup is incomplete." }
+            if (root.overlays[bucket].isNotEmpty()) {
+                check(files.containsKey(overlayPath(bucket))) { "Selected backup is incomplete." }
+            }
+        }
+    }
+
+    fun backupHistoryBranch(cipher: SyncCipher): String {
+        val branch = ensurePrivateRepository()
+        val (_, files) = index(revision(branch))
+        verifyBackupIndex(files, cipher)
+        registryAt(files, cipher).requireActive(deviceId)
+        return branch
+    }
+
+    data class PinUpdate(val pins: List<Revision>?, val error: String? = null)
+
     /** A pin is only a lightweight tag to an existing encrypted snapshot.
-     * Never modify the backup branch, generation, data, or device registry. */
+     * Never modify the backup branch, generation, data, or device registry.
+     */
     fun setBackupPinned(cipher: SyncCipher, targetRevision: String, pinned: Boolean,
-                        verifySession: () -> Unit) {
+                        verifySession: () -> Unit): PinUpdate {
         require(targetRevision.matches(Regex("[0-9a-f]{40}")))
         verifySession()
-        val snapshot = current(cipher) ?: error("No verified GitHub backup is available.")
-        val branch = snapshot.branch
-        val head = snapshot.revision
-        snapshot.devices.requireActive(deviceId)
-        val matching = manualRefs().filter { it.revision.id == targetRevision }
-        if (pinned && matching.isNotEmpty() || !pinned && matching.isEmpty()) return
+        val branch = ensurePrivateRepository()
+        val head = revision(branch)
+        val (_, files) = index(head)
+        verifyBackupIndex(files, cipher)
+        registryAt(files, cipher).requireActive(deviceId)
+        val refs = manualRefs()
+        val matching = refs.filter { it.revision.id == targetRevision }
+        if (pinned == matching.isNotEmpty()) return PinUpdate(refs.map { it.revision })
 
-        if (pinned) {
-            // Verify that the target belongs to this backup history and has
-            // an authenticated snapshot manifest (including the current head).
-            if (targetRevision != head) {
-                val comparison = get("/compare/$targetRevision...$head?per_page=1")
-                check(comparison.optString("status") == "ahead" &&
-                    comparison.optJSONObject("merge_base_commit")?.optString("sha") == targetRevision) {
-                    "Selected backup is no longer in this GitHub history."
-                }
+        if (pinned && targetRevision != head) {
+            // Verify ancestry and an authenticated target manifest without
+            // fetching all data buckets. Restoration alone needs that work.
+            val comparison = get("/compare/$targetRevision...$head?per_page=1")
+            check(comparison.optString("status") == "ahead" &&
+                comparison.optJSONObject("merge_base_commit")?.optString("sha") == targetRevision) {
+                "Selected backup is no longer in this GitHub history."
             }
-            if (targetRevision != head) {
-                check(previous(targetRevision, branch, cipher) != null) {
-                    "Selected backup is incomplete."
-                }
-            }
-            val date = java.text.SimpleDateFormat("yyyyMMdd'T'HHmmss'Z'", java.util.Locale.US)
-                .apply { timeZone = java.util.TimeZone.getTimeZone("UTC") }
-                .format(java.util.Date())
-            val suffix = java.util.UUID.randomUUID().toString().replace("-", "").take(12)
-            verifySession()
-            check(revision(branch) == head) { "GitHub backup changed. Reload backup history and retry." }
-            verifySession()
-            write("/git/refs", "POST", JSONObject()
-                .put("ref", manualRefPrefix + date + "-" + suffix)
-                .put("sha", targetRevision))
-        } else {
-            // Older versions could create several manual tags for the same
-            // snapshot. Remove all and only validated matching pin references.
-            for (pin in matching) {
+            val (_, targetFiles) = index(targetRevision)
+            verifyBackupIndex(targetFiles, cipher)
+        }
+
+        var writeStarted = false
+        try {
+            if (pinned) {
+                val date = java.text.SimpleDateFormat("yyyyMMdd'T'HHmmss'Z'", java.util.Locale.US)
+                    .apply { timeZone = java.util.TimeZone.getTimeZone("UTC") }
+                    .format(java.util.Date())
+                val suffix = java.util.UUID.randomUUID().toString().replace("-", "").take(12)
                 verifySession()
                 check(revision(branch) == head) { "GitHub backup changed. Reload backup history and retry." }
-                val path = pin.name.removePrefix("refs/")
-                try {
-                    val ref = get("/git/ref/$path")
-                    check(ref.optString("ref") == pin.name &&
-                        ref.optJSONObject("object")?.optString("type") == "commit" &&
-                        ref.optJSONObject("object")?.optString("sha") == targetRevision) {
-                        "Backup pin changed. Reload backup history and retry."
-                    }
-                    check(revision(branch) == head) { "GitHub backup changed. Reload backup history and retry." }
+                verifySession()
+                writeStarted = true
+                write("/git/refs", "POST", JSONObject()
+                    .put("ref", manualRefPrefix + date + "-" + suffix)
+                    .put("sha", targetRevision))
+            } else {
+                // Older versions could create several manual tags for the same
+                // snapshot. Remove all and only validated matching pin references.
+                for (pin in matching) {
                     verifySession()
-                    api(apiRoot + "/git/refs/$path", "DELETE")
-                } catch (error: ApiException) {
-                    if (error.code != 404) throw error
+                    val path = pin.name.removePrefix("refs/")
+                    try {
+                        val ref = get("/git/ref/$path")
+                        check(ref.optString("ref") == pin.name &&
+                            ref.optJSONObject("object")?.optString("type") == "commit" &&
+                            ref.optJSONObject("object")?.optString("sha") == targetRevision) {
+                            "Backup pin changed. Reload backup history and retry."
+                        }
+                        check(revision(branch) == head) { "GitHub backup changed. Reload backup history and retry." }
+                        verifySession()
+                        writeStarted = true
+                        api(apiRoot + "/git/refs/$path", "DELETE")
+                    } catch (error: ApiException) {
+                        if (error.code != 404) throw error
+                    }
                 }
             }
+            verifySession()
+            val updated = manualBackups()
+            return PinUpdate(updated, if (updated.any { it.id == targetRevision } == pinned)
+                null else "Backup pin changed on another device. Showing the current pin state.")
+        } catch (error: Exception) {
+            if (!writeStarted) throw error
+            // A timeout can happen after GitHub applied the ref write, or
+            // midway through removing duplicate tags. Re-read tags only,
+            // never re-download the encrypted snapshot or claim success.
+            val updated = runCatching {
+                verifySession()
+                manualBackups()
+            }.getOrNull()
+            return PinUpdate(updated, error.message ?: error.javaClass.simpleName)
         }
     }
 

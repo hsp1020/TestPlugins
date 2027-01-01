@@ -21,6 +21,7 @@ import android.text.InputType
 import android.text.method.PasswordTransformationMethod
 import android.util.TypedValue
 import android.view.Gravity
+import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
@@ -36,7 +37,6 @@ import android.widget.TextView
 import androidx.appcompat.app.AlertDialog
 import androidx.fragment.app.DialogFragment
 import androidx.lifecycle.lifecycleScope
-import com.google.android.material.button.MaterialButton
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.CancellationException
@@ -54,7 +54,7 @@ class SyncSettingsFragment : DialogFragment() {
     private var githubLoginJob: Job? = null
     private data class SyncProgress(val dialog: AlertDialog, val bar: ProgressBar, val label: TextView)
 
-    private fun showSyncProgress(): SyncProgress {
+    private fun showSyncProgress(message: String = "Synchronizing..."): SyncProgress {
         val context = requireContext()
         val body = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -64,7 +64,7 @@ class SyncSettingsFragment : DialogFragment() {
         val spinner = ProgressBar(context).apply { isIndeterminate = true }
         body.addView(spinner, LinearLayout.LayoutParams(dp(context, 36), dp(context, 36)))
         val text = TextView(context).apply {
-            text = "Synchronizing..."
+            text = message
             textSize = 16f
             setPadding(dp(context, 18), 0, 0, 0)
         }
@@ -441,8 +441,10 @@ class SyncSettingsFragment : DialogFragment() {
         return field
     }
 
+    private class DeviceControlLayoutException(cause: Throwable) : IllegalStateException(cause)
+
     private fun deviceRow(
-        context: Context, buttonContext: Context, title: String, subtitle: String,
+        context: Context, title: String, subtitle: String,
         action: (() -> Unit)?
     ): LinearLayout = LinearLayout(context).apply {
         orientation = LinearLayout.HORIZONTAL
@@ -458,19 +460,52 @@ class SyncSettingsFragment : DialogFragment() {
             addView(secondary(context, subtitle))
         }
         addView(labels, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-        // The surrounding dialog's Close button uses this same negative
-        // Material button style. Do not style a platform Button or the row.
         if (action != null) {
-            val disconnectButton = MaterialButton(buttonContext, null,
-                androidx.appcompat.R.attr.buttonBarNegativeButtonStyle).apply {
-                text = "Disconnect"
-                contentDescription = "Disconnect $title"
-                isFocusable = true
-                setOnClickListener { action() }
+            try {
+                // Inflate the actual main SyncCS dialog's positive Close button XML
+                // with its already-installed AppCompat/Material inflater factory.
+                // This retains the host's WhiteButton.Dialog style, not the nested
+                // Manage devices dialog's negative Close style.
+                val settingsDialog = requireDialog() as AlertDialog
+                val liveClose = checkNotNull(settingsDialog.getButton(AlertDialog.BUTTON_POSITIVE))
+                val themed = settingsDialog.context
+                val attrs = themed.obtainStyledAttributes(null, intArrayOf(android.R.attr.layout),
+                    androidx.appcompat.R.attr.alertDialogStyle, 0)
+                val layout = try { attrs.getResourceId(0, 0) } finally { attrs.recycle() }
+                require(layout != 0) { "Native alert dialog layout is unavailable" }
+                val contentParent = settingsDialog.findViewById<ViewGroup>(android.R.id.content)
+                val template = LayoutInflater.from(themed).inflate(layout, contentParent, false)
+                val disconnectButton = checkNotNull(template.findViewById<TextView>(android.R.id.button1))
+                check(disconnectButton.javaClass == liveClose.javaClass) {
+                    "Native dialog button inflater class mismatch"
+                }
+                val params = (disconnectButton.layoutParams as? LinearLayout.LayoutParams)
+                    ?.let { LinearLayout.LayoutParams(it) }
+                    ?: LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT)
+                (disconnectButton.parent as ViewGroup).removeView(disconnectButton)
+                disconnectButton.apply {
+                    id = View.generateViewId()
+                    text = "Disconnect"
+                    contentDescription = "Disconnect $title"
+                    visibility = View.VISIBLE
+                    isFocusable = true
+                    setOnClickListener { action() }
+                }
+                addView(disconnectButton, params)
+            } catch (error: Exception) {
+                throw DeviceControlLayoutException(error)
+            } catch (error: LinkageError) {
+                throw DeviceControlLayoutException(error)
             }
-            addView(disconnectButton, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginStart = dp(context, 8) })
         }
+    }
+
+    private fun showDeviceControlsUnavailable(host: Activity) {
+        AlertDialog.Builder(host).setTitle("Device controls unavailable")
+            .setMessage("CloudStream's native dialog button layout could not be loaded. " +
+                "No device was disconnected.")
+            .setPositiveButton("Close", null).show()
     }
 
     private fun confirmLocalDeviceDisconnect(
@@ -528,8 +563,13 @@ class SyncSettingsFragment : DialogFragment() {
         val action: (() -> Unit)? = if (hasLocalSession) {
             { confirmLocalDeviceDisconnect(host, config, picker, expectedAccount, expectedDevice) }
         } else null
-        body.addView(deviceRow(host, picker.context,
-            SyncDeviceRegistry.displayName(config.deviceName) + " (This device)", state, action))
+        try {
+            body.addView(deviceRow(host,
+                SyncDeviceRegistry.displayName(config.deviceName) + " (This device)", state, action))
+        } catch (_: DeviceControlLayoutException) {
+            showDeviceControlsUnavailable(host)
+            return
+        }
         picker.show()
     }
 
@@ -632,12 +672,15 @@ class SyncSettingsFragment : DialogFragment() {
                         }
                         else -> null
                     }
-                    body.addView(deviceRow(host, picker.context, title, subtitle, action))
+                    body.addView(deviceRow(host, title, subtitle, action))
                 }
                 picker.show()
             } catch (cancel: CancellationException) {
                 progress.dialog.dismiss()
                 throw cancel
+            } catch (_: DeviceControlLayoutException) {
+                progress.dialog.dismiss()
+                if (isAdded) showDeviceControlsUnavailable(host)
             } catch (error: Exception) {
                 progress.dialog.dismiss()
                 if (isAdded && config.deviceId == currentId &&
@@ -737,43 +780,6 @@ class SyncSettingsFragment : DialogFragment() {
             }
         }
 
-    private fun confirmBackupPin(picker: AlertDialog, row: GithubBackupStore.HistoryRow,
-                                 expectedAccount: String, expectedDevice: String) {
-        val host = requireActivity()
-        val pinned = !row.pinned
-        fun change() {
-            picker.dismiss()
-            lifecycleScope.launch {
-                val progress = showSyncProgress()
-                try {
-                    withContext(Dispatchers.IO) {
-                        SyncCoordinator.setBackupPinned(host.applicationContext, row.revision.id,
-                            pinned, expectedAccount, expectedDevice)
-                    }
-                    progress.dialog.dismiss()
-                    if (isAdded) showBackupHistory()
-                } catch (cancelled: CancellationException) {
-                    progress.dialog.dismiss()
-                    throw cancelled
-                } catch (error: Exception) {
-                    progress.dialog.dismiss()
-                    if (isAdded) AlertDialog.Builder(host)
-                        .setTitle("Backup pin not confirmed")
-                        .setMessage(error.message.orEmpty().take(300))
-                        .setPositiveButton("Reload") { _, _ -> showBackupHistory() }
-                        .setNegativeButton("Close", null).show()
-                }
-            }
-        }
-        if (pinned) change()
-        else AlertDialog.Builder(host)
-            .setTitle("Unpin this backup?")
-            .setMessage("Remove its saved restore-point marker only. The GitHub commit and " +
-                "backup history are not deleted. Older revisions may no longer appear in this list.")
-            .setPositiveButton("Unpin") { _, _ -> change() }
-            .setNegativeButton("Cancel", null).show()
-    }
-
     private fun showBackupHistory() {
         val host = requireActivity()
         if (LocalSyncJournal.pending(host)) {
@@ -784,7 +790,7 @@ class SyncSettingsFragment : DialogFragment() {
         }
         val config = SyncConfiguration(host)
         lifecycleScope.launch {
-            val progress = showSyncProgress()
+            val progress = showSyncProgress("Loading backups...")
             try {
                 val local = withContext(Dispatchers.IO) { LocalOriginalBackup.list(host) }
                 var historyError: String? = null
@@ -804,10 +810,9 @@ class SyncSettingsFragment : DialogFragment() {
                                 recoverUnauthorized = { rejected ->
                                     GithubOAuthSession.recoverAfter401(config, rejected)
                                 })
-                            val current = store.current(SyncCipher.saved(config))
-                                ?: error("No GitHub backup available.")
+                            val branch = store.backupHistoryBranch(SyncCipher.saved(config))
                             try {
-                                remote = store.history(current.branch, 30)
+                                remote = store.history(branch, 30)
                                     .filter { it.summary.startsWith("SyncCS ") &&
                                         !it.summary.startsWith("SyncCS device registration") &&
                                         !it.summary.startsWith("SyncCS device disconnection") }
@@ -862,25 +867,101 @@ class SyncSettingsFragment : DialogFragment() {
                 } else {
                     historyError?.let { body.addView(secondary(host, "GitHub history unavailable: " + it.take(160))) }
                     pinError?.let { body.addView(secondary(host, "Backup pins unavailable: " + it.take(160))) }
-                    val rows = mergeBackupHistory(remote, manual)
-                    if (rows.isEmpty() && historyError == null && pinError == null) {
-                        body.addView(secondary(host, "No SyncCS backup revisions in the latest 30 commits."))
-                    }
-                    val canChangePin = pinError == null && expectedAccount != null && expectedDevice != null &&
+                    // This dialog owns the already-loaded history. Pin operations
+                    // update only these rows; never reopen/download the backup list.
+                    val rowsBody = LinearLayout(host).apply { orientation = LinearLayout.VERTICAL }
+                    val pinStatus = secondary(host, "").apply { visibility = View.GONE }
+                    body.addView(pinStatus)
+                    body.addView(rowsBody)
+                    var pinsKnown = pinError == null
+                    var pinBusy = false
+
+                    fun sessionMatches(): Boolean = config.active() &&
+                        config.preferences.getString("github_account_id", null) == expectedAccount &&
+                        config.deviceId == expectedDevice
+
+                    fun canChangePins(): Boolean = pinsKnown && !pinBusy && expectedAccount != null &&
+                        expectedDevice != null && sessionMatches() &&
                         !SyncAuthGuard.needsReauthentication(config) &&
                         !config.preferences.getBoolean("github_recovery_in_progress", false)
-                    rows.forEach { row ->
-                        body.addView(backupHistoryRow(host, row, canChangePin, pinError == null, restore = {
-                            if (config.preferences.getString("github_account_id", null) == expectedAccount &&
-                                config.deviceId == expectedDevice) {
-                                picker.dismiss()
-                                confirmGithubRestore(row.revision)
-                            } else picker.dismiss()
-                        }, togglePin = {
-                            if (expectedAccount != null && expectedDevice != null)
-                                confirmBackupPin(picker, row, expectedAccount, expectedDevice)
-                        }))
+
+                    fun renderRows(focusId: String? = null) {
+                        rowsBody.removeAllViews()
+                        val rows = mergeBackupHistory(remote, manual)
+                        if (rows.isEmpty() && historyError == null && pinError == null) {
+                            rowsBody.addView(secondary(host, "No SyncCS backup revisions in the latest 30 commits."))
+                        }
+                        var firstPin: ImageButton? = null
+                        var focusPin: ImageButton? = null
+                        rows.forEach { row ->
+                            val rowView = backupHistoryRow(host, row, canChangePins(), pinsKnown, restore = {
+                                if (!pinBusy) {
+                                    if (sessionMatches()) {
+                                        picker.dismiss()
+                                        confirmGithubRestore(row.revision)
+                                    } else picker.dismiss()
+                                }
+                            }, togglePin = {
+                                val account = expectedAccount
+                                val device = expectedDevice
+                                if (canChangePins() && account != null && device != null) {
+                                    pinBusy = true
+                                    pinStatus.visibility = View.GONE
+                                    var restorePinFocus = false
+                                    // Prevent a second touch/DPAD activation while this
+                                    // ref mutation is pending. The dialog stays open.
+                                    for (i in 0 until rowsBody.childCount) {
+                                        val view = rowsBody.getChildAt(i) as? LinearLayout ?: continue
+                                        val pin = view.getChildAt(1) as? ImageButton ?: continue
+                                        if (pin.hasFocus()) restorePinFocus = true
+                                        pin.isEnabled = false
+                                        pin.alpha = 0.45f
+                                    }
+                                    lifecycleScope.launch {
+                                        var failure: String? = null
+                                        try {
+                                            val result = withContext(Dispatchers.IO) {
+                                                SyncCoordinator.setBackupPinned(host.applicationContext,
+                                                    row.revision.id, !row.pinned, account, device)
+                                            }
+                                            if (result.pins != null) {
+                                                manual = result.pins
+                                            } else {
+                                                // Tag mutation outcome could not be verified.
+                                                // Keep the last list but hide unknown pin icons.
+                                                pinsKnown = false
+                                            }
+                                            failure = result.error
+                                        } catch (cancelled: CancellationException) {
+                                            throw cancelled
+                                        } catch (error: Exception) {
+                                            // Failed before any tag write: retain prior rows.
+                                            failure = error.message ?: error.javaClass.simpleName
+                                        } finally {
+                                            pinBusy = false
+                                            if (isAdded && picker.isShowing) {
+                                                if (sessionMatches()) {
+                                                    if (failure != null) {
+                                                        pinStatus.text = "Backup pin not confirmed: " + failure.take(160)
+                                                        pinStatus.visibility = View.VISIBLE
+                                                        Toast.makeText(host, "Backup pin not confirmed", Toast.LENGTH_SHORT).show()
+                                                    }
+                                                    renderRows(if (restorePinFocus) row.revision.id else null)
+                                                } else picker.dismiss()
+                                            }
+                                        }
+                                    }
+                                }
+                            })
+                            rowsBody.addView(rowView)
+                            val pin = rowView.getChildAt(1) as? ImageButton
+                            if (firstPin == null) firstPin = pin
+                            if (row.revision.id == focusId) focusPin = pin
+                        }
+                        // Keyboard/TV focus follows the same revision when it moves.
+                        if (focusId != null) (focusPin ?: firstPin)?.requestFocus()
                     }
+                    renderRows()
                 }
                 picker.show()
             } catch (cancelled: CancellationException) {
