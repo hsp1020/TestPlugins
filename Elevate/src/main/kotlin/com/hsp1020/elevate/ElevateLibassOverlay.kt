@@ -43,6 +43,16 @@ internal class ElevateLibassOverlay private constructor(
 
         fun available(): Boolean = binding != null
 
+        /** A physically decoded ASS track can have no Media3 text cues at all. */
+        fun physicalTrackReady(host: Any, player: Player): Boolean = runCatching {
+            val abi = binding ?: return false
+            val instance = support(host) ?: return false
+            if (!abi.type.isInstance(instance) || abi.player.get(instance) !== player ||
+                (abi.released.get(instance) as AtomicBoolean).get()) return false
+            val selected = abi.selected.get(instance) as? String ?: return false
+            (abi.tracks.get(instance) as? Map<*, *>)?.containsKey(selected) == true
+        }.getOrDefault(false)
+
         fun open(support: Any, media: Player): ElevateLibassOverlay? = runCatching {
             val abi = binding ?: return null
             if (!abi.type.isInstance(support) || abi.player.get(support) !== media ||

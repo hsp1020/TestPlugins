@@ -127,7 +127,7 @@ internal class SubtitleLanguageNormalizer(private val application: Application,
                         val imports=ElevatePanelImports(f,vm,{ SubtitleMediaResolver.resolve(vm,presentation,application) }) { rows ->
                             if(fragment===f && vm.state.instance==instance && rows.isNotEmpty()) {
                                 val before=ElevateHostAccess.capturePlaybackIntent(f)
-                                if(!ElevateSubtitleHook.tryImport(f,rows)) {
+                                if(!ElevateSubtitleHook.tryImport(f,rows) && !ElevateSubtitleHook.customRendererEnabled(f)) {
                                     markManualSubtitle(f,instance,rows.first())
                                     importNativeSubtitles(f,rows)
                                     ElevateHostAccess.restorePlaybackIntent(f,before)
@@ -173,11 +173,12 @@ internal class SubtitleLanguageNormalizer(private val application: Application,
             anissiaPicker = ElevateAnissiaPicker(f, request, trace,
                 { fragment === f && vm.state.instance == instance }) { subtitle ->
                 val before = ElevateHostAccess.capturePlaybackIntent(f)
-                ElevateSubtitleHook.tryImport(f, listOf(subtitle)) || runCatching {
+                ElevateSubtitleHook.tryImport(f, listOf(subtitle)) ||
+                    (!ElevateSubtitleHook.customRendererEnabled(f) && runCatching {
                     markManualSubtitle(f, instance, subtitle)
                     importNativeSubtitles(f, listOf(subtitle))
                     ElevateHostAccess.restorePlaybackIntent(f, before)
-                }.onFailure { android.util.Log.w("ElevateAnissia", "Native subtitle import failed", it) }.isSuccess
+                }.onFailure { android.util.Log.w("ElevateAnissia", "Native subtitle import failed", it) }.isSuccess)
             }.also { it.open() }
         }
         list.addFooterView(row, null, false)

@@ -33,6 +33,7 @@ import androidx.recyclerview.widget.RecyclerView
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.media3.common.Player
 import com.lagradost.cloudstream3.APIHolder
+import com.lagradost.cloudstream3.CommonActivity
 import com.lagradost.cloudstream3.LoadResponse
 import com.lagradost.cloudstream3.MovieLoadResponse
 import com.lagradost.cloudstream3.LoadResponse.Companion.addImdbId
@@ -491,14 +492,16 @@ internal class ElevatePlayerPanel(
         ElevateSubtitleHook.active()?.rememberExplicit(fragment, vm, sub)
         val projected = ElevateSubtitleHook.tryImport(fragment, rows)
 
-        val imported = projected || run {
+        val imported = projected || (!ElevateSubtitleHook.customRendererEnabled(fragment) && run {
             // Guard the host observer before the native fallback publishes its list.
             onManualSubtitle(importInstance, sub)
             runCatching {
                 importNativeSubtitles(fragment, rows)
                 ElevateHostAccess.restorePlaybackIntent(fragment, before)
             }.onFailure { android.util.Log.w("ElevatePanel", "Native subtitle import failed", it) }.isSuccess
-        }
+        })
+        if (!imported && ElevateSubtitleHook.customRendererEnabled(fragment))
+            CommonActivity.showToast(fragment.activity, R.string.no_subtitles, android.widget.Toast.LENGTH_SHORT)
         browsingSubtitleGroup = false
         pendingSubtitleUrl = null
         if (tab == Tab.SUBTITLES && !inSync) renderSubtitles()

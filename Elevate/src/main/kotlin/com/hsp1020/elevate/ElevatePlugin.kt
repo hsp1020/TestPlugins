@@ -294,21 +294,21 @@ class ElevatePlugin : Plugin() {
         val panel = enabled(ElevateFeature.PLAYER_PANEL)
         if (!panel && subtitleHook != null) ElevateSubtitleCacheHook.pruneLocalPack(application, include = false)
         if (panel || manageEmbedded || enabled(ElevateFeature.REMEMBER_PLAYBACK_SOURCE) || enabled(ElevateFeature.SUBTITLE_SYNC_ENHANCED) ||
-            enabled(ElevateFeature.SUBTITLE_RETRY) || enabled(ElevateFeature.ANISSIA_SUBTITLES) ||
+            enabled(ElevateFeature.CUSTOM_SUBTITLE_RENDERER) || enabled(ElevateFeature.ANISSIA_SUBTITLES) ||
             enabled(ElevateFeature.ONLINE_SUBTITLES_ENHANCED) ||
             ElevateSubtitleTranslation.translationEnabled(application)) {
             val existing = subtitleHook
             val hook = existing ?: ElevateSubtitleHook(application,
                 resources ?: application.resources, ::manualSubtitle, ::playerPresentation,
                 { response, season -> actorHook?.playerCharacters(response, season) })
-            hook.enableNoReload(panel || manageEmbedded || enabled(ElevateFeature.ANISSIA_SUBTITLES) ||
+            hook.enableNoReload(panel || manageEmbedded || enabled(ElevateFeature.CUSTOM_SUBTITLE_RENDERER) || enabled(ElevateFeature.ANISSIA_SUBTITLES) ||
                 enabled(ElevateFeature.ONLINE_SUBTITLES_ENHANCED) || ElevateSubtitleTranslation.translationEnabled(application))
             if (existing == null) {
                 subtitleHook = hook
                 hook.start()
             }
             hook.enableAlignment(enabled(ElevateFeature.SUBTITLE_SYNC_ENHANCED))
-            hook.enableRefererRetry(enabled(ElevateFeature.SUBTITLE_RETRY))
+            hook.refreshRendererPolicy()
         } else {
             subtitleHook?.stop()
             subtitleHook = null
@@ -430,12 +430,10 @@ class ElevatePlugin : Plugin() {
             nativeRecyclerGuard = null
         }
         val drawingWasEnabled = AssDrawingFix.enabled
-        val drawing = enabled(ElevateFeature.ASS_DRAWING_FIX)
-        val sami = enabled(ElevateFeature.SMI_SUBTITLES)
-        val layout = enabled(ElevateFeature.SRT_LAYOUT_FIX)
-        if (drawing || sami || layout) {
+        val customRenderer = enabled(ElevateFeature.CUSTOM_SUBTITLE_RENDERER)
+        if (customRenderer) {
             val filters = assDrawingFix ?: AssDrawingFix(application).also { assDrawingFix = it }
-            filters.configure(drawing, sami, layout)
+            filters.configure(true, true, true)
         } else {
             assDrawingFix?.stop()
             assDrawingFix = null
@@ -589,7 +587,7 @@ class ElevatePlugin : Plugin() {
             skipController?.stop()
             skipController = null
         }
-        if (enabled(ElevateFeature.REMEMBER_PLAYBACK_SOURCE) || enabled(ElevateFeature.SUBTITLE_LANGUAGE_NAMES) || panelEnabled || sami ||
+        if (enabled(ElevateFeature.REMEMBER_PLAYBACK_SOURCE) || enabled(ElevateFeature.SUBTITLE_LANGUAGE_NAMES) || panelEnabled || customRenderer ||
             subtitleHook?.noReloadEnabled() == true || enabled(ElevateFeature.EXTERNAL_DOWNLOADS) || enabled(ElevateFeature.ANISSIA_SUBTITLES) ||
             enabled(ElevateFeature.ONLINE_SUBTITLES_ENHANCED)) {
             if (subtitleLanguageNormalizer == null) {

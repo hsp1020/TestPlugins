@@ -12,9 +12,6 @@ import androidx.fragment.app.FragmentActivity
 import androidx.fragment.app.FragmentManager
 import androidx.media3.common.Format
 import androidx.media3.common.MimeTypes
-import androidx.media3.common.text.Cue
-import androidx.media3.common.text.CueGroup
-import androidx.media3.exoplayer.text.TextOutput
 import androidx.media3.common.util.Consumer
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
@@ -34,7 +31,6 @@ import androidx.media3.extractor.text.SubtitleParser
 import com.lagradost.cloudstream3.ui.player.AbstractPlayerFragment
 import com.lagradost.cloudstream3.ui.player.CustomSubtitleDecoderFactory
 import com.lagradost.cloudstream3.ui.player.CustomDecoder
-import com.lagradost.cloudstream3.ui.subtitles.SubtitlesFragment
 import com.lagradost.cloudstream3.ui.player.DelegatingSubtitleDecoder
 import com.lagradost.cloudstream3.ui.player.UpdatedDefaultExtractorsFactory
 import java.lang.reflect.Field
@@ -63,8 +59,6 @@ internal class AssDrawingFix(private val application: Application) : Application
         }
 
         private val rendererFactory by lazy { field(TextRenderer::class.java, "subtitleDecoderFactory") }
-        private val rendererOutput by lazy { field(TextRenderer::class.java, "output") }
-        private val rendererFormat by lazy { field(TextRenderer::class.java, "streamFormat") }
         private val parserField by lazy { field(DelegatingSubtitleDecoder::class.java, "parser") }
         private val extractorParserField by lazy {
             field(UpdatedDefaultExtractorsFactory::class.java, "subtitleParserFactory")
@@ -165,46 +159,6 @@ internal class AssDrawingFix(private val application: Application) : Application
         }
     }
 
-    /** Reuse the native renderer's existing callback and SubtitleView; no extra output layer. */
-    private class LayoutOutput(
-        private val original: TextOutput, private val renderer: TextRenderer,
-        private val target: AbstractPlayerFragment<*>, private val player: ExoPlayer,
-        private val gate: Gate
-    ) : TextOutput {
-        private var logged = false
-
-        @Suppress("DEPRECATION", "OVERRIDE_DEPRECATION")
-        override fun onCues(cues: List<Cue>) = original.onCues(cues)
-
-        override fun onCues(cueGroup: CueGroup) {
-            if (gate.active && SrtLayoutFix.enabled &&
-                target.playerView?.player === player &&
-                cueGroup.cues.any { SrtLayoutFix.hasPadding(it.text) }) {
-                try {
-                    val mime = (rendererFormat?.get(renderer) as? Format)?.sampleMimeType
-                    val selected = target.player.getCurrentPreferredSubtitle()?.mimeType
-                    val isSrt = mime == MimeTypes.APPLICATION_SUBRIP ||
-                        (mime == MimeTypes.APPLICATION_MEDIA3_CUES && selected == MimeTypes.APPLICATION_SUBRIP)
-                    val view = target.subView
-                    if (isSrt && view != null) {
-                        val cues = SrtLayoutFix.nativeCues(cueGroup.cues,
-                            SubtitlesFragment.getCurrentSavedStyle())
-                        if (cues != null) {
-                            view.setCues(cues)
-                            if (!logged) {
-                                logged = true
-                                Unit
-                            }
-                            return
-                        }
-                    }
-                } catch (failure: Exception) { warn("SRT layout", failure) }
-                catch (failure: LinkageError) { warn("SRT layout", failure) }
-            }
-            original.onCues(cueGroup)
-        }
-    }
-
     private class Session {
         val callbacks = ElevatePlayerCallbacks()
         private var player: ExoPlayer? = null
@@ -220,28 +174,10 @@ internal class AssDrawingFix(private val application: Application) : Application
             try {
                 val member = rendererFactory
                 var installed = false
-                var layoutInstalled = false
                 var textRendererPresent = false
                 for (i in 0 until next.rendererCount) {
                     val renderer = next.getRenderer(i) as? TextRenderer ?: continue
                     textRendererPresent = true
-                    // Install in the same pre-prepare session as the existing parser fixes.
-                    // A disabled layout fix is a pass-through, including after toggling it off.
-                    val outputMember = if (SrtLayoutFix.enabled) rendererOutput else null
-                    if (outputMember != null && rendererFormat != null) {
-                        try {
-                            val output = outputMember.get(renderer) as? TextOutput
-                            if (output != null) {
-                                val layout = LayoutOutput(output, renderer, target, next, active)
-                                outputMember.set(renderer, layout)
-                                restore.add {
-                                    if (outputMember.get(renderer) === layout) outputMember.set(renderer, output)
-                                }
-                                layoutInstalled = true
-                            }
-                        } catch (failure: Exception) { warn("SRT layout output", failure) }
-                        catch (failure: LinkageError) { warn("SRT layout output", failure) }
-                    }
                     val original = member?.get(renderer) as? CustomSubtitleDecoderFactory ?: continue
                     val wrapper = DecoderFactory(original, active)
                     member.set(renderer, wrapper)
@@ -249,10 +185,6 @@ internal class AssDrawingFix(private val application: Application) : Application
                     installed = true
                 }
                 if (textRendererPresent && !installed && (enabled || ElevateSami.enabled)) warn("external factory")
-                if (textRendererPresent && SrtLayoutFix.enabled) {
-                    Unit
-                    if (!layoutInstalled) warn("SRT layout output")
-                }
             } catch (failure: Exception) { warn("external factory", failure) }
             catch (failure: LinkageError) { warn("external factory", failure) }
             if (!enabled) return

@@ -90,7 +90,7 @@ internal enum class ElevateFeature(
     EPISODE_OVERLAY("Playback & Subtitles", "Player Episode List",
         "Keep playback running when browsing episodes, with a season dropdown and translucent cards."),
     PLAYER_PANEL("Playback & Subtitles", "Unified Player Panel",
-        "Browse sources, audio, subtitles and episodes without pausing. Order and auto-select subtitles, and switch supported subtitles without reloading playback."),
+        "Browse sources, audio, subtitles and episodes without pausing. Order and auto-select subtitles."),
     AI_SUMMARY("Playback & Subtitles", "AI Summary",
         "Summarize previous episodes or a selected playback range with the configured AI engine. Runs only on demand."),
     UPSCALING("Playback & Subtitles", "Video Upscaling",
@@ -101,6 +101,8 @@ internal enum class ElevateFeature(
         "Apply CloudStream quality profiles to download, external player and Chromecast source lists."),
     COMPACT_PLAYER_CONTROLS("Playback & Subtitles", "Compact Player Controls",
         "Show compact icon-only player controls when player button names are hidden."),
+    CUSTOM_SUBTITLE_RENDERER("Playback & Subtitles", "Custom Subtitle Renderer",
+        "Render subtitles using Elevate without reloading video, support SAMI, preserve SRT and ASS/SSA formatting, and retry selected subtitle downloads after HTTP 403. Reopen the video after toggling."),
     ONLINE_SUBTITLES_ENHANCED("Playback & Subtitles", "Online Subtitles Enhanced",
         "Automatically find, rank and cache subtitles from OpenSubtitles, SubDL and SubSource."),
     ANISSIA_SUBTITLES("Playback & Subtitles", "Anissia Subtitles",
@@ -125,10 +127,6 @@ internal enum class ElevateFeature(
         "Show a native-style PiP player button when PiP is enabled in CloudStream."),
     PIP_SUBTITLES("Playback & Subtitles", "PiP Subtitle Styling",
         "Adjust subtitle scale and placement while in Picture-in-Picture."),
-    SMI_SUBTITLES("Playback & Subtitles", "SMI/SAMI Subtitles",
-        "Convert SAMI subtitles to UTF-8 SRT for playback, Anissia and translation. Reopen the video after changing this setting."),
-    SUBTITLE_RETRY("Playback & Subtitles", "Subtitle Referer Retry",
-        "Retry selected subtitle downloads after HTTP 403 using the source page or subtitle origin."),
     DOWNLOADED_PLAYER_STABILITY("Stability & Repairs", "Downloaded Player Stability Fix",
         "Restore activity result ownership and release leaked callbacks when the downloaded player closes."),
     BLOCK_DONATION_POPUPS("Stability & Repairs", "Block Donation Popups",
@@ -136,11 +134,7 @@ internal enum class ElevateFeature(
     HTTP_RESPONSE_CLEANUP("Stability & Repairs", "HTTP Response Cleanup",
         "Help prevent network connection leaks."),
     NATIVE_LISTENER_CLEANUP("Stability & Repairs", "List Scroll Listener Cleanup",
-        "Prevent scrolling issues caused by duplicate listeners."),
-    ASS_DRAWING_FIX("Stability & Repairs", "ASS/SSA Fix",
-        "Fix ASS/SSA drawing artifacts and use the selected subtitle font when libass needs a fallback."),
-    SRT_LAYOUT_FIX("Stability & Repairs", "SRT Layout Fix",
-        "Preserve spacing and blank lines used to position SRT subtitles. Reopen the video after changing this setting.");
+        "Prevent scrolling issues caused by duplicate listeners.");
 
     // Keep the existing persisted key; no migration or duplicate preferences.
     val preferenceKey: String

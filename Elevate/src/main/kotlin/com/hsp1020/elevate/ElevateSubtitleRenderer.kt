@@ -134,9 +134,6 @@ internal object ElevateSubtitleLoader {
         val httpStatus: Int? = generateSequence<Throwable>(cause) { it.cause?.takeUnless { next -> next === it } }
             .take(16).filterIsInstance<HttpFailure>().firstOrNull()?.status
     }
-    // Only an initial request failure, never a failed Referer retry or decode.
-    internal class InitialDownloadFailure(cause: IOException) : DownloadFailure(cause)
-
     internal fun downloadFailure(error: Throwable): DownloadFailure? =
         generateSequence(error) { it.cause?.takeUnless { cause -> cause === it } }
             .take(16).filterIsInstance<DownloadFailure>().firstOrNull()
@@ -147,20 +144,20 @@ internal object ElevateSubtitleLoader {
         android.util.Log.i("ElevateSubReferer", "$stage track=$id $detail")
     }
     private fun retryEnabled() = CloudStreamApp.context?.let {
-        ElevateFeaturePrefs.enabled(it, ElevateFeature.SUBTITLE_RETRY)
+        ElevateFeaturePrefs.enabled(it, ElevateFeature.CUSTOM_SUBTITLE_RENDERER)
     } == true
 
     // Share only identical in-flight HTTP requests, not completed downloads.
     private data class DownloadKey(
         val client: OkHttpClient, val url: String, val headers: Map<String, List<String>>, val max: Int,
-        val referers: List<String>, val forbidden: Boolean
+        val referers: List<String>
     )
     private class Download(val task: Deferred<ByteArray>, var users: Int = 0)
     private val downloadScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val downloads = mutableMapOf<DownloadKey, Download>()
 
     internal suspend fun readBytes(url: String, headers: Map<String, String>, max: Int,
-                                   sourceReferer: String? = null, afterForbidden: Boolean = false,
+                                   sourceReferer: String? = null,
                                    trace: AnissiaTrace? = null): ByteArray {
         if (ElevateSubtitleCacheHook.isLocal(url)) {
             val ctx = CloudStreamApp.context ?: error("Subtitle context unavailable")
@@ -207,11 +204,11 @@ internal object ElevateSubtitleLoader {
             else emptyList()
         val key = DownloadKey(client, request.url.toString(), request.headers.names().associate {
             it.lowercase(Locale.ROOT) to request.headers.values(it)
-        }, max, referers, afterForbidden)
+        }, max, referers)
         val download = synchronized(downloads) {
             downloads.getOrPut(key) {
                 Download(downloadScope.async(start = CoroutineStart.LAZY) {
-                    fetchWithReferers(request, referers, afterForbidden,
+                    fetchWithReferers(request, referers,
                         { fetchBytes(client, it, max, trace) }, { it.size.toLong() })
                 })
             }.also { it.users++ }
@@ -249,35 +246,31 @@ internal object ElevateSubtitleLoader {
         val initial = request.header("Referer")?.toHttpUrlOrNull()?.toString()
         val referers = if (retryEnabled()) listOfNotNull(page, origin).distinct().filter { it != initial }
             else emptyList()
-        return fetchWithReferers(request, referers, false,
+        return fetchWithReferers(request, referers,
             { fetchFile(client, it, target, max, reserveBytes, trace) }, { it })
     }
 
     private suspend fun <T> fetchWithReferers(request: Request,
-        referers: List<String>, afterForbidden: Boolean, download: suspend (Request) -> T,
+        referers: List<String>, download: suspend (Request) -> T,
         length: (T) -> Long): T {
         val id = SubtitleDiagnostics.key(request.url.toString())
-        var failure: IOException = HttpFailure(403)
-        if (!afterForbidden) {
-            try {
-                return try {
-                    download(request)
-                } catch (_: SocketTimeoutException) {
-                    currentCoroutineContext().ensureActive()
-                    download(request)
-                }
-            } catch (e: HttpFailure) {
+        var failure: IOException
+        try {
+            return try {
+                download(request)
+            } catch (_: SocketTimeoutException) {
                 currentCoroutineContext().ensureActive()
-                retryTrace(id, "INITIAL_HTTP", failureDetail(e))
-                if (e.status != 403) throw if (referers.isNotEmpty()) InitialDownloadFailure(e) else DownloadFailure(e)
-                failure = e
-            } catch (e: IOException) {
-                currentCoroutineContext().ensureActive()
-                retryTrace(id, "INITIAL_FAILED", failureDetail(e))
-                throw if (referers.isNotEmpty()) InitialDownloadFailure(e) else DownloadFailure(e)
+                download(request)
             }
-        } else {
-            retryTrace(id, "NATIVE_HTTP", "status=403")
+        } catch (e: HttpFailure) {
+            currentCoroutineContext().ensureActive()
+            retryTrace(id, "INITIAL_HTTP", failureDetail(e))
+            if (e.status != 403) throw DownloadFailure(e)
+            failure = e
+        } catch (e: IOException) {
+            currentCoroutineContext().ensureActive()
+            retryTrace(id, "INITIAL_FAILED", failureDetail(e))
+            throw DownloadFailure(e)
         }
         if (!retryEnabled() || referers.isEmpty()) {
             retryTrace(id, "SKIPPED", "reason=${if (!retryEnabled()) "disabled" else "no_candidates"}")
@@ -389,9 +382,8 @@ internal object ElevateSubtitleLoader {
             })
         }
 
-    suspend fun refresh(entry: Entry, sourceReferer: String? = null,
-                        afterForbidden: Boolean = false): Prepared = withContext(Dispatchers.IO) {
-        val bytes = readBytes(entry.originalUrl, entry.headers, MAX_SUB_BYTES, sourceReferer, afterForbidden)
+    suspend fun refresh(entry: Entry, sourceReferer: String? = null): Prepared = withContext(Dispatchers.IO) {
+        val bytes = readBytes(entry.originalUrl, entry.headers, MAX_SUB_BYTES, sourceReferer)
         check(bytes.isNotEmpty()) { "Empty subtitle" }
         val decoded = decode(bytes, entry.embedded, entry.ttml)
         decoded.copy(sourceBytes = bytes.takeIf { it.size <= 1024 * 1024 }, sourceEntry = entry)
@@ -504,6 +496,8 @@ internal class ElevateSubtitleOverlay {
     private var overlay: SubtitleView? = null
     private var nativeAss: ElevateLibassOverlay? = null
     private var nativeMode = false
+    private var liveMime: String? = null
+    private var physicalAss = false
     private var lastPrepared: ElevateSubtitleLoader.Prepared? = null
     private var host: FragmentActivity? = null
     private var targetUrl: String? = null
@@ -524,10 +518,10 @@ internal class ElevateSubtitleOverlay {
         original?.post { if (fragment != null) { applyAppearance(); rendered = null; synchronize() } }
     }
 
-    fun onPlayerEvent() {
+    fun onPlayerEvent(cuesChanged: Boolean = true) {
         if (fragment != null) {
             ensureOutputVisible()
-            synchronize()
+            synchronize(cuesChanged)
         }
     }
 
@@ -553,7 +547,7 @@ internal class ElevateSubtitleOverlay {
             if (view.alpha != 1f) view.alpha = 1f
         }
         // Native libass is a different view and keeps the physical track selected.
-        nativeAss?.ensure()
+        if (!physicalAss) nativeAss?.ensure()
     }
 
     fun usesTimeline(candidate: GeneratorPlayer, url: String, expected: SubtitleTimeline): Boolean =
@@ -562,7 +556,7 @@ internal class ElevateSubtitleOverlay {
     fun isAttached(candidate: GeneratorPlayer, url: String): Boolean =
         fragment === candidate && candidate.playerView?.player === mediaPlayer &&
             targetUrl == url && ((nativeMode && nativeAss != null) ||
-                (overlay != null && overlay?.parent === original))
+                (overlay != null && overlay?.parent === original) || physicalAss)
 
     fun bind(candidate: GeneratorPlayer) {
         if (fragment == null) return
@@ -590,8 +584,10 @@ internal class ElevateSubtitleOverlay {
             targetUrl == subtitleUrl && isAttached(candidate, subtitleUrl)) {
             previewAllowed = allowed
             if (onFirstCue != null) firstCueCallback = onFirstCue
-            if (lastPrepared !== prepared) configureOutput(prepared)
-            return
+            if (liveMime == null) {
+                if (lastPrepared !== prepared) configureOutput(prepared)
+                return
+            }
         }
 
         detach()
@@ -618,7 +614,49 @@ internal class ElevateSubtitleOverlay {
         Unit
     }
 
+    /** Media3 remains the streaming decoder/timeline source; Elevate owns the visible Cue view.
+     * Physical ASS already has a separate libass output, so keep that single engine visible. */
+    fun attachLive(candidate: GeneratorPlayer, subtitleUrl: String, mime: String, usePhysicalAss: Boolean,
+                   cuesChanged: Boolean): Boolean {
+        val player = candidate.playerView?.player ?: return false
+        val native = candidate.subView ?: return false
+        val output = native.getChildAt(0) ?: return false
+        if (candidate.player.getCurrentPreferredSubtitle()?.url != subtitleUrl) return false
+        if (fragment === candidate && mediaPlayer === player && original === native &&
+            targetUrl == subtitleUrl && liveMime == mime && physicalAss == usePhysicalAss &&
+            isAttached(candidate, subtitleUrl)) return true
+        detach()
+        val support = ElevateLibassOverlay.support(candidate.player)
+        val bridge = if (usePhysicalAss) null else support?.let { ElevateLibassOverlay.open(it, player) }
+        if (support != null && bridge == null && !usePhysicalAss) return false
+        fragment = candidate
+        mediaPlayer = player
+        original = native
+        originalOutput = output
+        originalOutputAlpha = output.alpha
+        targetUrl = subtitleUrl
+        liveMime = mime
+        physicalAss = usePhysicalAss
+        nativeAss = bridge
+        output.alpha = 0f
+        host = candidate.activity as? FragmentActivity
+        host?.addOnPictureInPictureModeChangedListener(pipListener)
+        SubtitlesFragment.applyStyleEvent += styleListener
+        if (!physicalAss) {
+            bridge?.suppress()
+            showCueView()
+        }
+        ensureOutputVisible()
+        synchronize(cuesChanged)
+        return isAttached(candidate, subtitleUrl)
+    }
+
+    fun usesLive(candidate: GeneratorPlayer, url: String): Boolean =
+        liveMime != null && isAttached(candidate, url)
+
     private fun configureOutput(prepared: ElevateSubtitleLoader.Prepared) {
+        liveMime = null
+        physicalAss = false
         lastPrepared = prepared
         cues = prepared.cues
         timeline = prepared.timeline
@@ -678,7 +716,8 @@ internal class ElevateSubtitleOverlay {
         val view = overlay ?: return
         val saved = SubtitlesFragment.getCurrentSavedStyle()
         SubtitlesFragment.setSubtitleViewStyle(view, saved, true)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && host?.isInPictureInPictureMode == true) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && host?.isInPictureInPictureMode == true &&
+            ElevateFeaturePrefs.enabled(view.context, ElevateFeature.PIP_SUBTITLES)) {
             view.setPadding(view.paddingLeft, 0, view.paddingRight, view.paddingBottom)
             view.translationY = 0f
             view.setFractionalTextSize(SubtitleView.DEFAULT_TEXT_SIZE_FRACTION * 1.5f)
@@ -692,13 +731,25 @@ internal class ElevateSubtitleOverlay {
     private fun Cue.Builder.applyOverlayStyle(style: SaveCaptionStyle) =
         SrtLayoutFix.styleCue(this, lastPrepared?.mimeType == MimeTypes.APPLICATION_SUBRIP, style)
 
-    private fun synchronize() {
+    private fun synchronize(cuesChanged: Boolean = true) {
         main.removeCallbacks(tick)
         val candidate = fragment ?: return
         val player = mediaPlayer ?: return
         if (candidate.playerView?.player !== player ||
             !outputAllowed(candidate, targetUrl)) {
             detach()
+            return
+        }
+        liveMime?.let { mime ->
+            if (!physicalAss && cuesChanged) {
+                val style = SubtitlesFragment.getCurrentSavedStyle()
+                // Preserve bitmap bounds and native streaming layout; only apply the SRT whitespace rule to text.
+                val decoded = player.currentCues.cues
+                val visible = if (mime == MimeTypes.APPLICATION_SUBRIP)
+                    SrtLayoutFix.nativeCues(decoded, style) ?: decoded
+                else decoded
+                overlay?.setCues(visible)
+            }
             return
         }
         val offset = candidate.player.getSubtitleOffset()
@@ -779,6 +830,8 @@ internal class ElevateSubtitleOverlay {
         nativeAss?.close()
         nativeAss = null
         nativeMode = false
+        liveMime = null
+        physicalAss = false
         lastPrepared = null
         removeCueView()
         originalOutput?.alpha = originalOutputAlpha

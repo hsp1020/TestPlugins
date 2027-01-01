@@ -14,8 +14,6 @@ import org.json.JSONObject
 import com.lagradost.cloudstream3.utils.getQualityFromName
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Deferred
@@ -69,11 +67,6 @@ import androidx.core.content.res.ResourcesCompat
 import android.widget.FrameLayout
 import android.widget.Checkable
 import androidx.media3.common.Player
-import androidx.media3.datasource.HttpDataSource
-import androidx.media3.exoplayer.ExoPlayer
-import androidx.media3.exoplayer.analytics.AnalyticsListener
-import androidx.media3.exoplayer.source.LoadEventInfo
-import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import com.google.android.material.chip.ChipGroup
 import androidx.core.content.ContextCompat
 import androidx.appcompat.widget.AppCompatSpinner
@@ -114,15 +107,6 @@ import com.lagradost.cloudstream3.ui.player.SubtitleCue
 import com.lagradost.cloudstream3.ui.player.SubtitleOffsetItemAdapter
 import com.lagradost.cloudstream3.ui.player.SubtitleData
 import com.lagradost.cloudstream3.ui.player.SubtitleOrigin
-
-/** Compare unshifted, decoded text at the observed missing-cue position.
- * Native sync-list data proves identity/timing; only the full styled decode is rendered. */
-internal fun matchesMissingNativeCue(expected: List<String>, decoded: List<String>): Boolean {
-    fun normalize(text: String) = text.trim().replace(Regex("\\s+"), " ")
-    val expectedText = expected.map(::normalize).filter { it.isNotEmpty() && it != "null" }.toSet()
-    val decodedText = decoded.map(::normalize).filter { it.isNotEmpty() && it != "null" }.toSet()
-    return expectedText.isNotEmpty() && expectedText == decodedText
-}
 
 private const val SUBTITLE_SPIN_MS = 1_200L
 private const val SUBTITLE_CYCLE_MS = SUBTITLE_SPIN_MS + 300L
@@ -168,6 +152,7 @@ internal class ElevateSubtitleController(
     private val refreshedOverlay = ElevateSubtitleOverlay()
     private var overlaySelection: ElevateHostAccess.SubtitleProjection? = null
     private var noReloadEnabled = false
+    private var lastCustomRenderer = false
     private var lateSelectionJob: Job? = null
     private data class PendingExternal(
         val instance: Int, val videoId: Int?, val media: Player?,
@@ -208,7 +193,10 @@ internal class ElevateSubtitleController(
             }
             SubtitleLanguageNormalizer.markManualSubtitle(target, instance, sub)
             val applied = runCatching {
-                if (native && ElevateHostAccess.select(target, sub, "remembered") == false) true
+                if (customRenderer(target) && sub != null && externalEnabled(target, sub))
+                    ElevateSubtitleHook.needsReload(target, sub, "remembered") == false &&
+                        (isOverlaySelection(target) || pendingExternal?.track?.url == sub.url)
+                else if (native && ElevateHostAccess.select(target, sub, "remembered") == false) true
                 else if (sub != null && sub.origin != SubtitleOrigin.EMBEDDED_IN_VIDEO)
                     selectLateExternal(target, sub)
                 else false
@@ -225,7 +213,9 @@ internal class ElevateSubtitleController(
         SubtitleLanguageNormalizer.restoreAutomatic(target)
         // Non-reloading selection only. No player recreation even if the host requests it.
         runCatching {
-            if (ElevateHostAccess.select(target, prior, "rememberedFallback") == true)
+            if (customRenderer(target) && prior != null && externalEnabled(target, prior))
+                ElevateSubtitleHook.needsReload(target, prior, "rememberedFallback")
+            else if (ElevateHostAccess.select(target, prior, "rememberedFallback") == true)
                 ElevateHostAccess.select(target, null, "rememberedFallback")
         }
     }
@@ -402,142 +392,6 @@ internal class ElevateSubtitleController(
     private var syncJob: Job? = null
     private var syncUrl: String? = null
     private var observedPlayer: Player? = null
-    // One recovery per active native text selection. No renderer reset or seek:
-    // native decoder text proves a missing cue, while the existing styled output
-    // path renders the actual decoded subtitle on the same playback timeline.
-    private class NativeTextRecovery(val player: Player, val track: SubtitleData,
-                                     val instance: Int, val generation: Int) {
-        var attempted = false
-        var job: Job? = null
-        var download: Deferred<ElevateSubtitleLoader.Prepared>? = null
-        var prepared: ElevateSubtitleLoader.Prepared? = null
-    }
-    private var nativeTextRecovery: NativeTextRecovery? = null
-
-    private fun clearNativeTextRecovery() {
-        val old = nativeTextRecovery
-        nativeTextRecovery = null
-        old?.job?.cancel()
-    }
-
-    private fun recoveredNativeCues(url: String): ElevateSubtitleLoader.Prepared? =
-        nativeTextRecovery?.takeIf {
-            it.track.url == url && it.player === observedPlayer &&
-                it.instance == model?.state?.instance && it.generation == embedded.generation
-        }?.prepared?.takeIf { it.matchesDrawingPolicy() }
-
-    private fun recoverMissingNativeCue() {
-        val target = fragment ?: return
-        val vm = model ?: return
-        val media = target.playerView?.player ?: return
-        val sub = target.player.getCurrentPreferredSubtitle() ?: return
-        if (media !== observedPlayer || media.playbackState != Player.STATE_READY || mirrorTransition ||
-            selected(target) != sub.url || !externalText(sub) ||
-            sub.mimeType !in setOf("application/x-subrip", "text/vtt", "application/ttml+xml")) return
-        if (isOverlaySelection(target) || refreshedOverlay.isAttached(target, sub.url) ||
-            preview != null || lateSelectionJob?.isActive == true) return
-
-        fun nativeTrackActive(): Boolean {
-            val (group, index) = SubtitleLanguageNormalizer.textTracks(media.currentTracks)[sub.getId()] ?: return false
-            return group.isTrackSupported(index) && group.isTrackSelected(index)
-        }
-        if (!nativeTrackActive()) return
-        val instance = vm.state.instance
-        val generation = embedded.generation
-        val previous = nativeTextRecovery
-        val pending = previous?.takeIf {
-            it.player === media && it.track.url == sub.url &&
-                it.instance == instance && it.generation == generation
-        } ?: NativeTextRecovery(media, sub, instance, generation).also {
-            clearNativeTextRecovery()
-            nativeTextRecovery = it
-        }
-        if (pending.attempted) return
-        val position = target.player.getPosition()?.let {
-            runCatching { Math.addExact(it, target.player.getSubtitleOffset()) }.getOrNull()
-        } ?: return
-        val expected = SubtitleSyncCueRepair.cuesForPlayer(target).filter {
-            position >= it.startTimeMs && position < it.endTimeMs
-        }.flatMap { it.text }.filter { it.isNotBlank() && it != "null" }
-        if (expected.isEmpty()) return
-        fun nativeOutputPresent() = media.currentCues.cues.any { !it.text.isNullOrBlank() || it.bitmap != null }
-        if (nativeOutputPresent()) {
-            pending.attempted = true
-            return
-        }
-
-        val entry = ElevateSubtitleLoader.entryFor(sub) ?: return
-        val source = ElevateHostAccess.currentLink(target)
-        pending.attempted = true
-        // The selected auto-sync download is shared when present; if recovery
-        // starts first, auto-sync can await this same decode below.
-        val shared = autoDownload?.takeIf { attemptedUrl == sub.url && autoJob?.isActive == true }
-        fun current() = nativeTextRecovery === pending && fragment === target && model === vm &&
-            vm.state.instance == instance && embedded.generation == generation &&
-            target.playerView?.player === media && ElevateHostAccess.currentLink(target) == source &&
-            media.playbackState == Player.STATE_READY && !mirrorTransition &&
-            selected(target) == sub.url && target.player.getCurrentPreferredSubtitle()?.url == sub.url &&
-            !isOverlaySelection(target) && preview == null && lateSelectionJob?.isActive != true &&
-            nativeTrackActive()
-        traceSubtitleReload("NATIVE_OUTPUT_MISSING", sub, "position=$position")
-        val job = refreshScope.launch(start = kotlinx.coroutines.CoroutineStart.LAZY) {
-            try {
-                val prepared = cachedCues(sub.url, analysis = true) ?: shared?.await() ?: run {
-                    val download = CompletableDeferred<ElevateSubtitleLoader.Prepared>()
-                    pending.download = download
-                    try {
-                        loadExternal(target, sub, entry).also { download.complete(it) }
-                    } catch (e: Throwable) {
-                        download.completeExceptionally(e)
-                        throw e
-                    }
-                }
-                if (!current() || refreshedOverlay.isAttached(target, sub.url) ||
-                    nativeOutputPresent()) return@launch
-                if (prepared.preserveAssLayout || prepared.assScript != null ||
-                    prepared.mimeType !in setOf("application/x-subrip", "text/vtt", "application/ttml+xml") ||
-                    !prepared.matchesDrawingPolicy()) return@launch
-                val decoded = prepared.timeline.activeAt(position).flatMap { i ->
-                    prepared.cues[i].cues.mapNotNull { it.text?.toString() }
-                }
-                if (!matchesMissingNativeCue(expected, decoded)) {
-                    traceSubtitleReload("NATIVE_OUTPUT_SKIPPED", sub, "reason=cue_mismatch")
-                    return@launch
-                }
-                // Do not call showResult: that can reset an existing auto-sync
-                // fit when its raw cached object differs. The active overlay is
-                // guarded above and the original manual offset remains intact.
-                val output = corrected?.takeIf { attemptedUrl == sub.url && it.matchesDrawingPolicy() } ?: prepared
-                applyOutput(target, sub.url, output) { count, shown ->
-                    traceSubtitleReload("NATIVE_OUTPUT_CUE", sub, "count=$count shown=$shown")
-                }
-                if (refreshedOverlay.isAttached(target, sub.url)) {
-                    pending.prepared = prepared
-                    if (cachedCues(sub.url, analysis = true) == null && autoJob?.isActive != true)
-                        cacheResult(sub.url, prepared.copy(analysisOnly = true))
-                    traceSubtitleReload("NATIVE_OUTPUT_ATTACHED", sub)
-                    panelListener?.invoke(target, sub.url)
-                    if (autoEnabled) alignSelected(target)
-                } else if (current()) {
-                    traceSubtitleReload("NATIVE_OUTPUT_FAILED", sub, "reason=attach")
-                }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                if (current()) traceSubtitleReload("NATIVE_OUTPUT_FAILED", sub, "type=${e.javaClass.simpleName}")
-            } catch (e: LinkageError) {
-                if (current()) traceSubtitleReload("NATIVE_OUTPUT_FAILED", sub, "type=${e.javaClass.simpleName}")
-            } finally {
-                if (pending.job === coroutineContext[Job]) {
-                    pending.job = null
-                }
-            }
-        }
-        pending.job = job
-        job.start()
-    }
-    private var nativeRetryPlayer: ExoPlayer? = null
-    private var nativeRetryAttempt: String? = null
     private var verifySelection: (() -> Unit)? = null
     private var verificationTimeout: Job? = null
     private var observedRoot: View? = null
@@ -861,15 +715,11 @@ internal class ElevateSubtitleController(
                 val cached = cachedCues(url, analysis = true)
                 val raw = cached ?: run {
                     // Publish only this selected HTTP load, including decoding.
-                    // Native recovery may consume it without cancelling or fetching again.
+                    // The renderer can consume it without fetching again.
                     val pending = CompletableDeferred<ElevateSubtitleLoader.Prepared>()
                     autoDownload = pending
                     try {
-                        val recovery = nativeTextRecovery?.takeIf {
-                            it.track.url == url && it.player === media &&
-                                it.instance == instance && it.generation == epoch
-                        }
-                        val loaded = recovery?.download?.await() ?: loadExternal(f, sub, entry)
+                        val loaded = loadExternal(f, sub, entry)
                         pending.complete(loaded)
                         loaded.copy(analysisOnly = true)
                     } catch (e: Throwable) {
@@ -993,7 +843,7 @@ internal class ElevateSubtitleController(
     private fun visibleCues(url: String) =
         preview?.takeIf { it.url == url && it.allowed() && it.cues.matchesDrawingPolicy() }?.cues
             ?: corrected?.takeIf { attemptedUrl == url && it.matchesDrawingPolicy() }
-            ?: cachedCues(url) ?: recoveredNativeCues(url)
+            ?: cachedCues(url)
 
     fun drawingFixChanged(force: Boolean = false) {
         drawingReparseJob?.cancel()
@@ -1031,17 +881,15 @@ internal class ElevateSubtitleController(
     ) { proxy, method, args ->
         when (method.name) {
             "onEvents" -> {
-                updateRefreshedSubtitle()
                 val events = args?.getOrNull(1) as? Player.Events
-                if (args?.getOrNull(0) === observedPlayer && events != null &&
+                if (args?.getOrNull(0) !== observedPlayer) return@newProxyInstance null
+                updateRefreshedSubtitle(events?.contains(Player.EVENT_CUES) == true)
+                if (events != null &&
                     (events.contains(Player.EVENT_TRACKS_CHANGED) || events.contains(Player.EVENT_CUES) ||
                         events.contains(Player.EVENT_PLAYBACK_STATE_CHANGED))) {
                     rememberConfirmed()
                     if (!events.contains(Player.EVENT_CUES) || events.contains(Player.EVENT_TRACKS_CHANGED) || events.contains(Player.EVENT_PLAYBACK_STATE_CHANGED))
                         fragment?.let { f -> model?.let { vm -> considerRemembered(f, vm) } }
-                    runCatching { recoverMissingNativeCue() }.onFailure {
-                        android.util.Log.w("ElevateSubtitleOverlay", "Native text recovery check failed", it)
-                    }
                 }
                 refreshedOffsetDialog?.takeIf { it.isShowing }?.let { dialog ->
                     val previous = nativeSyncState?.takeIf { it.dialog.get() === dialog }
@@ -1085,6 +933,7 @@ internal class ElevateSubtitleController(
             }
             "onRenderedFirstFrame" -> {
                 applyPendingExternal()
+                updateRefreshedSubtitle(false)
                 null
             }
 
@@ -1095,148 +944,8 @@ internal class ElevateSubtitleController(
         }
     } as Player.Listener
 
-    // Only the current HTTP subtitle owns a native error subscription.
-    // No polling, map of other subtitles or global HTTP interceptor.
-    // CloudStream can run a newer Media3 interface than the compile stubs.
-    // Resolve all callbacks against the installed interface, like playerListener.
-    // In particular, don't let new abstract callbacks crash playback.
-    private val subtitleErrorListener = java.lang.reflect.Proxy.newProxyInstance(
-        AnalyticsListener::class.java.classLoader,
-        arrayOf(AnalyticsListener::class.java)
-    ) { proxy, method, args ->
-        when (method.name) {
-            "onLoadError" -> {
-                val info = args?.getOrNull(1) as? LoadEventInfo
-                val error = args?.getOrNull(3) as? java.io.IOException
-                if (info != null && error != null) {
-                    try {
-                        onSubtitleLoadError(info, error)
-                    } catch (e: Exception) {
-                        android.util.Log.w("ElevateSubtitleOverlay", "Subtitle load callback failed", e)
-                    } catch (e: LinkageError) {
-                        android.util.Log.w("ElevateSubtitleOverlay", "Incompatible subtitle load callback", e)
-                    }
-                }
-                null
-            }
-            "equals" -> proxy === args?.getOrNull(0)
-            "hashCode" -> System.identityHashCode(proxy)
-            "toString" -> "ElevateSubtitleErrorListener"
-            else -> null
-        }
-    } as AnalyticsListener
-
-    private fun onSubtitleLoadError(loadEventInfo: LoadEventInfo, error: java.io.IOException) {
-        val cause = generateSequence<Throwable>(error) { it.cause }
-            .filterIsInstance<HttpDataSource.InvalidResponseCodeException>().firstOrNull()
-        if (cause?.responseCode != 403) return
-        val target = fragment ?: return
-        val media = nativeRetryPlayer ?: return
-        if (observedPlayer !== media || target.playerView?.player !== media || mirrorTransition) return
-        val sub = target.player.getCurrentPreferredSubtitle() ?: return
-        if (selected(target) != sub.url || !canRetryNative(target, sub)) return
-        val requestUrl = subtitleRequestUrl(sub.url).toHttpUrlOrNull() ?: return
-        if (requestUrl != loadEventInfo.dataSpec.uri.toString().toHttpUrlOrNull() &&
-            requestUrl != loadEventInfo.uri.toString().toHttpUrlOrNull()) return
-        if (nativeRetryAttempt == sub.url || lateSelectionJob?.isActive == true) return
-        val vm = model ?: return
-        val entry = ElevateSubtitleLoader.entryFor(sub) ?: return
-        val instance = vm.state.instance
-        val epoch = embedded.generation
-        val source = ElevateHostAccess.currentLink(target)
-        val page = sourcePageReferer(target)
-        nativeRetryAttempt = sub.url
-        traceSubtitleReload("NATIVE_REFERER_403", sub)
-        // A real native 403 retains the existing retry owner; cancel any
-        // concurrent missing-output acquisition for this same selection.
-        nativeTextRecovery?.takeIf { it.track.url == sub.url && it.player === media }?.job?.cancel()
-        val shared = autoDownload?.takeIf { attemptedUrl == sub.url && autoJob?.isActive == true }
-        if (shared == null) resetAlignment()
-        else Unit
-        fun current() = fragment === target && model === vm &&
-            vm.state.instance == instance && embedded.generation == epoch &&
-            target.playerView?.player === media && ElevateHostAccess.currentLink(target) == source &&
-            !mirrorTransition && selected(target) == sub.url &&
-            target.player.getCurrentPreferredSubtitle()?.url == sub.url && canRetryNative(target, sub)
-        val job = refreshScope.launch(start = kotlinx.coroutines.CoroutineStart.LAZY) {
-            var recovered = false
-            try {
-                val prepared = cachedCues(sub.url, analysis = true)?.copy(analysisOnly = false)
-                    ?: if (shared == null) ElevateSubtitleLoader.refresh(entry, page, afterForbidden = true)
-                    else try {
-                        shared.await()
-                    } catch (e: CancellationException) {
-                        // The auto-sync feature may be switched off independently.
-                        // Never restart after cancellation of the native consumer or selection.
-                        currentCoroutineContext().ensureActive()
-                        if (!current()) return@launch
-                        ElevateSubtitleLoader.refresh(entry, page, afterForbidden = true)
-                    } catch (e: ElevateSubtitleLoader.InitialDownloadFailure) {
-                        // Auto-sync failed before entering Referer retry. The native
-                        // request did receive 403, so its own retry is still warranted.
-                        if (!current()) return@launch
-                        ElevateSubtitleLoader.refresh(entry, page, afterForbidden = true)
-                    }
-                if (!current()) return@launch
-                showResult(target, sub.url, prepared)
-                recovered = true
-                Unit
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                if (current()) Unit
-            } catch (e: LinkageError) {
-                if (current()) Unit
-            } finally {
-                if (lateSelectionJob === coroutineContext[Job]) {
-                    lateSelectionJob = null
-                    if (current()) {
-                        traceSubtitleReload("NATIVE_REFERER_RESULT", sub, "recovered=$recovered")
-                        if (!recovered && remembered.owns(target, vm, sub.url))
-                            restoreRememberedFallback(target, vm, sub.url)
-                        else if (recovered && autoEnabled) alignSelected(target)
-                        else if (!recovered && autoEnabled) attemptedUrl = sub.url
-                        panelListener?.invoke(target, sub.url)
-                        runAppliedRefresh()
-                    }
-                }
-            }
-        }
-        lateSelectionJob = job
-        job.start()
-    }
-
-    private fun watchSubtitleErrors(player: ExoPlayer?) {
-        if (nativeRetryPlayer === player) return
-        nativeRetryPlayer?.removeAnalyticsListener(subtitleErrorListener)
-        nativeRetryPlayer = player
-        player?.addAnalyticsListener(subtitleErrorListener)
-    }
-
-    private fun retryEnabled(target: GeneratorPlayer) = target.context?.let {
-        ElevateFeaturePrefs.enabled(it, ElevateFeature.SUBTITLE_RETRY)
-    } == true
-
-    private fun canRetryNative(target: GeneratorPlayer, sub: SubtitleData) =
-        retryEnabled(target) && externalText(sub) &&
-            subtitleRequestUrl(sub.url).toHttpUrlOrNull() != null
-
-    private fun updateSubtitleErrorWatch() {
-        val target = fragment
-        val url = selectedUrl ?: target?.let { selected(it) }
-        watchSubtitleErrors((observedPlayer as? ExoPlayer)?.takeIf {
-            target != null && retryEnabled(target) &&
-                url?.let(::subtitleRequestUrl)?.toHttpUrlOrNull() != null
-        })
-    }
-
-    fun enableRefererRetry(enabled: Boolean) {
-        if (!enabled && nativeRetryAttempt != null) cancelLateSelection()
-        updateSubtitleErrorWatch()
-    }
-
     private fun sourcePageReferer(target: GeneratorPlayer): String? {
-        if (!retryEnabled(target)) return null
+        if (!customRenderer(target)) return null
         val link = ElevateHostAccess.currentLink(target)?.first ?: return null
         return link.headers.entries.firstOrNull {
             it.key.equals("Referer", ignoreCase = true) && it.value.isNotBlank()
@@ -1278,6 +987,87 @@ internal class ElevateSubtitleController(
     fun isOverlaySelection(target: GeneratorPlayer): Boolean =
         fragment === target && overlaySelection?.let { it.matches(target) && it.requested(target) } == true
 
+    fun customRenderer(target: GeneratorPlayer) = target.context?.let {
+        ElevateFeaturePrefs.enabled(it, ElevateFeature.CUSTOM_SUBTITLE_RENDERER)
+    } == true
+
+    fun refreshRendererPolicy() {
+        val target = fragment ?: return
+        val enabled = customRenderer(target)
+        if (lastCustomRenderer && !enabled) {
+            val selected = target.player.getCurrentPreferredSubtitle()
+            if (selected != null && refreshedOverlay.usesLive(target, selected.url))
+                refreshedOverlay.detach()
+            val media = target.playerView?.player
+            if (selected != null && isOverlaySelection(target) && media != null &&
+                SubtitleLanguageNormalizer.textTracks(media.currentTracks).containsKey(selected.getId())) {
+                if (corrected == null && preview == null) {
+                    cancelLateSelection()
+                    releaseOverlaySelection()
+                    refreshedCues.remove(selected.url)
+                    runCatching { ElevateHostAccess.select(target, selected, "rendererDisabled") }
+                }
+            }
+        }
+        lastCustomRenderer = enabled
+        updateRefreshedSubtitle()
+    }
+
+    /** The selected external subtitle is decoded up front, regardless of whether
+     * CloudStream already has a physical track. Embedded streaming tracks retain
+     * their Media3 decoder but share the display owner. */
+    private fun renderCustomSelection(target: GeneratorPlayer, sub: SubtitleData, cuesChanged: Boolean): Boolean {
+        if (!customRenderer(target) || mirrorTransition) return false
+        val media = target.playerView?.player ?: return false
+        if (media !== observedPlayer || media.playbackState != Player.STATE_READY ||
+            target.subView?.getChildAt(0) == null) return false
+        if (externalEnabled(target, sub)) {
+            if (isOverlaySelection(target) && refreshedOverlay.isAttached(target, sub.url)) return true
+            if (lateSelectionJob?.isActive == true) return true
+            val vm = model ?: return false
+            val previous = SubtitleLanguageNormalizer.manualChoice(target, vm.state.instance)
+            val automatic = previous == null || previous.automatic
+            // Host default track selection can precede the GeneratorPlayer's
+            // requested field. Establish it before projecting the same track.
+            if (runCatching { (nativeSelectedSubtitleField?.get(target) as? SubtitleData)?.url }.getOrNull() != sub.url)
+                runCatching { ElevateHostAccess.select(target, sub, "customInitial") }
+            val handled = runCatching { selectLateExternal(target, sub) }
+                .onFailure { android.util.Log.w("ElevateSubtitleOverlay", "Custom initial selection failed", it) }
+                .getOrDefault(false)
+            if (!handled) rejectCustomSelection(target, sub)
+            if (automatic) SubtitleLanguageNormalizer.manualChoice(target, vm.state.instance)
+                ?.takeIf { it.subtitle?.url == sub.url }?.automatic = true
+            return handled
+        }
+        val tracks = SubtitleLanguageNormalizer.textTracks(media.currentTracks)
+        val (group, index) = tracks[sub.url] ?: tracks[sub.getId()] ?: return false
+        if (!group.isTrackSelected(index) || !group.isTrackSupported(index)) return false
+        val mime = EmbeddedTextSession.originalMime(group.getTrackFormat(index)) ?: sub.mimeType
+        val physicalAss = mime in setOf("text/x-ssa", "application/x-ssa") &&
+            ElevateLibassOverlay.support(target.player) != null
+        val attached = refreshedOverlay.attachLive(target, sub.url, mime, physicalAss, cuesChanged)
+        if (attached && physicalAss && ElevateLibassOverlay.physicalTrackReady(target.player, media))
+            rememberConfirmed(sub.url)
+        return attached
+    }
+
+    /** Failure of a subtitle must never recreate the current video when the
+     * custom renderer owns the selection. Keep the row available for retry. */
+    fun rejectCustomSelection(target: GeneratorPlayer, sub: SubtitleData) {
+        val vm = model ?: return
+        if (fragment !== target || (selected(target) != sub.url &&
+            runCatching { (nativeSelectedSubtitleField?.get(target) as? SubtitleData)?.url }.getOrNull() != sub.url)) return
+        if (remembered.owns(target, vm, sub.url)) {
+            restoreRememberedFallback(target, vm, sub.url)
+            return
+        }
+        releaseOverlaySelection(clearNative = true)
+        onManualSubtitle(target, vm.state.instance, null)
+        runCatching { ElevateHostAccess.select(target, null, "subtitleOutputFailure") }
+        panelListener?.invoke(target, sub.url)
+        CommonActivity.showToast(target.activity, R.string.no_subtitles, android.widget.Toast.LENGTH_SHORT)
+    }
+
     private fun externalText(sub: SubtitleData): Boolean =
         sub.origin != SubtitleOrigin.EMBEDDED_IN_VIDEO && isSubtitleRequestUrl(sub.url) &&
             sub.mimeType in setOf("application/x-subrip", "text/vtt", "text/x-ssa", "application/x-ssa", "application/ttml+xml")
@@ -1290,11 +1080,11 @@ internal class ElevateSubtitleController(
         releaseInactiveOverlays()
     }
 
-    private fun externalEnabled(target: GeneratorPlayer, sub: SubtitleData): Boolean {
+    fun externalEnabled(target: GeneratorPlayer, sub: SubtitleData): Boolean {
         if (!externalText(sub)) return false
         val ctx = target.context ?: return false
         if (ElevateSubtitleCacheHook.isOnline(sub.url)) return OnlineSubtitleResolver.enabled(ctx)
-        if (!noReloadEnabled && model?.let { remembered.owns(target, it, sub.url) } != true) return false
+        if (!noReloadEnabled && !customRenderer(target) && model?.let { remembered.owns(target, it, sub.url) } != true) return false
         // A disabled embedded cache cannot supply its synthetic URL.
         return when {
             ElevateSubtitleCacheHook.isEmbedded(sub.url) -> ElevateSubtitleCacheHook.embeddedEnabled(ctx)
@@ -1307,7 +1097,6 @@ internal class ElevateSubtitleController(
     private fun cancelLateSelection() {
         val job = lateSelectionJob
         lateSelectionJob = null
-        nativeRetryAttempt = null
         job?.cancel()
     }
 
@@ -1373,9 +1162,12 @@ internal class ElevateSubtitleController(
                 projection.requested(target) && selected(target) == projection.track.url &&
                 externalEnabled(target, projection.track)) {
                 runCatching {
-                    reloadExternal(target)
+                    if (customRenderer(target)) {
+                        if (!selectLateExternal(target, projection.track))
+                            rejectCustomSelection(target, projection.track)
+                    } else reloadExternal(target)
                 }
-                    .onFailure { android.util.Log.w("ElevateSubtitleOverlay", "Native fallback failed", it) }
+                    .onFailure { android.util.Log.w("ElevateSubtitleOverlay", "Subtitle selection reconciliation failed", it) }
             }
         }
     }
@@ -1402,7 +1194,6 @@ internal class ElevateSubtitleController(
 
     // Player replacement during the same episode invalidates only the display.
     private fun resetPlayerOutput() {
-        clearNativeTextRecovery()
         resetManualSelection()
         resetAlignment(true)
         drawingReparseJob?.cancel()
@@ -1421,7 +1212,6 @@ internal class ElevateSubtitleController(
 
     private fun changeSelection(url: String?) {
         if (url == selectedUrl) return
-        clearNativeTextRecovery()
         resetManualSelection()
         resetAlignment()
         drawingReparseJob?.cancel()
@@ -1438,11 +1228,9 @@ internal class ElevateSubtitleController(
         releaseOverlaySelection(url, clearNative = true)
         refreshedOverlay.detach(clearPreviousCues = true)
         selectedUrl = url
-        updateSubtitleErrorWatch()
     }
 
     private fun clearRefreshState() {
-        clearNativeTextRecovery()
         resetManualSelection()
         pendingExternal = null
         resetAlignment(true)
@@ -1458,7 +1246,6 @@ internal class ElevateSubtitleController(
         cancelTranslations()
         embedded.reset(model)
         selectedUrl = null
-        watchSubtitleErrors(null)
         preview = null
         drawingReparseJob?.cancel()
         drawingReparseJob = null
@@ -1480,7 +1267,6 @@ internal class ElevateSubtitleController(
         val manage = manageEmbedded(f)
         if (embedded.willChange(f, vm, manage)) prepareMirrorChange(f)
         if (!embedded.bind(f, vm, manage)) return
-        clearNativeTextRecovery()
         resetManualSelection()
         resetAlignment(true)
         mirrorTransition = false
@@ -1530,20 +1316,18 @@ internal class ElevateSubtitleController(
         if (current === observedPlayer) { applyPendingExternal(); return }
         bindSource()
         observedPlayer?.removeListener(playerListener)
-        watchSubtitleErrors(null)
-        nativeRetryAttempt = null
         resetPlayerOutput()
 
         observedPlayer = current
+        lastCustomRenderer = fragment?.let(::customRenderer) == true
         current?.addListener(playerListener)
-        updateSubtitleErrorWatch()
         if (!mirrorTransition && current != null && current !== mirrorPreviousPlayer &&
             current.playbackState == Player.STATE_READY) {
             mirrorReady = true
             mirrorPreviousPlayer = null
         }
         if (current != null) verifySelection?.invoke()
-        if (autoEnabled && current?.playbackState == Player.STATE_READY) updateRefreshedSubtitle()
+        if (current?.playbackState == Player.STATE_READY) updateRefreshedSubtitle()
         applyPendingExternal()
         applyMirrorSelection()
         runAppliedRefresh()
@@ -1575,7 +1359,7 @@ internal class ElevateSubtitleController(
             ?.notifyDataSetChanged()
     }
 
-    private fun updateRefreshedSubtitle() {
+    private fun updateRefreshedSubtitle(cuesChanged: Boolean = true) {
         val target = fragment ?: return
         if (model?.state?.instance != lastInstance) {
             clearRefreshState()
@@ -1603,10 +1387,17 @@ internal class ElevateSubtitleController(
             runAppliedRefresh()
             return
         }
-        alignSelected(target)
         refreshedOverlay.bind(target)
-        currentUrl?.let { url -> visibleCues(url)?.let { applyOutput(target, url, it) } }
-        refreshedOverlay.onPlayerEvent()
+        val current = target.player.getCurrentPreferredSubtitle()
+        val prepared = currentUrl?.let(::visibleCues)
+        if (current != null && customRenderer(target) && externalEnabled(target, current)) {
+            if (renderCustomSelection(target, current, cuesChanged))
+                visibleCues(current.url)?.let { applyOutput(target, current.url, it) }
+        } else if (prepared != null && currentUrl != null) applyOutput(target, currentUrl, prepared)
+        else if (current != null && customRenderer(target)) renderCustomSelection(target, current, cuesChanged)
+        alignSelected(target)
+        refreshedOverlay.onPlayerEvent(cuesChanged)
+        confirmRenderedSelection(target)
         runAppliedRefresh()
     }
     private val nativeSelectedSubtitleField get() = ElevateHostAccess.selected
@@ -1857,7 +1648,17 @@ internal class ElevateSubtitleController(
         if (runCatching {
                 refreshedOverlay.attach(target, sub.url, prepared)
                 refreshedOverlay.isAttached(target, sub.url)
-            }.getOrDefault(false)) return true
+            }.getOrDefault(false)) {
+            if (customRenderer(target)) {
+                val media = projection.media
+                val params = media.trackSelectionParameters
+                if (androidx.media3.common.C.TRACK_TYPE_TEXT !in params.disabledTrackTypes) runCatching {
+                    media.trackSelectionParameters = params.buildUpon()
+                        .setTrackTypeDisabled(androidx.media3.common.C.TRACK_TYPE_TEXT, true).build()
+                }
+            }
+            return true
+        }
         traceSubtitleReload("ATTACH_SKIP", sub, "reason=overlay_not_attached")
         releaseOverlaySelection()
         return false
@@ -1868,6 +1669,12 @@ internal class ElevateSubtitleController(
         val requested = selected(target)
         if (vm != null && requested != null && remembered.owns(target, vm, requested)) {
             restoreRememberedFallback(target, vm, requested)
+            return
+        }
+        if (customRenderer(target)) {
+            val sub = vm?.state?.subtitles?.firstOrNull { it.url == requested }
+                ?: target.player.getCurrentPreferredSubtitle()
+            if (sub != null) rejectCustomSelection(target, sub)
             return
         }
         traceSubtitleReload("RELOAD_EXTERNAL", runCatching { nativeSelectedSubtitleField?.get(target) as? SubtitleData }.getOrNull())
@@ -1955,7 +1762,8 @@ internal class ElevateSubtitleController(
         val media = target.playerView?.player ?: return skip("no_player")
         if (media.playbackState != Player.STATE_READY) return skip("not_ready state=${media.playbackState}")
         if (prepared != null) return attachProjected(target, sub, prepared)
-        if (sub.getId() in SubtitleLanguageNormalizer.textTracks(media.currentTracks) && !remembered.owns(target, vm, sub.url)) return skip("native_track_present")
+        if (sub.getId() in SubtitleLanguageNormalizer.textTracks(media.currentTracks) &&
+            !customRenderer(target) && !remembered.owns(target, vm, sub.url)) return skip("native_track_present")
         if (isOverlaySelection(target) && overlaySelection?.track?.url == sub.url) return true
         val entry = ElevateSubtitleLoader.entryFor(sub) ?: return skip("no_loader_entry")
         val instance = vm.state.instance
@@ -1984,7 +1792,8 @@ internal class ElevateSubtitleController(
             try {
                 AnissiaTrace.track(sub.url)?.event("PLAYER_DECODE_START", "mime=${sub.mimeType} instance=$instance")
                 traceSubtitleReload("DECODE_START", sub)
-                val result = loadExternal(target, sub, entry)
+                val shared = autoDownload?.takeIf { attemptedUrl == sub.url && autoJob?.isActive == true }
+                val result = shared?.await() ?: loadExternal(target, sub, entry)
                 traceSubtitleReload("DECODE_DONE", sub)
                 if (!current()) {
                     AnissiaTrace.track(sub.url)?.event("PLAYER_DECODE_DROP", "reason=stale_selection")
@@ -2041,10 +1850,13 @@ internal class ElevateSubtitleController(
                     }
                     traceSubtitleReload("REJECTED_NO_RELOAD", sub, "reason=download_failure current=$wasCurrent")
                 } else if (current()) {
-                    traceSubtitleReload("FALLBACK", sub, "reason=decode_exception")
-                    releaseOverlaySelection()
-                    runCatching { reloadExternal(target) }.onFailure {
-                        android.util.Log.w("ElevateSubtitleOverlay", "External subtitle fallback failed", it)
+                    if (customRenderer(target)) rejectCustomSelection(target, sub)
+                    else {
+                        traceSubtitleReload("FALLBACK", sub, "reason=decode_exception")
+                        releaseOverlaySelection()
+                        runCatching { reloadExternal(target) }.onFailure {
+                            android.util.Log.w("ElevateSubtitleOverlay", "External subtitle fallback failed", it)
+                        }
                     }
                 }
             } catch (e: LinkageError) {
@@ -2054,10 +1866,13 @@ internal class ElevateSubtitleController(
                 if (current() && remembered.owns(target, vm, sub.url)) {
                     restoreRememberedFallback(target, vm, sub.url)
                 } else if (current()) {
-                    traceSubtitleReload("FALLBACK", sub, "reason=linkage_error")
-                    releaseOverlaySelection()
-                    runCatching { reloadExternal(target) }.onFailure {
-                        android.util.Log.w("ElevateSubtitleOverlay", "External subtitle fallback failed", it)
+                    if (customRenderer(target)) rejectCustomSelection(target, sub)
+                    else {
+                        traceSubtitleReload("FALLBACK", sub, "reason=linkage_error")
+                        releaseOverlaySelection()
+                        runCatching { reloadExternal(target) }.onFailure {
+                            android.util.Log.w("ElevateSubtitleOverlay", "External subtitle fallback failed", it)
+                        }
                     }
                 }
             } finally {
@@ -2397,7 +2212,8 @@ internal class ElevateSubtitleController(
             releasePickerStage()
             val group = groupAt(list.checkedItemPosition) ?: return
             val sub = group.singleOrNull() ?: optionAt(options.checkedItemPosition) ?: return
-            if (sub.url != selectionAtOpen && externalEnabled(target, sub)) {
+            if (sub.url != selectionAtOpen && (externalEnabled(target, sub) ||
+                customRenderer(target) && sub.origin != SubtitleOrigin.EMBEDDED_IN_VIDEO)) {
                 pickerStage = ElevateHostAccess.stageSubtitle(target, sub)
                 if (pickerStage != null) pickerStageDialog = dialog
                 traceSubtitleReload("PICKER_STAGE", sub, "staged=${pickerStage != null}")
@@ -2416,7 +2232,10 @@ internal class ElevateSubtitleController(
                 if (fragment === target && model?.state?.instance == popupInstance) {
                     nativeSelectedSubtitleField?.let { field ->
                         runCatching { field.get(target) as? SubtitleData }.onSuccess { chosen ->
-                            if (chosen?.url != selectionAtOpen) model?.let { rememberExplicit(target, it, chosen) }
+                            if (chosen?.url != selectionAtOpen) {
+                                model?.let { rememberExplicit(target, it, chosen) }
+                                if (customRenderer(target)) onManualSubtitle(target, popupInstance, chosen)
+                            }
                         }
                     }
                     refreshOverlaySelection(target)
@@ -2670,7 +2489,7 @@ internal class ElevateSubtitleController(
         val current = target.player.getCurrentPreferredSubtitle() ?: return
         if (current.url != url) return
         // Preserve native ASS layout when simply opening the sync list or resetting to zero.
-        if (current.origin == SubtitleOrigin.EMBEDDED_IN_VIDEO && target.player.getSubtitleOffset() == 0L)
+        if (!customRenderer(target) && current.origin == SubtitleOrigin.EMBEDDED_IN_VIDEO && target.player.getSubtitleOffset() == 0L)
             refreshedOverlay.detach()
         else refreshedOverlay.attach(target, url, result, onFirstCue = onFirstCue)
     }
@@ -2682,6 +2501,14 @@ internal class ElevateSubtitleController(
         refreshedCues[url] = result
     }
 
+    private fun confirmRenderedSelection(target: GeneratorPlayer) {
+        if (preview != null) return
+        val current = target.player.getCurrentPreferredSubtitle() ?: return
+        val prepared = visibleCues(current.url) ?: return
+        if (prepared.cues.isNotEmpty() && refreshedOverlay.usesTimeline(target, current.url, prepared.timeline))
+            rememberConfirmed(current.url)
+    }
+
     private fun showResult(target: GeneratorPlayer, url: String, result: ElevateSubtitleLoader.Prepared) {
         AnissiaTrace.track(url)?.event("PLAYER_DECODE", "id=${SubtitleDiagnostics.key(url)} cues=${result.cues.size}")
         if (attemptedUrl == url && refreshedCues[url] !== result) resetAlignment()
@@ -2689,7 +2516,7 @@ internal class ElevateSubtitleController(
         if (!result.matchesDrawingPolicy()) drawingFixChanged(force = true)
         else applyOutput(target, url, corrected?.takeIf { attemptedUrl == url } ?: result)
         if (autoEnabled && lateSelectionJob == null && url == selectedUrl) alignSelected(target)
-        if (result.cues.isNotEmpty() && refreshedOverlay.isAttached(target, url)) rememberConfirmed(url)
+        confirmRenderedSelection(target)
         panelListener?.invoke(target, url)
     }
 
@@ -2827,7 +2654,6 @@ internal class ElevateSubtitleController(
         observedRoot?.removeOnLayoutChangeListener(playerLayoutListener)
         observedRoot = null
         observedPlayer?.removeListener(playerListener)
-        watchSubtitleErrors(null)
         observedPlayer = null
         selectedUrl = null
         clearRefreshState()
@@ -2852,7 +2678,7 @@ internal class ElevateSubtitleHook(
 ) : Application.ActivityLifecycleCallbacks {
     private val controller = ElevateSubtitleController(pluginResources, onManualSubtitle, presentation, cast)
     fun enableAlignment(enabled: Boolean) = controller.enableAlignment(enabled)
-    fun enableRefererRetry(enabled: Boolean) = controller.enableRefererRetry(enabled)
+    fun refreshRendererPolicy() = controller.refreshRendererPolicy()
     private var activity: FragmentActivity? = null
     private val lifecycle = object : FragmentManager.FragmentLifecycleCallbacks() {
         override fun onFragmentViewCreated(
@@ -2945,6 +2771,9 @@ internal class ElevateSubtitleHook(
             return ElevateSummarySubtitles.read(candidate, vm, presentation)
         }
         fun active(): ElevateSubtitleHook? = current
+        fun customRendererEnabled(player: GeneratorPlayer): Boolean = player.context?.let {
+            ElevateFeaturePrefs.enabled(it, ElevateFeature.CUSTOM_SUBTITLE_RENDERER)
+        } == true
 
         fun tryImport(player: GeneratorPlayer, rows: List<SubtitleData>): Boolean {
             val sub = rows.firstOrNull() ?: return false
@@ -2957,7 +2786,8 @@ internal class ElevateSubtitleHook(
             return imported
         }
 
-        // Preserve CloudStream's nullable result. Only intercept a requested reload.
+        // Custom output owns the request even when a native subtitle already exists.
+        // With custom output disabled, retain the host's nullable selection result.
         fun needsReload(player: GeneratorPlayer, sub: SubtitleData?, reason: String,
             prepared: ElevateSubtitleLoader.Prepared? = null): Boolean? {
             val controller = current?.controller
@@ -2965,6 +2795,24 @@ internal class ElevateSubtitleHook(
                 traceSubtitleReload("SELECT", sub, "reason=$reason controller=${controller != null} prepared=${prepared != null}")
             if (sub != null && controller?.deferExternal(player, sub, prepared) == true) return false
             val reload = ElevateHostAccess.select(player, sub, reason)
+            if (customRendererEnabled(player)) {
+                if (controller == null || sub == null) return false
+                if (controller.externalEnabled(player, sub)) {
+                    val handled = try {
+                        controller.selectLateExternal(player, sub, prepared)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        android.util.Log.w("ElevateSubtitleOverlay", "Custom subtitle selection failed", e)
+                        false
+                    } catch (e: LinkageError) {
+                        android.util.Log.w("ElevateSubtitleOverlay", "Custom subtitle selection unavailable", e)
+                        false
+                    }
+                    if (!handled) controller.rejectCustomSelection(player, sub)
+                } else if (reload == true) controller.rejectCustomSelection(player, sub)
+                return false
+            }
             // Automatic remembered selections must not propagate a host reload request
             // through another native selection callback.
             if (reload == true && sub != null && controller?.isRememberedSelection(player, sub) == true)
