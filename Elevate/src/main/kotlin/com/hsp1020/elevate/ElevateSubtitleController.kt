@@ -116,6 +116,11 @@ internal fun traceSubtitleReload(stage: String, sub: SubtitleData?, detail: Stri
     android.util.Log.i("ElevateSubReload", "$stage track=${sub?.url?.hashCode()?.toString(16)} origin=${sub?.origin} mime=${sub?.mimeType} $detail")
 }
 
+// One diagnostic per actual sync stage, not per player event. No URLs or subtitle text.
+internal fun traceSubtitleSync(stage: String, url: String?, detail: String = "") {
+    android.util.Log.i("ElevateSubtitleSync", "$stage track=${url?.hashCode()?.toString(16)} $detail")
+}
+
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 internal class ElevateSubtitleController(
     private val pluginResources: Resources,
@@ -513,6 +518,7 @@ internal class ElevateSubtitleController(
         target.view?.post {
             if (manualSelectionMatches(target, epoch, url) && manualReference == null &&
                 autoJob?.isActive != true) {
+                traceSubtitleSync("MANUAL_RETRY", url, "epoch=$epoch offset=${target.player.getSubtitleOffset()}")
                 attemptedUrl = null
                 alignSelected(target)
             }
@@ -530,6 +536,7 @@ internal class ElevateSubtitleController(
         val residual = target.player.getSubtitleOffset()
         val initial = runCatching { Math.addExact(residual, autoOffset(target) ?: 0L) }.getOrNull() ?: return
         val saved = ManualSubtitleSync.Saved(initial, residual, manualReference)
+        traceSubtitleSync("MANUAL_EDIT", edit.url, "residualMs=$residual initialMs=$initial restored=${manualRestored != null} reference=${manualReference != null} autoRunning=${autoJob?.isActive == true} reset=${residual == 0L}")
         // Reset explicitly discards the provisional cached correction.
         if (residual == 0L && manualRestored != null) {
             manualRestored = null
@@ -576,6 +583,7 @@ internal class ElevateSubtitleController(
         if (!manualSelectionMatches(target, epoch, url) || manualEdited || manualRevision != revision) return
         manualRestored = saved
         manualRestoreRevision = revision
+        traceSubtitleSync("MANUAL_RESTORE", url, "initialMs=${saved.initial} residualMs=${saved.residual} reference=${saved.reference != null} revision=$revision")
         applyRememberedOffset(target, saved.initial)
     }
 
@@ -594,6 +602,7 @@ internal class ElevateSubtitleController(
     private fun resolveRememberedOffset(target: GeneratorPlayer, key: String) {
         manualReference = key
         val saved = manualRestored ?: return
+        traceSubtitleSync("MANUAL_RESOLVE", selected(target), "sameReference=${saved.reference == key} residualMs=${saved.residual} proposedMs=${saved.afterAlignment(key)} currentMs=${target.player.getSubtitleOffset()} ownedMs=$manualOwnedOffset revision=$manualRevision restoredRevision=$manualRestoreRevision")
         if (manualRevision != manualRestoreRevision ||
             target.player.getSubtitleOffset() != manualOwnedOffset) return
         // Cues are retimed against their original timestamps. Remove the
@@ -696,25 +705,35 @@ internal class ElevateSubtitleController(
         }
         Unit
         attemptedUrl = url
+        traceSubtitleSync("START", url, "instance=$instance origin=${sub.origin} sourceBound=${location != null} refIds=${ids.keys} ttmlIds=${ttmlIds.keys} offsetMs=${f.player.getSubtitleOffset()}")
         fun current() = autoEnabled && fragment === f && model === vm && vm.state.instance == instance &&
             embedded.generation == epoch && f.playerView?.player === media && !mirrorTransition &&
             selected(f) == url && f.player.getCurrentPreferredSubtitle()?.url == url
         autoJob = refreshScope.launch {
+            var outcome = "unknown"
+            fun stop(reason: String) { outcome = reason }
             try {
                 val mayRestore = manualIo.withLock { ElevateMetadataDiskCache.mayHaveManualSync() }
-                if (!current()) return@launch Unit
+                traceSubtitleSync("CACHE_PROBE", url, "mayRestore=$mayRestore")
+                if (!current()) return@launch stop("stale-before-reference")
                 suspend fun referenceTracks(): List<ElevateHostAccess.SyncTrack>? {
-                    if (location == null || (references == null && ids.isEmpty())) return null
-                    return references ?: ElevateHostAccess.subtitleStarts(media, location, ids)?.let { arrays ->
+                    if (location == null || (references == null && ids.isEmpty())) {
+                        traceSubtitleSync("REFERENCE", url, "sourceBound=${location != null} trackCount=${ids.size} result=unavailable")
+                        return null
+                    }
+                    val wasCached = references != null
+                    val result = references ?: ElevateHostAccess.subtitleStarts(media, location, ids)?.let { arrays ->
                         kotlinx.coroutines.withContext(Dispatchers.Default) { arrays.onEach { it.starts.sort() } }
                             .also { if (current()) references = it }
                     }
+                    traceSubtitleSync("REFERENCE", url, "cached=$wasCached count=${result?.size ?: -1} cues=${result?.joinToString(",") { "${it.id}:${it.starts.size}" }.orEmpty()}")
+                    return result
                 }
                 // No remembered values yet: preserve the old no-reference
                 // fast path and avoid an extra subtitle request.
                 val earlyRefs = if (!mayRestore) referenceTracks() else null
                 if (!current() || (!mayRestore &&
-                        (earlyRefs == null || (earlyRefs.isEmpty() && ttmlIds.isEmpty())))) return@launch Unit
+                        (earlyRefs == null || (earlyRefs.isEmpty() && ttmlIds.isEmpty())))) return@launch stop("early-reference-unavailable-or-stale")
                 val cached = cachedCues(url, analysis = true)
                 val raw = cached ?: run {
                     // Publish only this selected HTTP load, including decoding.
@@ -734,13 +753,14 @@ internal class ElevateSubtitleController(
                 }
                 Unit
                 if (!current() || cachedCues(url, analysis = true) !== cached)
-                    return@launch Unit
-                if (raw.cues.size !in 1..10000) return@launch Unit
+                    return@launch stop("raw-changed")
+                if (raw.cues.size !in 1..10000) return@launch stop("raw-cue-count")
                 if (cached == null) cacheResult(url, raw)
                 if (mayRestore) restoreManual(f, url, raw)
-                if (!current() || raw.cues.size < 40) return@launch Unit
-                val refs = earlyRefs ?: referenceTracks() ?: return@launch Unit
-                if (!current() || (refs.isEmpty() && ttmlIds.isEmpty())) return@launch Unit
+                traceSubtitleSync("RAW", url, "cues=${raw.cues.size} manualRestored=${manualRestored != null} offsetMs=${f.player.getSubtitleOffset()}")
+                if (!current() || raw.cues.size < 40) return@launch stop("raw-too-short-or-stale")
+                val refs = earlyRefs ?: referenceTracks() ?: return@launch stop("reference-unavailable")
+                if (!current() || (refs.isEmpty() && ttmlIds.isEmpty())) return@launch stop("reference-empty-or-stale")
                 val starts = LongArray(raw.cues.size) { raw.cues[it].startTimeMs }
                 suspend fun choose(candidates: List<ElevateHostAccess.SyncTrack>) =
                     kotlinx.coroutines.withContext(Dispatchers.Default) {
@@ -748,6 +768,7 @@ internal class ElevateSubtitleController(
                         val cacheKey = AutomaticSubtitleSync.cacheKey(starts, candidates)
                         val savedFit = ElevateMetadataDiskCache.read("subtitle_sync", cacheKey)
                             ?.let { AutomaticSubtitleSync.decodeFit(it.body, starts, candidates) }
+                        traceSubtitleSync("FIT_CACHE", url, "hit=${savedFit != null} candidates=${candidates.size}")
                         if (savedFit != null) {
                             Unit
                             savedFit
@@ -792,15 +813,16 @@ internal class ElevateSubtitleController(
                         if (id in ttmlReferences) match = choose(cachedTtml())
                     }
                 }
-                val (reference, fit) = match ?: return@launch Unit
+                val (reference, fit) = match ?: return@launch stop("no-fit")
+                traceSubtitleSync("FIT", url, "ref=${reference.id} refCues=${reference.starts.size} score=${fit.score} rate=${fit.rate} shifts=${fit.shifts.size} minShiftMs=${fit.shifts.minOrNull()} maxShiftMs=${fit.shifts.maxOrNull()}")
                 val referenceKey = kotlinx.coroutines.withContext(Dispatchers.Default) {
                     AutomaticSubtitleSync.cacheKey(starts, listOf(reference))
                 }
-                if (!current() || cachedCues(url, analysis = true) !== raw) return@launch Unit
-                if (manualRestored != null && manualRevision != manualRestoreRevision) return@launch Unit
+                if (!current() || cachedCues(url, analysis = true) !== raw) return@launch stop("fit-source-changed")
+                if (manualRestored != null && manualRevision != manualRestoreRevision) return@launch stop("manual-revision-changed-before-fit")
                 if (fit.rate == 1.0 && fit.shifts.all { kotlin.math.abs(it) < 250 }) {
                     resolveRememberedOffset(f, referenceKey)
-                    return@launch Unit
+                    return@launch stop("already-aligned")
                 }
                 val nativeAss = ElevateLibassOverlay.support(f.player) != null
                 val result = kotlinx.coroutines.withContext(Dispatchers.Default) {
@@ -818,27 +840,34 @@ internal class ElevateSubtitleController(
                     } else raw.assScript
                     raw.copy(cues = cues, assScript = ass, timeline = SubtitleTimeline(
                         LongArray(cues.size) { cues[it].startTimeMs }, LongArray(cues.size) { cues[it].endTimeMs }))
-                } ?: return@launch
+                } ?: return@launch stop("retime-unavailable")
                 val prepared = result
                 if (!current() || cachedCues(url, analysis = true) !== raw || !prepared.matchesDecodingPolicy())
-                    return@launch Unit
-                if (manualRestored != null && manualRevision != manualRestoreRevision) return@launch Unit
+                    return@launch stop("retime-stale")
+                if (manualRestored != null && manualRevision != manualRestoreRevision) return@launch stop("manual-revision-changed-after-fit")
                 correctedFit = fit
                 corrected = prepared
                 // Set the host's manual component before attaching the already
                 // retimed cues, so the initial restored value is never added twice.
                 resolveRememberedOffset(f, referenceKey)
                 applyOutput(f, url, prepared)
+                outcome = "fit-applied"
+                traceSubtitleSync("OUTPUT", url, "timelineActive=${refreshedOverlay.usesTimeline(f, url, prepared.timeline)} offsetMs=${f.player.getSubtitleOffset()} manualPending=${manualRestored != null}")
                 Unit
                 panelListener?.invoke(f, url)
                 refreshedOffsetDialog?.takeIf { it.isShowing }?.let(::showRefreshedCuesInOffsetDialog)
             } catch (e: CancellationException) {
+                outcome = "cancelled"
                 Unit
                 throw e
             } catch (e: Exception) {
+                outcome = "exception:${e.javaClass.simpleName}"
                 Unit
             } catch (e: LinkageError) {
+                outcome = "linkage:${e.javaClass.simpleName}"
                 Unit
+            } finally {
+                traceSubtitleSync("END", url, "outcome=$outcome instance=$instance")
             }
         }
     }
@@ -1486,6 +1515,7 @@ internal class ElevateSubtitleController(
             nativeSyncState = binding
             fun commit(manual: Long, reset: Boolean = false) {
                 if (fragment !== target || !dialog.isShowing) return
+                if (reset) traceSubtitleSync("RESET", selected(target), "panel=native beforeMs=${target.player.getSubtitleOffset()} autoMs=${binding.auto}")
                 if (reset || target.player.getSubtitleOffset() != manual) noteManualEdit(target, binding.edit)
                 target.player.setSubtitleOffset(manual)
                 rememberManualEdit(target, binding.edit)
@@ -2578,6 +2608,7 @@ internal class ElevateSubtitleController(
         cacheResult(url, result)
         if (!result.matchesDecodingPolicy()) reparseChanged(force = true)
         else applyOutput(target, url, corrected?.takeIf { attemptedUrl == url } ?: result)
+        traceSubtitleSync("INPUT", url, "auto=$autoEnabled cues=${result.cues.size} selected=${url == selectedUrl} waiting=${lateSelectionJob?.isActive == true}")
         if (autoEnabled && lateSelectionJob == null && url == selectedUrl) alignSelected(target)
         confirmRenderedSelection(target)
         panelListener?.invoke(target, url)

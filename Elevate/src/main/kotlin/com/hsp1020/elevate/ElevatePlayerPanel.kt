@@ -943,9 +943,12 @@ internal class ElevatePlayerPanel(
         (nativeSync.findViewById<View>(R.id.reset_btt)?.parent as? LinearLayout)
             ?.gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
         nativeSync.findViewById<View>(R.id.reset_btt)?.setOnClickListener {
+            val track = fragment.player.getCurrentPreferredSubtitle()?.url
+            traceSubtitleSync("RESET", track, "panel=elevate beforeMs=${fragment.player.getSubtitleOffset()} autoMs=${autoOffset()}")
             ElevateSubtitleHook.active()?.noteManualEdit(fragment, manualSyncEdit)
             updateDisplayedOffset(force = true)
             offsetInput.setText(displayedAuto.toString())
+            traceSubtitleSync("RESET_DONE", track, "afterMs=${fragment.player.getSubtitleOffset()} autoMs=${autoOffset()}")
         }
         nativeSync.findViewById<View>(R.id.cancel_btt)?.setOnClickListener {
             val edit = manualSyncEdit

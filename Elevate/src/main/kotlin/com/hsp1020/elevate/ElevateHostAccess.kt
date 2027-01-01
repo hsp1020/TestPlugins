@@ -72,7 +72,7 @@ internal object ElevateHostAccess {
                 }
             }
             val index = field(extractor.javaClass, "perTrackCues")?.get(extractor) as? SparseArray<*>
-                ?: return@readEmbeddedIndex null
+                ?: return@readEmbeddedIndex indexReject(null, "stage=mkv reason=per-track-cues-unavailable")
             ids.keys.mapNotNull { id -> (index.get(id) as? List<*>)?.let { id to it } }
                 .filter { it.second.size in 40..10000 }
                 .mapNotNull { (id, cues) ->
@@ -83,11 +83,9 @@ internal object ElevateHostAccess {
         }
 
     // Report the failed branch of native extraction without exposing the source URI.
-    // Timestamp-only automatic sync shares the reader but does not emit extraction diagnostics.
+    // Timestamp-only automatic sync logs the failed index branch without exposing source URI.
     private fun indexReject(track: Int?, reason: String): Nothing? {
-        if (track != null) runCatching {
-            Unit
-        }
+        if (track == null) android.util.Log.i("ElevateSubtitleSync", "REFERENCE_INDEX $reason")
         return null
     }
 
@@ -112,9 +110,7 @@ internal object ElevateHostAccess {
         } ?: throw IndexPending()
         return snapshot.getOrElse {
             if (it is IndexPending) throw it
-            if (track != null) runCatching {
-                Unit
-            }
+            if (track == null) android.util.Log.i("ElevateSubtitleSync", "REFERENCE_INDEX stage=reader type=${it.javaClass.simpleName}")
             null
         }
     }
@@ -186,7 +182,7 @@ internal object ElevateHostAccess {
         fun miss(reason: String): Nothing? {
             // Multiple merged periods can fail before a valid one is found.
             // Log only if the complete search fails; bound diagnostic size.
-            if (track != null && failures.length < 512) {
+            if (failures.length < 512) {
                 failures += if (failures.isEmpty()) reason else ",$reason"
             }
             return null
