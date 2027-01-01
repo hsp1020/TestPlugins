@@ -63,10 +63,8 @@ internal enum class ElevateFeature(
         "Show TMDB search suggestions in the app language."),
     ARTWORK_TRAILERS("Home & Library", "Detail Backdrop & Trailer Picker",
         "Keep detail backgrounds and logos visible, and play trailers from a separate picker instead of replacing the artwork."),
-    HERO_CAROUSEL("Home & Library", "Hide Home Hero Carousel",
-        "Hide the featured Home banner while keeping search and profile controls available."),
     PHONE_HERO_LAYOUT("Home & Library", "Phone Home Hero Layout",
-        "Rearrange the phone Home hero artwork, title, ratings and plot. Unavailable when Hide Home Hero Carousel is enabled."),
+        "Rearrange the phone Home hero artwork, title, ratings and plot."),
     LIVE_HOME_AUTOPLAY("Home & Library", "Live Home Autoplay",
         "Play live streams directly from Home."),
     HOME_REPAIR("Home & Library", "Home Poster Refresh",
@@ -393,13 +391,6 @@ class ElevateSettingsFragment(private val host: FragmentActivity,
             })
         }
 
-        var phoneHeroSwitch: SwitchCompat? = null
-        var phoneHeroLabels: LinearLayout? = null
-        fun updatePhoneHeroAvailability() {
-            val available = !preferences.getBoolean(ElevateFeature.HERO_CAROUSEL.name, false)
-            phoneHeroSwitch?.isEnabled = available
-            phoneHeroLabels?.alpha = if (available) 1f else 0.65f
-        }
         var savePosterSettings: (() -> Unit)? = null
         val keyInputs = mutableMapOf<String, MutableList<EditText>>()
         val pendingKeys = mutableMapOf<String, String>()
@@ -625,7 +616,6 @@ class ElevateSettingsFragment(private val host: FragmentActivity,
                     setPadding(0, dp(2), 0, 0)
                 })
                 row.addView(labels, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-                if (feature == ElevateFeature.PHONE_HERO_LAYOUT) phoneHeroLabels = labels
                 val posterControls = if (feature == ElevateFeature.LIBRARY_POSTERS) {
                     LinearLayout(ctx).apply {
                         orientation = LinearLayout.VERTICAL
@@ -892,10 +882,6 @@ class ElevateSettingsFragment(private val host: FragmentActivity,
                 row.addView(SwitchCompat(ctx).apply {
                     isChecked = ElevateFeaturePrefs.enabled(ctx, feature)
                     contentDescription = feature.label
-                    if (feature == ElevateFeature.PHONE_HERO_LAYOUT) {
-                        phoneHeroSwitch = this
-                        updatePhoneHeroAvailability()
-                    }
                     posterControls?.visibility = if (isChecked) android.view.View.VISIBLE else android.view.View.GONE
                     skipControls?.visibility = if (isChecked) android.view.View.VISIBLE else android.view.View.GONE
                     externalControls?.visibility = if (isChecked) android.view.View.VISIBLE else android.view.View.GONE
@@ -905,7 +891,6 @@ class ElevateSettingsFragment(private val host: FragmentActivity,
                     translationControls?.visibility = if (isChecked) View.VISIBLE else View.GONE
                     setOnCheckedChangeListener { _, checked ->
                         preferences.edit().putBoolean(feature.name, checked).apply()
-                        if (feature == ElevateFeature.HERO_CAROUSEL) updatePhoneHeroAvailability()
                         posterControls?.visibility =
                             if (checked) android.view.View.VISIBLE else android.view.View.GONE
                         skipControls?.visibility =

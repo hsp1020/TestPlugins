@@ -76,6 +76,30 @@ internal object SyncCoordinator {
         }
     }
 
+    private fun reloadEvoHome() {
+        // Legacy HomeViewModel subscribes to reloadHomeEvent. The newer
+        // HomeFragment2 uses AndroidRepository.reloadHomepage instead.
+        // Use the existing receiver, without a global plugin-loaded event or
+        // additional poller. Reflect the new host API for older CS builds.
+        if (MainActivity.reloadHomeEvent.size > 0) {
+            MainActivity.reloadHomeEvent.invoke(true)
+            return
+        }
+        val repository = try {
+            Class.forName("com.lagradost.cloudstream3.ui.home.AndroidRepository",
+                false, MainActivity::class.java.classLoader)
+        } catch (_: ClassNotFoundException) {
+            MainActivity.reloadHomeEvent.invoke(true)
+            return
+        }
+        val instance = repository.getField("INSTANCE").get(null)
+        @Suppress("UNCHECKED_CAST")
+        val channel = repository.getMethod("getReloadHomepage").invoke(instance)
+            as? kotlinx.coroutines.channels.SendChannel<Unit>
+            ?: error("CloudStream home reload channel is unavailable")
+        check(channel.trySend(Unit).isSuccess) { "CloudStream home reload channel is closed" }
+    }
+
     /** Only a committed baseline plus a recent audit for this account can skip a full scan. */
     private fun needsLocalAudit(context: Context, config: SyncConfiguration): Boolean {
         val prefs = config.preferences
@@ -1018,7 +1042,7 @@ internal object SyncCoordinator {
                     kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
                         val active = APIHolder.getApiFromNameNull(DataStoreHelper.currentHomePage)
                         if (shouldReloadEvoHome(nativeApply.keys, active?.mainUrl)) {
-                            MainActivity.reloadHomeEvent.invoke(true)
+                            reloadEvoHome()
                         }
                     }
                 } catch (cancel: CancellationException) {

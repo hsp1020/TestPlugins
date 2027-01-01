@@ -36,6 +36,7 @@ import android.widget.TextView
 import androidx.appcompat.app.AlertDialog
 import androidx.fragment.app.DialogFragment
 import androidx.lifecycle.lifecycleScope
+import com.google.android.material.button.MaterialButton
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.CancellationException
@@ -274,30 +275,6 @@ class SyncSettingsFragment : DialogFragment() {
             "Connected devices, last data upload and remote disconnection"
         ) {
             showDeviceManagement()
-        })
-
-        body.addView(settingRow(
-            context,
-            "Disconnect this device",
-            "Remove this device's sync session only"
-        ) {
-            AlertDialog.Builder(context)
-                .setTitle("Disconnect SyncCS")
-                .setMessage("Disconnect this device? Cloud backups and data on other devices will be preserved.")
-                .setPositiveButton("Disconnect") { _, _ ->
-                    if (LocalSyncJournal.pending(context)) {
-                        AlertDialog.Builder(context)
-                            .setTitle("Local rollback must finish")
-                            .setMessage("A previous restore did not complete. Open CloudStream " +
-                                "in the foreground and complete recovery before disconnecting.")
-                            .setPositiveButton("Close", null).show()
-                    } else {
-                        config.clearAccount()
-                        statusLabel?.text = statusText(config)
-                    }
-                }
-                .setNegativeButton("Cancel", null)
-                .show()
         })
 
         body.addView(secondary(
@@ -539,13 +516,103 @@ class SyncSettingsFragment : DialogFragment() {
             .setNegativeButton("Cancel", null).show()
     }
 
+    private fun deviceRow(
+        context: Context, buttonContext: Context, title: String, subtitle: String,
+        action: (() -> Unit)?
+    ): LinearLayout = LinearLayout(context).apply {
+        orientation = LinearLayout.HORIZONTAL
+        gravity = Gravity.CENTER_VERTICAL
+        setPadding(dp(context, 12), dp(context, 12), dp(context, 12), dp(context, 12))
+        minimumHeight = dp(context, 60)
+        val labels = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(TextView(context).apply {
+                text = title
+                textSize = 16f
+            })
+            addView(secondary(context, subtitle))
+        }
+        addView(labels, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        // The surrounding dialog's Close button uses this same negative
+        // Material button style. Do not style a platform Button or the row.
+        if (action != null) {
+            val disconnectButton = MaterialButton(buttonContext, null,
+                androidx.appcompat.R.attr.buttonBarNegativeButtonStyle).apply {
+                text = "Disconnect"
+                contentDescription = "Disconnect $title"
+                isFocusable = true
+                setOnClickListener { action() }
+            }
+            addView(disconnectButton, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginStart = dp(context, 8) })
+        }
+    }
+
+    private fun confirmLocalDeviceDisconnect(
+        host: Activity, config: SyncConfiguration, picker: AlertDialog,
+        expectedAccount: String?, expectedDevice: String?
+    ) {
+        AlertDialog.Builder(host)
+            .setTitle("Disconnect SyncCS")
+            .setMessage("Disconnect this device locally? Cloud backups, the GitHub device registry " +
+                "and data on other devices will be preserved.")
+            .setPositiveButton("Disconnect") { _, _ ->
+                if (config.preferences.getString("github_account_id", null) != expectedAccount ||
+                    config.preferences.getString("device_id", null) != expectedDevice) {
+                    picker.dismiss()
+                    AlertDialog.Builder(host).setTitle("Sync account changed")
+                        .setMessage("Reload the device list before disconnecting.")
+                        .setPositiveButton("Close", null).show()
+                } else if (LocalSyncJournal.pending(host)) {
+                    AlertDialog.Builder(host)
+                        .setTitle("Local rollback must finish")
+                        .setMessage("A previous restore did not complete. Open CloudStream " +
+                            "in the foreground and complete recovery before disconnecting.")
+                        .setPositiveButton("Close", null).show()
+                } else {
+                    config.clearAccount()
+                    picker.dismiss()
+                    statusLabel?.text = statusText(config)
+                }
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    // Keep local sign-out available even when GitHub cannot return a registry,
+    // including an invalid token, a disconnected client or a partial setup.
+    private fun showLocalDeviceManagement(host: Activity, config: SyncConfiguration, message: String) {
+        val expectedAccount = config.preferences.getString("github_account_id", null)
+        val expectedDevice = config.preferences.getString("device_id", null)
+        val builder = AlertDialog.Builder(host).setTitle("Manage devices")
+        val body = column(host)
+        body.addView(secondary(host, message))
+        val picker = builder.setView(scroll(host, body))
+            .setNegativeButton("Close", null).create()
+        val hasLocalSession = config.active() || listOf(
+            "sync_transport", "github_token", "github_account_id", "github_login",
+            "secret", "github_pending_token", "github_pending_client", "github_refresh_token",
+            "github_client_id", "session", "oauth_pending", "configured", "email"
+        ).any(config.preferences::contains)
+        val state = when {
+            config.isDeviceRevoked() -> "Disconnected"
+            config.active() -> "Local sync session"
+            hasLocalSession -> "Setup pending"
+            else -> "Not connected"
+        }
+        val action: (() -> Unit)? = if (hasLocalSession) {
+            { confirmLocalDeviceDisconnect(host, config, picker, expectedAccount, expectedDevice) }
+        } else null
+        body.addView(deviceRow(host, picker.context,
+            SyncDeviceRegistry.displayName(config.deviceName) + " (This device)", state, action))
+        picker.show()
+    }
+
     private fun showDeviceManagement() {
         val host = requireActivity()
         val config = SyncConfiguration(host)
         if (!config.active()) {
-            AlertDialog.Builder(host).setTitle("Manage devices")
-                .setMessage("Connect GitHub to view devices.")
-                .setPositiveButton("Close", null).show()
+            showLocalDeviceManagement(host, config, "Connect GitHub to view other devices.")
             return
         }
         val currentId = config.deviceId
@@ -570,12 +637,13 @@ class SyncSettingsFragment : DialogFragment() {
                 if (rows.none { it.id == currentId })
                     rows.add(0, SyncDevice(currentId, SyncDeviceRegistry.displayName(config.deviceName),
                         registered = false, revoked = selfRevoked))
+                val builder = AlertDialog.Builder(host).setTitle("Manage devices")
                 val body = column(host)
                 body.addView(secondary(host,
                     "Last data upload, not live presence. Disconnection stops updated " +
                     "SyncCS clients; it does not revoke GitHub authorization or erase device data."))
-                val picker = AlertDialog.Builder(host).setTitle("Manage devices")
-                    .setView(scroll(host, body)).setNegativeButton("Close", null).create()
+                val picker = builder.setView(scroll(host, body))
+                    .setNegativeButton("Close", null).create()
                 val formatter = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss z",
                     java.util.Locale.getDefault())
                 for (device in rows.sortedWith(compareBy<SyncDevice> { it.id != currentId }
@@ -583,49 +651,63 @@ class SyncSettingsFragment : DialogFragment() {
                     val isCurrent = device.id == currentId
                     val title = device.name + if (isCurrent) " (This device)" else ""
                     val state = when {
-                        device.revoked -> "Disconnected"
+                        device.revoked || (isCurrent && selfRevoked) -> "Disconnected"
                         !device.registered -> "Not registered with this version"
                         else -> "Registered"
                     }
                     val last = if (device.lastUpload > 0L)
                         formatter.format(java.util.Date(device.lastUpload)) else "No upload recorded"
                     val subtitle = "$state · Last data upload: $last"
-                    val row = settingRow(host, title, subtitle) {
-                        AlertDialog.Builder(host).setTitle("Disconnect ${device.name}?")
-                            .setMessage("This records a disconnection in the encrypted GitHub " +
-                                "device registry. It does not delete CloudStream data or revoke " +
-                                "GitHub credentials. Updated clients stop syncing when they " +
-                                "observe it; older clients must be updated.")
-                            .setPositiveButton("Disconnect") { _, _ ->
-                                picker.dismiss()
-                                lifecycleScope.launch {
-                                    val operation = showSyncProgress()
-                                    try {
-                                        check(config.active() && config.deviceId == currentId &&
-                                            config.preferences.getString("github_account_id", null) == accountId) {
-                                            "Sync account changed. Reload the device list."
+                    val canRevoke = !selfRevoked && !device.revoked
+                    val action: (() -> Unit)? = when {
+                        canRevoke -> {
+                            {
+                                val confirmation = AlertDialog.Builder(host)
+                                    .setTitle("Disconnect ${device.name}?")
+                                    .setMessage("This records a disconnection in the encrypted GitHub " +
+                                        "device registry. It does not delete CloudStream data or revoke " +
+                                        "GitHub credentials. Updated clients stop syncing when they " +
+                                        "observe it; older clients must be updated.")
+                                    .setPositiveButton("Disconnect") { _, _ ->
+                                        picker.dismiss()
+                                        lifecycleScope.launch {
+                                            val operation = showSyncProgress()
+                                            try {
+                                                check(config.active() && config.deviceId == currentId &&
+                                                    config.preferences.getString("github_account_id", null) == accountId) {
+                                                    "Sync account changed. Reload the device list."
+                                                }
+                                                withContext(Dispatchers.IO) {
+                                                    SyncCoordinator.revokeDevice(host.applicationContext, device.id, accountId, currentId)
+                                                }
+                                                operation.dialog.dismiss()
+                                                statusLabel?.text = statusText(config)
+                                                showDeviceManagement()
+                                            } catch (cancel: CancellationException) {
+                                                operation.dialog.dismiss()
+                                                throw cancel
+                                            } catch (error: Exception) {
+                                                operation.dialog.dismiss()
+                                                if (isAdded) AlertDialog.Builder(host)
+                                                    .setTitle("Disconnection not confirmed")
+                                                    .setMessage(error.message.orEmpty().take(300))
+                                                    .setPositiveButton("Close", null).show()
+                                            }
                                         }
-                                        withContext(Dispatchers.IO) {
-                                            SyncCoordinator.revokeDevice(host.applicationContext, device.id, accountId, currentId)
-                                        }
-                                        operation.dialog.dismiss()
-                                        statusLabel?.text = statusText(config)
-                                        showDeviceManagement()
-                                    } catch (cancel: CancellationException) {
-                                        operation.dialog.dismiss()
-                                        throw cancel
-                                    } catch (error: Exception) {
-                                        operation.dialog.dismiss()
-                                        if (isAdded) AlertDialog.Builder(host)
-                                            .setTitle("Disconnection not confirmed")
-                                            .setMessage(error.message.orEmpty().take(300))
-                                            .setPositiveButton("Close", null).show()
                                     }
+                                    .setNegativeButton("Cancel", null)
+                                if (isCurrent) confirmation.setNeutralButton("Local only") { _, _ ->
+                                    confirmLocalDeviceDisconnect(host, config, picker, accountId, currentId)
                                 }
-                            }.setNegativeButton("Cancel", null).show()
+                                confirmation.show()
+                            }
+                        }
+                        isCurrent -> {
+                            { confirmLocalDeviceDisconnect(host, config, picker, accountId, currentId) }
+                        }
+                        else -> null
                     }
-                    row.isEnabled = !selfRevoked && !device.revoked
-                    body.addView(row)
+                    body.addView(deviceRow(host, picker.context, title, subtitle, action))
                 }
                 picker.show()
             } catch (cancel: CancellationException) {
@@ -633,9 +715,11 @@ class SyncSettingsFragment : DialogFragment() {
                 throw cancel
             } catch (error: Exception) {
                 progress.dialog.dismiss()
-                if (isAdded) AlertDialog.Builder(host).setTitle("Device list unavailable")
-                    .setMessage(error.message.orEmpty().take(300))
-                    .setPositiveButton("Close", null).show()
+                if (isAdded && config.deviceId == currentId &&
+                    config.preferences.getString("github_account_id", null) == accountId) {
+                    showLocalDeviceManagement(host, config,
+                        "Device list unavailable: " + error.message.orEmpty().take(300))
+                }
             }
         }
     }
