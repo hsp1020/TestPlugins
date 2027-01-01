@@ -1,9 +1,13 @@
 // 버전 정보: v1.5 (CloudStream pre-release JVM 11 바이트코드 대응)
 import com.android.build.gradle.BaseExtension
 import com.lagradost.cloudstream3.gradle.CloudstreamExtension
+import com.lagradost.cloudstream3.gradle.tasks.CompileDexTask
 import org.gradle.kotlin.dsl.register
+import org.gradle.api.tasks.Exec
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 import org.jetbrains.kotlin.gradle.tasks.KotlinJvmCompile
+import java.io.File
+import java.util.Properties
 
 
 buildscript {
@@ -24,6 +28,7 @@ buildscript {
 
         // 메타데이터 컴파일 에러 해결을 위해 맞춘 Kotlin 2.3.0 유지
         classpath("org.jetbrains.kotlin:kotlin-gradle-plugin:2.3.0")
+        classpath("org.jetbrains.kotlin:compose-compiler-gradle-plugin:2.3.0")
     }
 }
 
@@ -43,11 +48,74 @@ fun Project.android(
     configuration: BaseExtension.() -> Unit
 ) = extensions.getByName<BaseExtension>("android").configuration()
 
+// Compile the shared bridge with its isolated Compose 2.4 compiler. The
+// individual plugin builds stay on Kotlin 2.3; host classes are compile-only.
+val composeHomeModules = setOf("AnilifeProvider", "DaddyLive", "YouTube", "StremioC", "Elevate")
+val composeHomeDir = layout.buildDirectory.dir("compose-home-api")
+val composeHomeApi = composeHomeDir.map { it.file("compile-api.jar") }
+val composeHomeClasses = composeHomeDir.map { it.dir("bridge-classes") }
+val composeHomeJar = composeHomeDir.map { it.file("bridge.jar") }
+val composePluginApi = composeHomeDir.map { it.file("plugin-api.jar") }
+val composeHomeScript = layout.projectDirectory.file(".github/scripts/prepare_compose_home.py")
+val composeHomeSource = layout.projectDirectory.dir("common-home-compose/src/main/kotlin")
+val prepareComposeHomeApi = tasks.register<Exec>("prepareComposeHomeApi") {
+    inputs.file(composeHomeScript)
+    outputs.file(composeHomeApi)
+    // The official prerelease asset can change; the script verifies the
+    // current release digest and caches the derived ABI by SHA.
+    outputs.upToDateWhen { false }
+    commandLine("python3", composeHomeScript.asFile.absolutePath,
+        "--out", composeHomeApi.get().asFile.absolutePath)
+}
+val compileComposeHomeBridge = tasks.register<Exec>("compileComposeHomeBridge") {
+    dependsOn(prepareComposeHomeApi)
+    inputs.file(composeHomeApi)
+    inputs.file(composeHomeScript)
+    inputs.dir(composeHomeSource)
+    outputs.dir(composeHomeClasses)
+    outputs.file(composeHomeJar)
+    outputs.file(composePluginApi)
+    doFirst {
+        val sdk = System.getenv("ANDROID_HOME") ?: System.getenv("ANDROID_SDK_ROOT") ?: run {
+            val props = Properties()
+            val local = rootProject.file("local.properties")
+            if (local.isFile) local.inputStream().use { props.load(it) }
+            props.getProperty("sdk.dir") ?: error("Android SDK path required for Compose bridge")
+        }
+        commandLine("python3", composeHomeScript.asFile.absolutePath,
+            "--compile-bridge",
+            "--out", composeHomeApi.get().asFile.absolutePath,
+            "--bridge-source", composeHomeSource.asFile.absolutePath,
+            "--bridge-classes", composeHomeClasses.get().asFile.absolutePath,
+            "--bridge-jar", composeHomeJar.get().asFile.absolutePath,
+            "--plugin-api", composePluginApi.get().asFile.absolutePath,
+            "--android-jar", File(sdk, "platforms/android-35/android.jar").absolutePath)
+    }
+}
+
 subprojects {
 
     apply(plugin = "com.android.library")
     apply(plugin = "kotlin-android")
     apply(plugin = "com.lagradost.cloudstream3.gradle")
+
+    if (name in composeHomeModules) {
+        // Only Elevate contributes its own @Composable hero callback.
+        if (name == "Elevate") apply(plugin = "org.jetbrains.kotlin.plugin.compose")
+        dependencies {
+            add("compileOnly", files(composePluginApi).builtBy(compileComposeHomeBridge))
+            add("compileOnly", files(composeHomeJar).builtBy(compileComposeHomeBridge))
+        }
+        tasks.withType<KotlinJvmCompile>().configureEach {
+            dependsOn(compileComposeHomeBridge)
+        }
+        // CloudStream's make task dexes Kotlin output, not implementation JARs.
+        // Add only our bridge class directory, never the host API/AAR classes.
+        tasks.named<CompileDexTask>("compileDex") {
+            dependsOn(compileComposeHomeBridge)
+            input.from(composeHomeClasses)
+        }
+    }
 
     cloudstream {
 

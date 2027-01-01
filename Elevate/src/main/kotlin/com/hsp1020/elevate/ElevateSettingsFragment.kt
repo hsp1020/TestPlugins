@@ -67,8 +67,6 @@ internal enum class ElevateFeature(
         "Rearrange the phone Home hero artwork, title, ratings and plot."),
     LIVE_HOME_AUTOPLAY("Home & Library", "Live Home Autoplay",
         "Play live streams directly from Home."),
-    HOME_REPAIR("Home & Library", "Home Poster Refresh",
-        "Repair stale Home cards when switching providers."),
     ORIGINAL_THUMBNAIL_RATIOS("Home & Library", "Original Thumbnail Ratios",
         "Preserve landscape thumbnails in Search and Continue Watching; leave YouTube and portrait posters unchanged."),
     WATCH_HISTORY_SYNC("Home & Library", "Watch History Sync",

@@ -178,6 +178,17 @@ internal class SearchProviderOrderHook(private val app: Application) :
             .minOrNull() ?: Int.MAX_VALUE
     }
 
+    /** Only real installed home providers participate in Compose reordering.
+     * Keep native synthetic entries and the existing JSON/search policy untouched. */
+    internal fun composeRank(name: String): Int? =
+        if (APIHolder.allProviders.any { it.hasMainPage && it.name == name }) rank(name) else null
+
+    internal fun saveComposeOrder(visible: List<String>) {
+        if (!started || visible.distinct().size != visible.size ||
+            visible.any { composeRank(it) == null }) return
+        saveVisible(visible)
+    }
+
     private fun saveVisible(visible: List<String>) {
         val all = (order + APIHolder.allProviders.filter { it.hasMainPage }
             .map { it.name }.sortedBy { it.lowercase() }).distinct().toMutableList()

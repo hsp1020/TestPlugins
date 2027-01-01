@@ -174,7 +174,8 @@ internal fun stremioCurrentDestinationView(
     val id = navigation?.currentDestination?.id ?: return null
     val type = primary.javaClass.name
     if (id == R.id.navigation_home &&
-        type != "com.lagradost.cloudstream3.ui.home.HomeFragment") return null
+        type !in setOf("com.lagradost.cloudstream3.ui.home.HomeFragment",
+            "com.lagradost.cloudstream3.ui.home.HomeFragment2")) return null
     if (id == R.id.navigation_results_phone &&
         type !in setOf(
             "com.lagradost.cloudstream3.ui.result.ResultTrailerPlayer",
@@ -185,6 +186,15 @@ internal fun stremioCurrentDestinationView(
     if (id == R.id.navigation_player &&
         type != "com.lagradost.cloudstream3.ui.player.GeneratorPlayer") return null
     return primary.view
+}
+
+private fun stremioSelectedHomeApi(activity: FragmentActivity): String? {
+    val navHost = activity.supportFragmentManager
+        .findFragmentById(R.id.nav_host_fragment) as? NavHostFragment ?: return null
+    val primary = navHost.childFragmentManager.primaryNavigationFragment ?: return null
+    return if (primary.javaClass.name == "com.lagradost.cloudstream3.ui.home.HomeFragment2")
+        runCatching { com.hsp1020.homecompose.ComposeHomeBridge.currentState(primary)?.activeApi }.getOrNull()
+    else ViewModelProvider(activity)[HomeViewModel::class.java].apiName.value
 }
 
 internal class StremioDetailHandoff(
@@ -1239,7 +1249,7 @@ internal class CatalogBrowserDialog(
             destination.id == R.id.navigation_home &&
                 (suspendedForNavigation || entryId != originEntryId) -> {
                 cancelDestinationCheck()
-                val selected = ViewModelProvider(activity)[HomeViewModel::class.java].apiName.value
+                val selected = stremioSelectedHomeApi(activity)
                 if (selected != null && stremioProviderSnapshot().none {
                         it is StremioC && it.hasMainPage && it.name == selected
                     }) dismiss()
@@ -2032,7 +2042,7 @@ internal class CatalogBrowserDialog(
     }
 
     private fun liveHomeSnapshot(source: CatalogSource): CatalogHomeSnapshot? {
-        if (genre != null) {
+        if (genre != null || activity.findViewById<RecyclerView>(R.id.home_master_recycler) == null) {
             return null
         }
         val type = source.catalog.type ?: return null
@@ -2072,6 +2082,7 @@ internal class CatalogBrowserDialog(
             return
         }
 
+        if (activity.findViewById<RecyclerView>(R.id.home_master_recycler) == null) return
         val model = ViewModelProvider(activity)[HomeViewModel::class.java]
         if (model.apiName.value != source.name || tab.name in model.lock) {
             return

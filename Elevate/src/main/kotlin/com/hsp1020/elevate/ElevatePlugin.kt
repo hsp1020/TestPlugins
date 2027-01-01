@@ -85,7 +85,6 @@ class ElevatePlugin : Plugin() {
     private var enhancedRatings: ElevateEnhancedRatings? = null
     private var sourcePickerPresentation: SourcePickerPresentationHook? = null
     private var episodeProgress: EpisodeProgressHook? = null
-    private var homeRecyclerGuard: HomeRecyclerCacheGuard? = null
     private var liveHomeAutoplay: LiveHomeAutoplayHook? = null
     private var nativeRecyclerGuard: NativeRecyclerListenerGuard? = null
     private var searchProviderOrder: SearchProviderOrderHook? = null
@@ -105,6 +104,8 @@ class ElevatePlugin : Plugin() {
     private var plotTranslation: ElevatePlotTranslationHook? = null
     private var actorTranslation: ElevateTranslation? = null
     private var thumbnailRatios: OriginalThumbnailRatioHook? = null
+    private var composeHome: ElevateComposeHome? = null
+    private var composeHomeFeatures: List<Boolean>? = null
     private var httpResponseGuard: ElevateHttpResponseGuard? = null
     private var nativeEpisodeOverlay: NativeEpisodeOverlayHook? = null
     private var compactPlayerControls: CompactPlayerControls? = null
@@ -505,17 +506,6 @@ class ElevatePlugin : Plugin() {
             artworkHook?.stop()
             artworkHook = null
         }
-        // Original pre-merge behavior: the dedicated poster guard owns its
-        // provider/page observers only while Home Poster Refresh is enabled.
-        // Native scroll-listener cleanup is independent.
-        if (enabled(ElevateFeature.HOME_REPAIR)) {
-            if (homeRecyclerGuard == null) {
-                homeRecyclerGuard = HomeRecyclerCacheGuard(application).also { it.start() }
-            }
-        } else {
-            homeRecyclerGuard?.stop()
-            homeRecyclerGuard = null
-        }
         if (enabled(ElevateFeature.LIVE_HOME_AUTOPLAY)) {
             if (liveHomeAutoplay == null) liveHomeAutoplay = LiveHomeAutoplayHook(application).also { it.start() }
         } else {
@@ -540,6 +530,7 @@ class ElevatePlugin : Plugin() {
             thumbnailRatios?.stop()
             thumbnailRatios = null
         }
+        syncComposeHome(application)
         val showEpisodeProgress = enabled(ElevateFeature.EPISODE_PROGRESS)
         val blurUnwatchedEpisodes = enabled(ElevateFeature.EPISODE_SPOILERS)
         if (showEpisodeProgress || blurUnwatchedEpisodes) {
@@ -640,6 +631,33 @@ class ElevatePlugin : Plugin() {
         }
     }
 
+    private fun syncComposeHome(application: Application) {
+        val originalRatios = enabled(ElevateFeature.ORIGINAL_THUMBNAIL_RATIOS)
+        val liveAutoplay = enabled(ElevateFeature.LIVE_HOME_AUTOPLAY)
+        val providerOrder = searchProviderOrder
+        val phoneLayout = enabled(ElevateFeature.PHONE_HERO_LAYOUT)
+        val ratings = enhancedRatings
+        val selected = listOf(originalRatios, liveAutoplay, providerOrder != null, phoneLayout, ratings != null)
+        if (composeHomeFeatures == selected) return
+        composeHomeFeatures = selected
+        if (selected.none { it }) {
+            runCatching { composeHome?.close() }
+            composeHome = null
+            return
+        }
+        // Keep the existing participant while an independent feature is still enabled.
+        runCatching {
+            val existing = composeHome
+            if (existing != null) existing.update(originalRatios, liveAutoplay, providerOrder, phoneLayout, ratings)
+            else {
+                // Older CloudStream builds do not load the optional Compose adapter.
+                Class.forName("com.lagradost.cloudstream3.ui.home.HomeFragment2", false,
+                    application.classLoader)
+                composeHome = ElevateComposeHome(application, originalRatios, liveAutoplay, providerOrder, phoneLayout, ratings)
+            }
+        }.onFailure { Log.d("Elevate", "Compose home unavailable", it) }
+    }
+
     private fun stopAll() {
         runCatching { playbackConnectionTimeout?.stop() }
         playbackConnectionTimeout = null
@@ -676,8 +694,6 @@ class ElevatePlugin : Plugin() {
         pipSubtitles = null
         episodeProgress?.stop()
         episodeProgress = null
-        homeRecyclerGuard?.stop()
-        homeRecyclerGuard = null
         liveHomeAutoplay?.stop()
         liveHomeAutoplay = null
         nativeRecyclerGuard?.stop()
@@ -715,6 +731,9 @@ class ElevatePlugin : Plugin() {
         libraryPosters = null
         thumbnailRatios?.stop()
         thumbnailRatios = null
+        runCatching { composeHome?.close() }
+        composeHome = null
+        composeHomeFeatures = null
         httpResponseGuard?.stop()
         httpResponseGuard = null
         nativeEpisodeOverlay?.stop()

@@ -744,6 +744,33 @@ internal class ElevateEnhancedRatings(
         return null to candidates(found)
     }
 
+    /** Compose uses the immutable native hero, without recreating a provider response
+     * or making a second metadata request. PMDB cache and in-flight requests are shared. */
+    suspend fun fetchComposeHero(item: com.lagradost.cloudstream4.compose.ImmutableSearchResponse): List<String> {
+        val movie = item.type in setOf(TvType.Movie, TvType.AnimeMovie) ||
+            item.url.contains("/meta/movie/") ||
+            runCatching { JSONObject(item.url).optString("type").equals("movie", true) }.getOrDefault(false)
+        val found = ElevateMediaIdentity.collect(extraSync = item.syncData, urls = listOf(item.url),
+            mediaTypeHint = item.type)
+        val direct = when {
+            found.tmdb != null -> Key("tmdb", found.tmdb, movie)
+            found.imdb != null -> Key("imdb", found.imdb, movie)
+            else -> null
+        }
+        // An immutable TvSeries cannot tell us if its anime IDs originated from
+        // an AnimeLoadResponse wrapper. Do not authorize speculative anime IDs.
+        val verified = if (item.type == TvType.TvSeries)
+            found.copy(mal = null, anilist = null, kitsu = null) else found
+        return try {
+            val target = direct ?: resolveOther(candidates(verified), movie) ?: return emptyList()
+            get(target)
+        } catch (e: CancellationException) { throw e }
+          catch (_: Exception) { emptyList() }
+    }
+
+    fun decorateComposeHero(values: List<String>, size: Float): CharSequence =
+        decorate("\u2063" + values.joinToString("  "), size)
+
     /** UI-only home binding: no changes to native LoadResponses or StremioC. */
     private inner class HomeBinding(val fragment: Fragment, val root: View) {
         private val model = ViewModelProvider(fragment.requireActivity())[HomeViewModel::class.java]
@@ -1072,6 +1099,7 @@ internal class ElevateEnhancedRatings(
     }
 
     private fun attachHome(fragment: Fragment, root: View) {
+        if (root.findViewById<RecyclerView>(com.lagradost.cloudstream3.R.id.home_master_recycler) == null) return
         if (homeBinding?.fragment === fragment && homeBinding?.root === root) {
             homeBinding?.schedule()
         } else {

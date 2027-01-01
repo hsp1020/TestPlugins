@@ -45,6 +45,7 @@ class StremioCPlugin : Plugin() {
     private var isUnloaded = false
     private val ratingUiHandler = Handler(Looper.getMainLooper())
     private var ratingPlotHook: RatingPlotImageHook? = null
+    private var composeHome: StremioComposeHome? = null
     private var activeSettingsDialog: SettingsBottomFragment? = null
     private var activeBrowser: CatalogBrowserDialog? = null
     private val registeredProviders = mutableListOf<StremioC>()
@@ -159,6 +160,15 @@ class StremioCPlugin : Plugin() {
 
         ratingUiHandler.post {
             runCatching { ratingPlotHook?.stop() }
+            runCatching { composeHome?.close() }
+            composeHome = runCatching {
+                // Keep Compose references behind the host availability check on legacy installations.
+                Class.forName("com.lagradost.cloudstream3.ui.home.HomeFragment2", false,
+                    CloudStreamApp::class.java.classLoader)
+                StremioComposeHome(appContext as android.app.Application) { host, target, snapshot ->
+                    openCatalogBrowser(host, target, snapshot)
+                }
+            }.getOrNull()
             ratingPlotHook = resources?.let { pluginResources ->
                 runCatching {
                     RatingPlotImageHook(appContext, pluginResources) { target, snapshot ->
@@ -237,6 +247,8 @@ class StremioCPlugin : Plugin() {
             activeSettingsDialog = null
             runCatching { ratingPlotHook?.stop() }
             ratingPlotHook = null
+            runCatching { composeHome?.close() }
+            composeHome = null
         }
         super.beforeUnload()
     }
@@ -349,6 +361,7 @@ class StremioCPlugin : Plugin() {
                 }
                 val homeChanged = (lastHomeProviderSignature ?: emptyList()) != homeSignature
                 lastHomeProviderSignature = homeSignature
+                runCatching { composeHome?.providersReloaded() }
                 try {
                     MainActivity.afterPluginsLoadedEvent.invoke(homeChanged)
                 } catch (e: Throwable) {

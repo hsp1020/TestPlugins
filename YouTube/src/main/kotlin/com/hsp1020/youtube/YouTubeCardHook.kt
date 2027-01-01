@@ -1044,12 +1044,36 @@ internal class YouTubeCardHook(private val app: Application) : Application.Activ
         scan(activity.supportFragmentManager)
     }
 
+    private var composeRegistration: java.io.Closeable? = null
+
     fun start() {
         app.registerActivityLifecycleCallbacks(this)
         (CommonActivity.activity as? MainActivity)?.let(::use)
+        // New host classes are optional on the legacy XML home.
+        if (composeRegistration == null) {
+            composeRegistration = runCatching {
+                Class.forName("com.lagradost.cloudstream4.compose.ImmutableSearchResponse")
+                YouTubeComposeCards.register(app) { card ->
+                    val activity = host
+                    val nav = activity?.supportFragmentManager
+                        ?.findFragmentById(R.id.nav_host_fragment) as? NavHostFragment
+                    if (activity == null || activity.isFinishing || activity.isDestroyed || nav == null) {
+                        false
+                    } else {
+                        playHomeVideo(card)
+                        true
+                    }
+                }
+            }.onFailure { error ->
+                if (error !is ClassNotFoundException)
+                    android.util.Log.w("HspHomeCompose", "Home registration failed", error)
+            }.getOrNull()
+        }
     }
 
     fun stop() {
+        runCatching { composeRegistration?.close() }
+        composeRegistration = null
         app.unregisterActivityLifecycleCallbacks(this)
         release()
     }

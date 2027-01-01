@@ -293,6 +293,41 @@ internal class FolderCardAdapter(
     }
 }
 
+/** Same manifest, ordering, enabled tabs and folder fetch policy for both home renderers. */
+internal suspend fun loadStremioCollectionRows(
+    prefs: SharedPreferences, selected: StremioC
+): List<Pair<StremioC.Catalog, Pair<List<StremioCollectionFolder>, Int>>> =
+    withContext(Dispatchers.IO) {
+        val manifest = try { selected.browseManifest() }
+            catch (e: CancellationException) { throw e }
+            catch (_: Exception) { null }
+        val key = stremioCatalogKey(selected.mainUrl)
+        migrateStremioCatalogSettings(prefs, selected.mainUrl)
+        val order = prefs.getString("catalog_order_$key", null)?.let { raw ->
+            runCatching {
+                val array = JSONArray(raw)
+                (0 until array.length()).associate { array.getString(it) to it }
+            }.getOrNull()
+        }.orEmpty()
+        val catalogs = manifest?.catalogs.orEmpty().filter { catalog ->
+            if (!catalog.type.equals("collection", true) || !catalog.supportsHome()) return@filter false
+            val tab = "${catalog.id}_${catalog.type}_default"
+            prefs.getBoolean("tab_enabled_${key}_$tab", true) &&
+                prefs.getBoolean("tab_home_${key}_$tab", true)
+        }.sortedBy { order["${it.id}_${it.type}_default"] ?: Int.MAX_VALUE }
+        val semaphore = Semaphore(4)
+        coroutineScope {
+            catalogs.map { catalog -> async {
+                val genre = catalog.homeGenre() ?: if (catalog.requiresExtra("genre"))
+                    catalog.browseGenres().firstOrNull() else null
+                try {
+                    catalog to semaphore.withPermit { selected.browseCollectionFolders(catalog, genre) }
+                } catch (e: CancellationException) { throw e }
+                catch (_: Exception) { catalog to (emptyList<StremioCollectionFolder>() to 0) }
+            } }.awaitAll()
+        }
+    }
+
 /** Inserts folder rows in the native home header or under their configured catalog anchor. */
 internal class StremioCollectionHome(
     private val prefs: SharedPreferences,
@@ -342,36 +377,7 @@ internal class StremioCollectionHome(
         }
         if (job != null) return
         job = scope?.launch {
-            val result = withContext(Dispatchers.IO) {
-                val manifest = try { selected.browseManifest() }
-                    catch (e: CancellationException) { throw e }
-                    catch (_: Exception) { null }
-                val key = stremioCatalogKey(selected.mainUrl)
-                migrateStremioCatalogSettings(prefs, selected.mainUrl)
-                val order = prefs.getString("catalog_order_$key", null)?.let { raw ->
-                    runCatching {
-                        val array = JSONArray(raw)
-                        (0 until array.length()).associate { array.getString(it) to it }
-                    }.getOrNull()
-                }.orEmpty()
-                val catalogs = manifest?.catalogs.orEmpty().filter { catalog ->
-                    if (!catalog.type.equals("collection", true) || !catalog.supportsHome()) return@filter false
-                    val tab = "${catalog.id}_${catalog.type}_default"
-                    prefs.getBoolean("tab_enabled_${key}_$tab", true) &&
-                        prefs.getBoolean("tab_home_${key}_$tab", true)
-                }.sortedBy { order["${it.id}_${it.type}_default"] ?: Int.MAX_VALUE }
-                val semaphore = Semaphore(4)
-                coroutineScope {
-                    catalogs.map { catalog -> async {
-                        val genre = catalog.homeGenre() ?: if (catalog.requiresExtra("genre"))
-                            catalog.browseGenres().firstOrNull() else null
-                        try {
-                            catalog to semaphore.withPermit { selected.browseCollectionFolders(catalog, genre) }
-                        } catch (e: CancellationException) { throw e }
-                        catch (_: Exception) { catalog to (emptyList<StremioCollectionFolder>() to 0) }
-                    } }.awaitAll()
-                }
-            }
+            val result = loadStremioCollectionRows(prefs, selected)
             if (provider === selected) {
                 loaded = result
                 render(activity, selected)

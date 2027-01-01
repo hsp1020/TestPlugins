@@ -150,7 +150,8 @@ internal object ElevateMediaIdentity {
     fun collect(
         response: LoadResponse? = null, episodeData: String? = null,
         extraSync: Map<String, String>? = null, urls: List<String> = emptyList(),
-        episodeFirst: Boolean = false, preserveUnverifiedAnimeIds: Boolean = false
+        episodeFirst: Boolean = false, preserveUnverifiedAnimeIds: Boolean = false,
+        mediaTypeHint: TvType? = null
     ): Ids {
         val ignoreNativeAnimeIds = !preserveUnverifiedAnimeIds && ignoreNativeAnimeIds(response)
         val native = if (response == null) Ids() else Ids(
@@ -175,7 +176,7 @@ internal object ElevateMediaIdentity {
             ids.merge(parseUrl(url))
         }
         val existing = input.merge(fromUrls)
-        val mediaType = when (response?.type) {
+        val mediaType = when (response?.type ?: mediaTypeHint) {
             TvType.Movie, TvType.AnimeMovie -> "movie"
             TvType.TvSeries, TvType.Anime, TvType.OVA -> "tv"
             else -> null

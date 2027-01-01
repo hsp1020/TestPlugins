@@ -3673,6 +3673,12 @@ class YoutubeProvider(
         return response
     }
 
+    /** The new native Home keeps immutable DTOs, not legacy SearchResponse objects.
+     * Its video cards are the same MovieSearchResponse fields used by quickPlaybackPage.
+     */
+    internal fun composeHomeCard(title: String, url: String, poster: String?): SearchResponse =
+        newMovieSearchResponse(title, url, TvType.Movie) { posterUrl = poster }
+
     /** Construct the initial player episode list from the home card, with no HTTP. */
     internal suspend fun quickPlaybackPage(card: SearchResponse): TvSeriesLoadResponse {
         val url = card.url

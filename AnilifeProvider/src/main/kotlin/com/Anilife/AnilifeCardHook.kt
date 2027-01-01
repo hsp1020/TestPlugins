@@ -46,11 +46,25 @@ internal class AnilifeCardHook(private val app: Application) : Application.Activ
             if (f.javaClass.name == HOME) closeAll()
         }
     }
+    private var composeRegistration: java.io.Closeable? = null
+
     fun start() {
         app.registerActivityLifecycleCallbacks(this)
         (CommonActivity.activity as? MainActivity)?.let(::use)
+        // New host classes are optional on the legacy XML home.
+        if (composeRegistration == null) {
+            composeRegistration = runCatching {
+                Class.forName("com.lagradost.cloudstream4.compose.ImmutableSearchResponse")
+                AnilifeComposeCards.register(app)
+            }.onFailure { error ->
+                if (error !is ClassNotFoundException)
+                    android.util.Log.w("HspHomeCompose", "Home registration failed", error)
+            }.getOrNull()
+        }
     }
     fun stop() {
+        runCatching { composeRegistration?.close() }
+        composeRegistration = null
         app.unregisterActivityLifecycleCallbacks(this)
         release()
     }

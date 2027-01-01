@@ -31,6 +31,17 @@ import com.lagradost.cloudstream3.utils.UIHelper.getSpanCount
 import java.lang.ref.WeakReference
 import kotlin.math.roundToInt
 
+/** Native live playback path shared by the XML and Compose card click handlers. */
+internal fun launchLiveHomeCard(card: SearchResponse, beforeNativeLoad: () -> Unit = {}): Boolean {
+    if (card.type != TvType.Live) return false
+    val api = getApiFromNameNull(card.apiName) ?: return false
+    if (PipLibraryNavigation.switchLiveInPip(card)) return true
+    val id = card.url.replace(api.mainUrl, "").replace("/", "").hashCode()
+    beforeNativeLoad()
+    loadSearchResult(card, START_ACTION_LOAD_EP, id)
+    return true
+}
+
 /**
  * Only intercept Home and expanded-catalog live card clicks. Reuse the
  * same native START_ACTION_LOAD_EP route verified in commit 31597b6
@@ -66,15 +77,7 @@ internal class LiveHomeAutoplayHook(private val app: Application) :
                 original(event)
                 return
             }
-            val api = getApiFromNameNull(card.apiName)
-            if (api == null) {
-                original(event)
-                return
-            }
-            if (PipLibraryNavigation.switchLiveInPip(card)) return
-            // Keep native auto-start for normal (non-PiP) live playback.
-            val id = card.url.replace(api.mainUrl, "").replace("/", "").hashCode()
-            loadSearchResult(card, START_ACTION_LOAD_EP, id)
+            if (!launchLiveHomeCard(card)) original(event)
         }
     }
 
@@ -238,23 +241,18 @@ internal class LiveHomeAutoplayHook(private val app: Application) :
             if (currentPosition == RecyclerView.NO_POSITION) return@OnClickListener
             val current = (recycler.adapter as? SearchAdapter)
                 ?.getItemOrNull(currentPosition) as? SearchResponse ?: return@OnClickListener
-            val api = if (enabled && current.type == TvType.Live) {
-                getApiFromNameNull(current.apiName)
-            } else null
-            if (api == null) {
+            val launched = enabled && launchLiveHomeCard(current) {
+                if (Globals.isLayout(Globals.PHONE)) {
+                    returningPopup = (recycler as? AutofitRecyclerView)?.let { WeakReference(it) }
+                }
+            }
+            if (!launched) {
                 // During adapter changes or while switching OFF, retain native
                 // navigation instead of swallowing a card click.
                 handleSearchClickCallback(
                     SearchClickCallback(SEARCH_ACTION_LOAD, clicked, currentPosition, current)
                 )
-                return@OnClickListener
             }
-            if (PipLibraryNavigation.switchLiveInPip(current)) return@OnClickListener
-            val id = current.url.replace(api.mainUrl, "").replace("/", "").hashCode()
-            if (Globals.isLayout(Globals.PHONE)) {
-                returningPopup = (recycler as? AutofitRecyclerView)?.let { WeakReference(it) }
-            }
-            loadSearchResult(current, START_ACTION_LOAD_EP, id)
             // HomeFragment.onDestroyView() performs its native ownHide().
         }
         view.setOnClickListener(click)

@@ -16,7 +16,7 @@ import com.lagradost.cloudstream3.MainActivity
 import com.lagradost.cloudstream3.R
 
 /**
- * Release stale *native* listeners created by CloudStream's repeated Home and
+ * Release stale *native* listeners created by CloudStream's repeated
  * player episode overlay binds. This only removes older instances from the
  * same native call site, leaving the newest callback and every other listener
  * untouched. Uses the public removeOnScrollListener API for removal.
@@ -88,31 +88,15 @@ internal class NativeRecyclerListenerGuard(private val application: Application)
 
     private inner class Watch(private val fragment: Fragment, val root: View) {
         private val tree = root.viewTreeObserver
-        private val home = fragment.javaClass.name ==
-            "com.lagradost.cloudstream3.ui.home.HomeFragment"
-        private val player = fragment.javaClass.name ==
-            "com.lagradost.cloudstream3.ui.player.GeneratorPlayer"
         private var queued = false
         private val observer = ViewTreeObserver.OnGlobalLayoutListener { schedule() }
         private val work = Runnable {
             queued = false
             if (!fragment.isAdded || fragment.view !== root) return@Runnable
-            if (home) {
-                val master = root.findViewById<RecyclerView>(R.id.home_master_recycler)
-                    ?: return@Runnable
-                for (i in 0 until master.childCount) {
-                    val child = master.getChildAt(i)
-                        .findViewById<RecyclerView>(R.id.home_child_recyclerview) ?: continue
-                    prune(child,
-                        "com.lagradost.cloudstream3.ui.home.ParentItemAdapter" + "$",
-                        "onBindContent")
-                }
-            } else if (player) {
-                root.findViewById<RecyclerView>(R.id.player_episode_list)?.let {
-                    prune(it,
-                        "com.lagradost.cloudstream3.ui.player.GeneratorPlayer" + "$",
-                        "showEpisodesOverlay")
-                }
+            root.findViewById<RecyclerView>(R.id.player_episode_list)?.let {
+                prune(it,
+                    "com.lagradost.cloudstream3.ui.player.GeneratorPlayer" + "$",
+                    "showEpisodesOverlay")
             }
         }
 
@@ -145,9 +129,7 @@ internal class NativeRecyclerListenerGuard(private val application: Application)
     }
 
     private fun attach(fragment: Fragment, view: View) {
-        val name = fragment.javaClass.name
-        if (name != "com.lagradost.cloudstream3.ui.home.HomeFragment" &&
-            name != "com.lagradost.cloudstream3.ui.player.GeneratorPlayer") return
+        if (fragment.javaClass.name != "com.lagradost.cloudstream3.ui.player.GeneratorPlayer") return
         val old = screens[fragment]
         if (old?.root === view) return
         old?.stop()

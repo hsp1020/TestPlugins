@@ -1,0 +1,59 @@
+package com.hsp1020.youtube
+
+import android.app.Application
+import com.hsp1020.homecompose.ComposeHomeBridge
+import com.lagradost.cloudstream3.APIHolder
+import com.lagradost.cloudstream3.SearchResponse
+import com.lagradost.cloudstream4.compose.ImmutableSearchResponse
+import com.lagradost.cloudstream4.compose.SearchResponseOperation
+import java.io.Closeable
+
+@OptIn(kotlin.uuid.ExperimentalUuidApi::class)
+internal object YouTubeComposeCards {
+    private val title = mapOf("titleLines" to 4)
+    private val short = mapOf("horizontal" to false, "aspectRatio" to 9f / 16f, "titleLines" to 4)
+    private val video = mapOf("horizontal" to true, "aspectRatio" to 16f / 9f, "titleLines" to 4)
+
+    fun register(app: Application, play: (SearchResponse) -> Boolean): Closeable =
+        ComposeHomeBridge.register(
+            application = app,
+            owner = "YouTube",
+            presentationWithContext = { card, role ->
+                when {
+                    card.apiName != "YouTube" || role !in setOf("home", "expanded") -> null
+                    card.url.contains("/shorts/") -> short
+                    card.url.contains("/watch?v=") -> video
+                    else -> title
+                }
+            },
+            rowIntercept = intercept@{ result, clickedRow ->
+                if (result.operation != SearchResponseOperation.Open) return@intercept false
+                val card = result.response
+                val shorts = card.url.contains("/shorts/")
+                if (card.apiName != "YouTube" ||
+                    (!shorts && !card.url.contains("/watch?v=")) ||
+                    card.url.contains("list=")) return@intercept false
+
+                // Only actual native catalog rows, including their expanded sheet. Leave
+                // hero/continue-watching/search and browser/metadata actions native.
+                val row = clickedRow ?: return@intercept false
+                val position = row.items.indexOfFirst { it.uuid == card.uuid }
+                if (position < 0) return@intercept false
+                if (YoutubeUtils.extractYoutubeId(card.url) == null) return@intercept false
+                val api = APIHolder.getApiFromNameNull("YouTube") as? YoutubeProvider
+                    ?: return@intercept false
+                fun asCard(item: ImmutableSearchResponse): SearchResponse =
+                    api.composeHomeCard(item.name, item.url, item.posterUrl)
+
+                // Preserve the exact XML Home click queue cap and clicked-row order.
+                if (shorts && card.url.contains("ctx=home")) {
+                    val selected = row.items.asSequence()
+                        .drop((position - 199).coerceAtLeast(0))
+                        .filter { it.apiName == "YouTube" && it.url.contains("/shorts/") }
+                        .take(200).map(::asCard).toList()
+                    YoutubeProvider.rememberVisibleHomeShorts(card.url, selected)
+                }
+                play(asCard(card))
+            },
+        )
+}
