@@ -173,6 +173,14 @@ class SyncSettingsFragment : DialogFragment() {
             alpha = 0.78f
         }
 
+    // The custom column starts at 20dp while the native alert title starts at
+    // 24dp. Match only the introductory/status text to the title's start edge.
+    private fun dialogIntro(context: Context, value: String, top: Int = 0, bottom: Int = 0): TextView =
+        secondary(context, value).apply {
+            val inset = dp(context, 24) - dp(context, 20)
+            setPaddingRelative(inset, dp(context, top), inset, dp(context, bottom))
+        }
+
     private fun scroll(context: Context, body: View): ScrollView =
         ScrollView(context).apply {
             isFillViewport = false
@@ -209,10 +217,7 @@ class SyncSettingsFragment : DialogFragment() {
         val config = SyncConfiguration(context)
         val body = column(context)
 
-        val status = secondary(context, "").apply {
-            text = statusText(config)
-            setPadding(dp(context, 12), dp(context, 4), dp(context, 12), dp(context, 12))
-        }
+        val status = dialogIntro(context, statusText(config), top = 4, bottom = 12)
         statusLabel = status
         body.addView(status)
 
@@ -546,7 +551,7 @@ class SyncSettingsFragment : DialogFragment() {
         val expectedDevice = config.preferences.getString("device_id", null)
         val builder = AlertDialog.Builder(host).setTitle("Manage devices")
         val body = column(host)
-        body.addView(secondary(host, message))
+        body.addView(dialogIntro(host, message))
         val picker = builder.setView(scroll(host, body))
             .setNegativeButton("Close", null).create()
         val hasLocalSession = config.active() || listOf(
@@ -604,7 +609,7 @@ class SyncSettingsFragment : DialogFragment() {
                         registered = false, revoked = selfRevoked))
                 val builder = AlertDialog.Builder(host).setTitle("Manage devices")
                 val body = column(host)
-                body.addView(secondary(host,
+                body.addView(dialogIntro(host,
                     "Last data upload, not live presence. Disconnection stops updated " +
                     "SyncCS clients; it does not revoke GitHub authorization or erase device data."))
                 val picker = builder.setView(scroll(host, body))
