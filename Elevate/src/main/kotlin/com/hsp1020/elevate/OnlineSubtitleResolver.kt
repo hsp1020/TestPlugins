@@ -133,16 +133,24 @@ internal object OnlineSubtitleResolver {
             pending.getOrPut(key) {
                 SearchFlight(scope.async(start=CoroutineStart.LAZY) {
                     try {
+                        val started = android.os.SystemClock.elapsedRealtime()
                         val responses = supervisorScope {
                             providers.map { provider -> async {
-                                try { searchProvider(provider,query) to true }
+                                val providerStart = android.os.SystemClock.elapsedRealtime()
+                                val (rows, success) = try { searchProvider(provider,query) to true }
                                 catch (e: CancellationException) { throw e }
                                 catch (e: Exception) {
                                     log("SEARCH_ERROR","provider=${provider.idPrefix} type=${e.javaClass.simpleName}")
                                     emptyList<Candidate>() to false
                                 }
+                                Triple(rows, success, android.os.SystemClock.elapsedRealtime() - providerStart)
                             } }.awaitAll()
                         }
+                        // Single summary per real search flight, not per retry, title or account.
+                        android.util.Log.i("ElevateOnlineSubs", "SEARCH_DONE elapsedMs=${android.os.SystemClock.elapsedRealtime() - started} " +
+                            providers.zip(responses).joinToString(" ") { (provider, response) ->
+                                "${provider.idPrefix}=${response.third}ms/${response.first.size}/ok=${response.second}"
+                            })
                         val result = responses.flatMap { it.first }
                             .distinctBy { listOf(it.provider,it.data,it.lang,it.season,it.episode) }
                             .map { row -> query.scope?.let { row.copy(scopeId=it.id,localEpisode=it.episode) } ?: row }

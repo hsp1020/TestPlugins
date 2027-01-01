@@ -129,6 +129,7 @@ internal class RememberSubtitleSession(private val scope: CoroutineScope) {
     private val attempted = mutableSetOf<String>()
     private var source: String? = null
     private var confirmed: Pair<String?, String?>? = null
+    private var waitingLogged = false
 
     private fun sourceKey(player: GeneratorPlayer) = ElevateHostAccess.currentLink(player)?.first?.let {
         PlaybackSourceMemory.digest(it.url + "\u0000" + it.name)
@@ -147,7 +148,7 @@ internal class RememberSubtitleSession(private val scope: CoroutineScope) {
     private fun reset(next: Target?) {
         read?.cancel(); read = null
         target = next; loaded = false; preference = null; sameEpisode = false
-        explicit = false; pending = null; requestedOff = false; restoring = null; prior = null; attempted.clear(); source = null; confirmed = null
+        explicit = false; pending = null; requestedOff = false; restoring = null; prior = null; attempted.clear(); source = null; confirmed = null; waitingLogged = false
     }
 
     fun clear() = reset(null)
@@ -214,7 +215,7 @@ internal class RememberSubtitleSession(private val scope: CoroutineScope) {
         if (source != null && nextSource != null && source != nextSource) {
             if (restoring != null || explicit) SubtitleLanguageNormalizer.restoreAutomatic(player)
             explicit = false; pending = null; requestedOff = false
-            restoring = null; prior = null; attempted.clear(); confirmed = null
+            restoring = null; prior = null; attempted.clear(); confirmed = null; waitingLogged = false
         }
         if (nextSource != null) source = nextSource
         if (explicit || restoring != null) return
@@ -234,6 +235,7 @@ internal class RememberSubtitleSession(private val scope: CoroutineScope) {
                     readPreference(PlaybackSubtitleMemory.SERIES_KIND, k.seriesKey) else null
                 if (target != next || key(player, vm) != next || explicit) return@launch
                 preference = ep ?: series; sameEpisode = ep != null; loaded = true
+                android.util.Log.i("ElevateSubtitleMemory", "READ episode=${k.episode} episodeType=${ep?.type} seriesType=${series?.type}")
                 runCatching {
                     if (preference == null) confirm(player, vm)
                     consider(player, vm, restore)
@@ -247,10 +249,17 @@ internal class RememberSubtitleSession(private val scope: CoroutineScope) {
             (ElevateHostAccess.subtitleDialog?.get(player) as? android.app.Dialog)?.isShowing == true) return
         val ctx = player.context ?: return
         val off = saved.type == "off"
-        val chosen = if (off) null else (PlaybackSubtitleMemory.choose(saved, sameEpisode,
+        val chosen = if (off) null else PlaybackSubtitleMemory.choose(saved, sameEpisode,
             vm.state.subtitles.filter { it.url !in attempted }.mapNotNull { sub ->
                 PlaybackSubtitleMemory.identity(ctx, player, sub)?.let { sub to it }
-            }) ?: return)
+            }.distinctBy { (sub, row) -> sub.url to row })
+        if (!off && chosen == null) {
+            if (!waitingLogged) {
+                waitingLogged = true
+                android.util.Log.i("ElevateSubtitleMemory", "WAIT episode=${next.key.episode} type=${saved.type} sameEpisode=$sameEpisode candidates=${vm.state.subtitles.size}")
+            }
+            return
+        }
         val url = chosen?.url ?: "off"
         if (!attempted.add(url)) return
         prior = player.player.getCurrentPreferredSubtitle()

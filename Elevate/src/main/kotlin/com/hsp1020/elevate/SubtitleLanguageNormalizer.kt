@@ -1055,6 +1055,7 @@ internal class SubtitleLanguageNormalizer(private val application: Application,
             if (f is GeneratorPlayer && f === fragment) model?.let {
                 syncNativeSubtitleLanguage(f,it.state.instance)
                 syncOnlineSubtitles()
+                onlineReadyEvents?.trySend(Unit)
                 scheduleOnlineSelection(it, f)
             } else watch(f)
         }
@@ -1105,6 +1106,8 @@ internal class SubtitleLanguageNormalizer(private val application: Application,
         ElevatePlayerCallbacks.hostOf(candidate)?.let { playerHost ->
             runCatching { lateSelectionCallbacks.bind(playerHost) { delegate, method, args ->
                 val result = ElevatePlayerCallbacks.forward(delegate, method, args)
+                if ((method.name == "playerUpdated" || method.name == "playerStatusChanged") &&
+                    fragment === candidate && model === vm) onlineReadyEvents?.trySend(Unit)
                 if (method.name == "playerUpdated") {
                     val attached = args?.getOrNull(0)
                     if (attached == null) readyMedia = null
@@ -1128,6 +1131,7 @@ internal class SubtitleLanguageNormalizer(private val application: Application,
                 restoreAutomatic(candidate, event.instance)
                 syncNativeSubtitleLanguage(candidate,event.instance)
                 normalize(vm)
+                onlineReadyEvents?.trySend(Unit)
             }
         }
         val owner = candidate.viewLifecycleOwner.isolatedElevateOwner()
@@ -1137,6 +1141,7 @@ internal class SubtitleLanguageNormalizer(private val application: Application,
                 syncNativeSubtitleLanguage(candidate,event.instance)
                 syncAnissia()
                 syncOnlineSubtitles()
+                onlineReadyEvents?.trySend(Unit)
                 if (event.value is Resource.Success) {
                     restoreOfflineLocalPack(vm, candidate)
                     scheduleOnlineSelection(vm, candidate)
@@ -1175,6 +1180,8 @@ internal class SubtitleLanguageNormalizer(private val application: Application,
         cancelAnissia()
         onlineLookup?.cancel()
         onlineLookup = null
+        onlineReadyEvents?.close()
+        onlineReadyEvents = null
         onlineInstance = null
         localPackRestore?.cancel()
         localPackRestore = null
@@ -1344,6 +1351,9 @@ internal class SubtitleLanguageNormalizer(private val application: Application,
     }
 
     private var onlineLookup: Job? = null
+    // The existing player/status and loading callbacks signal readiness only.
+    // No subtitle polling or new event subscription while video links load.
+    private var onlineReadyEvents: Channel<Unit>? = null
     private var failedOnlineInstance = -1
     private val failedOnline = hashSetOf<String>()
     private var onlineInstance: Pair<Int,String>? = null
@@ -1354,6 +1364,7 @@ internal class SubtitleLanguageNormalizer(private val application: Application,
         val language=preferredSubtitleLanguage(application).trim().replace('_','-')
         if (!OnlineSubtitleResolver.enabled(application)) {
             onlineLookup?.cancel(); onlineLookup=null; onlineInstance=null
+            onlineReadyEvents?.close(); onlineReadyEvents=null
             ElevateSubtitleCacheHook.pruneOnline(application,false)
             if (!commonSelectionEnabled()) releaseLateGuard(f)
             vm.modifyState {
@@ -1370,6 +1381,9 @@ internal class SubtitleLanguageNormalizer(private val application: Application,
         val signature=language+"|"+key+"|"+media.english+"|"+media.ids.imdb+"|"+media.ids.tmdb
         if (onlineInstance==(instance to signature)) return
         onlineLookup?.cancel()
+        onlineReadyEvents?.close()
+        val readyEvents = Channel<Unit>(Channel.CONFLATED)
+        onlineReadyEvents = readyEvents
         onlineInstance=instance to signature
         onlineLookup=f.viewLifecycleOwner.lifecycleScope.launch {
             try {
@@ -1399,18 +1413,32 @@ internal class SubtitleLanguageNormalizer(private val application: Application,
                         OnlineSubtitleResolver.search(media.resolvedQuery(language,year))
                     else emptyList()
                 }
-                // Search overlaps video startup, but don't suppress native initial track selection.
-                while(current() && (vm.state.loading !is Resource.Success ||
-                    f.playerView?.player?.playbackState != androidx.media3.common.Player.STATE_READY)) {
-                    if(vm.state.loading is Resource.Failure) { found.cancel(); return@launch }
-                    delay(250)
+                // A remembered video can already be playing while other links
+                // are still being discovered. Publish online rows as soon as
+                // the current player's initial native selection has completed;
+                // wait only on existing lifecycle/state events, not full links.
+                suspend fun awaitReady(): Boolean {
+                    while (current()) {
+                        if (f.playerView?.player?.playbackState == androidx.media3.common.Player.STATE_READY)
+                            return true
+                        if (vm.state.loading is Resource.Failure) return false
+                        readyEvents.receive()
+                    }
+                    return false
                 }
-                if(!current()) { found.cancel(); return@launch }
+                if (!awaitReady()) { found.cancel(); return@launch }
                 publish(restored)
                 val searched=found.await()
-                if(current()) publish(OnlineSubtitleResolver.register(application,key,searched))
+                // A same-episode source switch can replace the ready player
+                // while the search is running. Recheck before publishing.
+                if (searched.isNotEmpty() && awaitReady())
+                    publish(OnlineSubtitleResolver.register(application,key,searched))
             } catch(e: CancellationException) { throw e }
             catch(e: Exception) { Unit }
+            finally {
+                if (onlineReadyEvents === readyEvents) onlineReadyEvents = null
+                readyEvents.close()
+            }
         }
     }
 

@@ -142,8 +142,17 @@ internal class ElevateSubtitleController(
     private var fragment: GeneratorPlayer? = null
     private var model: PlayerGeneratorViewModel? = null
     private var focusTree: ViewTreeObserver? = null
-    private val focusListener = ViewTreeObserver.OnWindowFocusChangeListener {
-        fragment?.view?.post { inspectDialogs() }
+    private val focusListener = ViewTreeObserver.OnWindowFocusChangeListener { hasFocus ->
+        val target = fragment ?: return@OnWindowFocusChangeListener
+        target.view?.post {
+            if (fragment !== target) return@post
+            inspectDialogs()
+            // Cached aliases may arrive while a dialog owns focus. Reuse the
+            // existing window callback after the explicit picker choice has
+            // been reconciled, rather than waiting for another track event.
+            if (hasFocus && target.view?.hasWindowFocus() == true)
+                model?.let { considerRemembered(target, it) }
+        }
     }
     private var lastInstance = -1
 
@@ -181,7 +190,8 @@ internal class ElevateSubtitleController(
     }
 
     fun considerRemembered(target: GeneratorPlayer, vm: PlayerGeneratorViewModel) {
-        if (fragment !== target || model !== vm || sortedDialog?.isShowing == true) return
+        if (fragment !== target || model !== vm || sortedDialog?.isShowing == true ||
+            runCatching { (dialogField?.get(target) as? Dialog)?.isShowing }.getOrNull() == true) return
         runCatching { remembered.consider(target, vm) { sub ->
             val instance = vm.state.instance
             val prior = target.player.getCurrentPreferredSubtitle()
@@ -2436,6 +2446,13 @@ internal class ElevateSubtitleController(
                 }
                 if (sortedDialog === dialog) sortedDialog = null
                 rememberConfirmed()
+                // This is the existing picker-detach callback. Defer once onto
+                // the same view queue so native dismissal and explicit choice
+                // reconciliation finish before a remembered candidate applies.
+                target.view?.post {
+                    if (fragment === target && model?.state?.instance == popupInstance)
+                        model?.let { considerRemembered(target, it) }
+                }
             }
         })
 
