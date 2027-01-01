@@ -22,11 +22,22 @@ internal object ElevateMetadataDiskCache {
     private val limits = mapOf("manifest" to 100, "meta" to 200,
         "tmdb_detail" to 700, "tmdb_season" to 300, "tmdb_logo" to 200,
         "anime_mapping" to 5000, "tmdb_imdb" to 5000, "imdb_tmdb" to 5000,
-        "tmdb_find_missing" to 1000, "kitsuapi" to 1000, "plot_translation" to 1200, "anissia_title" to 300, "story_recap" to 100, "full_summary" to 100, "subtitle_sync" to 300)
+        "tmdb_find_missing" to 1000, "kitsuapi" to 1000, "plot_translation" to 1200, "anissia_title" to 300, "story_recap" to 100, "full_summary" to 100, "subtitle_sync" to 300, ManualSubtitleSync.KIND to 300)
     private val quotaScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var quotaRunning = false
     private val changedDuringQuota = HashSet<File>()
     private var quotaChecked = false
+    // Lazily checked once per process; true may remain after the last Reset,
+    // which is harmless and avoids a directory scan on every subtitle selection.
+    @Volatile private var manualEntries: Boolean? = null
+
+    suspend fun mayHaveManualSync(): Boolean = manualEntries ?: withContext(Dispatchers.IO) {
+        manualEntries ?: synchronized(lock) {
+            manualEntries ?: (directory()?.list { _, name ->
+                name.startsWith(ManualSubtitleSync.KIND + "_") && name.endsWith(".gz")
+            }?.isNotEmpty() == true).also { manualEntries = it }
+        }
+    }
     private var writesSinceQuota = 0
     private var lastQuotaCheckMs = 0L
     private const val QUOTA_CHECK_WRITES = 16
@@ -92,6 +103,7 @@ internal object ElevateMetadataDiskCache {
                     val destination = file(dir, kind, key)
                     val renamed = temp.renameTo(destination)
                     if (renamed) {
+                        if (kind == ManualSubtitleSync.KIND) manualEntries = true
                         // On-demand summaries have their own bounded categories.
                         if (kind == "story_recap" || kind == "full_summary") trimSummaries(dir, kind, destination)
                         if (quotaRunning) changedDuringQuota.add(destination)
@@ -111,6 +123,16 @@ internal object ElevateMetadataDiskCache {
                 temp.delete()
             }
         }
+    }
+
+    suspend fun delete(kind: String, key: String) = withContext(Dispatchers.IO) {
+        val dir = directory()?.takeIf { it.isDirectory } ?: return@withContext
+        synchronized(lock) {
+            val destination = file(dir, kind, key)
+            if (quotaRunning) changedDuringQuota.add(destination)
+            destination.delete()
+        }
+        Unit
     }
 
     private fun trimSummaries(dir: File, kind: String, keep: File) {

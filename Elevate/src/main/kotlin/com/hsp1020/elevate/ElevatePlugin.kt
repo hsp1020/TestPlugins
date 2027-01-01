@@ -1155,6 +1155,7 @@ internal class NativeEpisodeOverlayHook(
             }
             if (!standardOverlay) return@Runnable
             if (!showing) {
+                if (overlayWasShown) playerPanel?.onClosed()
                 overlayWasShown = false
                 return@Runnable
             }

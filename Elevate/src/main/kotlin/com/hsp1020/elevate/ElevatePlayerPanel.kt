@@ -623,6 +623,17 @@ internal class ElevatePlayerPanel(
     }
     private var inSync = false
     private var offsetBeforeSync = 0L
+    private var manualSyncEdit: ElevateSubtitleController.ManualEdit? = null
+
+    private fun finishManualSync() {
+        val edit = manualSyncEdit ?: return
+        manualSyncEdit = null
+        ElevateSubtitleHook.active()?.rememberManualEdit(fragment, edit)
+    }
+
+    fun onClosed() {
+        if (inSync) finishManualSync()
+    }
     private fun arrow(reverse: Boolean) = ImageView(ctx).apply {
         setImageResource(R.drawable.ic_baseline_arrow_back_ios_24)
         imageTintList = ColorStateList.valueOf(textColor)
@@ -815,6 +826,7 @@ internal class ElevatePlayerPanel(
             val amount = s?.toString()?.toLongOrNull() ?: return
             val manual = amount - displayedAuto
             if (!writingSyncOffset && fragment.player.getSubtitleOffset() != manual) {
+                ElevateSubtitleHook.active()?.noteManualEdit(fragment, manualSyncEdit)
                 fragment.player.setSubtitleOffset(manual)
                 ElevateSubtitleHook.active()?.refreshAppearance()
                 refreshNativeSubtitleOutput()
@@ -911,12 +923,17 @@ internal class ElevatePlayerPanel(
         (nativeSync.findViewById<View>(R.id.reset_btt)?.parent as? LinearLayout)
             ?.gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
         nativeSync.findViewById<View>(R.id.reset_btt)?.setOnClickListener {
+            ElevateSubtitleHook.active()?.noteManualEdit(fragment, manualSyncEdit)
             updateDisplayedOffset(force = true)
             offsetInput.setText(displayedAuto.toString())
         }
         nativeSync.findViewById<View>(R.id.cancel_btt)?.setOnClickListener {
-            if (fragment.player.getSubtitleOffset() != offsetBeforeSync) {
-                fragment.player.setSubtitleOffset(offsetBeforeSync)
+            val edit = manualSyncEdit
+            manualSyncEdit = null
+            val before = if (edit == null) offsetBeforeSync
+                else ElevateSubtitleHook.active()?.cancelManualEdit(fragment, edit)
+            if (before != null && fragment.player.getSubtitleOffset() != before) {
+                fragment.player.setSubtitleOffset(before)
                 ElevateSubtitleHook.active()?.refreshAppearance()
                 refreshNativeSubtitleOutput()
             }
@@ -1186,7 +1203,12 @@ internal class ElevatePlayerPanel(
     private fun bindRefreshListener() {
         ElevateSubtitleHook.active()?.setPanelListener { target, url ->
             if (target === fragment && tab == Tab.SUBTITLES && !summaryShowing) {
-                if (inSync) updateSyncCues() else {
+                if (inSync) {
+                    // Native edits already update the field synchronously.
+                    // A restored offset may change without a new auto-fit.
+                    if (offsetInput.text.toString().toLongOrNull() != null) updateDisplayedOffset(force = true)
+                    updateSyncCues()
+                } else {
                     // Animate only the holder attached to the visible right column.
                     rebindVisibleRefreshButton(url)
                     if (!subtitleOptions.isAttachedToWindow) scheduleRefreshRebind(url)
@@ -1209,6 +1231,7 @@ internal class ElevatePlayerPanel(
     }
 
     fun detach() {
+        finishManualSync()
         restoreNativeSpeedup?.invoke()
         restoreNativeSpeedup = null
         ElevateJavaAllocationProfile.traceHook("ElevatePlayerPanel", "DETACH", fragment.activity, fragment)
@@ -1286,6 +1309,7 @@ internal class ElevatePlayerPanel(
 
     private fun showTabContents() {
         if (summaryShowing) return
+        if (inSync) finishManualSync()
         cancelSyncCueRetry()
         stopSyncPosition()
         inSync = false
@@ -1764,6 +1788,7 @@ internal class ElevatePlayerPanel(
 
     private fun showSync() {
         if (summaryShowing) return
+        if (inSync) finishManualSync()
         cancelSyncCueRetry()
         stopSyncPosition()
         bindRefreshListener()
@@ -1780,6 +1805,7 @@ internal class ElevatePlayerPanel(
         subtitleTools.visibility = View.GONE
         updateSyncHeader(true)
         offsetBeforeSync = fragment.player.getSubtitleOffset()
+        manualSyncEdit = ElevateSubtitleHook.active()?.beginManualEdit(fragment)
         ElevateSubtitleHook.active()?.prepareSync()
         panelContent(nativeSync)
         updateDisplayedOffset(force = true)

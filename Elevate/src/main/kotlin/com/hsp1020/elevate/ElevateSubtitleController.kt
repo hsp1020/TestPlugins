@@ -24,6 +24,8 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import com.lagradost.cloudstream3.ui.player.ExtractorUri
 import com.lagradost.cloudstream3.ui.result.ResultEpisode
 import com.lagradost.cloudstream3.Score
@@ -349,6 +351,190 @@ internal class ElevateSubtitleController(
     private var corrected: ElevateSubtitleLoader.Prepared? = null
     private var correctedFit: AutomaticSubtitleSync.Fit? = null
 
+    // Main-thread selection state. Only an explicit user edit can write the
+    // persistent manual entry; the automatic alignment never writes it.
+    internal class ManualEdit internal constructor(internal val epoch: Long, internal val url: String,
+                                                  internal var baseline: Long, internal val priorEdited: Boolean) {
+        internal var dirty = false
+    }
+    private var activeManualEdit: ManualEdit? = null
+    private var manualEpoch = 0L
+    private var manualRevision = 0L
+    private var manualEdited = false
+    private var manualKey: String? = null
+    private var manualKeyKnown = false
+    private var manualRaw: ElevateSubtitleLoader.Prepared? = null
+    private var manualRestored: ManualSubtitleSync.Saved? = null
+    private var manualRestoreRevision = -1L
+    private var manualOwnedOffset: Long? = null
+    private var manualReference: String? = null
+    private val manualIo = Mutex()
+
+    private fun resetManualSelection(clearOffset: Boolean = true) {
+        val target = fragment
+        if (clearOffset && autoEnabled && target != null && manualOwnedOffset != null) {
+            runCatching {
+                if (target.player.getSubtitleOffset() == manualOwnedOffset) target.player.setSubtitleOffset(0L)
+            }
+        }
+        manualEpoch++
+        manualRevision++
+        manualEdited = false
+        activeManualEdit = null
+        manualKey = null
+        manualKeyKnown = false
+        manualRaw = null
+        manualRestored = null
+        manualRestoreRevision = -1L
+        manualOwnedOffset = null
+        manualReference = null
+    }
+
+    private suspend fun manualFingerprint(raw: ElevateSubtitleLoader.Prepared): String? =
+        kotlinx.coroutines.withContext(Dispatchers.Default) {
+            ManualSubtitleSync.key(raw.cues.size) { i ->
+                val cue = raw.cues[i]
+                Triple(cue.startTimeMs, cue.endTimeMs, cue.cues.mapNotNull { it.text?.toString() })
+            }
+        }
+
+    private fun manualSelectionMatches(target: GeneratorPlayer, epoch: Long, url: String): Boolean =
+        autoEnabled && fragment === target && manualEpoch == epoch && !mirrorTransition &&
+            model?.state?.instance == lastInstance && selected(target) == url &&
+            target.player.getCurrentPreferredSubtitle()?.url == url
+
+    fun beginManualEdit(target: GeneratorPlayer): ManualEdit? {
+        if (!autoEnabled || fragment !== target || mirrorTransition) return null
+        val sub = target.player.getCurrentPreferredSubtitle() ?: return null
+        // Native embedded renderer queues may contain only a partial track.
+        // Do not fingerprint or persist a numeric embedded-track id.
+        if (sub.origin == SubtitleOrigin.EMBEDDED_IN_VIDEO) return null
+        if (!manualSelectionMatches(target, manualEpoch, sub.url)) return null
+        return ManualEdit(manualEpoch, sub.url, target.player.getSubtitleOffset(), manualEdited)
+            .also { activeManualEdit = it }
+    }
+
+    fun noteManualEdit(target: GeneratorPlayer, edit: ManualEdit?) {
+        if (edit == null || activeManualEdit !== edit ||
+            !manualSelectionMatches(target, edit.epoch, edit.url)) return
+        if (!edit.dirty) {
+            edit.dirty = true
+            manualEdited = true
+            manualRevision++
+        }
+    }
+
+    fun cancelManualEdit(target: GeneratorPlayer, edit: ManualEdit?): Long? {
+        if (edit == null || activeManualEdit !== edit ||
+            !manualSelectionMatches(target, edit.epoch, edit.url)) return null
+        activeManualEdit = null
+        if (edit.dirty) {
+            manualEdited = edit.priorEdited
+            manualRevision++
+            if (!manualEdited && manualRestored != null) manualRestoreRevision = manualRevision
+        }
+        if (!manualEdited && manualRestored != null) resumeManualAlignment(target, edit.epoch, edit.url)
+        return edit.baseline
+    }
+
+    private fun resumeManualAlignment(target: GeneratorPlayer, epoch: Long, url: String) {
+        // The existing Cancel/Reset code changes the offset immediately after
+        // this call; retry only a previously skipped, completed matching job.
+        target.view?.post {
+            if (manualSelectionMatches(target, epoch, url) && manualReference == null &&
+                autoJob?.isActive != true) {
+                attemptedUrl = null
+                alignSelected(target)
+            }
+        }
+    }
+
+    fun rememberManualEdit(target: GeneratorPlayer, edit: ManualEdit?) {
+        if (edit == null || activeManualEdit !== edit ||
+            !manualSelectionMatches(target, edit.epoch, edit.url)) return
+        activeManualEdit = null
+        if (!edit.dirty) return
+        edit.dirty = false
+        val sub = target.player.getCurrentPreferredSubtitle() ?: return
+        val entry = ElevateSubtitleLoader.entryFor(sub) ?: return
+        val residual = target.player.getSubtitleOffset()
+        val initial = runCatching { Math.addExact(residual, autoOffset(target) ?: 0L) }.getOrNull() ?: return
+        val saved = ManualSubtitleSync.Saved(initial, residual, manualReference)
+        // Reset explicitly discards the provisional cached correction.
+        if (residual == 0L && manualRestored != null) {
+            manualRestored = null
+            resumeManualAlignment(target, edit.epoch, edit.url)
+        }
+        manualOwnedOffset = residual
+        val known = manualKey
+        val raw = cachedCues(edit.url, analysis = true)
+        val pending = autoDownload
+        refreshScope.launch {
+            try {
+                // Serialize completed edits, including Reset. A slower hash
+                // of an earlier edit cannot overwrite a later saved value.
+                manualIo.withLock {
+                    val key = known ?: manualFingerprint(raw ?: pending?.await() ?: run {
+                        if (!manualSelectionMatches(target, edit.epoch, edit.url)) return@withLock
+                        loadExternal(target, sub, entry)
+                    }) ?: return@withLock
+                    if (residual == 0L) ElevateMetadataDiskCache.delete(ManualSubtitleSync.KIND, key)
+                    else ElevateMetadataDiskCache.write(ManualSubtitleSync.KIND, key, saved.encode(),
+                        ElevateSubtitleTranslation.CACHE_TTL_MS)
+                }
+            } catch (e: CancellationException) { throw e }
+            catch (_: Exception) { }
+            catch (_: LinkageError) { }
+        }
+    }
+
+    private suspend fun restoreManual(target: GeneratorPlayer, url: String,
+                                      raw: ElevateSubtitleLoader.Prepared) {
+        if (manualKeyKnown && manualRaw === raw) return
+        val epoch = manualEpoch
+        val revision = manualRevision
+        val key = manualFingerprint(raw)
+        if (!manualSelectionMatches(target, epoch, url)) return
+        manualRaw = raw
+        if (manualKeyKnown && manualKey == key) return
+        manualKeyKnown = true
+        manualKey = key
+        if (key == null || manualEdited || manualRevision != revision) return
+        val saved = manualIo.withLock {
+            ElevateMetadataDiskCache.read(ManualSubtitleSync.KIND, key)?.body?.let(ManualSubtitleSync::decode)
+        } ?: return
+        if (!manualSelectionMatches(target, epoch, url) || manualEdited || manualRevision != revision) return
+        manualRestored = saved
+        manualRestoreRevision = revision
+        applyRememberedOffset(target, saved.initial)
+    }
+
+    private fun applyRememberedOffset(target: GeneratorPlayer, offset: Long) {
+        manualOwnedOffset = offset
+        activeManualEdit?.takeUnless { it.dirty }?.baseline = offset
+        if (target.player.getSubtitleOffset() == offset) return
+        target.player.setSubtitleOffset(offset)
+        refreshAppearance()
+        // Same renderer refresh as the existing native/panel manual sync.
+        target.player.seekTime(1L)
+        selected(target)?.let { panelListener?.invoke(target, it) }
+        refreshedOffsetDialog?.takeIf { it.isShowing }?.let(::syncNativeOffset)
+    }
+
+    private fun resolveRememberedOffset(target: GeneratorPlayer, key: String) {
+        manualReference = key
+        val saved = manualRestored ?: return
+        if (manualRevision != manualRestoreRevision ||
+            target.player.getSubtitleOffset() != manualOwnedOffset) return
+        // Cues are retimed against their original timestamps. Remove the
+        // provisional absolute value; keep only the explicit residual for the
+        // same reference. Never add the previous source's full offset twice.
+        applyRememberedOffset(target, saved.afterAlignment(key))
+        // The provisional value has now been consumed. Later user edits
+        // are ordinary manual residuals, not an override of a pending fit.
+        manualRestored = null
+    }
+
     // Retimed cues already contain the automatic correction. The host offset
     // always stays manual-only; the UI uses the inverse timeline displacement.
     fun autoOffset(candidate: GeneratorPlayer): Long? {
@@ -379,6 +565,7 @@ internal class ElevateSubtitleController(
         attemptedUrl = null
         corrected = null
         correctedFit = null
+        manualReference = null
         if (sourceChanged) {
             references = null
             ttmlReferences.clear()
@@ -388,6 +575,7 @@ internal class ElevateSubtitleController(
     fun enableAlignment(enabled: Boolean) {
 
         if (enabled == autoEnabled) return
+        resetManualSelection(clearOffset = false)
         autoEnabled = enabled
         val restore = corrected != null
         resetAlignment(true)
@@ -416,7 +604,7 @@ internal class ElevateSubtitleController(
         if (sub.origin == SubtitleOrigin.EMBEDDED_IN_VIDEO) return skip("embedded")
         val media = observedPlayer ?: return skip("no-player")
         if (media !== f.playerView?.player || media.playbackState != Player.STATE_READY) return skip("not-ready")
-        val location = embedded.source ?: return skip("no-source")
+        val location = embedded.source
         val vm = model ?: return skip("no-model")
         val instance = vm.state.instance
         val epoch = embedded.generation
@@ -438,19 +626,25 @@ internal class ElevateSubtitleController(
         }
         Unit
         attemptedUrl = url
-        if (references == null && ids.isEmpty()) return Unit
         fun current() = autoEnabled && fragment === f && model === vm && vm.state.instance == instance &&
             embedded.generation == epoch && f.playerView?.player === media && !mirrorTransition &&
             selected(f) == url && f.player.getCurrentPreferredSubtitle()?.url == url
         autoJob = refreshScope.launch {
             try {
-                val refs = references ?: ElevateHostAccess.subtitleStarts(media, location, ids)?.let { arrays ->
-                    kotlinx.coroutines.withContext(Dispatchers.Default) { arrays.onEach { it.starts.sort() } }
-                        .also { if (current()) references = it }
-                } ?: return@launch Unit
+                val mayRestore = manualIo.withLock { ElevateMetadataDiskCache.mayHaveManualSync() }
                 if (!current()) return@launch Unit
-                if (refs.isEmpty() && ttmlIds.isEmpty()) return@launch Unit
-                Unit
+                suspend fun referenceTracks(): List<ElevateHostAccess.SyncTrack>? {
+                    if (location == null || (references == null && ids.isEmpty())) return null
+                    return references ?: ElevateHostAccess.subtitleStarts(media, location, ids)?.let { arrays ->
+                        kotlinx.coroutines.withContext(Dispatchers.Default) { arrays.onEach { it.starts.sort() } }
+                            .also { if (current()) references = it }
+                    }
+                }
+                // No remembered values yet: preserve the old no-reference
+                // fast path and avoid an extra subtitle request.
+                val earlyRefs = if (!mayRestore) referenceTracks() else null
+                if (!current() || (!mayRestore &&
+                        (earlyRefs == null || (earlyRefs.isEmpty() && ttmlIds.isEmpty())))) return@launch Unit
                 val cached = cachedCues(url, analysis = true)
                 val raw = cached ?: run {
                     // Publish only this selected HTTP load, including decoding.
@@ -472,8 +666,12 @@ internal class ElevateSubtitleController(
                 Unit
                 if (!current() || cachedCues(url, analysis = true) !== cached)
                     return@launch Unit
-                if (raw.cues.size !in 40..10000) return@launch Unit
+                if (raw.cues.size !in 1..10000) return@launch Unit
                 if (cached == null) cacheResult(url, raw)
+                if (mayRestore) restoreManual(f, url, raw)
+                if (!current() || raw.cues.size < 40) return@launch Unit
+                val refs = earlyRefs ?: referenceTracks() ?: return@launch Unit
+                if (!current() || (refs.isEmpty() && ttmlIds.isEmpty())) return@launch Unit
                 val starts = LongArray(raw.cues.size) { raw.cues[it].startTimeMs }
                 suspend fun choose(candidates: List<ElevateHostAccess.SyncTrack>) =
                     kotlinx.coroutines.withContext(Dispatchers.Default) {
@@ -526,13 +724,18 @@ internal class ElevateSubtitleController(
                     }
                 }
                 val (reference, fit) = match ?: return@launch Unit
+                val referenceKey = kotlinx.coroutines.withContext(Dispatchers.Default) {
+                    AutomaticSubtitleSync.cacheKey(starts, listOf(reference))
+                }
+                if (!current() || cachedCues(url, analysis = true) !== raw) return@launch Unit
+                if (manualRestored != null && manualRevision != manualRestoreRevision) return@launch Unit
+                if (fit.rate == 1.0 && fit.shifts.all { kotlin.math.abs(it) < 250 }) {
+                    resolveRememberedOffset(f, referenceKey)
+                    return@launch Unit
+                }
                 val nativeAss = ElevateLibassOverlay.support(f.player) != null
                 val result = kotlinx.coroutines.withContext(Dispatchers.Default) {
                     Unit
-                    if (fit.rate == 1.0 && fit.shifts.all { kotlin.math.abs(it) < 250 }) {
-                        Unit
-                        return@withContext null
-                    }
                     val cues = raw.cues.mapIndexed { i, cue ->
                         cue.copy(startTimeMs = fit.time(cue.startTimeMs, i), endTimeMs = fit.time(cue.endTimeMs, i))
                     }
@@ -550,8 +753,12 @@ internal class ElevateSubtitleController(
                 val prepared = result
                 if (!current() || cachedCues(url, analysis = true) !== raw || !prepared.matchesDrawingPolicy())
                     return@launch Unit
+                if (manualRestored != null && manualRevision != manualRestoreRevision) return@launch Unit
                 correctedFit = fit
                 corrected = prepared
+                // Set the host's manual component before attaching the already
+                // retimed cues, so the initial restored value is never added twice.
+                resolveRememberedOffset(f, referenceKey)
                 applyOutput(f, url, prepared)
                 Unit
                 panelListener?.invoke(f, url)
@@ -960,6 +1167,7 @@ internal class ElevateSubtitleController(
 
     // Player replacement during the same episode invalidates only the display.
     private fun resetPlayerOutput() {
+        resetManualSelection()
         resetAlignment(true)
         drawingReparseJob?.cancel()
         drawingReparseJob = null
@@ -977,6 +1185,7 @@ internal class ElevateSubtitleController(
 
     private fun changeSelection(url: String?) {
         if (url == selectedUrl) return
+        resetManualSelection()
         resetAlignment()
         drawingReparseJob?.cancel()
         drawingReparseJob = null
@@ -996,6 +1205,7 @@ internal class ElevateSubtitleController(
     }
 
     private fun clearRefreshState() {
+        resetManualSelection()
         pendingExternal = null
         resetAlignment(true)
         cancelMirrorSelection()
@@ -1032,6 +1242,7 @@ internal class ElevateSubtitleController(
         val manage = manageEmbedded(f)
         if (embedded.willChange(f, vm, manage)) prepareMirrorChange(f)
         if (!embedded.bind(f, vm, manage)) return
+        resetManualSelection()
         resetAlignment(true)
         mirrorTransition = false
         stopVerification()
@@ -1164,7 +1375,9 @@ internal class ElevateSubtitleController(
     private val offsetDialogField get() = ElevateHostAccess.subtitleDialog
 
     private class NativeSyncState(val dialog: java.lang.ref.WeakReference<Dialog>,
-                                  var auto: Long = 0L, var active: Boolean = false)
+                                  var auto: Long = 0L, var active: Boolean = false,
+                                   var lastDisplayed: Long? = null,
+                                   var edit: ManualEdit? = null)
     private var nativeSyncState: NativeSyncState? = null
 
     // The native dialog is paused and applies its edit only on Apply.
@@ -1175,15 +1388,19 @@ internal class ElevateSubtitleController(
         val auto = autoOffset(target)
         var state = nativeSyncState?.takeIf { it.dialog.get() === dialog }
         if (state == null) {
-            if (auto == null) return
+            val edit = beginManualEdit(target)
+            if (auto == null && edit == null) return
             val apply = dialog.findViewById<View>(R.id.apply_btt) ?: return
             val reset = dialog.findViewById<View>(R.id.reset_btt) ?: return
-            val binding = NativeSyncState(java.lang.ref.WeakReference(dialog))
+            val binding = NativeSyncState(java.lang.ref.WeakReference(dialog),
+                lastDisplayed = target.player.getSubtitleOffset(), edit = edit)
             state = binding
             nativeSyncState = binding
-            fun commit(manual: Long) {
+            fun commit(manual: Long, reset: Boolean = false) {
                 if (fragment !== target || !dialog.isShowing) return
+                if (reset || target.player.getSubtitleOffset() != manual) noteManualEdit(target, binding.edit)
                 target.player.setSubtitleOffset(manual)
+                rememberManualEdit(target, binding.edit)
                 refreshAppearance()
                 dialog.dismiss()
                 target.player.seekTime(1L)
@@ -1192,15 +1409,20 @@ internal class ElevateSubtitleController(
                 val total = input.text.toString().toLongOrNull()
                 commit(total?.minus(binding.auto) ?: target.player.getSubtitleOffset())
             }
-            reset.setOnClickListener { commit(0L) }
+            reset.setOnClickListener { commit(0L, reset = true) }
         }
         val total = input.text.toString().toLongOrNull() ?: return
         val next = auto ?: 0L
-        if (state.auto != next || state.active != (auto != null)) {
-            val manual = total - state.auto
+        val untouched = state.lastDisplayed == total
+        val liveManual = target.player.getSubtitleOffset()
+        if (state.auto != next || state.active != (auto != null) ||
+            (untouched && total != liveManual + next)) {
+            val manual = if (untouched) liveManual else total - state.auto
             state.auto = next
             state.active = auto != null
-            input.setText((manual + next).toString())
+            val displayed = manual + next
+            state.lastDisplayed = displayed
+            if (displayed != total) input.setText(displayed.toString())
         }
     }
 
@@ -2389,6 +2611,13 @@ internal class ElevateSubtitleHook(
     fun setPanelListener(listener: ((GeneratorPlayer, String) -> Unit)?) =
         controller.setPanelListener(listener)
     fun prepareSync() = controller.prepareSync()
+    fun beginManualEdit(player: GeneratorPlayer) = controller.beginManualEdit(player)
+    fun noteManualEdit(player: GeneratorPlayer, edit: ElevateSubtitleController.ManualEdit?) =
+        controller.noteManualEdit(player, edit)
+    fun rememberManualEdit(player: GeneratorPlayer, edit: ElevateSubtitleController.ManualEdit?) =
+        controller.rememberManualEdit(player, edit)
+    fun cancelManualEdit(player: GeneratorPlayer, edit: ElevateSubtitleController.ManualEdit?) =
+        controller.cancelManualEdit(player, edit)
     fun bindSource() = controller.bindSource()
     fun prepareMirrorChange(player: GeneratorPlayer) = controller.prepareMirrorChange(player)
     fun finishMirrorChange(player: GeneratorPlayer) = controller.finishMirrorChange(player)
