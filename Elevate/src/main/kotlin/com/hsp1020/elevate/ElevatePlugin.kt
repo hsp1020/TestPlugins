@@ -293,7 +293,7 @@ class ElevatePlugin : Plugin() {
         // Alignment/retry alone do not change stock selection policy.
         val panel = enabled(ElevateFeature.PLAYER_PANEL)
         if (!panel && subtitleHook != null) ElevateSubtitleCacheHook.pruneLocalPack(application, include = false)
-        if (panel || manageEmbedded || enabled(ElevateFeature.SUBTITLE_SYNC_ENHANCED) ||
+        if (panel || manageEmbedded || enabled(ElevateFeature.REMEMBER_PLAYBACK_SOURCE) || enabled(ElevateFeature.SUBTITLE_SYNC_ENHANCED) ||
             enabled(ElevateFeature.SUBTITLE_RETRY) || enabled(ElevateFeature.ANISSIA_SUBTITLES) ||
             enabled(ElevateFeature.ONLINE_SUBTITLES_ENHANCED) ||
             ElevateSubtitleTranslation.translationEnabled(application)) {
@@ -589,7 +589,7 @@ class ElevatePlugin : Plugin() {
             skipController?.stop()
             skipController = null
         }
-        if (enabled(ElevateFeature.SUBTITLE_LANGUAGE_NAMES) || panelEnabled || sami ||
+        if (enabled(ElevateFeature.REMEMBER_PLAYBACK_SOURCE) || enabled(ElevateFeature.SUBTITLE_LANGUAGE_NAMES) || panelEnabled || sami ||
             subtitleHook?.noReloadEnabled() == true || enabled(ElevateFeature.EXTERNAL_DOWNLOADS) || enabled(ElevateFeature.ANISSIA_SUBTITLES) ||
             enabled(ElevateFeature.ONLINE_SUBTITLES_ENHANCED)) {
             if (subtitleLanguageNormalizer == null) {

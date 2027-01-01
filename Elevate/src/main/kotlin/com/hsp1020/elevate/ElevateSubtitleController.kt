@@ -153,6 +153,8 @@ internal class ElevateSubtitleController(
             .getOrDefault("")
 
     private var sortedDialog: Dialog? = null
+    private data class MemoryPicker(val dialog: Dialog, val instance: Int, val source: Any?, val initial: String?)
+    private var memoryPicker: MemoryPicker? = null
     private var pendingDialog: Dialog? = null
     private val refreshedOverlay = ElevateSubtitleOverlay()
     private var overlaySelection: ElevateHostAccess.SubtitleProjection? = null
@@ -170,6 +172,63 @@ internal class ElevateSubtitleController(
     private fun cachedCues(url: String, analysis: Boolean = false) =
         refreshedCues[url]?.takeIf { (analysis || !it.analysisOnly) && it.matchesDrawingPolicy() }
     private val refreshScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val remembered = RememberSubtitleSession(refreshScope)
+
+    fun rememberExplicit(target: GeneratorPlayer, vm: PlayerGeneratorViewModel, sub: SubtitleData?) {
+        if (fragment === target && model === vm) runCatching {
+            remembered.explicit(target, vm, sub)
+        }.onFailure { android.util.Log.w("ElevateSubtitleMemory", "Explicit selection capture failed", it) }
+    }
+
+    fun considerRemembered(target: GeneratorPlayer, vm: PlayerGeneratorViewModel) {
+        if (fragment !== target || model !== vm || sortedDialog?.isShowing == true) return
+        runCatching { remembered.consider(target, vm) { sub ->
+            val instance = vm.state.instance
+            val prior = target.player.getCurrentPreferredSubtitle()
+            val media = target.playerView?.player ?: return@consider false
+            if (prior?.url == sub?.url) {
+                // Guard the initial native match against later language-based upgrades.
+                SubtitleLanguageNormalizer.markManualSubtitle(target, instance, sub)
+                SubtitleLanguageNormalizer.manualChoice(target, instance)?.automatic = false
+                return@consider true
+            }
+            val native = sub == null || SubtitleLanguageNormalizer.textTracks(media.currentTracks).let {
+                val track = it[sub.url] ?: it[sub.getId()]
+                track?.let { (group, index) -> group.isTrackSupported(index) } == true
+            }
+            SubtitleLanguageNormalizer.markManualSubtitle(target, instance, sub)
+            val applied = runCatching {
+                if (native && ElevateHostAccess.select(target, sub, "remembered") == false) true
+                else if (sub != null && sub.origin != SubtitleOrigin.EMBEDDED_IN_VIDEO)
+                    selectLateExternal(target, sub)
+                else false
+            }.getOrDefault(false)
+            if (!applied) restoreRememberedFallback(target, vm, sub?.url ?: "off")
+            applied
+        } }.onFailure { android.util.Log.w("ElevateSubtitleMemory", "Remembered selection failed", it) }
+    }
+
+    private fun restoreRememberedFallback(target: GeneratorPlayer, vm: PlayerGeneratorViewModel, url: String) {
+        if (!remembered.owns(target, vm, url)) return
+        val prior = remembered.failed(target, vm, url)
+        releaseOverlaySelection(clearNative = true)
+        SubtitleLanguageNormalizer.restoreAutomatic(target)
+        // Non-reloading selection only. No player recreation even if the host requests it.
+        runCatching {
+            if (ElevateHostAccess.select(target, prior, "rememberedFallback") == true)
+                ElevateHostAccess.select(target, null, "rememberedFallback")
+        }
+    }
+
+    fun isRememberedSelection(target: GeneratorPlayer, sub: SubtitleData): Boolean =
+        fragment === target && model?.let { remembered.owns(target, it, sub.url) } == true
+
+    private fun rememberConfirmed(decodedUrl: String? = null) {
+        val target = fragment ?: return
+        val vm = model ?: return
+        runCatching { remembered.confirm(target, vm, decodedUrl) }
+            .onFailure { android.util.Log.w("ElevateSubtitleMemory", "Selection confirmation failed", it) }
+    }
     private val spins = mutableMapOf<ImageButton, ObjectAnimator>()
     // Main-thread only. A foreground choice owns selection, not the lifetime
     // of another track's extraction or translation.
@@ -967,6 +1026,9 @@ internal class ElevateSubtitleController(
                 if (args?.getOrNull(0) === observedPlayer && events != null &&
                     (events.contains(Player.EVENT_TRACKS_CHANGED) || events.contains(Player.EVENT_CUES) ||
                         events.contains(Player.EVENT_PLAYBACK_STATE_CHANGED))) {
+                    rememberConfirmed()
+                    if (!events.contains(Player.EVENT_CUES) || events.contains(Player.EVENT_TRACKS_CHANGED) || events.contains(Player.EVENT_PLAYBACK_STATE_CHANGED))
+                        fragment?.let { f -> model?.let { vm -> considerRemembered(f, vm) } }
                     runCatching { recoverMissingNativeCue() }.onFailure {
                         android.util.Log.w("ElevateSubtitleOverlay", "Native text recovery check failed", it)
                     }
@@ -1120,7 +1182,9 @@ internal class ElevateSubtitleController(
                     lateSelectionJob = null
                     if (current()) {
                         traceSubtitleReload("NATIVE_REFERER_RESULT", sub, "recovered=$recovered")
-                        if (recovered && autoEnabled) alignSelected(target)
+                        if (!recovered && remembered.owns(target, vm, sub.url))
+                            restoreRememberedFallback(target, vm, sub.url)
+                        else if (recovered && autoEnabled) alignSelected(target)
                         else if (!recovered && autoEnabled) attemptedUrl = sub.url
                         panelListener?.invoke(target, sub.url)
                         runAppliedRefresh()
@@ -1220,7 +1284,7 @@ internal class ElevateSubtitleController(
         if (!externalText(sub)) return false
         val ctx = target.context ?: return false
         if (ElevateSubtitleCacheHook.isOnline(sub.url)) return OnlineSubtitleResolver.enabled(ctx)
-        if (!noReloadEnabled) return false
+        if (!noReloadEnabled && model?.let { remembered.owns(target, it, sub.url) } != true) return false
         // A disabled embedded cache cannot supply its synthetic URL.
         return when {
             ElevateSubtitleCacheHook.isEmbedded(sub.url) -> ElevateSubtitleCacheHook.embeddedEnabled(ctx)
@@ -1642,12 +1706,24 @@ internal class ElevateSubtitleController(
         if (lastInstance != state.instance) {
             lastInstance = state.instance
             sortedDialog = null
+            memoryPicker = null
             clearRefreshState()
             syncPlayerObservers()
         }
         bindPlayer()
         refreshOverlaySelection(f)
         val popup = runCatching { dialogField?.get(f) as? Dialog }.getOrNull()
+        memoryPicker?.takeIf { !it.dialog.isShowing }?.let { picker ->
+            memoryPicker = null
+            if (state.instance == picker.instance && ElevateHostAccess.currentLink(f) == picker.source) {
+                runCatching { f.player.getCurrentPreferredSubtitle() }.onSuccess { chosen ->
+                    model?.let { vm ->
+                        if (chosen?.url != picker.initial) rememberExplicit(f, vm, chosen)
+                    }
+                }
+                rememberConfirmed()
+            }
+        }
         if (popup != null && popup.isShowing &&
             popup !== sortedDialog && popup !== pendingDialog) {
             pendingDialog = popup
@@ -1659,6 +1735,10 @@ internal class ElevateSubtitleController(
                     if ((noReloadEnabled || ElevateSubtitleTranslation.translationEnabled(ctx)) &&
                         SubtitleLanguageNormalizer.sortPopup(popup, vm, f.playerView?.player?.currentTracks)) {
                         installRefreshIcons(popup)
+                    } else if (ElevateFeaturePrefs.enabled(ctx, ElevateFeature.REMEMBER_PLAYBACK_SOURCE)) {
+                        runCatching { f.player.getCurrentPreferredSubtitle() }.onSuccess { initial ->
+                            memoryPicker = MemoryPicker(popup, vm.state.instance, ElevateHostAccess.currentLink(f), initial?.url)
+                        }
                     }
                     sortedDialog = popup
                 }
@@ -1774,6 +1854,12 @@ internal class ElevateSubtitleController(
     }
 
     private fun reloadExternal(target: GeneratorPlayer) {
+        val vm = model
+        val requested = selected(target)
+        if (vm != null && requested != null && remembered.owns(target, vm, requested)) {
+            restoreRememberedFallback(target, vm, requested)
+            return
+        }
         traceSubtitleReload("RELOAD_EXTERNAL", runCatching { nativeSelectedSubtitleField?.get(target) as? SubtitleData }.getOrNull())
 
         val before = ElevateHostAccess.capturePlaybackIntent(target)
@@ -1800,6 +1886,7 @@ internal class ElevateSubtitleController(
         val vm = model ?: return false
         val media = target.playerView?.player
         if (fragment !== target || !externalEnabled(target, sub)) return false
+        rememberExplicit(target, vm, sub)
         onManualSubtitle(target, vm.state.instance, sub)
         vm.addSubtitles(rows.toSet())
         val registered = vm.state.subtitles.any { it.url == sub.url }
@@ -1858,7 +1945,7 @@ internal class ElevateSubtitleController(
         val media = target.playerView?.player ?: return skip("no_player")
         if (media.playbackState != Player.STATE_READY) return skip("not_ready state=${media.playbackState}")
         if (prepared != null) return attachProjected(target, sub, prepared)
-        if (sub.getId() in SubtitleLanguageNormalizer.textTracks(media.currentTracks)) return skip("native_track_present")
+        if (sub.getId() in SubtitleLanguageNormalizer.textTracks(media.currentTracks) && !remembered.owns(target, vm, sub.url)) return skip("native_track_present")
         if (isOverlaySelection(target) && overlaySelection?.track?.url == sub.url) return true
         val entry = ElevateSubtitleLoader.entryFor(sub) ?: return skip("no_loader_entry")
         val instance = vm.state.instance
@@ -1906,7 +1993,10 @@ internal class ElevateSubtitleController(
                 AnissiaTrace.track(sub.url)?.failure("PLAYER_OUTPUT_FAILED", e, "current=${current()}")
                 traceSubtitleReload("DECODE_FAILED", sub, "type=${e.javaClass.simpleName} current=${current()}")
                 val downloadError = ElevateSubtitleLoader.downloadFailure(e)
-                if (ElevateSubtitleCacheHook.isOnline(sub.url) && OnlineSubtitleResolver.isEpisodeMismatch(e)) {
+                if (current() && remembered.owns(target, vm, sub.url)) {
+                    restoreRememberedFallback(target, vm, sub.url)
+                    traceSubtitleReload("REJECTED_NO_RELOAD", sub, "reason=remembered_restore_failure")
+                } else if (ElevateSubtitleCacheHook.isOnline(sub.url) && OnlineSubtitleResolver.isEpisodeMismatch(e)) {
                     val wasCurrent = current()
                     if (fragment === target && model === vm && vm.state.instance == instance &&
                         vm.state.generatorState?.id == videoId) {
@@ -1951,7 +2041,9 @@ internal class ElevateSubtitleController(
 
                 AnissiaTrace.track(sub.url)?.failure("PLAYER_OUTPUT_FAILED", e, "current=${current()}")
                 traceSubtitleReload("DECODE_FAILED", sub, "type=${e.javaClass.simpleName} current=${current()}")
-                if (current()) {
+                if (current() && remembered.owns(target, vm, sub.url)) {
+                    restoreRememberedFallback(target, vm, sub.url)
+                } else if (current()) {
                     traceSubtitleReload("FALLBACK", sub, "reason=linkage_error")
                     releaseOverlaySelection()
                     runCatching { reloadExternal(target) }.onFailure {
@@ -1977,6 +2069,7 @@ internal class ElevateSubtitleController(
         prepared: ElevateSubtitleLoader.Prepared? = null
     ) {
         val vm = model ?: return
+        rememberExplicit(target, vm, selected)
         onManualSubtitle(target, vm.state.instance, selected)
         // Keep the host's requested subtitle for a later real source change,
         // but use the existing renderer if the new file is not a native track.
@@ -2311,6 +2404,11 @@ internal class ElevateSubtitleController(
                 traceSubtitleReload("PICKER_DISMISS", stage?.track,
                     "staged=${stage != null} samePlayer=${stage != null && target.playerView?.player === stage.media} sameInstance=${model?.state?.instance == popupInstance}")
                 if (fragment === target && model?.state?.instance == popupInstance) {
+                    nativeSelectedSubtitleField?.let { field ->
+                        runCatching { field.get(target) as? SubtitleData }.onSuccess { chosen ->
+                            if (chosen?.url != selectionAtOpen) model?.let { rememberExplicit(target, it, chosen) }
+                        }
+                    }
                     refreshOverlaySelection(target)
                     if (stage != null && target.playerView?.player === stage.media &&
                         ElevateHostAccess.currentLink(target) == sourceAtOpen &&
@@ -2337,6 +2435,7 @@ internal class ElevateSubtitleController(
                     }
                 }
                 if (sortedDialog === dialog) sortedDialog = null
+                rememberConfirmed()
             }
         })
 
@@ -2573,6 +2672,7 @@ internal class ElevateSubtitleController(
         if (!result.matchesDrawingPolicy()) drawingFixChanged(force = true)
         else applyOutput(target, url, corrected?.takeIf { attemptedUrl == url } ?: result)
         if (autoEnabled && lateSelectionJob == null && url == selectedUrl) alignSelected(target)
+        if (result.cues.isNotEmpty() && refreshedOverlay.isAttached(target, url)) rememberConfirmed(url)
         panelListener?.invoke(target, url)
     }
 
@@ -2715,6 +2815,8 @@ internal class ElevateSubtitleController(
         selectedUrl = null
         clearRefreshState()
         nativeSyncState = null
+        remembered.clear()
+        memoryPicker = null
         fragment = null
         model = null
         lastInstance = -1
@@ -2786,6 +2888,8 @@ internal class ElevateSubtitleHook(
         controller.refreshSelected(retranslate, button, expectedUrl)
     fun onSelection(player: GeneratorPlayer, instance: Int, sub: SubtitleData?) =
         controller.onSelection(player, instance, sub)
+    fun considerRemembered(player: GeneratorPlayer, vm: PlayerGeneratorViewModel) = controller.considerRemembered(player, vm)
+    fun rememberExplicit(player: GeneratorPlayer, vm: PlayerGeneratorViewModel, sub: SubtitleData?) = controller.rememberExplicit(player, vm, sub)
     fun applyTranslationIcon(button: ImageButton) = controller.applyTranslationIcon(button)
     fun releasePanelRefreshButton(button: ImageButton) =
         controller.releasePanelRefreshButton(button)
@@ -2844,6 +2948,10 @@ internal class ElevateSubtitleHook(
                 traceSubtitleReload("SELECT", sub, "reason=$reason controller=${controller != null} prepared=${prepared != null}")
             if (sub != null && controller?.deferExternal(player, sub, prepared) == true) return false
             val reload = ElevateHostAccess.select(player, sub, reason)
+            // Automatic remembered selections must not propagate a host reload request
+            // through another native selection callback.
+            if (reload == true && sub != null && controller?.isRememberedSelection(player, sub) == true)
+                return false
             AnissiaTrace.track(sub?.url)?.event("PLAYER_SELECT", "reason=$reason nativeReload=$reload")
             if (reload == true || reason != "trackChange" && reason != "verify")
                 traceSubtitleReload("NATIVE_RESULT", sub, "reason=$reason reload=$reload")

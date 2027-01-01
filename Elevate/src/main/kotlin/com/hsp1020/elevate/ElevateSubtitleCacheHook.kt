@@ -322,6 +322,15 @@ internal object ElevateSubtitleCacheHook {
 
     fun forgetTranslation(ctx: Context, name: String) = index(ctx).edit().remove(name).apply()
 
+    /** Existing cache metadata, never the file contents or URL. */
+    fun rememberedTranslationConfig(ctx: Context, url: String): String? = runCatching {
+        val name = if (isLocal(url)) url.substringAfterLast('/') else java.net.URI(url).path?.substringAfterLast('/')
+            ?: return null
+        if (!ElevateSubtitleTranslation.isTranslationFileName(name)) return null
+        val meta = JSONObject(index(ctx).getString(name, null) ?: return null)
+        meta.optString("config").takeIf(ElevateSubtitleTranslation::validConfig)
+    }.getOrNull()
+
     fun translationSuffix(ctx: Context, name: String): String? = runCatching {
         index(ctx).getString(name, null)?.let { JSONObject(it).optString("suffix") }
             ?.takeIf { it.isNotBlank() }

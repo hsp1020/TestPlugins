@@ -23,7 +23,8 @@ internal object ElevateMetadataDiskCache {
         "tmdb_detail" to 700, "tmdb_season" to 300, "tmdb_logo" to 200,
         "anime_mapping" to 5000, "tmdb_imdb" to 5000, "imdb_tmdb" to 5000,
         "tmdb_find_missing" to 1000, "kitsuapi" to 1000, "plot_translation" to 1200, "anissia_title" to 300, "story_recap" to 100, "full_summary" to 100, "subtitle_sync" to 300, ManualSubtitleSync.KIND to 300,
-        PlaybackSourceMemory.EPISODE_KIND to 1000, PlaybackSourceMemory.SERIES_KIND to 300)
+        PlaybackSourceMemory.EPISODE_KIND to 1000, PlaybackSourceMemory.SERIES_KIND to 300,
+        PlaybackSubtitleMemory.EPISODE_KIND to 1000, PlaybackSubtitleMemory.SERIES_KIND to 300)
     private val quotaScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var quotaRunning = false
     private val changedDuringQuota = HashSet<File>()

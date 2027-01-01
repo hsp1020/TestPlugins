@@ -31,8 +31,8 @@ private typealias Preference = PlaybackSourceMemory.Preference
 private typealias Match = PlaybackSourceMemory.Match
 
 /** Same on-disk infrastructure as subtitles; transient URLs are never persisted. */
-private object PlaybackSourceStore {
-    private data class Entry(val value: Remembered, val at: Long)
+internal object PlaybackSourceStore {
+    private data class Entry(val value: String, val at: Long)
     private val ram = object : LinkedHashMap<Pair<String, String>, Entry>(16, .75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Pair<String, String>, Entry>?) = size > 128
     }
@@ -44,17 +44,21 @@ private object PlaybackSourceStore {
         age in 0 until PlaybackSourceMemory.TTL
     }?.value
 
-    suspend fun read(kind: String, key: String): Remembered? {
+    suspend fun read(kind: String, key: String): Remembered? = readBody(kind, key)?.let(::decode)
+
+    suspend fun readBody(kind: String, key: String): String? {
         val cacheKey = kind to key
         synchronized(ram) { fresh(ram[cacheKey]) }?.let { return it }
         val disk = ElevateMetadataDiskCache.read(kind, key)
-        val decoded = disk?.let { decode(it.body)?.let { value -> Entry(value, it.at) } }
+        val decoded = disk?.let { Entry(it.body, it.at) }
         return synchronized(ram) {
             fresh(ram[cacheKey]) ?: fresh(decoded)?.also { ram[cacheKey] = decoded!! }
         }
     }
 
-    fun save(kind: String, key: String, value: Remembered) {
+    fun save(kind: String, key: String, value: Remembered) = saveBody(kind, key, encode(value))
+
+    fun saveBody(kind: String, key: String, value: String) {
         val cacheKey = kind to key
         val entry = Entry(value, System.currentTimeMillis())
         synchronized(ram) { ram[cacheKey] = entry }
@@ -62,7 +66,7 @@ private object PlaybackSourceStore {
             writes.withLock {
                 val newest = synchronized(ram) { ram[cacheKey] }
                 if (newest != null && newest !== entry && newest.at >= entry.at) return@withLock
-                ElevateMetadataDiskCache.write(kind, key, encode(value), PlaybackSourceMemory.TTL, entry.at)
+                ElevateMetadataDiskCache.write(kind, key, value, PlaybackSourceMemory.TTL, entry.at)
             }
         }
     }

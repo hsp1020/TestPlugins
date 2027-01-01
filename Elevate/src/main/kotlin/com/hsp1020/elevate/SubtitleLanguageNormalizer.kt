@@ -1419,6 +1419,7 @@ internal class SubtitleLanguageNormalizer(private val application: Application,
     // Native selection can run before the full set arrives and keeps the first
     // language match. Upgrade automatic choices by the shared visible order, never manual imports.
     private fun scheduleOnlineSelection(vm: PlayerGeneratorViewModel, f: GeneratorPlayer) {
+        ElevateSubtitleHook.active()?.considerRemembered(f, vm)
         onlineSelection?.cancel()
         if (vm.state.loading is Resource.Loading) return
         val panel = ElevateFeaturePrefs.enabled(application, ElevateFeature.PLAYER_PANEL)

@@ -488,6 +488,7 @@ internal class ElevatePlayerPanel(
         val sub = rows.firstOrNull() ?: return false
         if (!fragment.isAdded || vm.state.instance != importInstance) return false
         val before = ElevateHostAccess.capturePlaybackIntent(fragment)
+        ElevateSubtitleHook.active()?.rememberExplicit(fragment, vm, sub)
         val projected = ElevateSubtitleHook.tryImport(fragment, rows)
 
         val imported = projected || run {
@@ -1643,6 +1644,7 @@ internal class ElevatePlayerPanel(
         }
         val before = ElevateHostAccess.capturePlaybackIntent(fragment)
 
+        ElevateSubtitleHook.active()?.rememberExplicit(fragment, vm, sub)
         onManualSubtitle(vm.state.instance, sub)
         pendingSubtitleUrl = sub?.url
         pendingSubtitleInstance = vm.state.instance
