@@ -1,4 +1,6 @@
-package com.hsp1020.elevate
+package com.hsp1020.homecompose.hero
+
+import com.hsp1020.homecompose.HomeHeroRenderer
 
 import kotlin.uuid.Uuid
 import android.content.res.Configuration
@@ -92,7 +94,14 @@ import android.widget.TextView
 /** Scoped hero rendering adapted from CloudStream HomeScreen, pinned f2ffe6a21b62d1e79ae0db31db7fe5cfa4eef57c.
  * Native pager, loading, selection, click actions and TV focus paths retained. */
 @OptIn(kotlin.uuid.ExperimentalUuidApi::class, androidx.compose.foundation.ExperimentalFoundationApi::class)
-internal class ElevateComposeHero(private val phoneLayout: () -> Boolean, private val enhancedRatings: () -> ElevateEnhancedRatings?) {
+class ElevateComposeHero(
+    private val phoneLayout: () -> Boolean,
+    private val enhancedRatings: () -> Any?,
+    private val fetchRatings: suspend (Any, ImmutableSearchResponse) -> List<String>,
+    private val decorateRatings: (Any, List<String>, Float) -> CharSequence
+) {
+    private val renderCallback: HomeHeroRenderer = { row, onAction, phone -> render(row, onAction, phone) }
+    val renderer: Any get() = renderCallback
     private val heroShadow = Shadow(Color(0xB0000000), Offset(0f, 2f), 4f)
     @Composable fun render(row: SearchableData<Uuid, ImmutableHero>, onAction: (HomeAction) -> Unit, phone: Boolean) {
         if (phone && (phoneLayout() || enhancedRatings() != null)) PhoneHeroRow(row, onAction)
@@ -104,7 +113,7 @@ internal class ElevateComposeHero(private val phoneLayout: () -> Boolean, privat
     @Composable private fun rememberRatings(response: ImmutableSearchResponse): List<String> {
         val owner = enhancedRatings() ?: return emptyList()
         val values by key(owner, response.apiName, response.url, response.syncData, response.type) {
-            produceState<List<String>>(emptyList()) { value = owner.fetchComposeHero(response) }
+            produceState<List<String>>(emptyList()) { value = fetchRatings(owner, response) }
         }
         return values
     }
@@ -131,7 +140,7 @@ internal class ElevateComposeHero(private val phoneLayout: () -> Boolean, privat
             } }, update = { view ->
                 view.setTextColor(textColor)
                 if (view.tag != values) {
-                    view.text = owner.decorateComposeHero(values, view.textSize)
+                    view.text = decorateRatings(owner, values, view.textSize)
                     view.tag = values
                 }
             })

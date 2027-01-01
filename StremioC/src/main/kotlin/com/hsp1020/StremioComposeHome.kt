@@ -61,7 +61,7 @@ internal class StremioComposeHome(
         val addon = stremioCatalogKey(selected.mainUrl)
         if (key == null || key == "catalog_order_$addon" ||
             key.startsWith("tab_enabled_${addon}_") || key.startsWith("tab_home_${addon}_")) {
-            preferenceUpdate?.cancel()
+            preferenceUpdate?.cancel(null)
             preferenceUpdate = scope.launch { invalidate() }
         }
     }
@@ -87,7 +87,7 @@ internal class StremioComposeHome(
     private fun load(selected: StremioC?) {
         generation++
         val epoch = generation
-        job?.cancel()
+        job?.cancel(null)
         provider = selected
         loaded = emptyList()
         if (selected == null) return

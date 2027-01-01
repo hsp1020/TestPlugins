@@ -2,6 +2,7 @@ package com.hsp1020.elevate
 
 import android.app.Application
 import com.hsp1020.homecompose.ComposeHomeBridge
+import com.hsp1020.homecompose.hero.ElevateComposeHero
 import com.lagradost.cloudstream3.APIHolder.getApiFromNameNull
 import com.lagradost.cloudstream3.TvType
 import com.lagradost.cloudstream3.newLiveSearchResponse
@@ -19,7 +20,11 @@ internal class ElevateComposeHome(
     private var phoneLayout: Boolean,
     private var ratings: ElevateEnhancedRatings?,
 ) : Closeable {
-    private val hero = ElevateComposeHero({ phoneLayout }, { ratings })
+    private val hero = ElevateComposeHero(
+        { phoneLayout }, { ratings },
+        { owner, response -> (owner as ElevateEnhancedRatings).fetchComposeHero(response) },
+        { owner, values, size -> (owner as ElevateEnhancedRatings).decorateComposeHero(values, size) }
+    )
     private val intrinsic = mapOf(
         "intrinsicRatio" to true, "intrinsicLandscapeOnly" to true,
         "landscapeThreshold" to 1f, "intrinsicDisplayRatio" to false
@@ -66,7 +71,7 @@ internal class ElevateComposeHome(
             providerRank = { providerOrder?.composeRank(it) },
             providerOrderSave = { providerOrder?.saveComposeOrder(it) },
             providerOrderActive = { providerOrder != null },
-            heroRenderer = { data, onAction, phone -> hero.render(data, onAction, phone) },
+            heroRenderer = hero.renderer,
             heroActive = { phoneLayout || ratings != null },
         )
 

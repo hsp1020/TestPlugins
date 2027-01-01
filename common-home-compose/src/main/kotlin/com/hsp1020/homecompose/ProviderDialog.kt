@@ -139,11 +139,11 @@ internal fun BridgeProviderDialog(
         dismissButton = {},
         text = {
             LazyColumn(state = listState) {
-                item {
+                item(key = null, contentType = null) {
                     SettingsFragmentScreen.SettingsSearch(textState)
                     Spacer(Modifier.height(MaterialTheme.padding.small))
                 }
-                item {
+                item(key = null, contentType = null) {
                     LazyRow(
                         modifier = Modifier.fillMaxWidth().focusGroup().focusRestorer(defaultFocusRequester),
                         horizontalArrangement = Arrangement.spacedBy(MaterialTheme.padding.small),
@@ -153,7 +153,7 @@ internal fun BridgeProviderDialog(
                         for ((text, types) in contentTypes) {
                             if (types.none(dialog.data.state::containsType)) continue
                             val mod = if (first) Modifier.focusRequester(defaultFocusRequester).also { first = false } else Modifier
-                            item(key = text) {
+                            item(key = text, contentType = null) {
                                 FilterSelection(modifier = mod, filter = dialog.filter.tvTypes,
                                     text = text, types = types, onAction = onAction)
                             }
@@ -162,7 +162,7 @@ internal fun BridgeProviderDialog(
                     Spacer(Modifier.height(MaterialTheme.padding.small))
                 }
                 if (rows.isEmpty()) {
-                    item("no results found") {
+                    item(key = "no results found", contentType = null) {
                         Text(
                             text = org.jetbrains.compose.resources.stringResource(Res.string.no_results_found),
                             modifier = Modifier.secondaryItemAlpha().fillMaxWidth().padding(20.dp),
@@ -256,7 +256,7 @@ internal fun BridgeProviderDialog(
                         }
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier.weight(1f)
+                            modifier = Modifier.weight(1f, fill = true)
                                 .focusRequester(backgroundFocusRequester)
                                 .focusProperties { end = button1FocusRequester }
                                 .combinedClickable(
@@ -346,7 +346,7 @@ private fun ProviderPositionField(position: Int, enabled: Boolean, commit: (Int)
         ),
         cursorBrush = SolidColor(MaterialTheme.colorScheme.onBackground),
         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number, imeAction = ImeAction.Done),
-        keyboardActions = KeyboardActions(onDone = { apply(); focus.clearFocus() }),
+        keyboardActions = KeyboardActions(onDone = { apply(); focus.clearFocus(force = false) }),
         modifier = Modifier.width(36.dp).onFocusChanged { state ->
             if (!state.isFocused && wasFocused) apply()
             wasFocused = state.isFocused

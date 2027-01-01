@@ -368,7 +368,7 @@ object ComposeHomeBridge {
         providerRank: HomeProviderRank = { null },
         providerOrderSave: HomeProviderSave = {},
         providerOrderActive: () -> Boolean = { false },
-        heroRenderer: HomeHeroRenderer? = null,
+        heroRenderer: Any? = null, // Opaque lowered Compose callback across extension class loaders.
         heroActive: () -> Boolean = { false }
     ): Boolean {
         val view = root(fragment) ?: return false
@@ -453,7 +453,7 @@ object ComposeHomeBridge {
         providerRank: HomeProviderRank = { null },
         providerOrderSave: HomeProviderSave = {},
         providerOrderActive: () -> Boolean = { false },
-        heroRenderer: HomeHeroRenderer? = null,
+        heroRenderer: Any? = null, // Opaque lowered Compose callback across extension class loaders.
         heroActive: () -> Boolean = { false }
     ): Registration {
         val closed = AtomicBoolean(false)
@@ -818,14 +818,14 @@ private fun BridgeCard(
                 }
 
                 LazyColumn(contentPadding = contentPadding, state = lazyListState) {
-                    item("header") {
+                    item(key = "header", contentType = null) {
                         if (isLayout(PHONE)) {
                             PhoneHeader(state, onAction = onAction)
                         } else {
                             TvHeader(state, onAction = onAction)
                         }
                     }
-                    item("empty state") {
+                    item(key = "empty state", contentType = null) {
                         /** To help onboard people, we display an extra message if we have a blank screen */
                         if (
                             !state.isLoading
@@ -849,7 +849,7 @@ private fun BridgeCard(
                             )
                         }
                     }
-                    item("hero") {
+                    item(key = "hero", contentType = null) {
                         val heroEnabled by settings.home.heroEnabled.collectAsState()
                         if (heroEnabled) {
                             Spacer(Modifier.height(MaterialTheme.padding.medium))
@@ -873,7 +873,7 @@ private fun BridgeCard(
                         }
                     }
                     if (!state.isLoading) {
-                        item("continue watching") {
+                        item(key = "continue watching", contentType = null) {
                             val continueWatchingEnabled by settings.home.continueWatchingEnabled.collectAsState()
                             val continueWatching = state.continueWatching[state.accountIndex]
                             if (continueWatchingEnabled && continueWatching != null && continueWatching.data.isNotEmpty()) {
@@ -894,7 +894,7 @@ private fun BridgeCard(
                                 }
                             }
                         }
-                        item("bookmarks") {
+                        item(key = "bookmarks", contentType = null) {
                             val bookmarksEnabled by settings.home.bookmarksEnabled.collectAsState()
                             val bookmarks = state.bookmarks[state.accountIndex]
 
@@ -930,7 +930,7 @@ private fun BridgeCard(
                             }
                         }
                     } else {
-                        items(10) {
+                        items(count = 10, key = null, contentType = { null }) {
                             TvLoadingRow()
                         }
                     }
@@ -1164,7 +1164,7 @@ private fun BridgeCard(
                                 })
                         }
                         if (isLoading) {
-                            items(10) {
+                            items(count = 10, key = null, span = null, contentType = { null }) {
                                 Column {
                                     val settings = LocalItemConfiguration.current
                                     Box(
@@ -1272,7 +1272,14 @@ private fun BridgeCard(
                                         modifier
                                     }
                                 }
-                                .animateItem(),
+                                .animateItem(
+                                    fadeInSpec = androidx.compose.animation.core.spring(stiffness = 400f),
+                                    placementSpec = androidx.compose.animation.core.spring(
+                                        stiffness = 400f,
+                                        visibilityThreshold = androidx.compose.ui.unit.IntOffset(1, 1)
+                                    ),
+                                    fadeOutSpec = androidx.compose.animation.core.spring(stiffness = 400f)
+                                ),
                             bottomContent = response.watchEpisode?.let { watchEpisode ->
                                 {
                                     CustomText(
@@ -1283,7 +1290,7 @@ private fun BridgeCard(
                             })
                     }
                     if (isLoading) {
-                        items(10) {
+                        items(count = 10, key = null, contentType = { null }) {
                             LoadingPoster(isHorizontal)
                         }
                     }
@@ -1412,11 +1419,11 @@ private fun BridgeCard(
                             )
                         }
                         if (isLoading) {
-                            items(10) {
+                            items(count = 10, key = null, contentType = { null }) {
                                 LoadingPoster(isHorizontal)
                             }
                         }
-                        item("tail") {
+                        item(key = "tail", contentType = null) {
                             Spacer(modifier = Modifier.width(LocalWindowInfo.current.containerSize.width.dp))
                         }
                     }

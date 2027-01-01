@@ -28,7 +28,6 @@ buildscript {
 
         // 메타데이터 컴파일 에러 해결을 위해 맞춘 Kotlin 2.3.0 유지
         classpath("org.jetbrains.kotlin:kotlin-gradle-plugin:2.3.0")
-        classpath("org.jetbrains.kotlin:compose-compiler-gradle-plugin:2.3.0")
     }
 }
 
@@ -58,6 +57,9 @@ val composeHomeJar = composeHomeDir.map { it.file("bridge.jar") }
 val composePluginApi = composeHomeDir.map { it.file("plugin-api.jar") }
 val composeHomeScript = layout.projectDirectory.file(".github/scripts/prepare_compose_home.py")
 val composeHomeSource = layout.projectDirectory.dir("common-home-compose/src/main/kotlin")
+val composeHeroSource = layout.projectDirectory.dir("common-home-compose/src/elevate/kotlin")
+val composeHeroClasses = composeHomeDir.map { it.dir("elevate-hero-classes") }
+val composeHeroJar = composeHomeDir.map { it.file("elevate-hero.jar") }
 val prepareComposeHomeApi = tasks.register<Exec>("prepareComposeHomeApi") {
     inputs.file(composeHomeScript)
     outputs.file(composeHomeApi)
@@ -72,9 +74,12 @@ val compileComposeHomeBridge = tasks.register<Exec>("compileComposeHomeBridge") 
     inputs.file(composeHomeApi)
     inputs.file(composeHomeScript)
     inputs.dir(composeHomeSource)
+    inputs.dir(composeHeroSource)
     outputs.dir(composeHomeClasses)
     outputs.file(composeHomeJar)
     outputs.file(composePluginApi)
+    outputs.dir(composeHeroClasses)
+    outputs.file(composeHeroJar)
     doFirst {
         val sdk = System.getenv("ANDROID_HOME") ?: System.getenv("ANDROID_SDK_ROOT") ?: run {
             val props = Properties()
@@ -89,6 +94,9 @@ val compileComposeHomeBridge = tasks.register<Exec>("compileComposeHomeBridge") 
             "--bridge-classes", composeHomeClasses.get().asFile.absolutePath,
             "--bridge-jar", composeHomeJar.get().asFile.absolutePath,
             "--plugin-api", composePluginApi.get().asFile.absolutePath,
+            "--hero-source", composeHeroSource.asFile.absolutePath,
+            "--hero-classes", composeHeroClasses.get().asFile.absolutePath,
+            "--hero-jar", composeHeroJar.get().asFile.absolutePath,
             "--android-jar", File(sdk, "platforms/android-35/android.jar").absolutePath)
     }
 }
@@ -100,11 +108,11 @@ subprojects {
     apply(plugin = "com.lagradost.cloudstream3.gradle")
 
     if (name in composeHomeModules) {
-        // Only Elevate contributes its own @Composable hero callback.
-        if (name == "Elevate") apply(plugin = "org.jetbrains.kotlin.plugin.compose")
+        // All new @Composable bodies are lowered by the isolated 2.4 compiler.
         dependencies {
             add("compileOnly", files(composePluginApi).builtBy(compileComposeHomeBridge))
             add("compileOnly", files(composeHomeJar).builtBy(compileComposeHomeBridge))
+            if (project.name == "Elevate") add("compileOnly", files(composeHeroJar).builtBy(compileComposeHomeBridge))
         }
         tasks.withType<KotlinJvmCompile>().configureEach {
             dependsOn(compileComposeHomeBridge)
@@ -114,6 +122,7 @@ subprojects {
         tasks.named<CompileDexTask>("compileDex") {
             dependsOn(compileComposeHomeBridge)
             input.from(composeHomeClasses)
+            if (project.name == "Elevate") input.from(composeHeroClasses)
         }
     }
 

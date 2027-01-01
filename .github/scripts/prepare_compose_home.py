@@ -186,6 +186,10 @@ def compile_bridge(args):
     sources = sorted(args.bridge_source.rglob("*.kt"))
     if not sources:
         raise FileNotFoundError("Shared Compose bridge source missing")
+    if args.hero_source:
+        if not args.hero_classes or not args.hero_jar:
+            raise ValueError("Elevate hero output paths missing")
+        sources += sorted(args.hero_source.rglob("*.kt"))
     with tempfile.TemporaryDirectory(prefix="compose-bridge-") as td:
         stage = pathlib.Path(td)/"classes"
         stage.mkdir()
@@ -193,6 +197,20 @@ def compile_bridge(args):
         subprocess.run(["bash", str(compiler), "-cp", cp, "-Xplugin="+str(compiler_plugin),
                         "-jvm-target", "11", "-module-name", "hsp_compose_home_bridge",
                         *map(str, sources), "-d", str(stage)], check=True)
+        if args.hero_source:
+            # Both renderers need Kotlin 2.4's Compose lowering, but only
+            # Elevate receives the hero class definitions.
+            subdir = pathlib.Path("com/hsp1020/homecompose/hero")
+            hero_stage = stage / subdir
+            if not hero_stage.is_dir():
+                raise RuntimeError("Elevate hero classes missing")
+            shutil.rmtree(args.hero_classes, ignore_errors=True)
+            (args.hero_classes / subdir).parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(hero_stage), str(args.hero_classes / subdir))
+            args.hero_jar.parent.mkdir(parents=True, exist_ok=True)
+            with zipfile.ZipFile(args.hero_jar, "w", compression=zipfile.ZIP_DEFLATED) as out:
+                for file in sorted(args.hero_classes.rglob("*.class")):
+                    out.write(file, file.relative_to(args.hero_classes))
         # KotlinCompile consumes the JAR as compileOnly; compileDex explicitly
         # receives the same class directory as program input for each plugin.
         # Host and Compose libraries are never program inputs.
@@ -216,6 +234,9 @@ def main():
     p.add_argument("--bridge-classes", type=pathlib.Path)
     p.add_argument("--bridge-jar", type=pathlib.Path)
     p.add_argument("--plugin-api", type=pathlib.Path)
+    p.add_argument("--hero-source", type=pathlib.Path)
+    p.add_argument("--hero-classes", type=pathlib.Path)
+    p.add_argument("--hero-jar", type=pathlib.Path)
     p.add_argument("--android-jar", type=pathlib.Path)
     args = p.parse_args()
     if args.compile_bridge:
