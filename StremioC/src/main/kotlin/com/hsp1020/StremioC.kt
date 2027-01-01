@@ -380,6 +380,66 @@ private object MetadataDiskCache {
 }
 
 
+private fun declaredStreamType(value: String?): ExtractorLinkType? =
+    when (value?.trim()?.lowercase(java.util.Locale.ROOT)) {
+        "hls", "m3u8" -> ExtractorLinkType.M3U8
+        "dash", "mpd" -> ExtractorLinkType.DASH
+        else -> null
+    }
+
+private fun responseStreamType(headers: JsonNode?): ExtractorLinkType? {
+    val mime = headers?.takeIf { it.isObject }?.fields()?.asSequence()
+        ?.firstOrNull { it.key.equals("Content-Type", ignoreCase = true) }
+        ?.value.textOrNull()?.substringBefore(';')?.trim()?.lowercase(java.util.Locale.ROOT)
+    return when (mime) {
+        "application/vnd.apple.mpegurl", "application/mpegurl", "application/x-mpegurl",
+        "audio/mpegurl", "audio/x-mpegurl", "application/m3u8" -> ExtractorLinkType.M3U8
+        "application/dash+xml", "video/vnd.mpeg.dash.mpd" -> ExtractorLinkType.DASH
+        "video/mp4", "application/mp4", "video/x-m4v", "video/webm", "audio/webm",
+        "video/x-matroska", "audio/x-matroska", "video/mkv", "audio/mkv" -> ExtractorLinkType.VIDEO
+        else -> null
+    }
+}
+
+private val streamTechnicalToken = Regex(
+    """(?:[0-9]{3,4}p(?:\s+adaptive)?|[248]k|sd|hd|fhd|uhd|h\.?26[45]|hevc|avc|av1|vp9|[0-9]+(?:\.[0-9]+)?\s*(?:mbps|kbps))""",
+    RegexOption.IGNORE_CASE
+)
+
+// A format field in a delimited technical line is evidence, not an arbitrary title substring.
+private fun technicalStreamType(vararg labels: String?): ExtractorLinkType? {
+    val types = labels.asSequence().filterNotNull().flatMap { it.lineSequence() }.flatMap { line ->
+        val fields = line.split('•', '|', '·').map { it.trim() }
+        if (fields.size < 2 || fields.none { streamTechnicalToken.matches(it) }) emptySequence()
+        else fields.asSequence().mapNotNull(::declaredStreamType)
+    }.distinct().toList()
+    return types.singleOrNull()
+}
+
+private fun streamLinkType(
+    url: String, declaredType: String?, responseHeaders: JsonNode?,
+    name: String?, title: String?, description: String?
+): ExtractorLinkType {
+    val lowerUrl = url.lowercase(java.util.Locale.ROOT)
+    if (lowerUrl.startsWith("magnet:")) return ExtractorLinkType.MAGNET
+    val path = lowerUrl.substringBefore('?').substringBefore('#')
+    if (path.endsWith(".torrent")) return ExtractorLinkType.TORRENT
+    return declaredStreamType(declaredType)
+        ?: responseStreamType(responseHeaders)
+        ?: when {
+            lowerUrl.contains("m3u8") || lowerUrl.contains("playlist") ||
+                name?.contains("m3u8", true) == true ||
+                title?.contains("m3u8", true) == true -> ExtractorLinkType.M3U8
+            lowerUrl.contains(".mpd") -> ExtractorLinkType.DASH
+            lowerUrl.contains(".torrent") -> ExtractorLinkType.TORRENT
+            else -> when (path.substringAfterLast('/').substringAfterLast('.', "")) {
+                "mp4", "m4v", "mkv", "webm", "ts", "mts", "m2ts", "mov", "avi", "flv", "mpg", "mpeg" ->
+                    ExtractorLinkType.VIDEO
+                else -> technicalStreamType(name, title, description) ?: ExtractorLinkType.VIDEO
+            }
+        }
+}
+
 private fun JsonNode?.textOrNull(): String? {
     if (this == null || this.isNull || this.isMissingNode) return null
     return try { this.asText().takeIf { it.isNotBlank() && it != "null" } } catch (e: Exception) { null }
@@ -6931,7 +6991,10 @@ open class StremioC(
         }
         return newSubtitleFile(language, subtitleUrl)
     }
-    private data class ProxyHeaders(@JsonProperty("request") val request: Map<String, String>?)   
+    private data class ProxyHeaders(
+        @JsonProperty("request") val request: Map<String, String>?,
+        @JsonProperty("response") val response: JsonNode? = null
+    )
     private data class BehaviorHints(@JsonProperty("proxyHeaders") val proxyHeaders: ProxyHeaders?, @JsonProperty("headers") val headers: Map<String, String>?, @JsonProperty("filename") val filename: String? = null)
 
 
@@ -6989,7 +7052,8 @@ open class StremioC(
         @JsonProperty("infoHash") val infoHash: String?,
         @JsonProperty("fileIdx") val fileIdx: Int? = null,
         @JsonProperty("sources") val sources: List<String> = emptyList(),
-        @JsonProperty("subtitles") val subtitles: List<Subtitle> = emptyList()
+        @JsonProperty("subtitles") val subtitles: List<Subtitle> = emptyList(),
+        @JsonProperty("type") val type: JsonNode? = null
     ) {
         suspend fun runCallback(
             provider: StremioC,
@@ -7019,19 +7083,10 @@ open class StremioC(
             }
 
             if (emitLinks && url != null) {
-                val lowerUrl = url.lowercase()
-                val linkType = when {
-                    lowerUrl.startsWith("magnet:") -> ExtractorLinkType.MAGNET
-                    lowerUrl.contains(".m3u8") || 
-                    lowerUrl.contains("m3u8") || 
-                    lowerUrl.contains("playlist") || 
-                    name?.contains("m3u8", true) == true || 
-                    title?.contains("m3u8", true) == true -> ExtractorLinkType.M3U8
-
-                    lowerUrl.contains(".mpd") -> ExtractorLinkType.DASH
-                    lowerUrl.contains(".torrent") -> ExtractorLinkType.TORRENT
-                    else -> ExtractorLinkType.VIDEO 
-                }
+                val linkType = streamLinkType(
+                    url, type.textOrNull(), behaviorHints?.proxyHeaders?.response,
+                    name, title, description
+                )
 
                 val displayTitle = description ?: title ?: name ?: ""
                 val playbackUrl = if (linkType == ExtractorLinkType.MAGNET ||
