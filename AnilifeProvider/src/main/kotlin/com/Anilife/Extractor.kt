@@ -51,6 +51,55 @@ import javax.crypto.spec.IvParameterSpec
 import javax.crypto.spec.SecretKeySpec
 import kotlin.coroutines.resume
 
+// Only immutable, unencrypted media playlists can be reused without a refresh.
+private fun verifiedVodPlaylist(content: String, finalUrl: String): ByteArray? {
+    if (content.length > 2 * 1024 * 1024) return null
+    val lines = content.lineSequence().map { it.trim() }.toList()
+    if (lines.firstOrNull() != "#EXTM3U" || "#EXT-X-ENDLIST" !in lines ||
+        lines.none { it.startsWith("#EXTINF:") }) return null
+    val unsupported = setOf(
+        "#EXT-X-KEY", "#EXT-X-SESSION-KEY", "#EXT-X-STREAM-INF", "#EXT-X-I-FRAME-STREAM-INF",
+        "#EXT-X-MEDIA", "#EXT-X-DEFINE", "#EXT-X-CONTENT-STEERING", "#EXT-X-SKIP",
+        "#EXT-X-PART", "#EXT-X-PRELOAD-HINT", "#EXT-X-RENDITION-REPORT"
+    )
+    val base = runCatching { URI(finalUrl) }.getOrNull() ?: return null
+    fun absolute(value: String): String? {
+        val resolved = runCatching {
+            if (value.startsWith("?")) URI(finalUrl.substringBefore('#').substringBefore('?') + value)
+            else base.resolve(value)
+        }.getOrNull() ?: return null
+        return resolved.takeIf { it.scheme?.lowercase() in setOf("http", "https") && it.host != null }
+            ?.toString()
+    }
+    val mapUri = Regex("(?:^|,)URI=\"([^\"]+)\"")
+    val uriField = Regex("""(?:^|[:,])[A-Z0-9-]*URI=""")
+    val result = StringBuilder(content.length)
+    var segments = 0
+    for (line in lines) {
+        if (line.isEmpty()) continue
+        if (line.startsWith("#")) {
+            val tag = line.substringBefore(':')
+            if (tag in unsupported) return null
+            if (tag == "#EXT-X-MAP") {
+                val attrs = line.substringAfter(':')
+                val match = mapUri.find(attrs) ?: return null
+                val url = absolute(match.groupValues[1]) ?: return null
+                val uriRange = match.groups[1]?.range ?: return null
+                result.append(tag).append(':').append(attrs.replaceRange(uriRange, url))
+            } else {
+                if (uriField.containsMatchIn(line)) return null
+                result.append(line)
+            }
+        } else {
+            result.append(absolute(line) ?: return null)
+            segments++
+        }
+        result.append('\n')
+    }
+    if (segments == 0) return null
+    return result.toString().toByteArray(Charsets.UTF_8)
+}
+
 class AnilifeExtractor : ExtractorApi() {
     override val name = "Anilife"
     override val mainUrl = DEFAULT_PLAYER_ORIGIN
@@ -372,7 +421,8 @@ class AnilifeExtractor : ExtractorApi() {
                 userAgent = userAgent,
                 sessionKeys = sessionKeys,
                 callback = callback,
-                trace = ::trace
+                trace = ::trace,
+                allowVerifiedVod = !isCasting
             )
             if (ok) trace("LINK_EMITTED")
             ok
@@ -391,7 +441,8 @@ class AnilifeExtractor : ExtractorApi() {
         userAgent: String,
         sessionKeys: MutableSet<String>,
         callback: (ExtractorLink) -> Unit,
-        trace: ((String, String) -> Unit)?
+        trace: ((String, String) -> Unit)?,
+        allowVerifiedVod: Boolean = false
     ): Boolean {
         val cookieManager = try { CookieManager.getInstance() } catch (_: Exception) { null }
         val cookie = cookieManager?.getCookie(targetUrl)
@@ -405,11 +456,15 @@ class AnilifeExtractor : ExtractorApi() {
         )
         if (!cookie.isNullOrEmpty()) headers["Cookie"] = cookie
 
+        var verifiedManifestUrl = targetUrl.substringBefore("#")
+        var verifiedManifestResponseOk = false
         suspend fun fetchManifest(url: String, kind: String): String {
             val started = SystemClock.elapsedRealtime()
             trace?.invoke("MANIFEST_REQUEST", "kind=$kind ${diagnosticUrl(url)} ${diagnosticHeaders(headers)}")
             val response = app.get(url, headers = headers, timeout = 10L)
             val body = response.text.trim()
+            verifiedManifestUrl = response.okhttpResponse.request.url.toString()
+            verifiedManifestResponseOk = response.code in 200..299
             trace?.invoke("MANIFEST_RESPONSE", "kind=$kind code=${response.code} " +
                 "ms=${SystemClock.elapsedRealtime() - started} chars=${body.length} " +
                 "hls=${body.startsWith("#EXTM3U")} " +
@@ -452,8 +507,18 @@ class AnilifeExtractor : ExtractorApi() {
             "endList=${content.contains("#EXT-X-ENDLIST")} " +
             "keyTag=${content.contains("#EXT-X-KEY")} localRoute=${keyLine != null}")
         if (keyLine == null) {
-            trace?.invoke("PLAYER_LINK", "route=native ${diagnosticUrl(requestUrl)} ${diagnosticHeaders(headers)}")
-            callback(newExtractorLink(name, name, requestUrl, ExtractorLinkType.M3U8) {
+            val localVod = if (allowVerifiedVod && verifiedManifestResponseOk) verifiedVodPlaylist(content, verifiedManifestUrl)?.let { playlist ->
+                synchronized(proxyLock) {
+                    val proxy = serverLocked() ?: return@synchronized null
+                    val id = UUID.randomUUID().toString().replace("-", "")
+                    if (!proxy.addVerifiedVod(id, playlist)) null
+                    else "http://127.0.0.1:${proxy.port}/$id/playlist.m3u8"
+                }
+            } else null
+            val playbackUrl = localVod ?: requestUrl
+            val route = if (localVod == null) "native" else "verified_vod"
+            trace?.invoke("PLAYER_LINK", "route=$route ${diagnosticUrl(playbackUrl)} ${diagnosticHeaders(headers)}")
+            callback(newExtractorLink(name, name, playbackUrl, ExtractorLinkType.M3U8) {
                 this.referer = "$playerOrigin/"
                 this.headers = headers
             })
@@ -846,6 +911,9 @@ class AnilifeExtractor : ExtractorApi() {
             @Volatile var lastAccess: Long = SystemClock.elapsedRealtime()
         )
 
+        private data class VodManifest(val bytes: ByteArray, var lastAccess: Long)
+        // Accessed under proxyLock. Bound retained manifests, never video bytes.
+        private val vodManifests = LinkedHashMap<String, VodManifest>(16, 0.75f, true)
         private val sessions = ConcurrentHashMap<String, Session>()
         private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         private var socket: ServerSocket? = null
@@ -885,6 +953,22 @@ class AnilifeExtractor : ExtractorApi() {
             socket = null
             scope.cancel()
             sessions.clear()
+            synchronized(proxyLock) { vodManifests.clear() }
+        }
+
+        fun addVerifiedVod(id: String, bytes: ByteArray): Boolean = synchronized(proxyLock) {
+            val maxBytes = 2 * 1024 * 1024
+            if (bytes.isEmpty() || bytes.size > maxBytes) return@synchronized false
+            var storedBytes = 0
+            for (manifest in vodManifests.values) storedBytes += manifest.bytes.size
+            while (vodManifests.size >= 32 || storedBytes > maxBytes - bytes.size) {
+                val oldest = vodManifests.entries.iterator()
+                if (!oldest.hasNext()) break
+                storedBytes -= oldest.next().value.bytes.size
+                oldest.remove()
+            }
+            vodManifests[id] = VodManifest(bytes, SystemClock.elapsedRealtime())
+            true
         }
 
         fun addSession(
@@ -917,7 +1001,8 @@ class AnilifeExtractor : ExtractorApi() {
                 }
             }
             synchronized(proxyLock) {
-                if (sessions.isEmpty()) {
+                vodManifests.entries.removeAll { now - it.value.lastAccess >= 24L * 60 * 60 * 1000 }
+                if (sessions.isEmpty() && vodManifests.isEmpty()) {
                     running = false
                     try {
                         socket?.close()
@@ -944,7 +1029,11 @@ class AnilifeExtractor : ExtractorApi() {
                     val parts = path.trimStart('/').split('/')
                     val id = parts.firstOrNull().orEmpty()
                     val session = sessions[id]
-                    val data = if (session == null) null else when {
+                    val vod = if (parts.size == 2 && parts[1] == "playlist.m3u8" &&
+                        (method == "GET" || method == "HEAD")) synchronized(proxyLock) {
+                        vodManifests[id]?.also { it.lastAccess = SystemClock.elapsedRealtime() }?.bytes
+                    } else null
+                    val data = vod ?: if (session == null) null else when {
                         parts.size == 3 && parts[2] == "playlist.m3u8" -> session.playlist
                         parts.size == 2 && parts[1] == "key.bin" ->
                             session.keyMutex.withLock {
@@ -957,6 +1046,7 @@ class AnilifeExtractor : ExtractorApi() {
                     if (data != null) session?.lastAccess = SystemClock.elapsedRealtime()
                     val type = if (path.endsWith(".m3u8")) "application/vnd.apple.mpegurl" else "application/octet-stream"
                     val status = when {
+                        vod != null -> "200 OK"
                         session == null -> "404 Not Found"
                         data == null && parts.size == 2 && parts[1] == "key.bin" -> "502 Bad Gateway"
                         data == null -> "404 Not Found"
