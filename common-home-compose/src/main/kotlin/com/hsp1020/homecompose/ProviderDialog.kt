@@ -97,6 +97,7 @@ internal fun BridgeProviderDialog(
     save: (List<String>) -> Unit,
 ) {
     val defaultFocusRequester = remember { FocusRequester() }
+    val defaultHorizontalFocusRequester = remember { FocusRequester() }
     val textState = rememberTextFieldState()
     val query = textState.text.toString()
     // Existing query/filter/pin logic is native: only the blank query list
@@ -119,7 +120,20 @@ internal fun BridgeProviderDialog(
         result
     }
     var rows by remember(native, query) { mutableStateOf(initial) }
-    val listState = rememberLazyListState()
+    // Stock chooser has two header items. Use the displayed (custom-ranked)
+    // rows rather than the stock sort order, and only initialize the scroll.
+    val selectedIndex = rows.indexOfFirst { it.name == selectedAPIName }
+    val selectedUuid = rows.getOrNull(selectedIndex)?.uuid
+    val listState = rememberLazyListState(
+        initialFirstVisibleItemIndex = if (selectedIndex >= 0) selectedIndex + 2 else 0
+    )
+    // A filtered-out or scrolled-off lazy item has no attached FocusRequester.
+    // Preserve normal focus restoration instead of requesting a missing node.
+    val selectedVisible by remember(listState, selectedUuid) {
+        derivedStateOf {
+            selectedUuid != null && listState.layoutInfo.visibleItemsInfo.any { it.key == selectedUuid }
+        }
+    }
     fun move(api: ImmutableAPI, destination: Int, persist: Boolean) {
         if (query.isNotBlank()) return
         val group = groupOf(rows, api.isPinned)
@@ -146,21 +160,30 @@ internal fun BridgeProviderDialog(
         confirmButton = {},
         dismissButton = {},
         text = {
-            LazyColumn(state = listState) {
+            LazyColumn(
+                state = listState,
+                modifier = Modifier.focusRestorer(
+                    if (selectedVisible) defaultFocusRequester else FocusRequester.Default
+                ),
+            ) {
                 item(key = null, contentType = null) {
                     SettingsFragmentScreen.SettingsSearch(textState)
                     Spacer(Modifier.height(MaterialTheme.padding.small))
                 }
                 item(key = null, contentType = null) {
                     LazyRow(
-                        modifier = Modifier.fillMaxWidth().focusGroup().focusRestorer(defaultFocusRequester),
+                        // Filters have an independent focus group and fallback.
+                        modifier = Modifier.fillMaxWidth().focusGroup().focusRestorer(
+                            if (contentTypes.any { (_, types) -> types.any(dialog.data.state::containsType) })
+                                defaultHorizontalFocusRequester else FocusRequester.Default
+                        ),
                         horizontalArrangement = Arrangement.spacedBy(MaterialTheme.padding.small),
                         contentPadding = PaddingValues(horizontal = MaterialTheme.padding.small)
                     ) {
                         var first = true
                         for ((text, types) in contentTypes) {
                             if (types.none(dialog.data.state::containsType)) continue
-                            val mod = if (first) Modifier.focusRequester(defaultFocusRequester).also { first = false } else Modifier
+                            val mod = if (first) Modifier.focusRequester(defaultHorizontalFocusRequester).also { first = false } else Modifier
                             item(key = text, contentType = null) {
                                 FilterSelection(modifier = mod, filter = dialog.filter.tvTypes,
                                     text = text, types = types, onAction = onAction)
@@ -180,7 +203,8 @@ internal fun BridgeProviderDialog(
                 }
                 items(rows, key = { it.uuid }) { api ->
                     val isSelected = selectedAPIName == api.name
-                    val (backgroundFocusRequester, button1FocusRequester, button2FocusRequester) = remember { FocusRequester.createRefs() }
+                    val (rowFocusRequester, button1FocusRequester, button2FocusRequester) = remember { FocusRequester.createRefs() }
+                    val backgroundFocusRequester = if (api.uuid == selectedUuid) defaultFocusRequester else rowFocusRequester
                     val interactionSource = remember { MutableInteractionSource() }
                     var dragged by remember { mutableStateOf(false) }
                     var dragOffset by remember { mutableFloatStateOf(0f) }
