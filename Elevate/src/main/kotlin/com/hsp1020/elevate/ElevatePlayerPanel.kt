@@ -1423,7 +1423,7 @@ internal class ElevatePlayerPanel(
             updateForcedEncoding(ctx)
             updateEncodingLabel()
             if (ElevateSubtitleHook.active()?.encodingChanged(fragment) != true)
-                fragment.player.seekTime(-1)
+                fragment.player.seekTime(-1L, PlayerEventSource.UI)
         }
     }
 

@@ -111,11 +111,14 @@ internal object ElevateSubtitleDownloads {
                 finally { snapshot.discard() }
                 payload = ready
                 ExternalDownloads.toast(ctx, ctx.getString(R.string.download_started))
-                val status = VideoDownloadManager.downloadThing(ctx.applicationContext,
+                // The host moved its DownloadStatus type while retaining the suspend writer ABI.
+                // Keep the result erased so resuming the coroutine never casts to either host version.
+                val status: Any? = VideoDownloadManager.downloadThing(ctx.applicationContext,
                     ExtractorSubtitleLink(subtitle.name, ready.url, "", emptyMap()),
                     basename, folder, ready.extension, false, null,
                     createNotificationCallback = {}, minimumSize = 1L)
-                if (!status.success) throw IOException("Subtitle writer failed")
+                if (status?.javaClass?.getMethod("getSuccess")?.invoke(status) != true)
+                    throw IOException("Subtitle writer failed")
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) {
 

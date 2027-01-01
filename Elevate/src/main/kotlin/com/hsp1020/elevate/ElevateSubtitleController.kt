@@ -2,6 +2,7 @@
 package com.hsp1020.elevate
 
 import com.lagradost.cloudstream3.ui.player.GeneratorPlayer
+import com.lagradost.cloudstream3.ui.player.PlayerEventSource
 import com.lagradost.cloudstream3.ui.player.PlayerGeneratorViewModel
 
 import androidx.appcompat.content.res.AppCompatResources
@@ -594,7 +595,7 @@ internal class ElevateSubtitleController(
         target.player.setSubtitleOffset(offset)
         refreshAppearance()
         // Same renderer refresh as the existing native/panel manual sync.
-        target.player.seekTime(1L)
+        target.player.seekTime(1L, PlayerEventSource.UI)
         selected(target)?.let { panelListener?.invoke(target, it) }
         refreshedOffsetDialog?.takeIf { it.isShowing }?.let(::syncNativeOffset)
     }
@@ -1521,7 +1522,7 @@ internal class ElevateSubtitleController(
                 rememberManualEdit(target, binding.edit)
                 refreshAppearance()
                 dialog.dismiss()
-                target.player.seekTime(1L)
+                target.player.seekTime(1L, PlayerEventSource.UI)
             }
             apply.setOnClickListener {
                 val total = input.text.toString().toLongOrNull()

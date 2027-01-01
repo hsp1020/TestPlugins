@@ -199,10 +199,45 @@ fun guardExternalTextureQueue(bytes: ByteArray): ByteArray {
     node.accept(writer)
     return writer.toByteArray()
 }
+// CloudStream desugars java.time.Duration to j$.time.Duration in its Media3
+// common artifact, but the bundled effect DEX retains java.time.Duration.
+// The four upstream fence waits use Duration.ofMillis(500) and awaitMs uses
+// this same millisecond duration on both host versions. Keep their timeout,
+// result, exception and cleanup handling; only adapt the call descriptor.
+val fenceAwaitClasses = mapOf(
+    "BitmapToHardwareBufferProcessor" to "9ff0ab7c96fea3795e2607035f90fa16cbc30989c89d11971e1eac57fc057d2e",
+    "DefaultHardwareBufferEffectsPipeline" to "7f7d27e026f333b47567a3ad0054222191092d950d3db49b2527d1471c80a761",
+    "FrameProcessorUtils" to "9e198e8e3d967a70a185a7f39addcf57035e38d998c3bad1e5dffa10415adb08",
+    "SimpleGlFrameProcessor" to "24e05e07e9926547f6dd3047b08bc58cac7fe013d604f341239660f4650f8ac2"
+)
+fun bridgeEffectFenceAwait(bytes: ByteArray, className: String, expectedHash: String): ByteArray {
+    val hash = MessageDigest.getInstance("SHA-256").digest(bytes)
+        .joinToString("") { "%02x".format(it.toInt() and 0xff) }
+    check(hash == expectedHash) { "Review SyncFenceWrapper ABI for changed Media3 effect class $className" }
+    val node = ClassNode()
+    ClassReader(bytes).accept(node, 0)
+    check(node.name == "androidx/media3/effect/$className")
+    val owner = "androidx/media3/common/video/SyncFenceWrapper"
+    val (method, call) = node.methods.flatMap { method ->
+        method.instructions.toArray().filterIsInstance<MethodInsnNode>().filter {
+            it.opcode == Opcodes.INVOKEVIRTUAL && it.owner == owner && it.name == "await" &&
+                it.desc == "(Ljava/time/Duration;)Z"
+        }.map { method to it }
+    }.single()
+    method.instructions.insertBefore(call, MethodInsnNode(
+        Opcodes.INVOKEVIRTUAL, "java/time/Duration", "toMillis", "()J", false
+    ))
+    call.name = "awaitMs"
+    call.desc = "(J)Z"
+    val writer = ClassWriter(ClassWriter.COMPUTE_MAXS)
+    node.accept(writer)
+    return writer.toByteArray()
+}
 val effectDexInput = layout.buildDirectory.dir("intermediates/upscalingEffectDexInput")
 val prepareUpscalingEffectDex by tasks.registering(Sync::class) {
     dependsOn(extractUpscalingEffect)
     inputs.property("externalTextureQueueGuard", 1)
+    inputs.property("syncFenceAwaitAbi", 1)
     from(effectExtractDir.map { zipTree(it.file("classes.jar")).matching { include("**/*.class") } })
     from(embeddedUpscalingRuntime.elements.map { files ->
         files.map { zipTree(it.asFile).matching { include("**/*.class"); exclude("META-INF/**", "module-info.class") } }
@@ -211,10 +246,16 @@ val prepareUpscalingEffectDex by tasks.registering(Sync::class) {
     doLast {
         val path = "androidx/media3/effect/ExternalTextureManager.class"
         // Always patch the pristine AAR input so repeated builds are idempotent.
-        val original = ZipFile(effectExtractDir.get().file("classes.jar").asFile).use { jar ->
-            jar.getInputStream(checkNotNull(jar.getEntry(path))).use { it.readBytes() }
+        ZipFile(effectExtractDir.get().file("classes.jar").asFile).use { jar ->
+            fun original(classPath: String) = jar.getInputStream(checkNotNull(jar.getEntry(classPath))).use { it.readBytes() }
+            effectDexInput.get().file(path).asFile.writeBytes(guardExternalTextureQueue(original(path)))
+            fenceAwaitClasses.forEach { (className, expectedHash) ->
+                val classPath = "androidx/media3/effect/$className.class"
+                effectDexInput.get().file(classPath).asFile.writeBytes(
+                    bridgeEffectFenceAwait(original(classPath), className, expectedHash)
+                )
+            }
         }
-        effectDexInput.get().file(path).asFile.writeBytes(guardExternalTextureQueue(original))
     }
 }
 tasks.named<CompileDexTask>("compileDex") {
