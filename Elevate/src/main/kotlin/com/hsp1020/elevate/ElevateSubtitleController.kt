@@ -177,7 +177,9 @@ internal class ElevateSubtitleController(
     fun considerRemembered(target: GeneratorPlayer, vm: PlayerGeneratorViewModel) {
         if (fragment !== target || model !== vm || sortedDialog?.isShowing == true ||
             runCatching { (dialogField?.get(target) as? Dialog)?.isShowing }.getOrNull() == true) return
-        runCatching { remembered.consider(target, vm) { sub ->
+        runCatching { remembered.consider(target, vm, ready = { sub ->
+            sub == null || !externalText(sub) || publishExternalSelection(target, sub) != null
+        }) { sub ->
             val instance = vm.state.instance
             val prior = target.player.getCurrentPreferredSubtitle()
             val media = target.playerView?.player ?: return@consider false
@@ -1027,10 +1029,6 @@ internal class ElevateSubtitleController(
             val vm = model ?: return false
             val previous = SubtitleLanguageNormalizer.manualChoice(target, vm.state.instance)
             val automatic = previous == null || previous.automatic
-            // Host default track selection can precede the GeneratorPlayer's
-            // requested field. Establish it before projecting the same track.
-            if (runCatching { (nativeSelectedSubtitleField?.get(target) as? SubtitleData)?.url }.getOrNull() != sub.url)
-                runCatching { ElevateHostAccess.select(target, sub, "customInitial") }
             val handled = runCatching { selectLateExternal(target, sub) }
                 .onFailure { android.util.Log.w("ElevateSubtitleOverlay", "Custom initial selection failed", it) }
                 .getOrDefault(false)
@@ -1078,6 +1076,27 @@ internal class ElevateSubtitleController(
         noReloadEnabled = enabled
         if (!enabled) pendingExternal = null
         releaseInactiveOverlays()
+    }
+
+    /** The VM publishes subtitle results before GeneratorPlayer observes them.
+     * Ensure the exact current row is visible to the native helper synchronously.
+     * This is the same setActiveSubtitles call the host uses; it doesn't reload or fetch. */
+    fun publishExternalSelection(target: GeneratorPlayer, sub: SubtitleData): SubtitleData? {
+        if (!externalText(sub)) return sub
+        val vm = model ?: return null
+        if (fragment !== target) return null
+        val rows = vm.state.subtitles
+        val row = rows.firstOrNull { it.url == sub.url && it.getId() == sub.getId() }
+            ?: rows.firstOrNull { it.url == sub.url } ?: return null
+        val helper = ElevateHostAccess.subtitleHelper(target) ?: return null
+        return runCatching {
+            if (helper.getAllSubtitles().any { it == row }) return@runCatching row
+            target.player.setActiveSubtitles(rows)
+            val published = helper.getAllSubtitles().any { it == row }
+            traceSubtitleReload("SUBTITLE_PUBLISHED", sub, "registered=$published count=${rows.size}")
+            row.takeIf { published }
+        }.onFailure { traceSubtitleReload("SUBTITLE_PUBLISH_FAILED", sub, "type=${it.javaClass.simpleName}") }
+            .getOrNull()
     }
 
     fun externalEnabled(target: GeneratorPlayer, sub: SubtitleData): Boolean {
@@ -1750,27 +1769,32 @@ internal class ElevateSubtitleController(
         }.onFailure { android.util.Log.w("ElevateSubtitleOverlay", "Deferred subtitle selection failed", it) }
     }
 
-    fun selectLateExternal(target: GeneratorPlayer, sub: SubtitleData,
+    fun selectLateExternal(target: GeneratorPlayer, requested: SubtitleData,
         prepared: ElevateSubtitleLoader.Prepared? = null): Boolean {
         fun skip(reason: String): Boolean {
-            traceSubtitleReload("LATE_SKIP", sub, "reason=$reason")
+            traceSubtitleReload("LATE_SKIP", requested, "reason=$reason")
             return false
         }
         if (fragment !== target) return skip("fragment_mismatch")
-        if (!externalEnabled(target, sub)) return skip("external_disabled text=${externalText(sub)} noReload=$noReloadEnabled online=${ElevateSubtitleCacheHook.isOnline(sub.url)}")
+        if (!externalEnabled(target, requested)) return skip("external_disabled text=${externalText(requested)} noReload=$noReloadEnabled online=${ElevateSubtitleCacheHook.isOnline(requested.url)}")
         val vm = model ?: return skip("no_model")
         val media = target.playerView?.player ?: return skip("no_player")
         if (media.playbackState != Player.STATE_READY) return skip("not_ready state=${media.playbackState}")
-        if (prepared != null) return attachProjected(target, sub, prepared)
-        if (sub.getId() in SubtitleLanguageNormalizer.textTracks(media.currentTracks) &&
+        val sub = publishExternalSelection(target, requested) ?: return skip("subtitle_not_published")
+        if (prepared == null && sub.getId() in SubtitleLanguageNormalizer.textTracks(media.currentTracks) &&
             !customRenderer(target) && !remembered.owns(target, vm, sub.url)) return skip("native_track_present")
-        if (isOverlaySelection(target) && overlaySelection?.track?.url == sub.url) return true
-        val entry = ElevateSubtitleLoader.entryFor(sub) ?: return skip("no_loader_entry")
+        if (prepared == null && isOverlaySelection(target) && overlaySelection?.track?.url == sub.url) return true
         val instance = vm.state.instance
         val videoId = vm.state.generatorState?.id
         val epoch = embedded.generation
         if (SubtitleLanguageNormalizer.manualChoice(target, instance)?.subtitle?.url != sub.url)
             onManualSubtitle(target, instance, sub)
+        // Every entry point, including remembered and initially native selections,
+        // must update the host request only after its row is present.
+        if (runCatching { nativeSelectedSubtitleField?.get(target) as? SubtitleData }.getOrNull() != sub)
+            ElevateHostAccess.select(target, sub, "externalSelection")
+        if (prepared != null) return attachProjected(target, sub, prepared)
+        val entry = ElevateSubtitleLoader.entryFor(sub) ?: return skip("no_loader_entry")
         cancelLateSelection()
         val cached = cachedCues(sub.url, analysis = true)?.let {
             if (it.analysisOnly) it.copy(analysisOnly = false) else it
@@ -2794,12 +2818,15 @@ internal class ElevateSubtitleHook(
             if (reason != "trackChange" && reason != "verify")
                 traceSubtitleReload("SELECT", sub, "reason=$reason controller=${controller != null} prepared=${prepared != null}")
             if (sub != null && controller?.deferExternal(player, sub, prepared) == true) return false
-            val reload = ElevateHostAccess.select(player, sub, reason)
+            val effective = if (sub != null && controller?.externalEnabled(player, sub) == true)
+                controller.publishExternalSelection(player, sub) ?: return false
+            else sub
+            val reload = ElevateHostAccess.select(player, effective, reason)
             if (customRendererEnabled(player)) {
-                if (controller == null || sub == null) return false
-                if (controller.externalEnabled(player, sub)) {
+                if (controller == null || effective == null) return false
+                if (controller.externalEnabled(player, effective)) {
                     val handled = try {
-                        controller.selectLateExternal(player, sub, prepared)
+                        controller.selectLateExternal(player, effective, prepared)
                     } catch (e: CancellationException) {
                         throw e
                     } catch (e: Exception) {
@@ -2809,30 +2836,30 @@ internal class ElevateSubtitleHook(
                         android.util.Log.w("ElevateSubtitleOverlay", "Custom subtitle selection unavailable", e)
                         false
                     }
-                    if (!handled) controller.rejectCustomSelection(player, sub)
-                } else if (reload == true) controller.rejectCustomSelection(player, sub)
+                    if (!handled) controller.rejectCustomSelection(player, effective)
+                } else if (reload == true) controller.rejectCustomSelection(player, effective)
                 return false
             }
             // Automatic remembered selections must not propagate a host reload request
             // through another native selection callback.
-            if (reload == true && sub != null && controller?.isRememberedSelection(player, sub) == true)
+            if (reload == true && effective != null && controller?.isRememberedSelection(player, effective) == true)
                 return false
-            AnissiaTrace.track(sub?.url)?.event("PLAYER_SELECT", "reason=$reason nativeReload=$reload")
+            AnissiaTrace.track(effective?.url)?.event("PLAYER_SELECT", "reason=$reason nativeReload=$reload")
             if (reload == true || reason != "trackChange" && reason != "verify")
-                traceSubtitleReload("NATIVE_RESULT", sub, "reason=$reason reload=$reload")
-            if (reload != true || sub == null) return reload
+                traceSubtitleReload("NATIVE_RESULT", effective, "reason=$reason reload=$reload")
+            if (reload != true || effective == null) return reload
             if (controller == null) {
-                traceSubtitleReload("FALLBACK", sub, "reason=no_controller")
+                traceSubtitleReload("FALLBACK", effective, "reason=no_controller")
                 return true
             }
             return try {
-                (!controller.selectLateExternal(player, sub, prepared)).also {
-                    traceSubtitleReload("LATE_RESULT", sub, "reason=$reason reload=$it")
+                (!controller.selectLateExternal(player, effective, prepared)).also {
+                    traceSubtitleReload("LATE_RESULT", effective, "reason=$reason reload=$it")
                 }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                traceSubtitleReload("FALLBACK", sub, "reason=selection_exception type=${e.javaClass.simpleName}")
+                traceSubtitleReload("FALLBACK", effective, "reason=selection_exception type=${e.javaClass.simpleName}")
                 android.util.Log.w("ElevateSubtitleOverlay", "Using native subtitle reload", e)
                 true
             }

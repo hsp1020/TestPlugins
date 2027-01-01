@@ -5,6 +5,8 @@ import android.content.SharedPreferences
 import com.fasterxml.jackson.annotation.JsonProperty
 import com.fasterxml.jackson.annotation.JsonAlias
 import com.fasterxml.jackson.databind.JsonNode
+import com.fasterxml.jackson.databind.JsonMappingException
+import com.fasterxml.jackson.databind.exc.InvalidNullException
 import com.lagradost.cloudstream3.APIHolder
 import com.lagradost.cloudstream3.CloudStreamApp
 import com.lagradost.cloudstream3.CloudStreamApp.Companion.getKey
@@ -3196,8 +3198,8 @@ open class StremioC(
                             return@withPermit
                         }
                         runSuspendCatching {
-                            val text = customSession.get(requestUrl, timeout = SUBTITLE_REQUEST_TIMEOUT_SECONDS).text
-                            val response = parseStreams(text)
+                            val rawResponse = customSession.get(requestUrl, timeout = SUBTITLE_REQUEST_TIMEOUT_SECONDS)
+                            val response = parseStreams(rawResponse.text, rawResponse.code, "cine_inline", addon.url)
                             response?.streams.orEmpty().forEach { stream ->
                                 if (stream.url == null && stream.infoHash == null &&
                                     stream.externalUrl == null && stream.ytId == null) return@forEach
@@ -3240,7 +3242,7 @@ open class StremioC(
                             val streamRequestUrl = "$cleanBaseUrl/stream/${route.first}/${route.second.urlEncodeLocal()}.json$querySuffix"
                             val response = customSession.get(streamRequestUrl, headers = streamMetadataHeaders(currentMainUrl), timeout = STREAM_REQUEST_TIMEOUT_SECONDS)
                             val text = response.text
-                            val res = parseStreams(text)
+                            val res = parseStreams(text, response.code, "main", currentMainUrl)
                             val emitted = emitOrderedAddonStreams(res?.streams, name,
                                 subtitleFrom(currentMainUrl),
                                 "main", addonUrl = currentMainUrl)
@@ -3306,7 +3308,7 @@ open class StremioC(
                                             val requestUrl = "$base/stream/${route.first}/${route.second.urlEncodeLocal()}.json$suffix"
                                             val response = customSession.get(requestUrl, headers = streamMetadataHeaders(addonUrl), timeout = STREAM_REQUEST_TIMEOUT_SECONDS)
                                             val text = response.text
-                                            val streams = parseStreams(text)
+                                            val streams = parseStreams(text, response.code, "extra", addonUrl)
                                             val emitted = emitOrderedAddonStreams(streams?.streams, source,
                                                 subtitleFrom(addonUrl),
                                                 "extra", addon.name, addonUrl, streamsAddonEnabled, subtitlesAddonEnabled)
@@ -4411,7 +4413,7 @@ open class StremioC(
                             val requestUrl = "$cleanBaseUrl/stream/$targetType/${encodedId}.json$querySuffix"
                             val response = customSession.get(requestUrl, headers = streamMetadataHeaders(addon.url), timeout = STREAM_REQUEST_TIMEOUT_SECONDS)
                             val text = response.text
-                            val res = parseStreams(text)
+                            val res = parseStreams(text, response.code, "integrated", addon.url)
                             res?.streams?.forEach { stream ->
                                 stream.runCallback(
                                     this@StremioC,
@@ -6943,8 +6945,60 @@ open class StremioC(
         mapOf("User-Agent" to "AIOStreams-compatible/StremioC")
     }.getOrDefault(emptyMap())
 
-    private fun parseStreams(body: String): StreamsResponse? =
-        if (body.isBlank()) null else parseJson<StreamsResponse>(body)
+    private fun parseStreams(body: String, status: Int, route: String, addonUrl: String): StreamsResponse? {
+        if (body.isBlank()) return null
+        return try {
+            parseJson<StreamsResponse>(body)
+        } catch (error: Exception) {
+            // Only schema and status; never exception.message, JSON values, URL,
+            // headers, or credentials. Mapping paths can contain arbitrary map keys.
+            runCatching { logStreamSchemaFailure(body, status, route, addonUrl, error) }
+            throw error
+        }
+    }
+
+    private fun logStreamSchemaFailure(body: String, status: Int, route: String, addonUrl: String, error: Exception) {
+        val mapping = error as? JsonMappingException
+        // The installed host may throw the old MissingKotlinParameterException
+        // even though the compile-time Jackson 2.20 uses KotlinInvalidNullException.
+        val kotlinParameter = if (error.javaClass.simpleName in
+            setOf("MissingKotlinParameterException", "KotlinInvalidNullException")) runCatching {
+            (error.javaClass.getMethod("getParameter").invoke(error) as? kotlin.reflect.KParameter)?.name
+        }.getOrNull() else null
+        val parameter = (kotlinParameter ?: (error as? InvalidNullException)?.propertyName?.simpleName
+            ?.takeIf { it.isNotBlank() } ?: mapping?.path?.lastOrNull()?.fieldName)
+            ?.takeIf { it.matches(Regex("[A-Za-z][A-Za-z0-9_]{0,63}")) } ?: "-"
+        val schemaNames = setOf("streams", "name", "title", "url", "description", "ytId",
+            "externalUrl", "behaviorHints", "infoHash", "fileIdx", "sources", "subtitles",
+            "type", "streamData", "filename", "headers", "proxyHeaders", "request", "response",
+            "notWebReady", "bingeGroup", "videoHash", "videoSize", "lang", "lang_code",
+            "label", "torrent", "parsedFile", "addon", "service")
+        val path = mapping?.path.orEmpty()
+        val pathText = path.take(12).joinToString("") { ref ->
+            when {
+                ref.index >= 0 -> "[${ref.index}]"
+                ref.fieldName in schemaNames -> ".${ref.fieldName}"
+                else -> ".<field>"
+            }
+        }.ifEmpty { "-" }
+        // Diagnostic parsing happens only on failure; cap the extra work.
+        val root = if (body.length <= 2_000_000) runCatching { parseJson<JsonNode>(body) }.getOrNull() else null
+        var node: JsonNode? = root
+        path.take(12).forEach { ref ->
+            node = if (ref.index >= 0) node?.get(ref.index)
+                else ref.fieldName?.let { node?.get(it) }
+        }
+        if (parameter != "-" && path.lastOrNull()?.fieldName != parameter)
+            node = node?.get(parameter)
+        val field = node?.nodeType?.name ?: "MISSING"
+        val addonKey = MessageDigest.getInstance("SHA-256").digest(stremioManifestUrl(addonUrl).toByteArray(Charsets.UTF_8))
+            .take(6).joinToString("") { "%02x".format(it) }
+        val stream = root?.get("streams")
+        android.util.Log.w("StremioC",
+            "STREAM_SCHEMA_FAILURE route=$route addon=$addonKey http=$status type=${error.javaClass.simpleName} " +
+                "path=$pathText parameter=$parameter node=$field root=${root?.nodeType?.name ?: "UNKNOWN"} " +
+                "streams=${stream?.nodeType?.name ?: "MISSING"} count=${if (stream?.isArray == true) stream.size() else -1}")
+    }
 
     private data class StreamsResponse(@JsonProperty("streams") val streams: List<Stream>)    
     private data class SubtitlesResponse(@JsonProperty("subtitles") val subtitles: List<Subtitle>?)

@@ -207,6 +207,7 @@ internal class RememberSubtitleSession(private val scope: CoroutineScope) {
     }
 
     fun consider(player: GeneratorPlayer, vm: PlayerGeneratorViewModel,
+                 ready: (SubtitleData?) -> Boolean = { true },
                  restore: (SubtitleData?) -> Boolean) {
         val next = key(player, vm)
         if (next != target) reset(next)
@@ -238,7 +239,7 @@ internal class RememberSubtitleSession(private val scope: CoroutineScope) {
                 android.util.Log.i("ElevateSubtitleMemory", "READ episode=${k.episode} episodeType=${ep?.type} seriesType=${series?.type}")
                 runCatching {
                     if (preference == null) confirm(player, vm)
-                    consider(player, vm, restore)
+                    consider(player, vm, ready, restore)
                 }.onFailure { android.util.Log.w("ElevateSubtitleMemory", "Remembered cache apply failed", it) }
             }
             return
@@ -250,7 +251,7 @@ internal class RememberSubtitleSession(private val scope: CoroutineScope) {
         val ctx = player.context ?: return
         val off = saved.type == "off"
         val chosen = if (off) null else PlaybackSubtitleMemory.choose(saved, sameEpisode,
-            vm.state.subtitles.filter { it.url !in attempted }.mapNotNull { sub ->
+            vm.state.subtitles.mapNotNull { sub ->
                 PlaybackSubtitleMemory.identity(ctx, player, sub)?.let { sub to it }
             }.distinctBy { (sub, row) -> sub.url to row })
         if (!off && chosen == null) {
@@ -261,6 +262,9 @@ internal class RememberSubtitleSession(private val scope: CoroutineScope) {
             return
         }
         val url = chosen?.url ?: "off"
+        // Choose from all candidates. Only suppress repeated automatic requests,
+        // and never count a row until it is actually published to the native helper.
+        if (url in attempted || !ready(chosen)) return
         if (!attempted.add(url)) return
         prior = player.player.getCurrentPreferredSubtitle()
         restoring = url
