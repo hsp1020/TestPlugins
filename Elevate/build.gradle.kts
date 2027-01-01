@@ -7,9 +7,21 @@ import com.android.builder.dexing.r8.ClassFileProviderFactory
 import com.google.common.io.Closer
 import com.lagradost.cloudstream3.gradle.tasks.CompileDexTask
 import org.objectweb.asm.ClassReader
+import org.objectweb.asm.ClassWriter
+import org.objectweb.asm.Opcodes
 import org.objectweb.asm.tree.ClassNode
+import org.objectweb.asm.tree.FieldInsnNode
+import org.objectweb.asm.tree.FrameNode
+import org.objectweb.asm.tree.InsnList
+import org.objectweb.asm.tree.InsnNode
+import org.objectweb.asm.tree.JumpInsnNode
+import org.objectweb.asm.tree.LabelNode
+import org.objectweb.asm.tree.MethodInsnNode
+import org.objectweb.asm.tree.MethodNode
 import org.slf4j.LoggerFactory
 import java.io.File
+import java.security.MessageDigest
+import java.util.zip.ZipFile
 import java.nio.file.Path
 import java.util.stream.Collectors
 import com.lagradost.cloudstream3.gradle.tasks.CompileResourcesTask
@@ -142,14 +154,68 @@ val extractUpscalingEffect by tasks.registering(Sync::class) {
     into(effectExtractDir)
 }
 val effectCompileJar = files(effectExtractDir.map { it.file("classes.jar") }).builtBy(extractUpscalingEffect)
+// Media3 #2956: a flush may leave a SurfaceTexture callback without a
+// corresponding registered frame. Guard the bundled effect class at build
+// time (not the host APK or a runtime hook). Keep all valid input and shaders.
+fun guardExternalTextureQueue(bytes: ByteArray): ByteArray {
+    val hash = MessageDigest.getInstance("SHA-256").digest(bytes)
+        .joinToString("") { "%02x".format(it.toInt() and 0xff) }
+    check(hash == "d7b848d9cb48ba220c12b006eb5f922711f8e82e647f344a183f9a043ee6c72c") {
+        "Review ExternalTextureManager queue guard for the changed Media3 effect artifact"
+    }
+    val node = ClassNode()
+    ClassReader(bytes).accept(node, 0)
+    check(node.name == "androidx/media3/effect/ExternalTextureManager")
+    fun queueCall(methodName: String, operation: String): Pair<MethodNode, MethodInsnNode> {
+        val method = node.methods.single { it.name == methodName && it.desc == "()V" }
+        val call = method.instructions.toArray().filterIsInstance<MethodInsnNode>().single {
+            it.opcode == Opcodes.INVOKEINTERFACE && it.owner == "java/util/Queue" &&
+                it.name == operation && it.desc == "()Ljava/lang/Object;"
+        }
+        val field = generateSequence(call.previous) { it.previous }
+            .first { it.opcode >= 0 } as? FieldInsnNode
+        check(field?.owner == node.name && field.name == "pendingFrames")
+        return method to call
+    }
+    // The original method already consumes the SurfaceTexture and decrements
+    // availableFrameCount before reading metadata. For an orphan callback,
+    // return without consuming shader capacity or queuing an invalid frame.
+    val (queue, head) = queueCall("maybeQueueFrameToExternalShaderProgram", "element")
+    head.name = "peek"
+    val present = LabelNode()
+    queue.instructions.insert(head, InsnList().apply {
+        add(InsnNode(Opcodes.DUP))
+        add(JumpInsnNode(Opcodes.IFNONNULL, present))
+        add(InsnNode(Opcodes.POP))
+        add(InsnNode(Opcodes.RETURN))
+        add(present)
+        add(FrameNode(Opcodes.F_FULL, 1, arrayOf(node.name), 1, arrayOf("java/lang/Object")))
+    })
+    // Flush already discards each available texture; there may be more
+    // callbacks than metadata entries. Drain the surplus safely.
+    val (_, discard) = queueCall("removeAllSurfaceTextureFrames", "remove")
+    discard.name = "poll"
+    val writer = ClassWriter(ClassWriter.COMPUTE_MAXS)
+    node.accept(writer)
+    return writer.toByteArray()
+}
 val effectDexInput = layout.buildDirectory.dir("intermediates/upscalingEffectDexInput")
 val prepareUpscalingEffectDex by tasks.registering(Sync::class) {
     dependsOn(extractUpscalingEffect)
+    inputs.property("externalTextureQueueGuard", 1)
     from(effectExtractDir.map { zipTree(it.file("classes.jar")).matching { include("**/*.class") } })
     from(embeddedUpscalingRuntime.elements.map { files ->
         files.map { zipTree(it.asFile).matching { include("**/*.class"); exclude("META-INF/**", "module-info.class") } }
     })
     into(effectDexInput)
+    doLast {
+        val path = "androidx/media3/effect/ExternalTextureManager.class"
+        // Always patch the pristine AAR input so repeated builds are idempotent.
+        val original = ZipFile(effectExtractDir.get().file("classes.jar").asFile).use { jar ->
+            jar.getInputStream(checkNotNull(jar.getEntry(path))).use { it.readBytes() }
+        }
+        effectDexInput.get().file(path).asFile.writeBytes(guardExternalTextureQueue(original))
+    }
 }
 tasks.named<CompileDexTask>("compileDex") {
     dependsOn(prepareUpscalingEffectDex)
