@@ -18,6 +18,7 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
@@ -114,18 +115,13 @@ import com.lagradost.cloudstream3.ui.player.SubtitleOffsetItemAdapter
 import com.lagradost.cloudstream3.ui.player.SubtitleData
 import com.lagradost.cloudstream3.ui.player.SubtitleOrigin
 
-/** A request is consumed before any renderer callback can re-enter. */
-internal class NativeCueRefreshGate {
-    var finished = false
-        private set
-
-    fun finish() { finished = true }
-
-    fun tryRefresh(expectedCue: Boolean): Boolean {
-        if (finished || !expectedCue) return false
-        finished = true
-        return true
-    }
+/** Compare unshifted, decoded text at the observed missing-cue position.
+ * Native sync-list data proves identity/timing; only the full styled decode is rendered. */
+internal fun matchesMissingNativeCue(expected: List<String>, decoded: List<String>): Boolean {
+    fun normalize(text: String) = text.trim().replace(Regex("\\s+"), " ")
+    val expectedText = expected.map(::normalize).filter { it.isNotEmpty() && it != "null" }.toSet()
+    val decodedText = decoded.map(::normalize).filter { it.isNotEmpty() && it != "null" }.toSet()
+    return expectedText.isNotEmpty() && expectedText == decodedText
 }
 
 private const val SUBTITLE_SPIN_MS = 1_200L
@@ -337,91 +333,139 @@ internal class ElevateSubtitleController(
     private var syncJob: Job? = null
     private var syncUrl: String? = null
     private var observedPlayer: Player? = null
-    // A ready native player can report successful late selection even though
-    // the selected decoder's cues have not been pushed to the renderer yet.
-    // Keep a single request bound to the exact playback/track identity.
-    private class NativeCueRefresh(val player: Player, val track: SubtitleData,
-                                   val instance: Int, val generation: Int) {
-        val gate = NativeCueRefreshGate()
+    // One recovery per active native text selection. No renderer reset or seek:
+    // native decoder text proves a missing cue, while the existing styled output
+    // path renders the actual decoded subtitle on the same playback timeline.
+    private class NativeTextRecovery(val player: Player, val track: SubtitleData,
+                                     val instance: Int, val generation: Int) {
+        var attempted = false
+        var job: Job? = null
+        var download: Deferred<ElevateSubtitleLoader.Prepared>? = null
+        var prepared: ElevateSubtitleLoader.Prepared? = null
     }
-    private var nativeCueRefresh: NativeCueRefresh? = null
+    private var nativeTextRecovery: NativeTextRecovery? = null
 
-    private fun clearNativeCueRefreshFor(url: String?) {
-        if (nativeCueRefresh?.track?.url != url) nativeCueRefresh = null
-    }
-
-    fun onNativeSelection(target: GeneratorPlayer, sub: SubtitleData?, previousUrl: String?,
-                          media: Player?, wasReady: Boolean, reload: Boolean?) {
-        if (fragment !== target) return
-        clearNativeCueRefreshFor(sub?.url)
-        if (reload != false || sub == null) {
-            nativeCueRefresh = null
-            return
-        }
-        // The existing ASS/libass path is not driven by ordinary text cues.
-        if (!wasReady || media == null || target.playerView?.player !== media ||
-            previousUrl == sub.url || sub.mimeType in setOf("text/x-ssa", "application/x-ssa") ||
-            sub.mimeType == "application/x-media3-cues") return
-        val vm = model ?: return
-        val pending = nativeCueRefresh
-        if (pending != null && pending.player === media && pending.track.url == sub.url &&
-            pending.instance == vm.state.instance && pending.generation == embedded.generation) return
-        nativeCueRefresh = NativeCueRefresh(media, sub, vm.state.instance, embedded.generation)
-        refreshNativeCues()
+    private fun clearNativeTextRecovery() {
+        val old = nativeTextRecovery
+        nativeTextRecovery = null
+        old?.job?.cancel()
     }
 
-    private fun refreshNativeCues() {
-        val pending = nativeCueRefresh ?: return
-        if (pending.gate.finished) return
-        runCatching { refreshNativeCues(pending) }.onFailure {
-            pending.gate.finish()
-            traceSubtitleReload("NATIVE_CUE_REFRESH_FAILED", pending.track, "type=${it.javaClass.simpleName}")
-        }
-    }
+    private fun recoveredNativeCues(url: String): ElevateSubtitleLoader.Prepared? =
+        nativeTextRecovery?.takeIf {
+            it.track.url == url && it.player === observedPlayer &&
+                it.instance == model?.state?.instance && it.generation == embedded.generation
+        }?.prepared?.takeIf { it.matchesDrawingPolicy() }
 
-    private fun refreshNativeCues(pending: NativeCueRefresh) {
-        if (nativeCueRefresh !== pending || pending.gate.finished) return
+    private fun recoverMissingNativeCue() {
         val target = fragment ?: return
-        val media = target.playerView?.player ?: run {
-            nativeCueRefresh = null
+        val vm = model ?: return
+        val media = target.playerView?.player ?: return
+        val sub = target.player.getCurrentPreferredSubtitle() ?: return
+        if (media !== observedPlayer || media.playbackState != Player.STATE_READY || mirrorTransition ||
+            selected(target) != sub.url || !externalText(sub) ||
+            sub.mimeType !in setOf("application/x-subrip", "text/vtt", "application/ttml+xml")) return
+        if (isOverlaySelection(target) || refreshedOverlay.isAttached(target, sub.url) ||
+            preview != null || lateSelectionJob?.isActive == true) return
+
+        fun nativeTrackActive(): Boolean {
+            val (group, index) = SubtitleLanguageNormalizer.textTracks(media.currentTracks)[sub.getId()] ?: return false
+            return group.isTrackSupported(index) && group.isTrackSelected(index)
+        }
+        if (!nativeTrackActive()) return
+        val instance = vm.state.instance
+        val generation = embedded.generation
+        val previous = nativeTextRecovery
+        val pending = previous?.takeIf {
+            it.player === media && it.track.url == sub.url &&
+                it.instance == instance && it.generation == generation
+        } ?: NativeTextRecovery(media, sub, instance, generation).also {
+            clearNativeTextRecovery()
+            nativeTextRecovery = it
+        }
+        if (pending.attempted) return
+        val position = target.player.getPosition()?.let {
+            runCatching { Math.addExact(it, target.player.getSubtitleOffset()) }.getOrNull()
+        } ?: return
+        val expected = SubtitleSyncCueRepair.cuesForPlayer(target).filter {
+            position >= it.startTimeMs && position < it.endTimeMs
+        }.flatMap { it.text }.filter { it.isNotBlank() && it != "null" }
+        if (expected.isEmpty()) return
+        fun nativeOutputPresent() = media.currentCues.cues.any { !it.text.isNullOrBlank() || it.bitmap != null }
+        if (nativeOutputPresent()) {
+            pending.attempted = true
             return
         }
-        if (media !== pending.player || model?.state?.instance != pending.instance ||
-            embedded.generation != pending.generation || mirrorTransition) {
-            nativeCueRefresh = null
-            return
+
+        val entry = ElevateSubtitleLoader.entryFor(sub) ?: return
+        val source = ElevateHostAccess.currentLink(target)
+        pending.attempted = true
+        // The selected auto-sync download is shared when present; if recovery
+        // starts first, auto-sync can await this same decode below.
+        val shared = autoDownload?.takeIf { attemptedUrl == sub.url && autoJob?.isActive == true }
+        fun current() = nativeTextRecovery === pending && fragment === target && model === vm &&
+            vm.state.instance == instance && embedded.generation == generation &&
+            target.playerView?.player === media && ElevateHostAccess.currentLink(target) == source &&
+            media.playbackState == Player.STATE_READY && !mirrorTransition &&
+            selected(target) == sub.url && target.player.getCurrentPreferredSubtitle()?.url == sub.url &&
+            !isOverlaySelection(target) && preview == null && lateSelectionJob?.isActive != true &&
+            nativeTrackActive()
+        traceSubtitleReload("NATIVE_OUTPUT_MISSING", sub, "position=$position")
+        val job = refreshScope.launch(start = kotlinx.coroutines.CoroutineStart.LAZY) {
+            try {
+                val prepared = cachedCues(sub.url, analysis = true) ?: shared?.await() ?: run {
+                    val download = CompletableDeferred<ElevateSubtitleLoader.Prepared>()
+                    pending.download = download
+                    try {
+                        loadExternal(target, sub, entry).also { download.complete(it) }
+                    } catch (e: Throwable) {
+                        download.completeExceptionally(e)
+                        throw e
+                    }
+                }
+                if (!current() || refreshedOverlay.isAttached(target, sub.url) ||
+                    nativeOutputPresent()) return@launch
+                if (prepared.preserveAssLayout || prepared.assScript != null ||
+                    prepared.mimeType !in setOf("application/x-subrip", "text/vtt", "application/ttml+xml") ||
+                    !prepared.matchesDrawingPolicy()) return@launch
+                val decoded = prepared.timeline.activeAt(position).flatMap { i ->
+                    prepared.cues[i].cues.mapNotNull { it.text?.toString() }
+                }
+                if (!matchesMissingNativeCue(expected, decoded)) {
+                    traceSubtitleReload("NATIVE_OUTPUT_SKIPPED", sub, "reason=cue_mismatch")
+                    return@launch
+                }
+                // Do not call showResult: that can reset an existing auto-sync
+                // fit when its raw cached object differs. The active overlay is
+                // guarded above and the original manual offset remains intact.
+                val output = corrected?.takeIf { attemptedUrl == sub.url && it.matchesDrawingPolicy() } ?: prepared
+                applyOutput(target, sub.url, output) { count, shown ->
+                    traceSubtitleReload("NATIVE_OUTPUT_CUE", sub, "count=$count shown=$shown")
+                }
+                if (refreshedOverlay.isAttached(target, sub.url)) {
+                    pending.prepared = prepared
+                    if (cachedCues(sub.url, analysis = true) == null && autoJob?.isActive != true)
+                        cacheResult(sub.url, prepared.copy(analysisOnly = true))
+                    traceSubtitleReload("NATIVE_OUTPUT_ATTACHED", sub)
+                    panelListener?.invoke(target, sub.url)
+                    if (autoEnabled) alignSelected(target)
+                } else if (current()) {
+                    traceSubtitleReload("NATIVE_OUTPUT_FAILED", sub, "reason=attach")
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (current()) traceSubtitleReload("NATIVE_OUTPUT_FAILED", sub, "type=${e.javaClass.simpleName}")
+            } catch (e: LinkageError) {
+                if (current()) traceSubtitleReload("NATIVE_OUTPUT_FAILED", sub, "type=${e.javaClass.simpleName}")
+            } finally {
+                if (pending.job === coroutineContext[Job]) {
+                    pending.job = null
+                }
+            }
         }
-        if (media.playbackState != Player.STATE_READY ||
-            selected(target) != pending.track.url ||
-            target.player.getCurrentPreferredSubtitle()?.url != pending.track.url) return
-        // Projected / translated preview / retimed output already owns cues;
-        // never reset the stock renderer underneath an active overlay.
-        if (isOverlaySelection(target) || refreshedOverlay.isAttached(target, pending.track.url)) {
-            pending.gate.finish()
-            return
-        }
-        val (group, index) = SubtitleLanguageNormalizer.textTracks(media.currentTracks)[pending.track.getId()] ?: return
-        if (!group.isTrackSupported(index) || !group.isTrackSelected(index)) return
-        if (media.currentCues.cues.isNotEmpty()) {
-            pending.gate.finish()
-            return
-        }
-        // Reuse the existing decoder identity check. A sync list from a
-        // previous renderer, a cue gap or a decoder still loading is not proof.
-        val offset = target.player.getSubtitleOffset()
-        val position = target.player.getPosition()?.let { runCatching { Math.addExact(it, offset) }.getOrNull() } ?: return
-        val activeCue = SubtitleSyncCueRepair.cuesForPlayer(target).any {
-            position >= it.startTimeMs && position < it.endTimeMs && it.text.any(String::isNotBlank)
-        }
-        if (!pending.gate.tryRefresh(activeCue)) return
-        // CloudStream's own setSubtitleOffset resets only the text renderer at
-        // the current position. Do not change the offset or seek/reload video.
-        runCatching {
-            target.player.setSubtitleOffset(offset)
-            traceSubtitleReload("NATIVE_CUE_REFRESH", pending.track, "reason=active_cue_missing")
-        }.onFailure {
-            traceSubtitleReload("NATIVE_CUE_REFRESH_FAILED", pending.track, "type=${it.javaClass.simpleName}")
-        }
+        pending.job = job
+        job.start()
     }
     private var nativeRetryPlayer: ExoPlayer? = null
     private var nativeRetryAttempt: String? = null
@@ -749,15 +793,18 @@ internal class ElevateSubtitleController(
                 val raw = cached ?: run {
                     // Publish only this selected HTTP load, including decoding.
                     // Native recovery may consume it without cancelling or fetching again.
-                    val pending = if (canRetryNative(f, sub))
-                        CompletableDeferred<ElevateSubtitleLoader.Prepared>() else null
-                    if (pending != null) autoDownload = pending
+                    val pending = CompletableDeferred<ElevateSubtitleLoader.Prepared>()
+                    autoDownload = pending
                     try {
-                        val loaded = loadExternal(f, sub, entry)
-                        pending?.complete(loaded)
+                        val recovery = nativeTextRecovery?.takeIf {
+                            it.track.url == url && it.player === media &&
+                                it.instance == instance && it.generation == epoch
+                        }
+                        val loaded = recovery?.download?.await() ?: loadExternal(f, sub, entry)
+                        pending.complete(loaded)
                         loaded.copy(analysisOnly = true)
                     } catch (e: Throwable) {
-                        pending?.completeExceptionally(e)
+                        pending.completeExceptionally(e)
                         throw e
                     } finally {
                         if (autoDownload === pending) autoDownload = null
@@ -876,7 +923,8 @@ internal class ElevateSubtitleController(
 
     private fun visibleCues(url: String) =
         preview?.takeIf { it.url == url && it.allowed() && it.cues.matchesDrawingPolicy() }?.cues
-            ?: corrected?.takeIf { attemptedUrl == url && it.matchesDrawingPolicy() } ?: cachedCues(url)
+            ?: corrected?.takeIf { attemptedUrl == url && it.matchesDrawingPolicy() }
+            ?: cachedCues(url) ?: recoveredNativeCues(url)
 
     fun drawingFixChanged(force: Boolean = false) {
         drawingReparseJob?.cancel()
@@ -916,9 +964,13 @@ internal class ElevateSubtitleController(
             "onEvents" -> {
                 updateRefreshedSubtitle()
                 val events = args?.getOrNull(1) as? Player.Events
-                if (nativeCueRefresh?.gate?.finished == false && events != null &&
+                if (args?.getOrNull(0) === observedPlayer && events != null &&
                     (events.contains(Player.EVENT_TRACKS_CHANGED) || events.contains(Player.EVENT_CUES) ||
-                        events.contains(Player.EVENT_PLAYBACK_STATE_CHANGED))) refreshNativeCues()
+                        events.contains(Player.EVENT_PLAYBACK_STATE_CHANGED))) {
+                    runCatching { recoverMissingNativeCue() }.onFailure {
+                        android.util.Log.w("ElevateSubtitleOverlay", "Native text recovery check failed", it)
+                    }
+                }
                 refreshedOffsetDialog?.takeIf { it.isShowing }?.let { dialog ->
                     val previous = nativeSyncState?.takeIf { it.dialog.get() === dialog }
                         ?.let { it.auto.takeIf { _ -> it.active } }
@@ -1023,6 +1075,9 @@ internal class ElevateSubtitleController(
         val page = sourcePageReferer(target)
         nativeRetryAttempt = sub.url
         traceSubtitleReload("NATIVE_REFERER_403", sub)
+        // A real native 403 retains the existing retry owner; cancel any
+        // concurrent missing-output acquisition for this same selection.
+        nativeTextRecovery?.takeIf { it.track.url == sub.url && it.player === media }?.job?.cancel()
         val shared = autoDownload?.takeIf { attemptedUrl == sub.url && autoJob?.isActive == true }
         if (shared == null) resetAlignment()
         else Unit
@@ -1128,7 +1183,6 @@ internal class ElevateSubtitleController(
         }
 
         val url = sub?.url
-        clearNativeCueRefreshFor(url)
         if (pendingExternal?.track?.url != url) pendingExternal = null
         val previous = target.player.getCurrentPreferredSubtitle()
         if (previous != null && previous.url != url &&
@@ -1274,7 +1328,7 @@ internal class ElevateSubtitleController(
 
     // Player replacement during the same episode invalidates only the display.
     private fun resetPlayerOutput() {
-        nativeCueRefresh = null
+        clearNativeTextRecovery()
         resetManualSelection()
         resetAlignment(true)
         drawingReparseJob?.cancel()
@@ -1293,6 +1347,7 @@ internal class ElevateSubtitleController(
 
     private fun changeSelection(url: String?) {
         if (url == selectedUrl) return
+        clearNativeTextRecovery()
         resetManualSelection()
         resetAlignment()
         drawingReparseJob?.cancel()
@@ -1313,7 +1368,7 @@ internal class ElevateSubtitleController(
     }
 
     private fun clearRefreshState() {
-        nativeCueRefresh = null
+        clearNativeTextRecovery()
         resetManualSelection()
         pendingExternal = null
         resetAlignment(true)
@@ -1351,7 +1406,7 @@ internal class ElevateSubtitleController(
         val manage = manageEmbedded(f)
         if (embedded.willChange(f, vm, manage)) prepareMirrorChange(f)
         if (!embedded.bind(f, vm, manage)) return
-        nativeCueRefresh = null
+        clearNativeTextRecovery()
         resetManualSelection()
         resetAlignment(true)
         mirrorTransition = false
@@ -2484,7 +2539,8 @@ internal class ElevateSubtitleController(
         }
     }
 
-    private fun applyOutput(target: GeneratorPlayer, url: String, result: ElevateSubtitleLoader.Prepared) {
+    private fun applyOutput(target: GeneratorPlayer, url: String, result: ElevateSubtitleLoader.Prepared,
+                            onFirstCue: ((Int, Boolean) -> Unit)? = null) {
         if (mirrorTransition || !result.matchesDrawingPolicy()) return
         preview?.let {
             if (it.allowed() && refreshedOverlay.isAttached(target, it.url)) return
@@ -2495,7 +2551,7 @@ internal class ElevateSubtitleController(
         // Preserve native ASS layout when simply opening the sync list or resetting to zero.
         if (current.origin == SubtitleOrigin.EMBEDDED_IN_VIDEO && target.player.getSubtitleOffset() == 0L)
             refreshedOverlay.detach()
-        else refreshedOverlay.attach(target, url, result)
+        else refreshedOverlay.attach(target, url, result, onFirstCue = onFirstCue)
     }
 
     private fun cacheResult(url: String, result: ElevateSubtitleLoader.Prepared) {
@@ -2782,17 +2838,7 @@ internal class ElevateSubtitleHook(
             if (reason != "trackChange" && reason != "verify")
                 traceSubtitleReload("SELECT", sub, "reason=$reason controller=${controller != null} prepared=${prepared != null}")
             if (sub != null && controller?.deferExternal(player, sub, prepared) == true) return false
-            val snapshot = controller?.let {
-                runCatching {
-                    val media = player.playerView?.player
-                    Triple(media, player.player.getCurrentPreferredSubtitle()?.url,
-                        media?.playbackState == Player.STATE_READY)
-                }.getOrNull()
-            }
             val reload = ElevateHostAccess.select(player, sub, reason)
-            if (snapshot != null) runCatching {
-                controller?.onNativeSelection(player, sub, snapshot.second, snapshot.first, snapshot.third, reload)
-            }
             AnissiaTrace.track(sub?.url)?.event("PLAYER_SELECT", "reason=$reason nativeReload=$reload")
             if (reload == true || reason != "trackChange" && reason != "verify")
                 traceSubtitleReload("NATIVE_RESULT", sub, "reason=$reason reload=$reload")

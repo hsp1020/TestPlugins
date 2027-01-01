@@ -14,7 +14,6 @@ import com.lagradost.cloudstream3.ui.player.GeneratorPlayer
 import com.lagradost.cloudstream3.ui.player.PlayerGeneratorViewModel
 import com.lagradost.cloudstream3.ui.player.VideoLink
 import com.lagradost.cloudstream3.ui.player.VideoLive
-import com.lagradost.cloudstream3.ui.player.source_priority.QualityDataHelper
 import com.lagradost.cloudstream3.ui.result.ResultEpisode
 import com.lagradost.cloudstream3.utils.DataStoreHelper
 import com.lagradost.cloudstream3.utils.ExtractorLink
@@ -76,6 +75,7 @@ private object PlaybackSourceStore {
         put("videoHash", id.videoHash); put("size", id.size); put("binge", id.bingeGroup)
         put("group", id.releaseGroup); put("resolution", id.resolution); put("quality", id.quality)
         put("codec", id.codec); put("generic", id.generic)
+        put("displayFilename", id.displayFilename)
     }.toString()
 
     private fun decode(body: String): Remembered? = runCatching {
@@ -89,7 +89,8 @@ private object PlaybackSourceStore {
             PlaybackSourceMemory.videoHash(string("videoHash")),
             j.optLong("size", -1).takeIf { it > 0 },
             hash("binge"), string("group"), string("resolution"), string("quality"),
-            string("codec"), j.optBoolean("generic", false)))
+            string("codec"), j.optBoolean("generic", false),
+            PlaybackSourceMemory.fileName(string("displayFilename"))))
     }.getOrNull()
 }
 
@@ -288,7 +289,7 @@ internal class ElevateRememberPlayback(
         return next
     }
 
-    private fun candidates(t: Target, p: Preference): Pair<VideoLink, Match>? {
+    private fun candidates(t: Target, p: Preference, early: Boolean = false): Pair<VideoLink, Match>? {
         val profile = runCatching { ElevateHostAccess.quality?.getInt(fragment) }.getOrNull() ?: return null
         val state = model.state
         if (state.instance != t.instance || currentTarget() != t) return null
@@ -297,14 +298,9 @@ internal class ElevateRememberPlayback(
             row.link to (identities[link] ?: identity(t.key.api, link).also { identities[link] = it })
         } }
         val best = PlaybackSourceMemory.best(p, t.key.episode, choices.map { it.second }) ?: return null
-        return choices[best.first].first to best.second
-    }
-
-    private fun isAutoSkip(): Boolean {
-        val profile = runCatching { ElevateHostAccess.quality?.getInt(fragment) }.getOrNull() ?: return false
-        return model.state.links.any {
-            QualityDataHelper.getLinkPriority(profile, it.first) >= QualityDataHelper.AUTO_SKIP_PRIORITY
-        }
+        val choice = choices[best.first]
+        if (early && !PlaybackSourceMemory.canStartEarly(p, t.key.episode, choice.second, best.second)) return null
+        return choice.first to best.second
     }
 
     private fun suppressAutoStart(native: () -> Unit) {
@@ -329,21 +325,20 @@ internal class ElevateRememberPlayback(
         val t = prepare()
         if (t == null || active()?.get() != false) { native(); return }
         val p = preference
-        val canStart = runCatching { isAutoSkip() }.getOrDefault(false)
         // Cached links may arrive before the native Loading callback. If native
         // starts now, that callback releases the new player and starts it again.
         if (nativeLoadingInstance != t.instance) {
             suppressAutoStart(native)
-            if (canStart) deferLinks(t, event, native)
+            deferLinks(t, event, native)
             return
         }
         if (p != null && !p.exists) { rememberInitial(native); return }
-        val winner = if (canStart) p?.let { runCatching { candidates(t, it) }.getOrNull() } else null
+        // Remembered identity is independent of the stock auto-skip threshold.
+        // Visible/usable and unfailed sources remain the only candidates.
+        val winner = p?.let { runCatching { candidates(t, it, early = true) }.getOrNull() }
         suppressAutoStart(native)
-        if (winner != null && winner.second.early &&
-            (p?.episode == null || winner.second == Match.EXACT) &&
-            start(t, winner.first, winner.second)) return
-        if (p == null && canStart) deferLinks(t, event, native)
+        if (winner != null && start(t, winner.first, winner.second)) return
+        if (p == null) deferLinks(t, event, native)
     }
 
     private fun deferLinks(t: Target, event: VideoLive<Set<VideoLink>>, native: () -> Unit) {
@@ -491,11 +486,22 @@ internal class ElevateRememberPlayback(
         val metadata = if (stremio) ElevateHostAccess.stremioMap("streamIdentityByLink")
             ?.get(link.url + "\u0000" + link.name) as? Map<*, *> else null
         fun field(key: String) = (metadata?.get(key) as? String)?.takeIf { it.length <= 1024 }
-        val filename = PlaybackSourceMemory.fileName(field("filename") ?: ExternalDownloads.stremioFilename(link)
-            ?: ExternalDownloads.filenameInDescription(link.name) ?: ExternalDownloads.filenameInUrl(link.url))
+        val descriptionFile = ExternalDownloads.filenameInDescription(link.name)
+        val displayed = PlaybackSourceMemory.namedFile(descriptionFile)
+        // Validate each fallback independently; an unusable behaviorHints filename
+        // must not mask the real filename in the source description. Generic names
+        // remain available to the existing final-list fallback, not early playback.
+        val filenames = listOfNotNull(
+            PlaybackSourceMemory.fileName(field("filename")),
+            PlaybackSourceMemory.fileName(ExternalDownloads.stremioFilename(link)),
+            PlaybackSourceMemory.fileName(descriptionFile),
+            PlaybackSourceMemory.fileName(ExternalDownloads.filenameInUrl(link.url))
+        )
+        val filename = filenames.firstOrNull { PlaybackSourceMemory.namedFile(it) != null }
+            ?: filenames.firstOrNull()
         val n = PlaybackSourceMemory::normalized
         val source = PlaybackSourceMemory.digest("$api\u0000${link.source}\u0000${field("addon").orEmpty()}\u0000${field("service").orEmpty()}")
-        val group = PlaybackSourceMemory.releaseGroup(field("releaseGroup"), filename)
+        val group = PlaybackSourceMemory.releaseGroup(field("releaseGroup"), displayed ?: filename)
         val resolution = n(field("resolution"))?.let { if (it == "4k") "2160p" else it }
             ?: link.quality.takeIf { it != Qualities.Unknown.value && it > 0 && it <= 4320 }?.toString()?.plus("p")
         val quality = n(field("quality"))
@@ -513,6 +519,6 @@ internal class ElevateRememberPlayback(
             PlaybackSourceMemory.videoHash(field("videoHash")),
             field("videoSize")?.toLongOrNull()?.takeIf { it > 0 },
             field("bingeGroup")?.takeIf { it.isNotBlank() }?.let(PlaybackSourceMemory::digest),
-            group, resolution, quality, codec, !stremio && filename == null && group == null)
+            group, resolution, quality, codec, !stremio && filename == null && group == null, displayed)
     }
 }

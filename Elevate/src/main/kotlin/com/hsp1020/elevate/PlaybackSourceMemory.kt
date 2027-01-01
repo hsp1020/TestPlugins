@@ -23,7 +23,10 @@ internal object PlaybackSourceMemory {
         val resolution: String? = null,
         val quality: String? = null,
         val codec: String? = null,
-        val generic: Boolean = false
+        val generic: Boolean = false,
+        // A formatter can expose the real file even when behaviorHints supplies
+        // a synthetic filename. Keep both; never treat opaque URL tokens as names.
+        val displayFilename: String? = null
     )
 
     data class Remembered(val episodeId: Int, val identity: Identity)
@@ -31,9 +34,9 @@ internal object PlaybackSourceMemory {
         val exists get() = episode != null || series != null
     }
 
-    enum class Match(val strength: Int, val early: Boolean = false) {
+    enum class Match(val strength: Int) {
         NONE(0), SOURCE(10), BINGE(20), GROUP(30), GROUP_FORMAT(40),
-        RELEASE_FILENAME(50), PACK(60, true), FILE_NAME(70), EXACT(80, true)
+        RELEASE_FILENAME(50), PACK(60), FILE_NAME(70), EXACT(80)
     }
 
     fun digest(value: String): String {
@@ -52,6 +55,24 @@ internal object PlaybackSourceMemory {
         if (value == null || "://" in value || value.any { it.isISOControl() }) return null
         return normalized(value.substringAfterLast('/').substringAfterLast('\\'))
             ?.takeIf { it.substringAfterLast('.', "") in setOf("mkv", "mp4", "webm", "avi", "mov", "ts", "m4v") }
+    }
+
+    private val genericFilename = Regex(
+        "(?i)^(?:index|playlist|master|manifest|stream|video|download|playback|file|movie|episode|track|output|media)(?:[-_. ]?\\d+)?$"
+    )
+    private val opaqueFilename = Regex("[a-f0-9_-]{16,}")
+    fun namedFile(value: String?): String? = fileName(value)?.takeIf {
+        val stem = it.substringBeforeLast('.')
+        stem.length >= 5 && stem.any(Char::isLetter) && !genericFilename.matches(stem) &&
+            !opaqueFilename.matches(stem)
+    }
+
+    private fun names(id: Identity): Set<String> =
+        setOfNotNull(namedFile(id.filename), namedFile(id.displayFilename))
+
+    private fun sameNamedFile(old: Identity, new: Identity): Boolean {
+        val candidate = names(new)
+        return names(old).any { it in candidate }
     }
 
     private val hash40 = Regex("[a-f0-9]{40}")
@@ -85,16 +106,16 @@ internal object PlaybackSourceMemory {
     private fun conflict(a: String?, b: String?) = a != null && b != null && a != b
 
     private fun exact(old: Identity, new: Identity): Match {
-        if (old.urlId.isNotEmpty() && old.urlId == new.urlId) return Match.EXACT
         if (conflict(old.infoHash, new.infoHash) || conflict(old.videoHash, new.videoHash)) return Match.NONE
-        if (equal(old.infoHash, new.infoHash)) {
-            if (old.fileIdx != null && new.fileIdx != null)
-                return if (old.fileIdx == new.fileIdx) Match.EXACT else Match.NONE
-            if (equal(old.filename, new.filename)) return Match.EXACT
-        }
+        if (equal(old.infoHash, new.infoHash) && old.fileIdx != null && new.fileIdx != null)
+            return if (old.fileIdx == new.fileIdx) Match.EXACT else Match.NONE
+        if (old.urlId.isNotEmpty() && old.urlId == new.urlId) return Match.EXACT
+        if (equal(old.infoHash, new.infoHash) && sameNamedFile(old, new)) return Match.EXACT
         if (equal(old.videoHash, new.videoHash) && old.size != null && old.size == new.size) return Match.EXACT
-        if (equal(old.filename, new.filename) && (old.size == null || new.size == null || old.size == new.size)) {
+        if ((sameNamedFile(old, new) || equal(old.filename, new.filename)) &&
+            (old.size == null || new.size == null || old.size == new.size)) {
             // Filename-only identity requires matching source or a matching file size.
+            // A fresh signed URL does not invalidate this evidence.
             if (old.source == new.source || (old.size != null && old.size == new.size)) return Match.FILE_NAME
         }
         return Match.NONE
@@ -108,26 +129,26 @@ internal object PlaybackSourceMemory {
 
     private fun continuation(old: Identity, new: Identity, sameEpisode: Boolean): Match {
         if (!sameEpisode) {
-            val previous = coordinates(old.filename)
-            if (previous != null && previous == coordinates(new.filename)) return Match.NONE
+            val previous = coordinates(old.displayFilename ?: old.filename)
+            if (previous != null && previous == coordinates(new.displayFilename ?: new.filename)) return Match.NONE
         }
         if (!sameEpisode && equal(old.infoHash, new.infoHash)) {
             // This is a newly returned candidate for the target episode. Never carry
             // across the previous file's index or accept the same known file.
             val sameIndex = old.fileIdx != null && new.fileIdx != null && old.fileIdx == new.fileIdx
-            val sameFile = equal(old.filename, new.filename) || old.urlId == new.urlId ||
+            val sameFile = sameNamedFile(old, new) || equal(old.filename, new.filename) || old.urlId == new.urlId ||
                 (equal(old.videoHash, new.videoHash) && old.size != null && old.size == new.size)
             val differentIndex = old.fileIdx != null && new.fileIdx != null && old.fileIdx != new.fileIdx
-            val differentFile = old.filename != null && new.filename != null && !sameFile
+            val differentFile = names(old).isNotEmpty() && names(new).isNotEmpty() && !sameFile
             if (!sameIndex && !sameFile && (differentIndex || differentFile)) return Match.PACK
             // Same known pack but ambiguous or previous file: do not auto-select it
             // as a group match either.
             return Match.NONE
         }
-        if (!sameEpisode && (old.urlId == new.urlId || equal(old.filename, new.filename))) return Match.NONE
-        val oldPattern = releaseFilename(old.filename)
-        val newPattern = releaseFilename(new.filename)
-        if (!sameEpisode && equal(oldPattern, newPattern) && !conflict(old.releaseGroup, new.releaseGroup))
+        if (!sameEpisode && (old.urlId == new.urlId || sameNamedFile(old, new) || equal(old.filename, new.filename))) return Match.NONE
+        val oldPatterns = names(old).mapNotNull(::releaseFilename)
+        val newPatterns = names(new).mapNotNull(::releaseFilename)
+        if (!sameEpisode && oldPatterns.any { it in newPatterns } && !conflict(old.releaseGroup, new.releaseGroup))
             return Match.RELEASE_FILENAME
         if (equal(old.releaseGroup, new.releaseGroup)) {
             val matchingFormat = (equal(old.resolution, new.resolution) || equal(old.codec, new.codec) ||
@@ -151,6 +172,23 @@ internal object PlaybackSourceMemory {
         val same = series.episodeId == episodeId
         if (same) exact(series.identity, candidate).takeIf { it != Match.NONE }?.let { return it }
         return continuation(series.identity, candidate, same)
+    }
+
+    /** Only strong evidence can start before the final native list. A same-episode
+     * preference outranks any series continuation. Do not choose a release pattern
+     * while an identifiable pack might still arrive. */
+    fun canStartEarly(preference: Preference, episodeId: Int, candidate: Identity, matched: Match): Boolean {
+        val episode = preference.episode?.takeIf { it.episodeId == episodeId }
+        val prior = episode ?: preference.series ?: preference.episode ?: return false
+        val sameEpisode = prior.episodeId == episodeId
+        return when (matched) {
+            Match.EXACT -> sameEpisode && exact(prior.identity, candidate) == Match.EXACT
+            Match.FILE_NAME -> sameEpisode && sameNamedFile(prior.identity, candidate) &&
+                exact(prior.identity, candidate) == Match.FILE_NAME
+            Match.PACK -> episode == null && !sameEpisode
+            Match.RELEASE_FILENAME -> episode == null && !sameEpisode && prior.identity.infoHash == null
+            else -> false
+        }
     }
 
     /** Native order resolves ties. Same source only breaks ties between equal matches. */

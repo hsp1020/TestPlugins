@@ -505,6 +505,7 @@ internal class ElevateSubtitleOverlay {
     private var host: FragmentActivity? = null
     private var targetUrl: String? = null
     private var firstCueLogged = false
+    private var firstCueCallback: ((Int, Boolean) -> Unit)? = null
     private var previewAllowed: (() -> Boolean)? = null
     private fun outputAllowed(candidate: GeneratorPlayer, url: String?) =
         previewAllowed?.invoke() ?: (candidate.player.getCurrentPreferredSubtitle()?.url == url)
@@ -574,7 +575,8 @@ internal class ElevateSubtitleOverlay {
 
     fun attach(candidate: GeneratorPlayer, subtitleUrl: String,
                prepared: ElevateSubtitleLoader.Prepared,
-               allowed: (() -> Boolean)? = null) {
+               allowed: (() -> Boolean)? = null,
+               onFirstCue: ((Int, Boolean) -> Unit)? = null) {
         val player = candidate.playerView?.player
         val native = candidate.subView
         val nativeOutput = native?.getChildAt(0)
@@ -584,6 +586,7 @@ internal class ElevateSubtitleOverlay {
         if (fragment === candidate && mediaPlayer === player && original === native &&
             targetUrl == subtitleUrl && isAttached(candidate, subtitleUrl)) {
             previewAllowed = allowed
+            if (onFirstCue != null) firstCueCallback = onFirstCue
             if (lastPrepared !== prepared) configureOutput(prepared)
             return
         }
@@ -600,6 +603,7 @@ internal class ElevateSubtitleOverlay {
         originalOutput = nativeOutput
         originalOutputAlpha = nativeOutput.alpha
         firstCueLogged = false
+        firstCueCallback = onFirstCue
         targetUrl = subtitleUrl
         previewAllowed = allowed
         nativeAss = bridge
@@ -738,6 +742,11 @@ internal class ElevateSubtitleOverlay {
                 }
             }
             view.setCues(visible)
+            if (visible.isNotEmpty()) {
+                val callback = firstCueCallback
+                firstCueCallback = null
+                callback?.invoke(visible.size, view.isShown)
+            }
             if (!firstCueLogged && visible.isNotEmpty()) {
                 firstCueLogged = true
                 AnissiaTrace.track(targetUrl)?.event("PLAYER_FIRST_CUE", "id=${SubtitleDiagnostics.key(targetUrl)} position=${player.currentPosition} count=${visible.size} shown=${view.isShown}")
@@ -781,6 +790,7 @@ internal class ElevateSubtitleOverlay {
         mediaPlayer = null
         host = null
         targetUrl = null
+        firstCueCallback = null
         previewAllowed = null
         cues = emptyList()
         timeline = null
