@@ -710,25 +710,23 @@ internal class YouTubeCardHook(private val app: Application) : Application.Activ
         if (directLoading) {
             return
         }
-        val generation = ++directGeneration
         if (directPlayback != null) {
-            // Elevate redirects the native player destination to its own Activity.
-            // The Home NavController therefore no longer points to the player,
-            // although its original destination-change listener may never see
-            // a completed playback/return and leave this session latched.
-            val redirected = app.getSharedPreferences("ElevateFeatures", Context.MODE_PRIVATE)
-                .getBoolean("PIP_LIBRARY_BROWSE", false)
+            // A native player destination still owns the active quick-play.
+            // From a library destination, allow replacing an external/PiP
+            // session or one whose return was not observed by this controller.
             val homeNav = host?.supportFragmentManager
                 ?.findFragmentById(R.id.nav_host_fragment) as? NavHostFragment
-            if (!redirected || homeNav?.navController?.currentDestination?.id ==
-                R.id.navigation_player) {
-                return
-            }
+            val destination = homeNav?.navController?.currentDestination?.id ?: return
+            // The standalone popup player has its own native Activity lifetime.
+            // Do not start a second player before its existing session closes.
+            if (destination == R.id.navigation_player ||
+                standaloneArgs != null || standaloneHost != null) return
             clearPlaybackReturnListener()
             clearPendingTimeSeek("stale_session_replaced")
             directPlayback = null
             playerFragment = null
         }
+        val generation = ++directGeneration
         clearPopupReturnListener()
         expandedReturnDialog = null
         popupReturning = false
