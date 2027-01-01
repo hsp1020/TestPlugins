@@ -76,6 +76,21 @@ def fetch(url, path, expected=None):
     tmp.replace(path)
     return path
 
+def release_metadata():
+    # Actions runners share unauthenticated API rate limits. Use the job's
+    # short-lived GitHub token for this public metadata request only.
+    token = os.getenv("HSP_COMPOSE_API_TOKEN")
+    command = ["curl", "-fsSL", "--retry", "2", "--max-time", "45"]
+    if token:
+        # Keep the token out of argv and CalledProcessError diagnostics.
+        command += ["--config", "-"]
+        config = 'header = "Authorization: Bearer ' + token + '"\n'
+    else:
+        config = None
+    result = subprocess.run(command + [RELEASE], input=config, text=True,
+                            stdout=subprocess.PIPE, check=True)
+    return json.loads(result.stdout)
+
 def varint(n):
     out = bytearray()
     while n >= 128:
@@ -222,7 +237,7 @@ def main():
         # The official prerelease tag is rolling. Cache by the asset digest
         # (or asset identifier). Refuse network or ABI failures, never ship
         # internally generated placeholder runtime classes.
-        release = json.loads(subprocess.check_output(["curl", "-fsSL", "--retry", "2", "--max-time", "45", RELEASE]))
+        release = release_metadata()
         assets = {a["name"]: a for a in release.get("assets", [])}
         asset = assets["app-prerelease-release.apk"]
         classes = assets["classes.jar"]

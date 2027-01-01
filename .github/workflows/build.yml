@@ -46,6 +46,7 @@ jobs:
       - name: Build Plugins
         env:
           GITHUB_REPOSITORY: "hsp1020/TestPlugins-build"
+          HSP_COMPOSE_API_TOKEN: ${{ github.token }}
         run: |
           cd "$GITHUB_WORKSPACE/src"
           chmod +x gradlew
