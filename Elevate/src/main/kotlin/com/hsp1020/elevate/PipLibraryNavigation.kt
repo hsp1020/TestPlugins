@@ -68,10 +68,12 @@ internal class PipLibraryNavigation(private val app: Application) : Application.
     private var mainActivity: FragmentActivity? = null
     private var controller: NavController? = null
     private var playerActivity: DownloadedPlayerActivity? = null
+    private var externalCandidate: DownloadedPlayerActivity? = null
     private var pending: Bundle? = null
     private var redirecting = false
     private var restoreNative = false
     private var nextPipVideo: Bundle? = null
+    private var nextPipOriginUuid: String? = null
     private var switchPosted = false
     private var switching = false
     private var wasPlaying = false
@@ -112,45 +114,6 @@ internal class PipLibraryNavigation(private val app: Application) : Application.
         }
     }
 
-    // Shared through the MainActivity decor tag; YouTube and Elevate have
-    // independent plugin class loaders, but both use the native Bundle type.
-    private val youtubePipBridge: (Bundle) -> Boolean = { args ->
-        val pip = playerActivity?.takeIf {
-            enabled && it.inPip() && !it.isFinishing && !it.isDestroyed
-        }
-        val directLaunch = args.getBoolean("youtube_direct_launch", false)
-        val origin = mainActivity
-        if (!enabled || args.getString("uuid").isNullOrBlank() ||
-            !args.containsKey("index") ||
-            (pip == null && (!directLaunch || origin == null))) {
-            false
-        } else if (pip != null) {
-            nextPipVideo?.getString("uuid")?.let(::forgetPlaceholder)
-            nextPipVideo = Bundle(args).apply { remove("youtube_direct_launch") }
-            schedulePipSwitch(pip)
-            true
-        } else {
-            // Preserve SearchFragment in MainActivity instead of navigating away.
-            val uuid = args.getString("uuid")!!
-            pending = Bundle(args).apply { remove("youtube_direct_launch") }
-            try {
-                origin!!.startActivity(playerIntent(origin, uuid))
-                true
-            } catch (error: Exception) {
-                pending = null
-                Log.e("ElevatePiP", "YouTube direct player launch failed", error)
-                false
-            }
-        }
-    }
-
-    private fun detachYoutubeBridge(activity: FragmentActivity?) {
-        val decor = activity?.window?.decorView ?: return
-        if (decor.getTag(R.id.global_to_navigation_player) === youtubePipBridge) {
-            decor.setTag(R.id.global_to_navigation_player, null)
-        }
-    }
-
     private val destinations = NavController.OnDestinationChangedListener {
             nav: NavController, destination: NavDestination, args: Bundle? ->
         if (destination.id != R.id.navigation_player) restoreLandscapeNavigation()
@@ -175,6 +138,7 @@ internal class PipLibraryNavigation(private val app: Application) : Application.
                 // Do not bring the PiP activity to the foreground.
                 nextPipVideo?.getString("uuid")?.let(::forgetPlaceholder)
                 nextPipVideo = Bundle(bundle)
+                nextPipOriginUuid = nativePlayerUuid(pip)
                 schedulePipSwitch(pip)
             } else {
                 pending = Bundle(bundle)
@@ -290,6 +254,24 @@ internal class PipLibraryNavigation(private val app: Application) : Application.
         return true
     }
 
+    private fun nativePlayerUuid(activity: DownloadedPlayerActivity): String? {
+        val manager = activity.supportFragmentManager
+        val entry = (manager.findFragmentById(R.id.nav_host_fragment)
+            as? NavHostFragment)?.navController?.currentBackStackEntry?.arguments
+            ?.getString("uuid")
+        // A completed native handoff may leave a consumed placeholder in the
+        // back stack. Prefer a live repository entry while navigation is in
+        // progress, otherwise the attached native player owns the real UUID.
+        if (entry != null && isRepoGenerator(entry)) return entry
+        return findPlayer(manager)?.arguments?.getString("uuid") ?: entry
+    }
+
+    private fun clearQueuedSwitch() {
+        nextPipVideo?.getString("uuid")?.let(::forgetPlaceholder)
+        nextPipVideo = null
+        nextPipOriginUuid = null
+    }
+
     // Event-based; multiple selections before the next UI turn become one load.
     private fun schedulePipSwitch(activity: DownloadedPlayerActivity) {
         if (switchPosted || switching) return
@@ -303,12 +285,19 @@ internal class PipLibraryNavigation(private val app: Application) : Application.
                 as? NavHostFragment)?.navController ?: return@post
             if (nav.currentDestination?.id != R.id.navigation_player) return@post
             val next = nextPipVideo ?: return@post
+            val currentUuid = nativePlayerUuid(activity)
+            if (nextPipOriginUuid != null && nextPipOriginUuid != currentUuid) {
+                // A newer native navigation has already replaced this origin.
+                clearQueuedSwitch()
+                return@post
+            }
             val old = findPlayer(manager) ?: return@post
             val previous = old.arguments?.getString("uuid")
+            if (currentUuid != null && previous != currentUuid || old.parentFragmentManager.isStateSaved) return@post
             switching = true
+            nextPipVideo = null
+            nextPipOriginUuid = null
             try {
-                old.releasePlayer() // Stops the decoder before any replacement starts.
-                nextPipVideo = null
                 nav.navigate(
                     R.id.global_to_navigation_player, next,
                     NavOptions.Builder()
@@ -316,11 +305,17 @@ internal class PipLibraryNavigation(private val app: Application) : Application.
                         .setEnterAnim(0).setExitAnim(0)
                         .setPopEnterAnim(0).setPopExitAnim(0).build()
                 )
-                if (previous != next.getString("uuid")) forgetPlaceholder(previous)
             } catch (error: Exception) {
+                Log.e("ElevatePiP", "PiP video switch failed", error)
+            }
+            if (nav.currentBackStackEntry?.arguments?.getString("uuid") == next.getString("uuid")) {
+                runCatching { old.releasePlayer() }
+                    .onFailure { Log.e("ElevatePiP", "Previous PiP player release failed", it) }
+                if (previous != next.getString("uuid")) forgetPlaceholder(previous)
+            } else {
                 switching = false
                 nextPipVideo = next
-                Log.e("ElevatePiP", "PiP video switch failed", error)
+                nextPipOriginUuid = nativePlayerUuid(activity)
             }
         }
     }
@@ -346,8 +341,7 @@ internal class PipLibraryNavigation(private val app: Application) : Application.
             return
         }
         closing = true
-        nextPipVideo?.getString("uuid")?.let(::forgetPlaceholder)
-        nextPipVideo = null
+        clearQueuedSwitch()
         findPlayer(activity.supportFragmentManager)?.let { player ->
             runCatching { player.releasePlayer() }
                 .onFailure { Log.e("ElevatePiP", "Player release failed", it) }
@@ -368,6 +362,7 @@ internal class PipLibraryNavigation(private val app: Application) : Application.
         override fun onFragmentPreAttached(fm: FragmentManager, f: Fragment, context: Context) {
             if (f !is GeneratorPlayer) return
             val activity = playerActivity ?: return
+            if (context !== activity) return
             ElevateJavaAllocationProfile.traceHook("PiP", "GENERATOR_ATTACH", activity, f)
             val latest = pending ?: if (switching) nextPipVideo else null
             val oldUuid = f.arguments?.getString("uuid")
@@ -378,8 +373,19 @@ internal class PipLibraryNavigation(private val app: Application) : Application.
                 }
                 activeUuid = f.arguments?.getString("uuid")
                 pending = null
-                nextPipVideo = null
+                // A queued bundle applied above is consumed. For independent
+                // native navigation, keep only a queue from the new destination.
+                if (latest != null) {
+                    if (nextPipVideo !== latest) clearQueuedSwitch()
+                    else {
+                        nextPipVideo = null
+                        nextPipOriginUuid = null
+                    }
+                } else if (nextPipVideo != null && nextPipOriginUuid != activeUuid) {
+                    clearQueuedSwitch()
+                }
                 switching = false
+                if (nextPipVideo != null) schedulePipSwitch(activity)
             } catch (error: Exception) {
                 pending = null
                 switching = false
@@ -388,6 +394,10 @@ internal class PipLibraryNavigation(private val app: Application) : Application.
             }
         }
 
+        override fun onFragmentCreated(fm: FragmentManager, f: Fragment, savedInstanceState: Bundle?) {
+            val activity = externalCandidate ?: return
+            if (f is GeneratorPlayer && f.activity === activity) adoptExternal(activity, f)
+        }
     }
 
     private val pipChanged = Consumer<PictureInPictureModeChangedInfo> { change ->
@@ -404,14 +414,23 @@ internal class PipLibraryNavigation(private val app: Application) : Application.
         }
     }
 
+    private fun nativeGenerators(): MutableMap<String, *>? = runCatching {
+        @Suppress("UNCHECKED_CAST")
+        GeneratorPlayer::class.java.getDeclaredField("generators")
+            .apply { isAccessible = true }.get(null) as? MutableMap<String, *>
+    }.getOrNull()
+
+    private fun isRepoGenerator(uuid: String): Boolean =
+        nativeGenerators()?.get(uuid) is RepoLinkGenerator
+
     private fun forgetPlaceholder(uuid: String?) {
         if (uuid.isNullOrBlank()) return
-        runCatching {
-            @Suppress("UNCHECKED_CAST")
-            val cache = GeneratorPlayer::class.java.getDeclaredField("generators")
-                .apply { isAccessible = true }.get(null) as? MutableMap<String, *>
-            cache?.remove(uuid)
-        }
+        runCatching { nativeGenerators()?.remove(uuid) }
+    }
+
+    private fun clearExternalCandidate() {
+        externalCandidate?.supportFragmentManager?.unregisterFragmentLifecycleCallbacks(playerFragments)
+        externalCandidate = null
     }
 
     fun start() {
@@ -426,8 +445,8 @@ internal class PipLibraryNavigation(private val app: Application) : Application.
     }
 
     fun stop() {
-        detachYoutubeBridge(mainActivity)
         enabled = false
+        clearExternalCandidate()
         liveSwitchSequence++
         liveSwitchJob?.cancel()
         liveSwitchJob = null
@@ -444,15 +463,9 @@ internal class PipLibraryNavigation(private val app: Application) : Application.
     }
 
     private fun watchMain(activity: FragmentActivity) {
-        if (!enabled) return
-        if (mainActivity === activity) {
-            activity.window.decorView.setTag(R.id.global_to_navigation_player, youtubePipBridge)
-            return
-        }
-        detachYoutubeBridge(mainActivity)
+        if (!enabled || mainActivity === activity) return
         controller?.removeOnDestinationChangedListener(destinations)
         mainActivity = activity
-        activity.window.decorView.setTag(R.id.global_to_navigation_player, youtubePipBridge)
         controller = (activity.supportFragmentManager.findFragmentById(R.id.nav_host_fragment)
             as? NavHostFragment)?.navController?.also {
             // Adding a listener immediately dispatches the current destination.
@@ -463,8 +476,32 @@ internal class PipLibraryNavigation(private val app: Application) : Application.
     }
 
     override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) {
-        if (activity !is DownloadedPlayerActivity ||
-            (pending == null && savedInstanceState?.getBoolean(PLAYER_RESTORE_KEY) != true)) return
+        if (activity !is DownloadedPlayerActivity) return
+        if (pending != null || savedInstanceState?.getBoolean(PLAYER_RESTORE_KEY) == true) {
+            attachPlayer(activity, savedInstanceState)
+        } else if (enabled) {
+            clearExternalCandidate()
+            externalCandidate = activity
+            activity.supportFragmentManager.registerFragmentLifecycleCallbacks(playerFragments, true)
+            findPlayer(activity.supportFragmentManager)?.let { adoptExternal(activity, it) }
+        }
+    }
+
+    private fun adoptExternal(activity: DownloadedPlayerActivity, fragment: GeneratorPlayer) {
+        if (externalCandidate !== activity || !fragment.isAdded || fragment.isRemoving) return
+        val uuid = fragment.arguments?.getString("uuid") ?: return
+        clearExternalCandidate()
+        // Only a finalized native repository generator qualifies, never a
+        // downloaded or ordinary external-file generator.
+        if (!enabled || !isRepoGenerator(uuid)) return
+        if (playerActivity?.let { it !== activity && !it.isFinishing && !it.isDestroyed } == true) return
+        attachPlayer(activity, null)
+        activeUuid = uuid
+        if (activity.lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED))
+            bindPlayerExit(activity)
+    }
+
+    private fun attachPlayer(activity: DownloadedPlayerActivity, savedInstanceState: Bundle?) {
         playerActivity?.takeIf { it !== activity }?.let {
             it.supportFragmentManager.unregisterFragmentLifecycleCallbacks(playerFragments)
             it.removeOnPictureInPictureModeChangedListener(pipChanged)
@@ -502,6 +539,8 @@ internal class PipLibraryNavigation(private val app: Application) : Application.
 
     override fun onActivityStarted(activity: Activity) {
         if (activity is MainActivity) watchMain(activity)
+        if (activity === externalCandidate && activity is DownloadedPlayerActivity)
+            findPlayer(activity.supportFragmentManager)?.let { adoptExternal(activity, it) }
         if (activity === playerActivity) {
             bindPlayerExit(activity as DownloadedPlayerActivity)
             if (nextPipVideo != null) schedulePipSwitch(activity)
@@ -521,8 +560,8 @@ internal class PipLibraryNavigation(private val app: Application) : Application.
     override fun onActivityDestroyed(activity: Activity) {
         if (activity === playerActivity)
             ElevateJavaAllocationProfile.traceHook("PiP", "PLAYER_DESTROY_ENTER", activity)
+        if (activity === externalCandidate) clearExternalCandidate()
         if (activity === mainActivity) {
-            detachYoutubeBridge(mainActivity)
             liveSwitchSequence++
             liveSwitchJob?.cancel()
             liveSwitchJob = null
@@ -539,8 +578,7 @@ internal class PipLibraryNavigation(private val app: Application) : Application.
             playerNavigation = null
             exitBack.remove()
             exitBackBound = false
-            nextPipVideo?.getString("uuid")?.let(::forgetPlaceholder)
-            nextPipVideo = null
+            clearQueuedSwitch()
             if (!activity.isChangingConfigurations) forgetPlaceholder(activeUuid)
             activeUuid = null
             playerActivity = null

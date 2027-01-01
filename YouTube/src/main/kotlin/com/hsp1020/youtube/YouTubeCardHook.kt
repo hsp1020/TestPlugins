@@ -109,6 +109,7 @@ internal class YouTubeCardHook(private val app: Application) : Application.Activ
         val startingSeason: Int?,
         val episodes: CopyOnWriteArrayList<ResultEpisode>,
         var prefetchStarted: Boolean = false,
+        var nativeUuid: String? = null,
     )
     private var lastPlayed: PlayedEpisode? = null
     private var directPlayback: DirectPlayback? = null
@@ -315,7 +316,7 @@ internal class YouTubeCardHook(private val app: Application) : Application.Activ
     // Retain quick-play ownership across external player Fragment teardown.
     private var externalDirectPlaybackHost: FragmentActivity? = null
     private var externalDirectPlaybackRestoring = false
-    // Used only when the optional Elevate PiP bridge is disabled.
+    // Native external player used to preserve expanded popup state.
     private var standaloneArgs: Bundle? = null
     private var standaloneUuid: String? = null
     private var standaloneHost: FragmentActivity? = null
@@ -328,7 +329,8 @@ internal class YouTubeCardHook(private val app: Application) : Application.Activ
         // Earlier Android versions cannot register before the player Activity's onCreate.
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return false
         val uuid = args.getString("uuid") ?: return false
-        if (standaloneHost != null || standaloneArgs != null) return false
+        if (standaloneHost != null || standaloneArgs != null ||
+            externalPlayerHost?.let { !it.isFinishing && !it.isDestroyed } == true) return false
         standaloneUuid = uuid
         standaloneArgs = Bundle(args)
         return try {
@@ -346,6 +348,94 @@ internal class YouTubeCardHook(private val app: Application) : Application.Activ
             Log.w("YouTube", "Standalone player launch failed", error)
             false
         }
+    }
+
+    /**
+     * Switch a visible native external PiP player in place. Never navigate the
+     * MainActivity for this fast path, so Home/Search navigation and popup state
+     * stay unchanged. If the fragment transaction is not currently safe, use
+     * the normal native navigation path instead.
+     */
+    private data class NativePipTarget(
+        val activity: FragmentActivity,
+        val nav: NavController,
+        val player: GeneratorPlayer,
+        val uuid: String,
+    )
+
+    private fun nativePipTarget(): NativePipTarget? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return null
+        val activity = externalPlayerHost?.takeIf {
+            it.isInPictureInPictureMode && !it.isFinishing && !it.isDestroyed
+        } ?: return null
+        val manager = activity.supportFragmentManager
+        if (manager.isStateSaved) return null
+        val nav = (manager.findFragmentById(R.id.nav_host_fragment) as? NavHostFragment)
+            ?.navController ?: return null
+        if (nav.currentDestination?.id != R.id.navigation_player) return null
+        val generators = nativeGenerators() ?: return null
+        val entryUuid = nav.currentBackStackEntry?.arguments?.getString("uuid") ?: return null
+        // External Activity handoff replaces Fragment.arguments, but the
+        // native back-stack entry can retain a consumed placeholder UUID.
+        // A live repository UUID in the entry must match the attached player;
+        // otherwise use the finalized native Fragment's real repository UUID.
+        val expected = entryUuid.takeIf { generators[it] is RepoLinkGenerator }
+        fun findCurrent(manager: FragmentManager): GeneratorPlayer? {
+            for (fragment in manager.fragments) {
+                if (!fragment.isAdded || fragment.isRemoving) continue
+                val uuid = fragment.arguments?.getString("uuid")
+                if (fragment is GeneratorPlayer && uuid != null &&
+                    generators[uuid] is RepoLinkGenerator &&
+                    (expected == null || uuid == expected)) return fragment
+                findCurrent(fragment.childFragmentManager)?.let { return it }
+            }
+            return null
+        }
+        val old = findCurrent(manager) ?: return null
+        if (old.parentFragmentManager.isStateSaved) return null
+        val previous = old.arguments?.getString("uuid") ?: return null
+        return NativePipTarget(activity, nav, old, previous)
+    }
+
+    private fun switchNativePip(args: Bundle): Boolean {
+        val (activity, nav, old, previous) = nativePipTarget() ?: return false
+        val next = args.getString("uuid") ?: return false
+        // Own the external session before native Fragment teardown can run.
+        val previousHost = externalDirectPlaybackHost
+        externalDirectPlaybackHost = activity
+        fun committed() = nav.currentBackStackEntry?.arguments?.getString("uuid") == next
+        try {
+            nav.navigate(
+                R.id.global_to_navigation_player, args,
+                NavOptions.Builder().setPopUpTo(R.id.navigation_player, true, false)
+                    .setEnterAnim(0).setExitAnim(0)
+                    .setPopEnterAnim(0).setPopExitAnim(0).build()
+            )
+        } catch (error: Exception) {
+            Log.w("YouTube", "Native PiP player switch failed", error)
+        }
+        // FragmentNavigator may ignore a navigation when state is saved.
+        // Release the old decoder only after the native destination accepted
+        // the replacement; a rejected navigation must leave playback intact.
+        if (!committed()) {
+            externalDirectPlaybackHost = previousHost
+            return false
+        }
+        runCatching { old.releasePlayer() }
+            .onFailure { Log.w("YouTube", "Previous PiP player release failed", it) }
+        if (previous != next) forgetNativeGenerator(previous)
+        return true
+    }
+
+    private fun nativeGenerators(): MutableMap<String, *>? = runCatching {
+        @Suppress("UNCHECKED_CAST")
+        GeneratorPlayer::class.java.getDeclaredField("generators")
+            .apply { isAccessible = true }.get(null) as? MutableMap<String, *>
+    }.getOrNull()
+
+    private fun forgetNativeGenerator(uuid: String?) {
+        if (uuid.isNullOrBlank()) return
+        runCatching { nativeGenerators()?.remove(uuid) }
     }
 
     private fun finishStandalonePlayer(activity: FragmentActivity) {
@@ -707,9 +797,15 @@ internal class YouTubeCardHook(private val app: Application) : Application.Activ
         popupRoot: View? = null,
         startAtMs: Long? = null,
     ) {
-        if (directLoading) {
-            return
+        if (directLoading || standaloneArgs != null) return
+        // A standalone popup host may also be the currently visible PiP.
+        // Only its own safe native switch may replace it; never launch a
+        // second player while this Activity remains owned by the popup.
+        val standaloneTarget = standaloneHost?.let { host ->
+            nativePipTarget()?.takeIf { it.activity === host } ?: return
         }
+        val previousStandaloneSession = if (standaloneTarget != null) directPlayback else null
+        val previousStandaloneEpisode = if (standaloneTarget != null) lastPlayed else null
         if (directPlayback != null) {
             // A native player destination still owns the active quick-play.
             // From a library destination, allow replacing an external/PiP
@@ -717,10 +813,7 @@ internal class YouTubeCardHook(private val app: Application) : Application.Activ
             val homeNav = host?.supportFragmentManager
                 ?.findFragmentById(R.id.nav_host_fragment) as? NavHostFragment
             val destination = homeNav?.navController?.currentDestination?.id ?: return
-            // The standalone popup player has its own native Activity lifetime.
-            // Do not start a second player before its existing session closes.
-            if (destination == R.id.navigation_player ||
-                standaloneArgs != null || standaloneHost != null) return
+            if (destination == R.id.navigation_player) return
             clearPlaybackReturnListener()
             clearPendingTimeSeek("stale_session_replaced")
             directPlayback = null
@@ -802,16 +895,21 @@ internal class YouTubeCardHook(private val app: Application) : Application.Activ
                 selectedIndex,
                 HashMap(page.syncData),
             )
-            // Elevate's PiP bridge uses the existing switch mechanism without
-            // navigating the MainActivity player destination (no nav-bar flash).
-            @Suppress("UNCHECKED_CAST")
-            val switchPip = activity.window.decorView.getTag(R.id.global_to_navigation_player)
-                as? ((Bundle) -> Boolean)
-            val bridged = switchPip?.invoke(if (popupDialog != null)
-                Bundle(playerArgs).apply { putBoolean("youtube_direct_launch", true) }
-                else playerArgs) == true
-            if (bridged) {
+            session.nativeUuid = playerArgs.getString("uuid")
+            if (switchNativePip(playerArgs)) {
                 externalDirectPlaybackHost = externalPlayerHost
+            } else if (standaloneTarget != null) {
+                // The target changed while preparing the card. Keep the
+                // existing standalone session and do not start a second player.
+                forgetNativeGenerator(playerArgs.getString("uuid"))
+                clearPendingTimeSeek("native_pip_switch_unavailable")
+                directPlayback = previousStandaloneSession
+                lastPlayed = previousStandaloneEpisode
+                playerFragment = standaloneTarget.player.takeIf { it.isAdded && !it.isRemoving }
+                popupAwaitingPlayer = false
+                expandedReturnDialog = null
+                popupDialog?.show()
+                return@launch
             } else if (popupDialog != null && launchStandalonePlayer(activity, playerArgs)) {
             } else {
                 registerReturn(navHost.navController, session)
@@ -844,6 +942,7 @@ internal class YouTubeCardHook(private val app: Application) : Application.Activ
     private fun recordPlayerEpisode(fragment: Fragment) {
         val playback = directPlayback ?: return
         if (fragment.javaClass.name != PLAYER_SCREEN) return
+        if (playback.nativeUuid != null && fragment.arguments?.getString("uuid") != playback.nativeUuid) return
         val episode = runCatching {
             ViewModelProvider(fragment)[PlayerGeneratorViewModel::class.java]
                 .state.generatorState?.meta as? ResultEpisode
@@ -879,12 +978,7 @@ internal class YouTubeCardHook(private val app: Application) : Application.Activ
             standaloneArgs = null
             if (placeholder != args.getString("uuid")) {
                 // Remove only the unused native placeholder generator.
-                runCatching {
-                    @Suppress("UNCHECKED_CAST")
-                    val generators = GeneratorPlayer::class.java.getDeclaredField("generators")
-                        .apply { isAccessible = true }.get(null) as? MutableMap<String, *>
-                    generators?.remove(placeholder)
-                }
+                forgetNativeGenerator(placeholder)
             }
         }
 
@@ -2275,6 +2369,15 @@ internal class YouTubeCardHook(private val app: Application) : Application.Activ
     }
 
     override fun onActivityDestroyed(activity: Activity) {
+        // Native or optional host exit handlers may close this same Activity.
+        // Persist the standalone session before releasing its fragment refs.
+        if (activity === standaloneHost && !activity.isChangingConfigurations) {
+            playerFragment?.let(::recordPlayerEpisode)
+            directPlayback?.let { session ->
+                val played = lastPlayed ?: PlayedEpisode(session.startingNumber, session.startingSeason)
+                selectLastPlaybackRange(session.parentId, played)
+            }
+        }
         releaseActivityScreens(activity)
         if (activity === standaloneHost) clearStandalonePlayer()
         val refreshHome = externalDirectPlaybackHost === activity &&
