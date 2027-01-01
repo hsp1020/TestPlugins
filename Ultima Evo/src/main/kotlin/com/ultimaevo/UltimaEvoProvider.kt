@@ -15,6 +15,7 @@ import com.lagradost.cloudstream3.TvType
 import com.lagradost.cloudstream3.newHomePageResponse
 import com.lagradost.cloudstream3.utils.AppUtils.parseJson
 import com.lagradost.cloudstream3.utils.AppUtils.toJson
+import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -150,10 +151,30 @@ class UltimaEvoProvider(private val instanceId: Int, private val customName: Str
     override var name = customName
 
     override val supportedTypes = setOf(TvType.Movie, TvType.TvSeries, TvType.Anime, TvType.Live)    
-    private var cachedMainPageList: List<MainPageData> = emptyList()
+    private class MainPageCache(
+        val settings: Map<String, *> = emptyMap<String, Any>(),
+        val pages: List<MainPageData> = emptyList()
+    )
+
+    private val mainPageCache = AtomicReference(MainPageCache())
 
     fun invalidateCache() {
-        cachedMainPageList = emptyList()
+        mainPageCache.set(MainPageCache())
+    }
+
+    // Read the actual committed preference values, not the asynchronous listener
+    // or the native backup checksum. A restore can change, remove or reorder rows.
+    private fun catalogSettings(settings: Map<String, *>): Map<String, *> {
+        return settings.filterKeys { key ->
+            key == "evo_active_cats_json_$instanceId" ||
+                key == "evo_visibility_enabled_$instanceId" ||
+                key.startsWith("provider_enabled_${instanceId}_") ||
+                key.startsWith("auto_add_${instanceId}_") ||
+                key.startsWith("cat_toggle_${instanceId}_") ||
+                key.startsWith("cat_rename_${instanceId}_") ||
+                (key.startsWith("dynamic_catalogs_") &&
+                    settings["auto_add_${instanceId}_${key.removePrefix("dynamic_catalogs_")}"] == true)
+        }
     }
 
     override val hasMainPage: Boolean
@@ -198,18 +219,21 @@ class UltimaEvoProvider(private val instanceId: Int, private val customName: Str
             UltimaEvoSyncManager.triggerAutoSync(context)
 
             val prefs = context.getSharedPreferences(UltimaEvoPlugin.PREFS_NAME, Context.MODE_PRIVATE)
-            val isVisible = prefs.getBoolean("evo_visibility_enabled_$instanceId", true)
-            if (!isVisible) {
+            val previousCache = mainPageCache.get()
+            val settings = catalogSettings(prefs.all)
+            fun boolean(key: String, default: Boolean) = settings[key] as Boolean? ?: default
+            fun string(key: String, default: String) = settings[key] as String? ?: default
+            if (!boolean("evo_visibility_enabled_$instanceId", true)) {
                 return emptyList()
             }
 
-            if (cachedMainPageList.isNotEmpty()) {
-                return cachedMainPageList
+            if (previousCache.pages.isNotEmpty() && previousCache.settings == settings) {
+                return previousCache.pages
             }
 
             val pages = mutableListOf<Pair<MainPageData, Int>>()
 
-            val activeCatsJson = prefs.getString("evo_active_cats_json_$instanceId", "") ?: ""
+            val activeCatsJson = string("evo_active_cats_json_$instanceId", "")
             val savedConfigs: List<EvoCatalogConfig> = if (activeCatsJson.isNotBlank()) {
                 try { parseJson<List<EvoCatalogConfig>>(activeCatsJson) } catch (e: Exception) { emptyList() }
             } else emptyList()
@@ -217,7 +241,7 @@ class UltimaEvoProvider(private val instanceId: Int, private val customName: Str
             val savedSet = savedConfigs.map { "${it.providerName}:::${it.originalCatalogName}" }.toSet()
 
             savedConfigs.forEach { config ->
-                if (!prefs.getBoolean("provider_enabled_${instanceId}_${config.providerName}", true)) return@forEach
+                if (!boolean("provider_enabled_${instanceId}_${config.providerName}", true)) return@forEach
                 val combinedData = config.toJson()
                 pages.add(Pair(MainPageData(config.customCatalogName, combinedData), config.orderIndex))
             }
@@ -226,18 +250,18 @@ class UltimaEvoProvider(private val instanceId: Int, private val customName: Str
             val targetProviders = getSafeAllProviders().filter { !it.mainUrl.startsWith("ultima_evo") }
 
             for (p in targetProviders) {
-                val isAutoAdd = prefs.getBoolean("auto_add_${instanceId}_${p.name}", false)
-                if (isAutoAdd && prefs.getBoolean("provider_enabled_${instanceId}_${p.name}", true)) {
+                val isAutoAdd = boolean("auto_add_${instanceId}_${p.name}", false)
+                if (isAutoAdd && boolean("provider_enabled_${instanceId}_${p.name}", true)) {
                     val staticPages = p.mainPage
                     val staticCats = staticPages.map { it.name }
-                    val dynamicCats = prefs.getString("dynamic_catalogs_${p.name}", "")?.split("|||") ?: emptyList()
+                    val dynamicCats = string("dynamic_catalogs_${p.name}", "").split("|||")
                     val combinedCats = (staticCats + dynamicCats).filter { it.isNotBlank() }.distinct()
 
                     for (cName in combinedCats) {
                         if (!savedSet.contains("${p.name}:::$cName")) {
-                            val isEnabled = prefs.getBoolean("cat_toggle_${instanceId}_${p.name}_$cName", true)
+                            val isEnabled = boolean("cat_toggle_${instanceId}_${p.name}_$cName", true)
                             if (isEnabled) {
-                                val customName = prefs.getString("cat_rename_${instanceId}_${p.name}_$cName", cName) ?: cName
+                                val customName = string("cat_rename_${instanceId}_${p.name}_$cName", cName)
                                 val origData = staticPages.find { it.name == cName }?.data ?: ""
                                 val newConfig = EvoCatalogConfig(p.name, cName, customName, origData, dynamicOrder)
                                 val combinedData = newConfig.toJson()
@@ -249,8 +273,11 @@ class UltimaEvoProvider(private val instanceId: Int, private val customName: Str
                 }
             }
 
-            cachedMainPageList = pages.sortedBy { it.second }.map { it.first }
-            return cachedMainPageList
+            val result = pages.sortedBy { it.second }.map { it.first }
+            // An older in-flight build must not overwrite a newer cache or a
+            // manual invalidation. The next lookup also checks exact settings.
+            mainPageCache.compareAndSet(previousCache, MainPageCache(settings, result))
+            return result
         }
 
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse? {

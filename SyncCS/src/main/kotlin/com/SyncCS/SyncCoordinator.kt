@@ -3,8 +3,10 @@ package com.SyncCS
 import android.app.Activity
 import android.content.Context
 import android.util.Log
+import com.lagradost.cloudstream3.APIHolder
 import com.lagradost.cloudstream3.MainActivity
 import com.lagradost.cloudstream3.utils.DataStore
+import com.lagradost.cloudstream3.utils.DataStoreHelper
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import org.json.JSONObject
@@ -54,6 +56,25 @@ internal object SyncCoordinator {
     private const val LOCAL_AUDIT_INTERVAL_MS = 60L * 60L * 1000L
     private const val LAST_AUDIT_AT = "synccs_last_verified_local_audit_wall"
     private const val LAST_AUDIT_ACCOUNT = "synccs_last_verified_local_audit_account"
+
+    // A successful restore may alter the catalog layout of the current Evo
+    // instance. Reload via CloudStream's own home event, never the player.
+    private fun shouldReloadEvoHome(changedPaths: Set<String>, mainUrl: String?): Boolean {
+        if (mainUrl == null || !mainUrl.startsWith("ultima_evo_")) return false
+        val instance = mainUrl.removePrefix("ultima_evo_")
+        if (instance.toIntOrNull()?.let { it > 0 && it.toString() == instance } != true) return false
+        val prefix = "p/${SyncData.ULTIMA_PREFS}/"
+        return changedPaths.any { path ->
+            if (!path.startsWith(prefix)) return@any false
+            val key = path.removePrefix(prefix)
+            key == "evo_active_cats_json_$instance" ||
+                key == "evo_visibility_enabled_$instance" ||
+                key.startsWith("provider_enabled_${instance}_") ||
+                key.startsWith("auto_add_${instance}_") ||
+                key.startsWith("cat_toggle_${instance}_") ||
+                key.startsWith("cat_rename_${instance}_")
+        }
+    }
 
     /** Only a committed baseline plus a recent audit for this account can skip a full scan. */
     private fun needsLocalAudit(context: Context, config: SyncConfiguration): Boolean {
@@ -988,6 +1009,26 @@ internal object SyncCoordinator {
                 } catch (error: Exception) {
                     uiRefreshFailed = true
 
+                }
+            }
+            // Dispatch only after the journal and verified baseline are committed.
+            // A failed or rolled-back restore never schedules a home reload.
+            if (nativeApply.keys.any { it.startsWith("p/${SyncData.ULTIMA_PREFS}/") }) {
+                try {
+                    kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+                        val active = APIHolder.getApiFromNameNull(DataStoreHelper.currentHomePage)
+                        if (shouldReloadEvoHome(nativeApply.keys, active?.mainUrl)) {
+                            MainActivity.reloadHomeEvent.invoke(true)
+                        }
+                    }
+                } catch (cancel: CancellationException) {
+                    throw cancel
+                } catch (error: Exception) {
+                    uiRefreshFailed = true
+                    Log.w("SyncCS", "Evo home refresh dispatch failed", error)
+                } catch (error: LinkageError) {
+                    uiRefreshFailed = true
+                    Log.w("SyncCS", "Evo home refresh API unavailable", error)
                 }
             }
             var result = "Synced: downloaded " + apply.size + ", uploaded " +
