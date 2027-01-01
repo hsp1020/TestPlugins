@@ -37,11 +37,26 @@ import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlin.coroutines.resume
 
+// Accept only an HTTPS redirect between numbered domains in the same MovieKing family.
+private val movieKingNumberedOrigin = Regex(
+    """^(https://mvking[0-9]+\.([a-z0-9-]+))(?=[/?#]|$)""", RegexOption.IGNORE_CASE
+)
+
+private fun numberedRedirectTarget(actual: String, expected: String): String? {
+    val from = movieKingNumberedOrigin.find(expected) ?: return null
+    val to = movieKingNumberedOrigin.find(actual) ?: return null
+    if (!from.groupValues[2].equals(to.groupValues[2], true) ||
+        from.groupValues[1].equals(to.groupValues[1], true)) return null
+    // Only the origin may change. The existing page/path/query checks still apply.
+    return to.groupValues[1] + expected.substring(from.value.length)
+}
+
 class MovieKing : MainAPI() {
     companion object {
-        var currentMainUrl = "https://mvking17.org"
+        @Volatile var currentMainUrl = "https://mvking17.org"
         @Volatile var isDomainChecked = false
         private val domainMutex = Mutex()
+        private val domainStateLock = Any()
         private const val PREFS_NAME = "MovieKing_Domain_Cache"
         private const val PREF_KEY = "current_domain"
 
@@ -104,14 +119,16 @@ class MovieKing : MainAPI() {
         }
     }
 
-    // A detail request may be redirected by the site to one episode of that
-    // same work. Never accept a different work, category, or origin.
+    // A numbered domain can redirect to its successor, but the page must still
+    // be the requested page (or the existing same-work detail/episode redirect).
     private fun matchesRequestedPage(actual: String, expected: String, operation: String): Boolean {
         if (isMatchingUrl(actual, expected)) return true
+        val redirected = numberedRedirectTarget(actual, expected)
+        if (redirected != null && isMatchingUrl(actual, redirected)) return true
         if (operation != "detail" && operation != "links") return false
         return runCatching {
             val a = android.net.Uri.parse(actual)
-            val b = android.net.Uri.parse(expected)
+            val b = android.net.Uri.parse(redirected ?: expected)
             val ap = a.pathSegments
             val bp = b.pathSegments
             a.scheme == b.scheme && a.host == b.host && a.port == b.port &&
@@ -528,6 +545,11 @@ class MovieKing : MainAPI() {
                 if (isChallenge(page.text, page.code)) {
                     throw WafChallengeException("WAF 확인 화면이 계속 반환됨: ${origin(url)}")
                 }
+                // Domain discovery validates its landing page separately. Other operations
+                // already require their corresponding DOM and exact page match.
+                if (operation != "domain" && page.isSuccessful && matchesRequestedPage(page.url, url, operation)) {
+                    adoptVerifiedRedirect(url, page.url)
+                }
                 page
             }
             SessionResult.ChallengeStuck -> {
@@ -545,13 +567,28 @@ class MovieKing : MainAPI() {
         }
     }
 
-    private fun updateDomain(newDomain: String) {
+    private fun updateDomain(newDomain: String) = synchronized(domainStateLock) {
         if (mainUrl != newDomain) {
             trace("DOMAIN_CHANGED", "previous=${traceHost(mainUrl)} current=${traceHost(newDomain)}")
             destroyPool()
         }
         saveDomain(newDomain)
         mainUrl = currentMainUrl
+    }
+
+    private fun adoptVerifiedRedirect(requested: String, actual: String) {
+        if (numberedRedirectTarget(actual, requested) == null) return
+        val from = origin(requested).trimEnd('/')
+        val to = origin(actual).trimEnd('/')
+        synchronized(domainStateLock) {
+            // Do not let a late result from an older domain overwrite a newer choice.
+            if (currentMainUrl == from) {
+                trace("DOMAIN_CHANGED", "previous=${traceHost(from)} current=${traceHost(to)}")
+                saveDomain(to)
+                // Completed requests release their WebViews; keep other in-flight slots alive.
+            }
+            mainUrl = currentMainUrl
+        }
     }
 
     private val titleRegex = Regex("""\s*\(\d{4}\).*""")
@@ -611,7 +648,8 @@ class MovieKing : MainAPI() {
                                 try {
                                     val res = app.get(testDomain, headers = requestHeaders(testDomain), timeout = 3L)
                                     val testFinalUrl = origin(res.url).replace("http://", "https://")
-                                    if (res.isSuccessful && !isChallenge(res.text, res.code) && res.text.contains("video-card")) {
+                                    if (res.isSuccessful && matchesRequestedPage(res.url, testDomain, "domain") &&
+                                        !isChallenge(res.text, res.code) && res.text.contains("video-card")) {
                                         return@async testFinalUrl
                                     }
                                 } catch (e: Exception) { if (e is CancellationException) throw e }
@@ -632,7 +670,8 @@ class MovieKing : MainAPI() {
             try {
                 val baseRes = app.get("https://mvking7.org", headers = requestHeaders("https://mvking7.org"), timeout = 5L)
                 val baseFinalUrl = origin(baseRes.url).trimEnd('/')
-                if (baseRes.isSuccessful && !isChallenge(baseRes.text, baseRes.code) && baseRes.text.contains("video-card")) {
+                if (baseRes.isSuccessful && matchesRequestedPage(baseRes.url, "https://mvking7.org", "domain") &&
+                    !isChallenge(baseRes.text, baseRes.code) && baseRes.text.contains("video-card")) {
                     updateDomain(baseFinalUrl)
                     isDomainChecked = true; return@withLock
                 }
@@ -653,16 +692,9 @@ class MovieKing : MainAPI() {
         } else if (query.startsWith("!")) { return emptyList() }
         checkAndUpdateDomain()
         return try {
-            var searchUrl = "$mainUrl/search?k=$query"
-            var res = safeGet(searchUrl, operation = "search")
-            val finalUrl = res.url
-            val redirectedDomain = Regex("^https?://[^/]+").find(finalUrl)?.value ?: mainUrl
-            if (redirectedDomain != mainUrl || !finalUrl.contains("search")) {
-                if (redirectedDomain != mainUrl) updateDomain(redirectedDomain)
-                searchUrl = "$mainUrl/search?k=$query"
-                res = safeGet(searchUrl, operation = "search")
-            }
-            if (!res.url.contains("search")) return emptyList()
+            val searchUrl = "$mainUrl/search?k=$query"
+            val res = safeGet(searchUrl, operation = "search")
+            if (!matchesRequestedPage(res.url, searchUrl, "search")) return emptyList()
             res.document.select(".video-card").mapNotNull { it.toSearchResponse() }
         } catch (e: Exception) {
             if (e is CancellationException) throw e
@@ -676,18 +708,9 @@ class MovieKing : MainAPI() {
         checkAndUpdateDomain()
         trace("HOME_DOMAIN_READY", "page=$page section=${request.name} elapsedMs=${android.os.SystemClock.elapsedRealtime() - homeStarted}")
         val separator = if (request.data.contains("?")) "&" else "?"
-        var url = "$mainUrl${request.data}${separator}page=$page"
+        val url = "$mainUrl${request.data}${separator}page=$page"
         return try {
-            var res = safeGet(url, operation = "home:${request.name}:$page")
-            val finalUrl = res.url
-            val redirectedDomain = Regex("^https?://[^/]+").find(finalUrl)?.value ?: mainUrl
-            val decodedRequestData = URLDecoder.decode(request.data, "UTF-8").substringBefore("?")
-            val decodedFinalUrl = URLDecoder.decode(finalUrl, "UTF-8")
-            if (redirectedDomain != mainUrl || !decodedFinalUrl.contains(decodedRequestData)) {
-                if (redirectedDomain != mainUrl) updateDomain(redirectedDomain)
-                url = "$mainUrl${request.data}${separator}page=$page"
-                res = safeGet(url, operation = "home:${request.name}:$page")
-            }
+            val res = safeGet(url, operation = "home:${request.name}:$page")
             val doc = res.document
             val cards = doc.select(".video-card")
             val list = cards.mapNotNull { it.toSearchResponse(request.name) }
