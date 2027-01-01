@@ -26,6 +26,7 @@ import com.lagradost.cloudstream3.ui.player.PlayerGeneratorViewModel
 import com.lagradost.cloudstream3.ui.player.SubtitleData
 import com.lagradost.cloudstream3.ui.player.SubtitleOrigin
 import com.lagradost.cloudstream3.utils.SingleSelectionHelper.showDialog
+import com.lagradost.cloudstream3.utils.SingleSelectionHelper.showMultiDialog
 import com.lagradost.cloudstream3.utils.SubtitleHelper.fromTagToLanguageName
 import com.lagradost.cloudstream3.utils.SubtitleHelper.languages
 import com.lagradost.cloudstream3.utils.UIHelper.fixSystemBarsPadding
@@ -374,7 +375,12 @@ internal class ElevatePanelImports(
         val progress = root.findViewById<View>(R.id.search_loading_bar)
         val apply = root.findViewById<View>(R.id.apply_btt)
         val year = root.findViewById<TextView>(R.id.year_btt)
-        var lang = initial.lang
+        val searchPrefs = ctx.getSharedPreferences(ElevateFeaturePrefs.FILE, Context.MODE_PRIVATE)
+        val languageKey = "ONLINE_SUBTITLE_SEARCH_LANGUAGES"
+        val multiLanguage = OnlineSubtitleResolver.enabled(ctx)
+        var selectedLanguages = (if (multiLanguage) searchPrefs.getString(languageKey, null)
+            ?.split(',')?.filter(String::isNotBlank)?.distinct() else null)
+            ?: listOfNotNull(initial.lang?.takeIf(String::isNotBlank))
         var selectedYear = initial.year
         val adapter = object : ArrayAdapter<SubtitleEntity>(d.context, R.layout.sort_bottom_single_choice_double_text) {
             override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
@@ -403,19 +409,31 @@ internal class ElevatePanelImports(
             list.clearChoices()
             adapter.clear()
             busy(true)
-            val query = initial.copy(query = text, lang = lang, year = selectedYear)
+            val queries = selectedLanguages.map { initial.copy(query = text, lang = it, year = selectedYear) }
+                .ifEmpty { listOf(initial.copy(query = text, lang = null, year = selectedYear)) }
             job = scope.launch {
                 val useEnhanced = OnlineSubtitleResolver.enabled(ctx)
-                val search = if(useEnhanced) async(Dispatchers.IO) { searchEnhanced(query,initial) } else null
-                val groups = providers.filterNot { useEnhanced && OnlineSubtitleResolver.supported(it) }.map { repo ->
-                    async(Dispatchers.IO) { repo.search(query).getOrNull().orEmpty() }
-                }.awaitAll()
-                val found=search?.await().orEmpty()
-                if (!active()) return@launch
+                val candidates = mutableMapOf<SubtitleEntity, OnlineSubtitleResolver.Candidate>()
+                val results = mutableListOf<SubtitleEntity>()
+                // Keep the existing per-language provider concurrency/cache; do not fan out
+                // all selected languages and providers at once.
+                for (query in queries) {
+                    val search = if (useEnhanced) async(Dispatchers.IO) { searchEnhanced(query, initial) } else null
+                    val groups = providers.filterNot { useEnhanced && OnlineSubtitleResolver.supported(it) }.map { repo ->
+                        async(Dispatchers.IO) { repo.search(query).getOrNull().orEmpty() }
+                    }.awaitAll()
+                    val found = search?.await().orEmpty()
+                    ensureActive()
+                    results += if (useEnhanced) found.map { c ->
+                        c.entity().also { candidates[it] = c }
+                    } + groups.flatten() else (0 until (groups.maxOfOrNull { it.size } ?: 0))
+                        .flatMap { i -> groups.mapNotNull { it.getOrNull(i) } }
+                }
+                if (!active() || !d.isShowing) return@launch
                 enhanced.clear()
-                val rows = if(useEnhanced) (found.map { c ->
-                    c.entity().also { enhanced[it]=c }
-                } + groups.flatten()).sortedBy { enhanced[it]?.rank ?: (1L shl 33) } else (0 until (groups.maxOfOrNull { it.size } ?: 0)).flatMap { i -> groups.mapNotNull { it.getOrNull(i) } }
+                enhanced.putAll(candidates)
+                val combined = if (queries.size > 1) results.distinct() else results
+                val rows = if (useEnhanced) combined.sortedBy { enhanced[it]?.rank ?: (1L shl 33) } else combined
                 adapter.addAll(rows)
                 busy(false)
                 if (rows.isEmpty()) empty()
@@ -442,10 +460,21 @@ internal class ElevatePanelImports(
         }
         root.findViewById<View>(R.id.search_filter).setOnClickListener {
             val options = languages.map { it.IETF_tag to it.nameNextToFlagEmoji() }.sortedBy { it.second.substringAfter('\u00a0') }
-            player.activity?.showDialog(options.map { it.second }, options.indexOfFirst { it.first == lang },
-                ctx.getString(R.string.subs_subtitle_languages), true, {}) { i ->
-                lang = options[i].first
+            fun applyLanguages(indices: List<Int>) {
+                if (!active() || !d.isShowing) return
+                selectedLanguages = indices.mapNotNull { options.getOrNull(it)?.first }.distinct()
+                if (multiLanguage)
+                    searchPrefs.edit().putString(languageKey, selectedLanguages.joinToString(",")).apply()
                 submit(search.query.toString())
+            }
+            if (multiLanguage) {
+                player.activity?.showMultiDialog(options.map { it.second },
+                    options.indices.filter { options[it].first in selectedLanguages },
+                    ctx.getString(R.string.subs_subtitle_languages), {}, ::applyLanguages)
+            } else {
+                player.activity?.showDialog(options.map { it.second },
+                    options.indexOfFirst { it.first == selectedLanguages.firstOrNull() },
+                    ctx.getString(R.string.subs_subtitle_languages), true, {}) { i -> applyLanguages(listOf(i)) }
             }
         }
         root.findViewById<View>(R.id.cancel_btt).setOnClickListener { d.dismiss() }

@@ -80,9 +80,7 @@ internal object OnlineSubtitleIcons {
     fun bind(view:ImageView,sdh:Boolean,ai:Boolean,color:Int) {
         val flags=icon(view.context,sdh,ai,color)
         view.setImageDrawable(flags)
-        view.layoutParams=view.layoutParams.apply {
-            width=flags?.intrinsicWidth ?: (24*view.resources.displayMetrics.density+.5f).toInt()
-        }
+        // Native drawable_end is wrap_content and already includes its horizontal padding.
         view.contentDescription=listOfNotNull("SDH".takeIf{sdh},"AI translated".takeIf{ai}).joinToString(", ")
     }
     fun bind(view:TextView,item:OnlineSubtitleResolver.Candidate?) {
