@@ -6,6 +6,8 @@ import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.LiveData
 import androidx.lifecycle.Observer
 import androidx.media3.common.Player
+import com.lagradost.cloudstream3.CloudStreamApp
+import com.lagradost.cloudstream3.utils.DataStore.getSharedPrefs
 import com.lagradost.cloudstream3.TvType
 import com.lagradost.cloudstream3.isEpisodeBased
 import com.lagradost.cloudstream3.mvvm.Resource
@@ -19,8 +21,6 @@ import com.lagradost.cloudstream3.utils.DataStoreHelper
 import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lagradost.cloudstream3.utils.Qualities
 import kotlinx.coroutines.*
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import org.json.JSONObject
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.IdentityHashMap
@@ -30,45 +30,94 @@ private typealias Remembered = PlaybackSourceMemory.Remembered
 private typealias Preference = PlaybackSourceMemory.Preference
 private typealias Match = PlaybackSourceMemory.Match
 
-/** Same on-disk infrastructure as subtitles; transient URLs are never persisted. */
+/** Profile-scoped native preferences; one record per media identity and kind.
+ * SyncCS can transport these opaque records without calling Elevate.
+ * The host SharedPreferences map is the sole authority (no stale RAM cache). */
 internal object PlaybackSourceStore {
-    private data class Entry(val value: String, val at: Long)
-    private val ram = object : LinkedHashMap<Pair<String, String>, Entry>(16, .75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Pair<String, String>, Entry>?) = size > 128
-    }
+    private const val ROOT = "elevate_playback_memory"
+    private const val MAX_RECORD_CHARS = 8192
+    private const val CLOCK_SKEW_MS = 5 * 60 * 1000L
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val writes = Mutex()
+    private val limits = mapOf(PlaybackSourceMemory.EPISODE_KIND to 1000,
+        PlaybackSourceMemory.SERIES_KIND to 300,
+        PlaybackSubtitleMemory.EPISODE_KIND to 1000,
+        PlaybackSubtitleMemory.SERIES_KIND to 300)
 
-    private fun fresh(entry: Entry?) = entry?.takeIf {
-        val age = System.currentTimeMillis() - it.at
-        age in 0 until PlaybackSourceMemory.TTL
-    }?.value
+    // Exclude the local account slot from the digest: SyncCS remaps only the
+    // leading numeric namespace to the stable profile UUID.
+    internal fun storageKey(kind: String, key: String): String? {
+        if (kind !in limits) return null
+        val account = key.substringBefore('\u0000').toIntOrNull()?.takeIf { it >= 0 } ?: return null
+        val media = key.substringAfter('\u0000', "")
+        if (media.isBlank()) return null
+        return "$account/$ROOT/$kind/${PlaybackSourceMemory.digest(media)}"
+    }
+
+    private fun record(raw: String?): JSONObject? = raw?.takeIf { it.length <= MAX_RECORD_CHARS }
+        ?.let { runCatching { JSONObject(it) }.getOrNull() }
+
+    private fun fresh(at: Long, now: Long): Boolean =
+        at > 0 && at <= now + CLOCK_SKEW_MS && now - at < PlaybackSourceMemory.TTL
 
     suspend fun read(kind: String, key: String): Remembered? = readBody(kind, key)?.let(::decode)
 
-    suspend fun readBody(kind: String, key: String): String? {
-        val cacheKey = kind to key
-        synchronized(ram) { fresh(ram[cacheKey]) }?.let { return it }
-        val disk = ElevateMetadataDiskCache.read(kind, key)
-        val decoded = disk?.let { Entry(it.body, it.at) }
-        return synchronized(ram) {
-            fresh(ram[cacheKey]) ?: fresh(decoded)?.also { ram[cacheKey] = decoded!! }
-        }
+    suspend fun readBody(kind: String, key: String): String? = withContext(Dispatchers.IO) {
+        val path = storageKey(kind, key) ?: return@withContext null
+        val prefs = CloudStreamApp.context?.getSharedPrefs() ?: return@withContext null
+        val row = record(runCatching { prefs.getString(path, null) }.getOrNull())
+            ?: return@withContext null
+        if (!fresh(row.optLong("at"), System.currentTimeMillis())) return@withContext null
+        row.optJSONObject("body")?.toString()
     }
 
     fun save(kind: String, key: String, value: Remembered) = saveBody(kind, key, encode(value))
 
     fun saveBody(kind: String, key: String, value: String) {
-        val cacheKey = kind to key
-        val entry = Entry(value, System.currentTimeMillis())
-        synchronized(ram) { ram[cacheKey] = entry }
-        scope.launch {
-            writes.withLock {
-                val newest = synchronized(ram) { ram[cacheKey] }
-                if (newest != null && newest !== entry && newest.at >= entry.at) return@withLock
-                ElevateMetadataDiskCache.write(kind, key, value, PlaybackSourceMemory.TTL, entry.at)
+        val path = storageKey(kind, key) ?: return
+        val prefs = CloudStreamApp.context?.getSharedPrefs() ?: return
+        val account = path.substringBefore('/')
+        // Do not write a stale player callback into another active profile.
+        if (account != DataStoreHelper.currentAccount) return
+        val raw = runCatching {
+            JSONObject().put("at", System.currentTimeMillis()).put("body", JSONObject(value)).toString()
+        }.getOrNull()?.takeIf { it.length <= MAX_RECORD_CHARS } ?: return
+        try {
+            val added = synchronized(prefs) {
+                val newKey = !prefs.contains(path)
+                // apply publishes the value immediately; Android writes it on its
+                // existing background queue, so replay never waits for disk.
+                prefs.edit().putString(path, raw).apply()
+                newKey
             }
+            if (added) scope.launch { prune(prefs, path.substringBeforeLast('/') + "/", limits.getValue(kind)) }
+        } catch (error: Exception) {
+            Log.w("ElevateSourceMemory", "Remembered preference write failed", error)
         }
+    }
+
+    // Only on a newly recorded item, never on the playback thread. Compare
+    // against the live value before eviction so a restore or a newer selection
+    // cannot be deleted by an older snapshot.
+    private fun prune(prefs: android.content.SharedPreferences, prefix: String, limit: Int) {
+        runCatching {
+            val now = System.currentTimeMillis()
+            val rows = prefs.all.mapNotNull { (key, value) ->
+                if (!key.startsWith(prefix) || value !is String) null
+                else Triple(key, value, record(value)?.optLong("at") ?: 0L)
+            }
+            val expired = rows.filterNot { fresh(it.third, now) }
+            val excess = rows.filter { fresh(it.third, now) }
+                .sortedWith(compareByDescending<Triple<String, String, Long>> { it.third }.thenBy { it.first })
+                .drop(limit)
+            if (expired.isEmpty() && excess.isEmpty()) return
+            synchronized(prefs) {
+                val editor = prefs.edit()
+                for ((key, value, _) in expired + excess) {
+                    if (prefs.getString(key, null) == value) editor.remove(key)
+                }
+                editor.apply()
+            }
+        }.onFailure { Log.w("ElevateSourceMemory", "Remembered preference quota check failed", it) }
     }
 
     private fun encode(value: Remembered): String = JSONObject().apply {

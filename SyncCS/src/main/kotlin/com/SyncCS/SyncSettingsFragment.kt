@@ -223,7 +223,7 @@ class SyncSettingsFragment : DialogFragment() {
 
         body.addView(settingRow(
             context,
-            "Sync account",
+            "GitHub login",
             "Direct encrypted backup in your private GitHub repository"
         ) {
             showAccountDialog()
@@ -295,7 +295,7 @@ class SyncSettingsFragment : DialogFragment() {
         } else if (SyncAuthGuard.needsReauthentication(config)) {
             if (SyncAuthGuard.mayRecover(config))
                 "GitHub authorization rejected (HTTP 401); automatic recovery pending."
-            else "GitHub authorization rejected (HTTP 401); open Sync account to reauthorize."
+            else "GitHub authorization rejected (HTTP 401); open GitHub login to reauthorize."
         } else if (config.preferences.getBoolean("github_recovery_in_progress", false)) {
             "Backup revision recovery in progress"
         } else if (config.active()) {

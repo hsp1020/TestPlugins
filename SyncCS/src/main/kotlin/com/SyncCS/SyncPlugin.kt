@@ -140,7 +140,8 @@ class SyncPlugin : Plugin() {
         }
         val path = type + key
         if (!SyncData.isTracked(path)) return@OnSharedPreferenceChangeListener
-        SyncCoordinator.markChanged(context, path)
+        val marked = SyncCoordinator.markChanged(context, path)
+        if (!marked && SyncPlaybackMemory.isNativePath(path)) return@OnSharedPreferenceChangeListener
         if (SyncPlaybackThrottle.isProgressPath(path)) {
             requestProgress()
         } else {

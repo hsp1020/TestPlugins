@@ -136,27 +136,36 @@ internal object SyncCoordinator {
             "/result_subscribed_state_data/" in key
         )
 
-    private data class AppliedPosition(val raw: String?, val token: Any)
-    private val appliedPositions = java.util.concurrent.ConcurrentHashMap<String, AppliedPosition>()
+    private data class AppliedValue(val raw: String?, val token: Any)
+    private val appliedValues = java.util.concurrent.ConcurrentHashMap<String, AppliedValue>()
 
     // SharedPreferences may notify its listeners on the main queue after an
-    // IO-thread commit has returned. Protect only timestamp evidence for the
-    // exact applied value; preserve the original dirty-marker behavior.
-    internal fun suppressAppliedPositions(changes: Map<String, String?>): () -> Unit {
+    // IO-thread commit has returned. Protect timestamp evidence and suppress
+    // playback-memory dirty markers only for the exact applied value.
+    internal fun suppressAppliedValues(changes: Map<String, String?>): () -> Unit {
         if (changes.isEmpty()) return {}
         val token = Any()
-        val expected = changes.mapValues { AppliedPosition(it.value, token) }
-        appliedPositions.putAll(expected)
+        val expected = changes.mapValues { AppliedValue(it.value, token) }
+        appliedValues.putAll(expected)
         return {
             val release = Runnable {
-                expected.forEach { (key, value) -> appliedPositions.remove(key, value) }
+                expected.forEach { (key, value) -> appliedValues.remove(key, value) }
             }
             if (!android.os.Handler(android.os.Looper.getMainLooper()).post(release)) release.run()
         }
     }
 
-    fun markChanged(context: Context, path: String) {
-        if (applying) return
+    fun markChanged(context: Context, path: String): Boolean {
+        val playbackMemory = SyncPlaybackMemory.isNativePath(path)
+        if (applying && !playbackMemory) return false
+        if (playbackMemory) {
+            val expected = appliedValues[path]
+            if (expected != null) {
+                val actual = with(DataStore) { context.getSharedPrefs() }
+                    .let { runCatching { it.getString(path.removePrefix("d/"), null) }.getOrNull() }
+                if (SyncApplyVerification.equivalent(SyncPlaybackMemory.wrapNative(actual), expected.raw)) return false
+            }
+        }
         val config = SyncConfiguration(context)
         val remotePath = ProfileIdentity.remotePathForChange(context, path)
         val key = "modified/" + remotePath
@@ -169,7 +178,7 @@ internal object SyncCoordinator {
                 with(DataStore) { context.getSharedPrefs() }
                     .getString(path.removePrefix("d/"), null)
                     ?.let {
-                        if (appliedPositions[path]?.raw == SyncWatchChange.wrapNative(it)) null
+                        if (appliedValues[path]?.raw == SyncWatchChange.wrapNative(it)) null
                         else SyncWatchChange.marker(timestamp, it)
                     }
             }.getOrNull()
@@ -177,6 +186,7 @@ internal object SyncCoordinator {
             if (proof == null) edit.remove(proofKey) else edit.putString(proofKey, proof)
         }
         edit.apply()
+        return true
     }
 
     suspend fun synchronize(context: Context, activity: Activity? = null): String = lock.withLock {
@@ -1014,21 +1024,34 @@ internal object SyncCoordinator {
             val nativeApply = ProfileIdentity.toNative(apply, profileMerge.target)
             val stremioChanged = STREMIO_LINKS in nativeApply &&
                 SyncData.snapshotSelected(context, listOf(STREMIO_LINKS))[STREMIO_LINKS] != nativeApply[STREMIO_LINKS]
-            applying = true
-            try {
-                SyncData.apply(context, nativeApply)
-            } finally {
-                applying = false
-            }
-            if (nativeApply.isNotEmpty()) {
-                check(SyncApplyVerification.applied("local-apply-verified", nativeApply,
-                    SyncData.snapshotSelected(context, nativeApply.keys), syncId, attempt)) {
-                    "Local preference apply mismatch; transaction rolled back."
+            fun applyAndVerify() {
+                applying = true
+                try {
+                    SyncData.apply(context, nativeApply)
+                } finally {
+                    applying = false
                 }
-
-                // The server and local UUID mapping use the same stable key hash.
-                // These entries can be paired with a remote uploader's log.
-
+                if (nativeApply.isNotEmpty()) {
+                    check(SyncApplyVerification.applied("local-apply-verified", nativeApply,
+                        SyncData.snapshotSelected(context, nativeApply.keys), syncId, attempt)) {
+                        "Local preference apply mismatch; transaction rolled back."
+                    }
+                }
+            }
+            val memoryApplies = nativeApply.keys.filter(SyncPlaybackMemory::isNativePath)
+            if (memoryApplies.isEmpty()) applyAndVerify()
+            else {
+                val prefs = with(DataStore) { context.getSharedPrefs() }
+                synchronized(prefs) {
+                    val actual = SyncData.snapshotSelected(context, memoryApplies)
+                    for (path in memoryApplies) {
+                        val remoteKey = ProfileIdentity.remotePath(path, profileMerge.target)
+                        check(SyncApplyVerification.equivalent(local[remoteKey], actual[path])) {
+                            "Concurrent sync conflict: playback memory changed after planning."
+                        }
+                    }
+                    applyAndVerify()
+                }
             }
 
             // A single Git commit publishes profile, plugin inventory and

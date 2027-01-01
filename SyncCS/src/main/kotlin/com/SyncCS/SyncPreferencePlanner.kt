@@ -2,6 +2,35 @@ package com.SyncCS
 
 import org.json.JSONObject
 
+/** Opaque native playback-memory record contract, independent of its producer. */
+internal object SyncPlaybackMemory {
+    private val native = Regex("d/(0|[1-9][0-9]*)/elevate_playback_memory/playback_(source|subtitle)_(episode|series)/[0-9a-f]{64}")
+    fun isNativePath(path: String): Boolean = native.matches(path)
+    fun isScopedPath(path: String): Boolean {
+        if (isNativePath(path)) return true
+        if (!path.startsWith("u/")) return false
+        val rest = path.removePrefix("u/")
+        return ProfileIdentity.valid(rest.substringBefore('/')) &&
+            isNativePath("d/0/" + rest.substringAfter('/', ""))
+    }
+    fun wrapNative(value: String?): String? = value?.let {
+        JSONObject().put("type", "string").put("value", it).toString()
+    }
+
+    fun time(raw: String?, now: Long): Long? = runCatching {
+        val wrapped = JSONObject(raw ?: return null)
+        if (wrapped.optString("type") != "string") return null
+        val encoded = wrapped.getString("value")
+        if (encoded.length > 8192) return null
+        val record = JSONObject(encoded)
+        if (record.optJSONObject("body") == null) return null
+        (record.opt("at") as? Number)?.toLong()?.takeIf { it in 1_000_000_000_000L..(now + 5 * 60 * 1000L) }
+    }.getOrNull()
+
+    fun fresh(at: Long?, now: Long): Boolean =
+        at != null && now - at < 90L * 24 * 60 * 60 * 1000
+}
+
 /**
  * Pure per-preference reconciliation stage, separate from GitHub I/O,
  * CloudStream restoration, and commit/rollback. Never infer a deletion
@@ -86,6 +115,41 @@ internal object SyncPreferencePlanner {
                     if (remotePresent) next[key] = remoteHash
                     else next.remove(key)
                     continue
+                }
+
+                // Playback memory is last actual selection, not the time the
+                // encrypted Git commit reached the server. Compare both records
+                // even on the first baseline; never cross a replaced UUID.
+                if (SyncPlaybackMemory.isNativePath(nativeKey) && current != null) {
+                    val localAt = SyncPlaybackMemory.time(current, watchNow)
+                    val remoteAt = SyncPlaybackMemory.time(remote, watchNow)
+                    if (remotePresent && remote != null && currentHash != remoteHash &&
+                        (localAt != null || remoteAt != null)) {
+                        if (localAt != null && (remoteAt == null || localAt > remoteAt)) {
+                            upload[key] = current
+                            next[key] = currentHash
+                        } else {
+                            apply[key] = remote
+                            next[key] = remoteHash
+                        }
+                        continue
+                    }
+                    // A pruning tombstone from another device must not erase
+                    // a newly confirmed, still-fresh local selection.
+                    if ((remotePresent || fullSnapshot) && remote == null && currentHash != old &&
+                        SyncPlaybackMemory.fresh(localAt, watchNow)) {
+                        upload[key] = current
+                        next[key] = currentHash
+                        continue
+                    }
+                    // Keep local-only records of the SAME established profile
+                    // on first restore. Replaced profiles were handled above.
+                    if (old == null && !remotePresent && firstRemoteRestore &&
+                        SyncPlaybackMemory.fresh(localAt, watchNow)) {
+                        upload[key] = current
+                        next[key] = currentHash
+                        continue
+                    }
                 }
 
                 if (old == null) {

@@ -141,6 +141,7 @@ internal object LocalSyncJournal {
         if (temp.exists()) check(temp.deleteRecursively())
         check(temp.mkdirs()) { "Cannot allocate a local recovery journal." }
         try {
+            val created = System.currentTimeMillis()
             val values = JSONObject(SyncData.snapshot(context))
             val profiles = ProfileSync.snapshot(context)
             val plugins = PluginInventory.snapshot(context)
@@ -181,7 +182,7 @@ internal object LocalSyncJournal {
                 }
             }
             val meta = JSONObject().put("format", 1)
-                .put("created", System.currentTimeMillis())
+                .put("created", created)
                 .put("values", values)
                 .put("profiles", profiles).put("plugins", plugins)
                 .put("privateSyncState", privateMetadata(context))
@@ -213,7 +214,9 @@ internal object LocalSyncJournal {
             PluginSync.decode(currentPlugins), PluginSync.decode(savedPlugins))
         val marked = SyncConfiguration(context).preferences.all.filter { (key, time) ->
             key.startsWith("modified/") &&
-                SyncRecoveryPolicy.wasChangedAfter(time, created)
+                (SyncRecoveryPolicy.wasChangedAfter(time, created) ||
+                    (SyncPlaybackMemory.isScopedPath(key.removePrefix("modified/")) &&
+                        (time as? Number)?.toLong() == created))
         }.keys.map { it.removePrefix("modified/") }.toSet()
         val pluginChangedSince = "x/plugins" in marked
         // If the user installed extensions after the failed transaction, never

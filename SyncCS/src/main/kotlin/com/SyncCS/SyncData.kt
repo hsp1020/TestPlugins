@@ -181,6 +181,8 @@ internal object SyncData {
         if (slash < 0) return false
         val account = key.substring(0, slash)
         val rest = if (account.all(Char::isDigit)) key.substring(slash + 1) else key
+        if (rest == "elevate_playback_memory" || rest.startsWith("elevate_playback_memory/"))
+            return SyncPlaybackMemory.isNativePath("d/$key")
         return rest in globallyShared || dataPrefixes.any { rest.startsWith(it) } ||
             pluginScoped(rest) || rest in cineStreamDiscoveredKeys ||
             (cineStreamDomainKey(rest) && cineStreamKeyAllowed(rest))
@@ -584,7 +586,7 @@ internal object SyncData {
         val data = with(DataStore) { context.getSharedPrefs() }
         val defaults = PreferenceManager.getDefaultSharedPreferences(context)
         val dataEdit = data.edit()
-        val watchApplies = mutableMapOf<String, String?>()
+        val appliedValues = mutableMapOf<String, String?>()
         val defaultEdit = defaults.edit()
         val pluginEditors = mutableMapOf<String, SharedPreferences.Editor>()
         var accountsChanged = false
@@ -598,7 +600,8 @@ internal object SyncData {
                     if (!dataAllowed(original) ||
                         !belongsToInstalledProfile(original, profileIndices)) continue
                     edit(dataEdit, original, value)
-                    if (SyncWatchChange.isNativePosition(key)) watchApplies[key] = value
+                    if (SyncWatchChange.isNativePosition(key) || SyncPlaybackMemory.isNativePath(key))
+                        appliedValues[key] = value
                     if (original.contains("video_source_priority/") ||
                         original.contains("video_quality_priority/")) priorityChanged = true
                     if (original.contains("auth_tokens/") || original.contains("auth_ids/")) accountsChanged = true
@@ -628,11 +631,11 @@ internal object SyncData {
                 }
             }
         }
-        val releaseWatchCallbacks = SyncCoordinator.suppressAppliedPositions(watchApplies)
+        val releaseAppliedCallbacks = SyncCoordinator.suppressAppliedValues(appliedValues)
         try {
             check(dataEdit.commit()) { "CloudStream settings restore failed" }
         } finally {
-            releaseWatchCallbacks()
+            releaseAppliedCallbacks()
         }
         check(defaultEdit.commit()) { "Default settings restore failed" }
         pluginEditors.values.forEach { check(it.commit()) { "Plugin settings restore failed" } }

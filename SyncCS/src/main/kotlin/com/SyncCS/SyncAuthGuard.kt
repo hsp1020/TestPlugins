@@ -75,7 +75,7 @@ internal object SyncAuthGuard {
 
     const val MESSAGE =
         "Sync paused: GitHub rejected the saved authorization (HTTP 401). " +
-            "Open Sync account and authorize the same GitHub account again. " +
+            "Open GitHub login and authorize the same GitHub account again. " +
             "Local changes are preserved."
 }
 
