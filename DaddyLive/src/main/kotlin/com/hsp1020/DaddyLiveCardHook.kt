@@ -53,7 +53,7 @@ internal class DaddyLiveCardHook(private val app: Application) : Application.Act
     fun start() {
         app.registerActivityLifecycleCallbacks(this)
         (CommonActivity.activity as? MainActivity)?.let(::use)
-        // New host classes are optional on the legacy XML home.
+        // Validate the installed host before registering the Compose adapter.
         if (composeRegistration == null) {
             composeRegistration = runCatching {
                 Class.forName("com.lagradost.cloudstream4.compose.ImmutableSearchResponse")
@@ -132,7 +132,7 @@ internal class DaddyLiveCardHook(private val app: Application) : Application.Act
         private val watchers = IdentityHashMap<RecyclerView, Watcher>()
 
         init {
-            listOf(R.id.home_master_recycler, R.id.search_master_recycler, R.id.quick_search_master_recycler)
+            listOf(R.id.search_master_recycler, R.id.quick_search_master_recycler)
                 .forEach { id -> root.findViewById<RecyclerView>(id)?.let { watch(it, true) } }
             listOf(R.id.search_autofit_results, R.id.quick_search_autofit_results, R.id.home_expanded_recycler)
                 .forEach { id -> root.findViewById<RecyclerView>(id)?.let { watch(it, false) } }
@@ -325,7 +325,6 @@ internal class DaddyLiveCardHook(private val app: Application) : Application.Act
 
     private companion object {
         val SCREENS = setOf(
-            "com.lagradost.cloudstream3.ui.home.HomeFragment",
             "com.lagradost.cloudstream3.ui.search.SearchFragment",
             "com.lagradost.cloudstream3.ui.quicksearch.QuickSearchFragment"
         )

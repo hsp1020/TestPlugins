@@ -17,8 +17,6 @@ internal fun LifecycleOwner.isolatedElevateOwner(): LifecycleOwner {
     }
 }
 
-internal const val ELEVATE_HOME_FRAGMENT = "com.lagradost.cloudstream3.ui.home.HomeFragment"
-
 internal fun FragmentManager.visitElevateViews(visit: (FragmentManager, Fragment, View) -> Unit) {
     fragments.forEach { fragment ->
         fragment.view?.let { visit(this, fragment, it) }
@@ -29,12 +27,6 @@ internal fun FragmentManager.visitElevateViews(visit: (FragmentManager, Fragment
 internal fun FragmentManager.visitElevatePlayers(visit: (GeneratorPlayer, View) -> Unit) {
     visitElevateViews { _, fragment, view ->
         if (fragment is GeneratorPlayer) visit(fragment, view)
-    }
-}
-
-internal fun FragmentManager.visitElevateHome(visit: (Fragment, View) -> Unit) {
-    visitElevateViews { _, fragment, view ->
-        if (fragment.javaClass.name == ELEVATE_HOME_FRAGMENT) visit(fragment, view)
     }
 }
 

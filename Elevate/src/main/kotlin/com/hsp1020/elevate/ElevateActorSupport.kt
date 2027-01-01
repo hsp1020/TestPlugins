@@ -99,10 +99,7 @@ internal fun elevateActorCurrentDestinationView(
     val id = navigation?.currentDestination?.id ?: return null
     val type = primary.javaClass.name
     if (id == R.id.navigation_home &&
-        type !in setOf(
-            "com.lagradost.cloudstream3.ui.home.HomeFragment",
-            "com.lagradost.cloudstream3.ui.home.HomeFragment2"
-        )) return null
+        type != "com.lagradost.cloudstream3.ui.home.HomeFragment2") return null
     if (id == R.id.navigation_results_phone &&
         type !in setOf(
             "com.lagradost.cloudstream3.ui.result.ResultTrailerPlayer",

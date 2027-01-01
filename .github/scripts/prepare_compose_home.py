@@ -127,7 +127,8 @@ def plugin_api(full, out):
     # The complete DEX ABI is needed by the isolated bridge compiler. Do not
     # put no-code AndroidX/Media3/legacy host declarations ahead of the regular
     # plugin's existing dependencies. Expose only the newly required packages.
-    prefixes = ("com/lagradost/cloudstream4/", "com/mihon/", "androidx/compose/",
+    prefixes = ("com/lagradost/cloudstream4/", "com/lagradost/cloudstream3/ui/home/HomeScreen",
+                "com/mihon/", "androidx/compose/",
                 "androidx/activity/compose/", "androidx/lifecycle/viewmodel/compose/",
                 "org/jetbrains/compose/", "coil3/compose/")
     out.parent.mkdir(parents=True, exist_ok=True)

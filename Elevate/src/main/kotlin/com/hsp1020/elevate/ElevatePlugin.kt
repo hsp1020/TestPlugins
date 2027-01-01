@@ -85,7 +85,6 @@ class ElevatePlugin : Plugin() {
     private var enhancedRatings: ElevateEnhancedRatings? = null
     private var sourcePickerPresentation: SourcePickerPresentationHook? = null
     private var episodeProgress: EpisodeProgressHook? = null
-    private var liveHomeAutoplay: LiveHomeAutoplayHook? = null
     private var nativeRecyclerGuard: NativeRecyclerListenerGuard? = null
     private var searchProviderOrder: SearchProviderOrderHook? = null
     private var searchSuggestions: ElevateSearchSuggestionsHook? = null
@@ -498,19 +497,12 @@ class ElevatePlugin : Plugin() {
             searchSuggestions = null
         }
         val detailArtworkEnabled = enabled(ElevateFeature.ARTWORK_TRAILERS)
-        val phoneHeroLayoutEnabled = enabled(ElevateFeature.PHONE_HERO_LAYOUT)
-        if (detailArtworkEnabled || phoneHeroLayoutEnabled) {
+        if (detailArtworkEnabled) {
             if (artworkHook == null) artworkHook = ElevateArtworkHook(application).also { it.start() }
-            artworkHook?.setFeatures(detailArtworkEnabled, phoneHeroLayoutEnabled)
+            artworkHook?.setFeatures(detailArtworkEnabled)
         } else {
             artworkHook?.stop()
             artworkHook = null
-        }
-        if (enabled(ElevateFeature.LIVE_HOME_AUTOPLAY)) {
-            if (liveHomeAutoplay == null) liveHomeAutoplay = LiveHomeAutoplayHook(application).also { it.start() }
-        } else {
-            liveHomeAutoplay?.stop()
-            liveHomeAutoplay = null
         }
         if (enabled(ElevateFeature.LIBRARY_POSTERS)) {
             if (libraryPosters == null) libraryPosters = LibraryPosterHook(application).also { it.start() }
@@ -650,7 +642,7 @@ class ElevatePlugin : Plugin() {
             val existing = composeHome
             if (existing != null) existing.update(originalRatios, liveAutoplay, providerOrder, phoneLayout, ratings)
             else {
-                // Older CloudStream builds do not load the optional Compose adapter.
+                // Validate the installed host before registering the Compose adapter.
                 Class.forName("com.lagradost.cloudstream3.ui.home.HomeFragment2", false,
                     application.classLoader)
                 composeHome = ElevateComposeHome(application, originalRatios, liveAutoplay, providerOrder, phoneLayout, ratings)
@@ -694,8 +686,6 @@ class ElevatePlugin : Plugin() {
         pipSubtitles = null
         episodeProgress?.stop()
         episodeProgress = null
-        liveHomeAutoplay?.stop()
-        liveHomeAutoplay = null
         nativeRecyclerGuard?.stop()
         nativeRecyclerGuard = null
         searchProviderOrder?.stop()

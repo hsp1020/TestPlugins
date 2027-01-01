@@ -162,7 +162,7 @@ class StremioCPlugin : Plugin() {
             runCatching { ratingPlotHook?.stop() }
             runCatching { composeHome?.close() }
             composeHome = runCatching {
-                // Keep Compose references behind the host availability check on legacy installations.
+                // Fail closed if the installed host lacks the required Compose API.
                 Class.forName("com.lagradost.cloudstream3.ui.home.HomeFragment2", false,
                     CloudStreamApp::class.java.classLoader)
                 StremioComposeHome(appContext as android.app.Application) { host, target, snapshot ->

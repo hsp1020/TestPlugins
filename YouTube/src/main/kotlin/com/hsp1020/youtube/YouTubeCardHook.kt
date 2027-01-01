@@ -114,40 +114,6 @@ internal class YouTubeCardHook(private val app: Application) : Application.Activ
     private var directPlayback: DirectPlayback? = null
     private var directLoading = false
 
-    // Intercept native Home adapter callbacks instead of card View listeners:
-    // native/Elevate rebinds are free to replace the View's click listener.
-    private inner class HomeDirectClick(
-        val original: (SearchClickCallback) -> Unit,
-        private val adapter: HomeChildItemAdapter
-    ) : (SearchClickCallback) -> Unit {
-        override fun invoke(event: SearchClickCallback) {
-            val card = event.card
-            if (host != null && event.action == SEARCH_ACTION_LOAD &&
-                card.apiName == "YouTube" &&
-                (card.url.contains("/watch?v=") || card.url.contains("/shorts/")) &&
-                !card.url.contains("list=") &&
-                card !is DataStoreHelper.ResumeWatchingResult) {
-                if (card.url.contains("/shorts/") && card.url.contains("ctx=home")) {
-                    // Cap the clicked row at the existing 200-Shorts limit.
-                    val position = (0 until adapter.itemCount).firstOrNull {
-                        adapter.getItemOrNull(it)?.url == card.url
-                    } ?: 0
-                    val cards = ArrayList<SearchResponse>(minOf(adapter.itemCount, 200))
-                    for (i in (position - 199).coerceAtLeast(0) until adapter.itemCount) {
-                        val item = adapter.getItemOrNull(i) ?: continue
-                        if (item.apiName == "YouTube" && item.url.contains("/shorts/")) {
-                            cards.add(item)
-                            if (cards.size == 200) break
-                        }
-                    }
-                    YoutubeProvider.rememberVisibleHomeShorts(card.url, cards)
-                }
-                playHomeVideo(card)
-            } else {
-                original(event)
-            }
-        }
-    }
     private var directGeneration = 0
     private data class PendingTimeSeek(val videoId: String, val positionMs: Long)
     private var pendingTimeSeek: PendingTimeSeek? = null
@@ -1049,7 +1015,7 @@ internal class YouTubeCardHook(private val app: Application) : Application.Activ
     fun start() {
         app.registerActivityLifecycleCallbacks(this)
         (CommonActivity.activity as? MainActivity)?.let(::use)
-        // New host classes are optional on the legacy XML home.
+        // Validate the installed host before registering the Compose adapter.
         if (composeRegistration == null) {
             composeRegistration = runCatching {
                 Class.forName("com.lagradost.cloudstream4.compose.ImmutableSearchResponse")
@@ -1721,7 +1687,6 @@ internal class YouTubeCardHook(private val app: Application) : Application.Activ
             }
             if (popup) root.findViewById<RecyclerView>(R.id.home_expanded_recycler)
                 ?.let { watch(it, Role.DIALOG_GRID) }
-            root.findViewById<RecyclerView>(R.id.home_master_recycler)?.let { watch(it, Role.HOME_PARENT) }
             root.findViewById<RecyclerView>(R.id.search_master_recycler)?.let { watch(it, Role.SEARCH_PARENT) }
             root.findViewById<RecyclerView>(R.id.quick_search_master_recycler)?.let { watch(it, Role.SEARCH_PARENT) }
             root.findViewById<RecyclerView>(R.id.search_autofit_results)?.let { watch(it, Role.SEARCH_GRID) }
@@ -1771,9 +1736,6 @@ internal class YouTubeCardHook(private val app: Application) : Application.Activ
             private val modified = IdentityHashMap<View, CardState>()
             private val episodeSizes = IdentityHashMap<View, Pair<View, Pair<Int, Int>>>()
             private val directClicks = IdentityHashMap<View, View.OnClickListener>()
-            private var homeAdapter: HomeChildItemAdapter? = null
-            private var homeOriginalClick: ((SearchClickCallback) -> Unit)? = null
-            private var homeWrappedClick: HomeDirectClick? = null
             private val castViews = IdentityHashMap<View, Boolean>()
             private val channelPressInterpolator = android.view.animation.DecelerateInterpolator()
             private var channelLongPressHandled = false
@@ -1849,7 +1811,6 @@ internal class YouTubeCardHook(private val app: Application) : Application.Activ
             }
 
             private var observed: RecyclerView.Adapter<*>? = null
-            private var visibleShorts: Boolean? = null
             private var adaptiveRemeasurePosted = false
             private var posted = false
 
@@ -1864,11 +1825,9 @@ internal class YouTubeCardHook(private val app: Application) : Application.Activ
                 override fun onChildViewAttachedToWindow(view: View) {
                     syncAdapter()
                     apply(view)
-                    if (role == Role.HOME_CARD) remeasureOnVisibleShortsChange()
                     if (!isParent) view.post {
                         if (view.parent === list && watchers[list] === this@Watcher) {
                             apply(view)
-                            if (role == Role.HOME_CARD) remeasureOnVisibleShortsChange()
                         }
                     }
                 }
@@ -1885,13 +1844,12 @@ internal class YouTubeCardHook(private val app: Application) : Application.Activ
                         // Keep expanded grid sizes stable while items are temporarily detached.
                         if (role != Role.DIALOG_GRID) restore(view)
                     }
-                    if (role == Role.HOME_CARD) remeasureOnVisibleShortsChange()
                 }
             }
             private val resized = View.OnLayoutChangeListener { _, left, _, right, _, oldLeft, _, oldRight, _ ->
                 if (role != Role.DIALOG_GRID || right - left != oldRight - oldLeft) schedule()
             }
-            private val isParent get() = role == Role.HOME_PARENT || role == Role.SEARCH_PARENT
+            private val isParent get() = role == Role.SEARCH_PARENT
 
             fun open() {
                 list.addOnChildAttachStateChangeListener(children)
@@ -1906,50 +1864,24 @@ internal class YouTubeCardHook(private val app: Application) : Application.Activ
                 list.removeOnChildAttachStateChangeListener(children)
                 list.removeOnLayoutChangeListener(resized)
                 observed?.unregisterAdapterDataObserver(changes)
-                unbindHomeClick()
                 observed = null
                 modified.keys.toList().forEach(::restore)
                 modified.clear()
                 episodeSizes.keys.toList().forEach(::restoreEpisode)
                 castViews.keys.toList().forEach(::restoreCast)
                 directClicks.clear()
-                visibleShorts = null
                 adaptiveRemeasurePosted = false
                 posted = false
-            }
-
-            private fun unbindHomeClick() {
-                val adapter = homeAdapter
-                val wrapped = homeWrappedClick
-                if (adapter != null && wrapped != null && adapter.clickCallback === wrapped) {
-                    adapter.clickCallback = wrapped.original
-                }
-                homeAdapter = null
-                homeOriginalClick = null
-                homeWrappedClick = null
             }
 
             private fun syncAdapter() {
                 val current = list.adapter
                 if (observed !== current) {
                     observed?.unregisterAdapterDataObserver(changes)
-                    unbindHomeClick()
-                    observed = current
+                        observed = current
                     current?.registerAdapterDataObserver(changes)
                 }
-                if (role == Role.HOME_CARD && current is HomeChildItemAdapter) {
-                    if (homeAdapter !== current) {
-                        homeAdapter = current
-                        homeOriginalClick = current.clickCallback
-                        val wrapper = HomeDirectClick(current.clickCallback, current)
-                        homeWrappedClick = wrapper
-                        current.clickCallback = wrapper
-                    } else if (current.clickCallback === homeOriginalClick) {
-                        // ParentItemAdapter restores its native callback on rebind.
-                        // Reapply only after that reset, not over other wrappers.
-                        homeWrappedClick?.let { current.clickCallback = it }
-                    }
-                }
+
             }
 
             private fun schedule() {
@@ -1965,7 +1897,6 @@ internal class YouTubeCardHook(private val app: Application) : Application.Activ
 
             private fun scan() {
                 for (i in 0 until list.childCount) apply(list.getChildAt(i))
-                if (role == Role.HOME_CARD) remeasureOnVisibleShortsChange()
             }
 
             /** Invalidate the cached two-line height of a Search carousel row once. */
@@ -1991,75 +1922,10 @@ internal class YouTubeCardHook(private val app: Application) : Application.Activ
                 }
             }
 
-            /**
-             * A recycled Shorts holder can be measured against the previous
-             * landscape row height, leaving the title at 0px. Check the existing
-             * text layout before asking the wrap_content Home row to remeasure.
-             */
-            private fun shortsHeightClipped(): Boolean {
-                val adapter = list.adapter as? HomeChildItemAdapter ?: return false
-                if (list.height <= 0) return false
-                for (i in 0 until list.childCount) {
-                    val child = list.getChildAt(i)
-                    val position = list.getChildAdapterPosition(child)
-                    if (position == RecyclerView.NO_POSITION) continue
-                    val item = adapter.getItemOrNull(position) ?: continue
-                    if (item.apiName != "YouTube" || !item.url.contains("/shorts/")) continue
-                    val poster = child.findViewById<View>(R.id.background_card) ?: continue
-                    val title = child.findViewById<TextView>(R.id.imageText) ?: continue
-                    if (title.visibility != View.VISIBLE || title.text.isEmpty() || child.height <= 0) continue
-                    val needed = poster.layoutParams.height +
-                        (title.layout?.height ?: title.measuredHeight) +
-                        title.compoundPaddingTop + title.compoundPaddingBottom
-                    if (needed > list.height || title.height == 0) return true
-                }
-                return false
-            }
-
-            private fun remeasureOnVisibleShortsChange() {
-                if (role != Role.HOME_CARD) return
-                val adapter = list.adapter as? HomeChildItemAdapter ?: return
-                var hasShorts = false
-                for (i in 0 until list.childCount) {
-                    val position = list.getChildAdapterPosition(list.getChildAt(i))
-                    if (position == RecyclerView.NO_POSITION) continue
-                    val item = adapter.getItemOrNull(position) ?: continue
-                    if (item.apiName == "YouTube" && item.url.contains("/shorts/")) {
-                        hasShorts = true
-                        break
-                    }
-                }
-                val previous = visibleShorts
-                visibleShorts = hasShorts
-                if (adaptiveRemeasurePosted ||
-                    ((previous == null || previous == hasShorts) && !shortsHeightClipped())) return
-                adaptiveRemeasurePosted = true
-                list.post {
-                    adaptiveRemeasurePosted = false
-                    if (watchers[list] !== this@Watcher || !list.isAttachedToWindow) return@post
-                    if (shortsHeightClipped()) {
-                        // Force holders to drop their cached constrained measurements
-                        // before their parent row measures again.
-                        for (i in 0 until list.childCount) {
-                            val child = list.getChildAt(i)
-                            val position = list.getChildAdapterPosition(child)
-                            val item = adapter.getItemOrNull(position)
-                            if (item?.apiName == "YouTube" && item.url.contains("/shorts/")) {
-                                child.forceLayout()
-                            }
-                        }
-                        list.forceLayout()
-                        (list.parent as? View)?.forceLayout()
-                        list.parent?.requestLayout()
-                    }
-                    list.requestLayout()
-                }
-            }
-
             private fun apply(view: View) {
                 if (isParent) {
                     view.findViewById<RecyclerView>(R.id.home_child_recyclerview)
-                        ?.let { watch(it, if (role == Role.SEARCH_PARENT) Role.SEARCH_CARD else Role.HOME_CARD) }
+                        ?.let { watch(it, Role.SEARCH_CARD) }
                     return
                 }
 
@@ -2101,7 +1967,6 @@ internal class YouTubeCardHook(private val app: Application) : Application.Activ
                 val title = view.findViewById<TextView>(R.id.imageText) ?: return
                 val image = view.findViewById<ImageView>(R.id.imageView) ?: return
                 val state = modified[view] ?: CardState(title, card, image).also { modified[view] = it }
-                val expanded = !card.contains(title)
                 val lines = 4
                 val titleChanged = (Build.VERSION.SDK_INT >= 29 && title.isSingleLine) ||
                     title.maxLines != lines || title.minLines != 1
@@ -2139,18 +2004,6 @@ internal class YouTubeCardHook(private val app: Application) : Application.Activ
                     if (role == Role.DETAIL_RECOMMENDATIONS) {
                         if (video) state.setImageFill() else state.restoreImageScale()
                     }
-                } else {
-                    val wide = HomeChildItemAdapter.maxPosterSize.takeIf { it > 0 } ?: dp(180)
-                    val narrow = HomeChildItemAdapter.minPosterSize.takeIf { it > 0 } ?: dp(114)
-                    state.setCardSize(
-                        if (shorts) narrow else wide,
-                        if (shorts) (narrow * 16f / 9f).roundToInt() else (wide * 9f / 16f).roundToInt()
-                    )
-                }
-                if (expanded && role == Role.HOME_CARD) {
-                    val titleWidth = card.layoutParams.width.takeIf { it > 0 }
-                        ?: card.width.takeIf { it > 0 }
-                    if (titleWidth != null) state.setTitleWidth(titleWidth)
                 }
             }
 
@@ -2322,30 +2175,9 @@ internal class YouTubeCardHook(private val app: Application) : Application.Activ
         private val cardHeight = card.layoutParams.height
         private val imageHeight = image.layoutParams.height
         private val originalImageScaleType = image.scaleType
-        private val titleWidth = title.layoutParams.width
-        private var changedTitleWidth = false
         private val horizontal = Build.VERSION.SDK_INT >= 29 && title.isSingleLine
         private var changedCard = false
         private var changedImage = false
-
-        fun setTitleWidth(width: Int) {
-            val params = title.layoutParams
-            if (params.width != width) {
-                params.width = width
-                title.layoutParams = params
-            }
-            changedTitleWidth = true
-        }
-
-        fun setCardSize(width: Int, height: Int) {
-            val params = card.layoutParams
-            if (params.width != width || params.height != height) {
-                params.width = width
-                params.height = height
-                card.layoutParams = params
-            }
-            changedCard = true
-        }
 
         fun setCardWidth(width: Int) {
             val params = card.layoutParams
@@ -2379,14 +2211,6 @@ internal class YouTubeCardHook(private val app: Application) : Application.Activ
 
         fun restoreSize() {
             restoreImageScale()
-            if (changedTitleWidth) {
-                val params = title.layoutParams
-                if (params.width != titleWidth) {
-                    params.width = titleWidth
-                    title.layoutParams = params
-                }
-                changedTitleWidth = false
-            }
             if (changedCard) {
                 val params = card.layoutParams
                 if (params.width != cardWidth || params.height != cardHeight) {
@@ -2412,15 +2236,6 @@ internal class YouTubeCardHook(private val app: Application) : Application.Activ
             if (horizontal) title.setSingleLine(true)
             restoreSize()
         }
-    }
-
-    private fun View.contains(other: View): Boolean {
-        var parent = other.parent
-        while (parent is View) {
-            if (parent === this) return true
-            parent = parent.parent
-        }
-        return false
     }
 
     private fun dp(value: Int): Int =
@@ -2516,7 +2331,7 @@ internal class YouTubeCardHook(private val app: Application) : Application.Activ
     override fun onActivityStopped(activity: Activity) = Unit
     override fun onActivitySaveInstanceState(activity: Activity, state: Bundle) = Unit
 
-    private enum class Role { HOME_PARENT, HOME_CARD, SEARCH_PARENT, SEARCH_CARD, SEARCH_GRID, DIALOG_GRID, DETAIL_RECOMMENDATIONS, DETAIL_EPISODE, DETAIL_CAST }
+    private enum class Role { SEARCH_PARENT, SEARCH_CARD, SEARCH_GRID, DIALOG_GRID, DETAIL_RECOMMENDATIONS, DETAIL_EPISODE, DETAIL_CAST }
 
     private class DescriptionLink(
         private val color: Int, private val action: () -> Unit
@@ -2535,7 +2350,6 @@ internal class YouTubeCardHook(private val app: Application) : Application.Activ
         val LINK_BLUE = Color.rgb(72, 157, 255)
         const val PLAYER_SCREEN = "com.lagradost.cloudstream3.ui.player.GeneratorPlayer"
         val EXPANDED_ORIGINS = setOf(
-            "com.lagradost.cloudstream3.ui.home.HomeFragment",
             "com.lagradost.cloudstream3.ui.search.SearchFragment",
             "com.lagradost.cloudstream3.ui.quicksearch.QuickSearchFragment"
         )
@@ -2549,7 +2363,6 @@ internal class YouTubeCardHook(private val app: Application) : Application.Activ
             "com.lagradost.cloudstream3.ui.result.ResultFragmentTv"
         )
         val SCREENS = setOf(
-            "com.lagradost.cloudstream3.ui.home.HomeFragment",
             "com.lagradost.cloudstream3.ui.search.SearchFragment",
             "com.lagradost.cloudstream3.ui.quicksearch.QuickSearchFragment",
             "com.lagradost.cloudstream3.ui.result.ResultFragmentPhone",

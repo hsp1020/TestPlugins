@@ -174,8 +174,7 @@ internal fun stremioCurrentDestinationView(
     val id = navigation?.currentDestination?.id ?: return null
     val type = primary.javaClass.name
     if (id == R.id.navigation_home &&
-        type !in setOf("com.lagradost.cloudstream3.ui.home.HomeFragment",
-            "com.lagradost.cloudstream3.ui.home.HomeFragment2")) return null
+        type != "com.lagradost.cloudstream3.ui.home.HomeFragment2") return null
     if (id == R.id.navigation_results_phone &&
         type !in setOf(
             "com.lagradost.cloudstream3.ui.result.ResultTrailerPlayer",
@@ -188,13 +187,13 @@ internal fun stremioCurrentDestinationView(
     return primary.view
 }
 
-private fun stremioSelectedHomeApi(activity: FragmentActivity): String? {
+internal fun stremioSelectedHomeApi(activity: FragmentActivity): String? {
     val navHost = activity.supportFragmentManager
         .findFragmentById(R.id.nav_host_fragment) as? NavHostFragment ?: return null
-    val primary = navHost.childFragmentManager.primaryNavigationFragment ?: return null
-    return if (primary.javaClass.name == "com.lagradost.cloudstream3.ui.home.HomeFragment2")
-        runCatching { com.hsp1020.homecompose.ComposeHomeBridge.currentState(primary)?.activeApi }.getOrNull()
-    else ViewModelProvider(activity)[HomeViewModel::class.java].apiName.value
+    val home = navHost.childFragmentManager.fragments.firstOrNull {
+        it.javaClass.name == "com.lagradost.cloudstream3.ui.home.HomeFragment2"
+    } ?: return null
+    return runCatching { com.hsp1020.homecompose.ComposeHomeBridge.currentState(home)?.activeApi }.getOrNull()
 }
 
 internal class StremioDetailHandoff(
@@ -2009,8 +2008,7 @@ internal class CatalogBrowserDialog(
             } else requestPage()
             return
         }
-        val liveSnapshot = liveHomeSnapshot(next)
-        val snapshot = liveSnapshot ?: pendingHome
+        val snapshot = pendingHome
         val sameCatalog = snapshot?.target?.catalogId == next.catalog.id
         val sameType = snapshot?.target?.type == next.catalog.type
         val sameSource = snapshot?.let {
@@ -2038,104 +2036,6 @@ internal class CatalogBrowserDialog(
             updateCatalogResultState()
         } else {
             requestPage()
-        }
-    }
-
-    private fun liveHomeSnapshot(source: CatalogSource): CatalogHomeSnapshot? {
-        if (genre != null || activity.findViewById<RecyclerView>(R.id.home_master_recycler) == null) {
-            return null
-        }
-        val type = source.catalog.type ?: return null
-        val id = source.catalog.id ?: return null
-        val path = "/catalog/" + type.urlEncodeLocal() + "/" + id.urlEncodeLocal()
-        val tab = source.provider.mainPage.firstOrNull {
-            it.data.startsWith("$path/") || it.data.startsWith("$path.json")
-        } ?: return null
-        val model = ViewModelProvider(activity)[HomeViewModel::class.java]
-        if (model.apiName.value != source.provider.name) return null
-        val record = ((model.page.value as? Resource.Success<*>)?.value as? Map<*, *>)
-            ?.get(tab.name) as? HomeViewModel.ExpandableHomepageList ?: return null
-        val parent = activity.findViewById<RecyclerView>(R.id.home_master_recycler)
-        val parentAdapter = parent?.adapter as? ParentItemAdapter ?: return null
-        val displayed = parentAdapter.immutableCurrentList
-            .firstOrNull { it.list.name == tab.name } ?: return null
-        if (record.currentPage != displayed.currentPage ||
-            record.list.list.map { it.url } != displayed.list.list.map { it.url }) return null
-        val items = record.list.list.takeIf { it.isNotEmpty() } ?: return null
-        val target = CatalogShortcutTarget(source.url, type, id)
-        val cursor = source.provider.homeCursorFor(target, items) ?: return null
-        return CatalogHomeSnapshot(target, items.toList(), cursor, displayed.hasNext)
-    }
-
-    private suspend fun syncHomePage(
-        source: StremioC, catalog: StremioC.Catalog, requestedOffset: Int,
-        page: List<SearchResponse>, rawCount: Int, more: Boolean
-    ) {
-        val type = catalog.type ?: return
-        val id = catalog.id ?: return
-        val target = CatalogShortcutTarget(addonUrl ?: return, type, id)
-        val basePath = "/catalog/" + type.urlEncodeLocal() + "/" + id.urlEncodeLocal()
-        val tab = source.mainPage.firstOrNull {
-            it.data.startsWith("$basePath/") || it.data.startsWith("$basePath.json")
-        }
-        if (tab == null) {
-            return
-        }
-
-        if (activity.findViewById<RecyclerView>(R.id.home_master_recycler) == null) return
-        val model = ViewModelProvider(activity)[HomeViewModel::class.java]
-        if (model.apiName.value != source.name || tab.name in model.lock) {
-            return
-        }
-        val success = model.page.value as? Resource.Success<*>
-        if (success == null) {
-            return
-        }
-        val record = (success.value as? Map<*, *>)?.get(tab.name)
-            as? HomeViewModel.ExpandableHomepageList
-        if (record == null) {
-            return
-        }
-        val parent = activity.findViewById<RecyclerView>(R.id.home_master_recycler)
-        val parentAdapter = parent?.adapter as? ParentItemAdapter
-        if (parentAdapter == null) {
-            return
-        }
-        val displayed = parentAdapter.immutableCurrentList.firstOrNull { it.list.name == tab.name }
-        if (displayed == null) {
-            return
-        }
-        val sameItems = record.list.list.map { it.url } == displayed.list.list.map { it.url }
-        val cursor = source.homeCursorFor(target, record.list.list)
-        if (record.currentPage != displayed.currentPage || !sameItems || cursor != requestedOffset) {
-            return
-        }
-
-        val accepted = source.adoptBrowserPage(target, requestedOffset, page, rawCount)
-        if (accepted == null) {
-            return
-        }
-        val urls = record.list.list.mapTo(HashSet<String>()) { it.url }
-        val added = accepted.filter { urls.add(it.url) }
-        record.list = record.list.copy(list = record.list.list + added)
-        record.currentPage++
-        record.hasNext = more
-        displayed.list = displayed.list.copy(list = displayed.list.list + added)
-        displayed.currentPage = record.currentPage
-        displayed.hasNext = more
-
-        for (i in 0 until parent.childCount) {
-            val row = parent.getChildAt(i)
-            val holder = parent.findContainingViewHolder(row) ?: continue
-            if (parentAdapter.getItemOrNull(holder.bindingAdapterPosition - parentAdapter.headers)
-                !== displayed) continue
-            row.findViewById<RecyclerView>(R.id.home_child_recyclerview)?.let { child ->
-                (child.adapter as? HomeChildItemAdapter)?.apply {
-                    hasNext = more
-                    submitList(displayed.list.list)
-                }
-            }
-            break
         }
     }
 
@@ -2208,13 +2108,6 @@ internal class CatalogBrowserDialog(
                     }
                 }
                 listSubmitted = true
-                if (selectedGenre == null) {
-                    try {
-                        syncHomePage(selectedProvider, selectedCatalog, requestedOffset, page, rawCount, hasNext)
-                    } catch (e: CancellationException) { throw e
-                    } catch (t: Throwable) {
-                    }
-                }
                 retry.visibility = View.GONE
                 if (adapter.itemCount == items.size) autoFillIfShort(ticket)
             } catch (e: CancellationException) {
@@ -2808,194 +2701,3 @@ internal data class CatalogHomeSnapshot(
     val hasNext: Boolean,
     val folders: List<StremioCollectionFolder> = emptyList()
 )
-
-
-internal class CatalogHomeEntryHook(
-    private val open: (CatalogShortcutTarget, CatalogHomeSnapshot?) -> Unit,
-    private val onPreviewView: (TextView?) -> Unit,
-    private val onNativeRowAttached: (RecyclerView) -> Unit,
-    private val onNativeRowDetached: (View) -> Unit,
-    private val onPhoneHero: (RecyclerView?) -> Unit
-) {
-    private val rows = HashMap<RecyclerView, Row>()
-    private var master: RecyclerView? = null
-    private val layoutListener = ViewTreeObserver.OnGlobalLayoutListener { scanRows() }
-
-    private fun scanRows() {
-        val parent = master ?: return
-        for (i in 0 until parent.childCount) bindRow(parent.getChildAt(i))
-        onPreviewView(parent.findViewById<TextView>(R.id.home_preview_description))
-        onPhoneHero(parent)
-    }
-
-    private val parentListener = object : RecyclerView.OnChildAttachStateChangeListener {
-        override fun onChildViewAttachedToWindow(view: View) {
-            bindRow(view)
-            master?.let(onNativeRowAttached)
-        }
-        override fun onChildViewDetachedFromWindow(view: View) {
-            onNativeRowDetached(view)
-            view.findViewById<RecyclerView>(R.id.home_child_recyclerview)
-                ?.let { rows.remove(it)?.dispose() }
-        }
-    }
-
-    fun attach(root: View) {
-        val next = root.findViewById<RecyclerView>(R.id.home_master_recycler) ?: return
-        if (master === next) return
-        detach()
-        master = next
-        next.addOnChildAttachStateChangeListener(parentListener)
-        next.viewTreeObserver.addOnGlobalLayoutListener(layoutListener)
-        scanRows()
-        next.post { if (master === next) scanRows() }
-    }
-
-    fun detach() {
-        master?.removeOnChildAttachStateChangeListener(parentListener)
-        master?.viewTreeObserver?.let {
-            if (it.isAlive) it.removeOnGlobalLayoutListener(layoutListener)
-        }
-        master = null
-        onPreviewView(null)
-        onPhoneHero(null)
-        rows.values.toList().forEach { it.dispose() }
-        rows.clear()
-    }
-
-    private fun bindRow(view: View) {
-        val child = view.findViewById<RecyclerView>(R.id.home_child_recyclerview) ?: return
-        val adapter = child.adapter as? HomeChildItemAdapter ?: return
-        if (rows[child]?.adapter === adapter) return
-        rows.remove(child)?.dispose()
-        Row(view, child, adapter).also {
-            rows[child] = it
-            it.install()
-        }
-    }
-
-    private fun resolve(row: Row, cards: List<SearchResponse>): CatalogShortcutTarget? {
-        val parent = master ?: return null
-        val holder = parent.findContainingViewHolder(row.view) ?: return null
-        val adapter = parent.adapter as? ParentItemAdapter ?: return null
-        val position = holder.bindingAdapterPosition - adapter.headers
-        val title = adapter.getItemOrNull(position)?.list?.name ?: return null
-        val apiName = cards.firstOrNull()?.apiName ?: return null
-        val provider = stremioProviderSnapshot().filterIsInstance<StremioC>()
-            .firstOrNull { it.name == apiName } ?: return null
-        val path = provider.mainPage.firstOrNull { it.name == title }?.data ?: return null
-        val route = path.substringAfter("/catalog/", "")
-        val type = Uri.decode(route.substringBefore('/')).takeIf { it.isNotBlank() } ?: return null
-        val id = Uri.decode(route.substringAfter('/', "").substringBefore('/').removeSuffix(".json"))
-            .takeIf { it.isNotBlank() } ?: return null
-        return CatalogShortcutTarget(provider.mainUrl, type, id)
-    }
-
-    private inner class Row(val view: View, private val child: RecyclerView, val adapter: HomeChildItemAdapter) {
-        private val title = view.findViewById<View>(R.id.home_child_more_info)
-        private val originalFocusable = title?.isFocusable == true
-        private val originalForeground = title?.foreground
-        private var queued = false
-        private val observer = object : RecyclerView.AdapterDataObserver() {
-            override fun onChanged() = schedule()
-            override fun onItemRangeInserted(positionStart: Int, itemCount: Int) = schedule()
-            override fun onItemRangeRemoved(positionStart: Int, itemCount: Int) = schedule()
-            override fun onItemRangeChanged(positionStart: Int, itemCount: Int) = schedule()
-            override fun onItemRangeMoved(fromPosition: Int, toPosition: Int, itemCount: Int) = schedule()
-        }
-
-        private fun homeTarget(): CatalogShortcutTarget? =
-            adapter.immutableCurrentList.takeIf { it.isNotEmpty() }?.let { resolve(this, it) }
-
-        private fun refreshFocus() {
-            if (isLayout(TV)) title?.isFocusable = homeTarget() != null || originalFocusable
-        }
-
-        private fun schedule() {
-            if (queued) return
-            queued = true
-            child.post {
-                queued = false
-                if (rows[child] === this) refreshFocus()
-            }
-        }
-
-        private fun openTarget(target: CatalogShortcutTarget) {
-            val cards = adapter.immutableCurrentList
-            val providers = stremioProviderSnapshot().filterIsInstance<StremioC>()
-            val provider = providers.firstOrNull { it.mainUrl == target.addonUrl }
-            val cursor = provider?.homeCursorFor(target, cards)
-            val snapshot = cursor?.let {
-                CatalogHomeSnapshot(target, cards.toList(), it, adapter.hasNext)
-            }
-            open(target, snapshot)
-        }
-
-        fun install() {
-            adapter.registerAdapterDataObserver(observer)
-            refreshFocus()
-            val control = title ?: return
-            if (isLayout(TV)) control.foreground = themedPressedForeground(control)
-            control.setOnClickListener { homeTarget()?.let(::openTarget) }
-            val slop = ViewConfiguration.get(control.context).scaledTouchSlop
-            var pressedTarget: CatalogShortcutTarget? = null
-            var downX = 0f
-            var downY = 0f
-            var downAt = 0L
-            var moved = false
-            control.setOnTouchListener { v, event ->
-                when (event.actionMasked) {
-                    MotionEvent.ACTION_DOWN -> {
-                        pressedTarget = homeTarget()
-                        if (pressedTarget == null) return@setOnTouchListener false
-                        downX = event.x
-                        downY = event.y
-                        downAt = event.eventTime
-                        moved = false
-                        v.isPressed = true
-                    }
-                    MotionEvent.ACTION_MOVE -> {
-                        if (pressedTarget == null) return@setOnTouchListener false
-                        if (abs(event.x - downX) > slop || abs(event.y - downY) > slop) moved = true
-                        if (moved) v.isPressed = false
-                    }
-                    MotionEvent.ACTION_UP -> {
-                        val target = pressedTarget ?: return@setOnTouchListener false
-                        pressedTarget = null
-                        v.isPressed = false
-                        if (!moved && event.eventTime - downAt < ViewConfiguration.getLongPressTimeout() &&
-                            homeTarget() == target) v.performClick()
-                    }
-                    MotionEvent.ACTION_POINTER_DOWN, MotionEvent.ACTION_CANCEL -> {
-                        if (pressedTarget == null) return@setOnTouchListener false
-                        pressedTarget = null
-                        moved = true
-                        v.isPressed = false
-                    }
-                    else -> return@setOnTouchListener pressedTarget != null
-                }
-                true
-            }
-            control.setOnKeyListener { _, key, event ->
-                if (key != KeyEvent.KEYCODE_DPAD_CENTER && key != KeyEvent.KEYCODE_ENTER &&
-                    key != KeyEvent.KEYCODE_NUMPAD_ENTER && key != KeyEvent.KEYCODE_BUTTON_A
-                ) return@setOnKeyListener false
-                val target = homeTarget() ?: return@setOnKeyListener false
-                if (event.action == KeyEvent.ACTION_UP && !event.isCanceled) control.performClick()
-                true
-            }
-        }
-
-        fun dispose() {
-            adapter.unregisterAdapterDataObserver(observer)
-            title?.apply {
-                setOnTouchListener(null)
-                setOnKeyListener(null)
-                setOnClickListener(null)
-                foreground = originalForeground
-                isPressed = false
-                if (isLayout(TV)) isFocusable = originalFocusable
-            }
-        }
-    }
-}

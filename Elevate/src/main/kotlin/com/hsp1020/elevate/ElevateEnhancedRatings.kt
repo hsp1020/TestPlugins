@@ -24,8 +24,6 @@ import android.view.Gravity
 import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.recyclerview.widget.RecyclerView
-import androidx.viewpager2.widget.ViewPager2
-import com.lagradost.cloudstream3.ui.home.HomeViewModel
 import androidx.appcompat.app.AlertDialog
 import androidx.fragment.app.Fragment
 import androidx.fragment.app.FragmentActivity
@@ -331,7 +329,6 @@ internal class ElevateEnhancedRatings(
         players.keys.filter { it.activity === activity || it.activity == null }
             .forEach { players.remove(it)?.stop() }
     }
-    private var homeBinding: HomeBinding? = null
     private data class Key(val provider: String, val id: String, val movie: Boolean,
         val exactWorkImdb: String? = null)
     private data class Cached(val until: Long, val values: List<String>)
@@ -725,25 +722,6 @@ internal class ElevateEnhancedRatings(
         }
     }
 
-    private fun heroMovie(item: LoadResponse): Boolean =
-        item.type in setOf(TvType.Movie, TvType.AnimeMovie) ||
-            item.url.contains("/meta/movie/") ||
-            runCatching { JSONObject(item.url).optString("type").equals("movie", true) }
-                .getOrDefault(false)
-
-    /** Resolve the selected home hero using the same PMDB key and anime/Simkl mapping. */
-    private fun heroIds(item: LoadResponse): Pair<Key?, List<Pair<String, String>>> {
-        val found = ElevateMediaIdentity.collect(item)
-        val movie = heroMovie(item)
-        val direct = when {
-            found.tmdb != null -> Key("tmdb", found.tmdb, movie)
-            found.imdb != null -> Key("imdb", found.imdb, movie)
-            else -> null
-        }
-        if (direct != null) return direct to emptyList()
-        return null to candidates(found)
-    }
-
     /** Compose uses the immutable native hero, without recreating a provider response
      * or making a second metadata request. PMDB cache and in-flight requests are shared. */
     suspend fun fetchComposeHero(item: com.lagradost.cloudstream4.compose.ImmutableSearchResponse): List<String> {
@@ -771,343 +749,6 @@ internal class ElevateEnhancedRatings(
     fun decorateComposeHero(values: List<String>, size: Float): CharSequence =
         decorate("\u2063" + values.joinToString("  "), size)
 
-    /** UI-only home binding: no changes to native LoadResponses or StremioC. */
-    private inner class HomeBinding(val fragment: Fragment, val root: View) {
-        private val model = ViewModelProvider(fragment.requireActivity())[HomeViewModel::class.java]
-        private val master = root.findViewById<RecyclerView>(
-            com.lagradost.cloudstream3.R.id.home_master_recycler)
-        private var header: View? = null
-        private var pager: ViewPager2? = null
-        private var description: TextView? = null
-        private var nativeScore: TextView? = null
-        private var scoreHidden = false
-        private var decoratedTv: String? = null
-        private var selected: LoadResponse? = null
-        private var identity = ""
-        private var ratings: List<String>? = null
-        private var batch = 0
-        private var homeSource = model.apiName.value
-        private val prefetchSlots = Semaphore(2)
-        private val requests = mutableMapOf<String, Pair<Job, Boolean>>()
-        private val results = mutableMapOf<String, List<String>>()
-        private var queued = false
-        private var shown = false
-        private var editing = false
-        private var phonePage: View? = null
-        private var phoneLabel: TextView? = null
-        private var phoneDefault: TextView? = null
-        private var phoneDefaultVisibility = View.VISIBLE
-
-        private val refresh = Runnable { queued = false; if (homeBinding === this) update() }
-        fun schedule() {
-            if (!queued) {
-                queued = true
-                main.post(refresh)
-            }
-        }
-        private val previewObserver =
-            Observer<Resource<Pair<Boolean, List<LoadResponse>>>> { state ->
-                when (state) {
-                    is Resource.Success -> {
-                        bindHeader()
-                        preload(state.value.second)
-                    }
-                    else -> clearRequests()
-                }
-                schedule()
-            }
-        private val sourceObserver = Observer<String> { source ->
-            if (homeSource != source) {
-                homeSource = source
-                clearRequests()
-            }
-            schedule()
-        }
-        private val selectedPage = object : ViewPager2.OnPageChangeCallback() {
-            override fun onPageSelected(position: Int) = schedule()
-        }
-        private val children = object : RecyclerView.OnChildAttachStateChangeListener {
-            override fun onChildViewAttachedToWindow(view: View) = schedule()
-            override fun onChildViewDetachedFromWindow(view: View) {
-                if (header === view) {
-                    releaseHeader()
-                    schedule()
-                }
-            }
-        }
-        private val layout = android.view.ViewTreeObserver.OnGlobalLayoutListener {
-            if (header == null) schedule()
-            else {
-                val visible = pager?.isShown == true
-                if (shown != visible) {
-                    shown = visible
-                    schedule()
-                } else if (visible && description == null && !ratings.isNullOrEmpty()) {
-                    // A phone hero's native score row can be rebound after PMDB arrives.
-                    renderPhone()
-                }
-            }
-        }
-        private val textWatcher = object : TextWatcher {
-            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
-            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
-            override fun afterTextChanged(s: Editable?) { if (!editing) schedule() }
-        }
-        fun start() {
-            master?.addOnChildAttachStateChangeListener(children)
-            master?.viewTreeObserver?.takeIf { it.isAlive }?.addOnGlobalLayoutListener(layout)
-            model.apiName.observe(fragment.viewLifecycleOwner, sourceObserver)
-            model.preview.observe(fragment.viewLifecycleOwner, previewObserver)
-            schedule()
-        }
-
-        private fun ratingId(item: LoadResponse): String =
-            listOf(item.apiName, item.url, item.type).joinToString("|")
-
-        private fun clearRequests() {
-            batch++
-            requests.values.forEach { it.first.cancel() }
-            requests.clear()
-            results.clear()
-            restoreTv()
-            clearPhone()
-            selected = null
-            identity = ""
-            ratings = null
-        }
-
-        private suspend fun fetchHero(item: LoadResponse): List<String> {
-            val (direct, other) = heroIds(item)
-            val target = direct ?: resolveOther(other, heroMovie(item))
-                ?: return emptyList()
-            return get(target)
-        }
-
-        private fun requestHero(item: LoadResponse, foreground: Boolean) {
-            val key = ratingId(item)
-            if (results.containsKey(key)) return
-            requests[key]?.let { (job, background) ->
-                if (!foreground || !background) return
-                // Promote a queued prefetch without starting a second PMDB network request.
-                job.cancel()
-                requests.remove(key)
-            }
-            val ticket = batch
-            val job = io.launch {
-                val values = try {
-                    if (foreground) fetchHero(item)
-                    else prefetchSlots.withPermit { fetchHero(item) }
-                } catch (e: CancellationException) { return@launch }
-                  catch (_: Exception) { emptyList() }
-                val runningJob = coroutineContext[Job]
-                main.post {
-                    if (homeBinding === this@HomeBinding && batch == ticket &&
-                        requests[key]?.first === runningJob) {
-                        requests.remove(key)
-                        results[key] = values
-                        if (identity == key) {
-                            ratings = values
-                            schedule()
-                        }
-                    }
-                }
-            }
-            requests[key] = job to !foreground
-        }
-
-        private fun preload(items: List<LoadResponse>) {
-            if (items.isEmpty()) return
-            val current = pager?.currentItem?.takeIf { it in items.indices } ?: 0
-            requestHero(items[current], foreground = true)
-            items.forEachIndexed { index, item ->
-                if (index != current) requestHero(item, foreground = false)
-            }
-        }
-        private fun bindHeader() {
-            val list = master ?: return
-            val next = (0 until list.childCount).asSequence().map(list::getChildAt)
-                .firstOrNull {
-                    it.findViewById<View>(com.lagradost.cloudstream3.R.id.home_header) != null
-                }
-            val nextPager = next?.findViewById<ViewPager2>(
-                com.lagradost.cloudstream3.R.id.home_preview_viewpager)
-            if (next === header && nextPager === pager) return
-            releaseHeader()
-            header = next
-            pager = nextPager
-            description = next?.findViewById(com.lagradost.cloudstream3.R.id.home_preview_description)
-            nativeScore = next?.findViewById(com.lagradost.cloudstream3.R.id.home_preview_score)
-            description?.addTextChangedListener(textWatcher)
-            pager?.registerOnPageChangeCallback(selectedPage)
-            shown = pager?.isShown == true
-        }
-        private fun restoreTv() {
-            description?.let { view ->
-                val text = view.text ?: ""
-                if (decoratedTv != null && text.toString() == decoratedTv) {
-                    editing = true
-                    try { view.setText(sourceText(text), TextView.BufferType.SPANNABLE) }
-                    finally { editing = false }
-                }
-                decoratedTv = null
-                if (view.text.isNullOrBlank()) view.visibility = View.GONE
-            }
-            if (scoreHidden) {
-                nativeScore?.visibility = if (selected?.score == null) View.GONE else View.VISIBLE
-                scoreHidden = false
-            }
-        }
-        private fun clearPhone() {
-            (phoneLabel?.parent as? ViewGroup)?.removeView(phoneLabel)
-            phoneLabel = null
-            phonePage = null
-            phoneDefault?.visibility = if (phoneDefault?.text.isNullOrBlank())
-                View.GONE else phoneDefaultVisibility
-            phoneDefault = null
-        }
-        private fun releaseHeader() {
-            pager?.unregisterOnPageChangeCallback(selectedPage)
-            description?.removeTextChangedListener(textWatcher)
-            restoreTv()
-            clearPhone()
-            header = null
-            pager = null
-            description = null
-            nativeScore = null
-            shown = false
-        }
-        private fun renderTv() {
-            val view = description ?: return
-            val original = view.text ?: ""
-            val plain = if (decoratedTv != null && original.toString() == decoratedTv)
-                sourceText(original) else original
-            val values = ratings
-            val next = if (values.isNullOrEmpty()) plain else decorate(
-                SpannableStringBuilder("\u2063" + values.joinToString("  ") + "\n").append(plain),
-                view.textSize)
-            val hasImages = (original as? Spanned)
-                ?.getSpans(0, original.length, RatingSpan::class.java)?.isNotEmpty() == true
-            if (original.toString() != next.toString() ||
-                !values.isNullOrEmpty() && !hasImages) {
-                editing = true
-                try { view.setText(next, TextView.BufferType.SPANNABLE) }
-                finally { editing = false }
-            }
-            decoratedTv = if (values.isNullOrEmpty()) null else next.toString()
-            view.visibility = if (!values.isNullOrEmpty() || plain.isNotEmpty())
-                View.VISIBLE else View.GONE
-            if (!values.isNullOrEmpty()) {
-                nativeScore?.visibility = View.GONE
-                scoreHidden = true
-            } else if (scoreHidden) {
-                nativeScore?.visibility = if (selected?.score == null) View.GONE else View.VISIBLE
-                scoreHidden = false
-            }
-        }
-        private fun renderPhone() {
-            val viewPager = pager ?: return
-            val list = viewPager.getChildAt(0) as? RecyclerView ?: return
-            val index = viewPager.currentItem
-            val page = (0 until list.childCount).asSequence().map(list::getChildAt)
-                .firstOrNull {
-                    runCatching { list.getChildViewHolder(it).bindingAdapterPosition }
-                        .getOrDefault(RecyclerView.NO_POSITION) == index
-                }
-            val values = ratings
-            if (page == null || values.isNullOrEmpty()) {
-                clearPhone()
-                return
-            }
-            val tags = page.findViewById<TextView>(
-                com.lagradost.cloudstream3.R.id.home_scroll_preview_tags) ?: return
-            val holder = tags.parent as? LinearLayout ?: return
-            // Prefer the existing fallback-score position when a provider supplies one.
-            val fallback = (0 until holder.childCount).asSequence()
-                .map(holder::getChildAt).filterIsInstance<TextView>()
-                .firstOrNull { it !== tags && it !== phoneLabel &&
-                    it.text?.toString()?.trimStart()?.startsWith("★ ") == true }
-            if (phonePage !== page || phoneLabel?.parent !== holder) {
-                clearPhone()
-                phonePage = page
-                phoneLabel = TextView(holder.context).apply {
-                    textSize = 14f
-                    setTextColor(android.graphics.Color.WHITE)
-                    setShadowLayer(4f, 0f, 2f, 0xB0000000.toInt())
-                    isClickable = false
-                    isFocusable = false
-                    importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
-                }.also { label ->
-                    val anchor = fallback ?: tags
-                    holder.addView(label, holder.indexOfChild(anchor).coerceAtLeast(0),
-                        LinearLayout.LayoutParams(-1, -2).apply {
-                            topMargin = (4 * holder.resources.displayMetrics.density).roundToInt()
-                        })
-                }
-            }
-            val label = phoneLabel ?: return
-            label.gravity = if (tags.alpha == 0f) Gravity.START else Gravity.CENTER
-            val text = decorate("\u2063" + values.joinToString("  "), label.textSize)
-            if (label.text.toString() != text.toString() ||
-                (label.text as? Spanned)?.getSpans(0, label.text.length, RatingSpan::class.java)
-                    .isNullOrEmpty()) label.setText(text, TextView.BufferType.SPANNABLE)
-
-            // A phone hero may already show a fallback star rating in its own row.
-            if (fallback !== phoneDefault) {
-                phoneDefault?.visibility = if (phoneDefault?.text.isNullOrBlank())
-                    View.GONE else phoneDefaultVisibility
-                phoneDefault = fallback
-                phoneDefaultVisibility = fallback?.visibility ?: View.VISIBLE
-            }
-            fallback?.visibility = View.GONE
-        }
-        private fun update() {
-            if (fragment.view !== root) return
-            bindHeader()
-            val viewPager = pager ?: return
-            if (!viewPager.isShown) {
-                restoreTv()
-                clearPhone()
-                return
-            }
-            val current = (model.preview.value as?
-                Resource.Success<Pair<Boolean, List<LoadResponse>>>)?.value?.second
-                ?.getOrNull(viewPager.currentItem)
-            val next = current?.let(::ratingId).orEmpty()
-            if (next != identity) {
-                selected = current
-                restoreTv()
-                clearPhone()
-                identity = next
-                ratings = results[next]
-            }
-            if (next.isNotEmpty() && current != null)
-                requestHero(current, foreground = true)
-            if (description != null) renderTv() else renderPhone()
-        }
-        fun stop() {
-            clearRequests()
-            main.removeCallbacks(refresh)
-            model.apiName.removeObserver(sourceObserver)
-            model.preview.removeObserver(previewObserver)
-            master?.removeOnChildAttachStateChangeListener(children)
-            master?.viewTreeObserver?.takeIf { it.isAlive }?.removeOnGlobalLayoutListener(layout)
-            releaseHeader()
-            selected = null
-            ratings = null
-            identity = ""
-        }
-    }
-
-    private fun attachHome(fragment: Fragment, root: View) {
-        if (root.findViewById<RecyclerView>(com.lagradost.cloudstream3.R.id.home_master_recycler) == null) return
-        if (homeBinding?.fragment === fragment && homeBinding?.root === root) {
-            homeBinding?.schedule()
-        } else {
-            homeBinding?.stop()
-            homeBinding = HomeBinding(fragment, root).also { it.start() }
-        }
-    }
-
     private fun attach(fragment: Fragment, root: View) {
         val fragmentClass = fragment.javaClass
         if (fragment is GeneratorPlayer) {
@@ -1134,13 +775,9 @@ internal class ElevateEnhancedRatings(
     }
     private val fragments = object : FragmentManager.FragmentLifecycleCallbacks() {
         override fun onFragmentViewCreated(fm: FragmentManager, f: Fragment, v: View, saved: Bundle?) {
-            if (f.javaClass.name == "com.lagradost.cloudstream3.ui.home.HomeFragment")
-                attachHome(f, v)
             attach(f, v)
         }
         override fun onFragmentResumed(fm: FragmentManager, f: Fragment) {
-            if (f.javaClass.name == "com.lagradost.cloudstream3.ui.home.HomeFragment")
-                f.view?.let { attachHome(f, it) }
             episodeBindings[f]?.schedule()
             bindings[f]?.let { it.render() } ?: f.view?.let { attach(f, it) }
         }
@@ -1148,10 +785,6 @@ internal class ElevateEnhancedRatings(
             if (f is GeneratorPlayer) players.remove(f)?.stop()
             episodeBindings.remove(f)?.stop()
             bindings.remove(f)?.stop()
-            if (homeBinding?.fragment === f) {
-                homeBinding?.stop()
-                homeBinding = null
-            }
         }
     }
     private fun renderPreview(activity: FragmentActivity, data: ResultData) {
@@ -1214,8 +847,6 @@ internal class ElevateEnhancedRatings(
         clearEpisodeRatings()
         bindings.values.toList().forEach { it.stop() }
         bindings.clear()
-        homeBinding?.stop()
-        homeBinding = null
         host = null
     }
 

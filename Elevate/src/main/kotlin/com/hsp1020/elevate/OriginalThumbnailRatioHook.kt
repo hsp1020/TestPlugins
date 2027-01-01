@@ -43,7 +43,7 @@ internal class OriginalThumbnailRatioHook(private val app: Application) :
     private val focusListener = ViewTreeObserver.OnWindowFocusChangeListener {
         main.post { discoverDialogs() }
     }
-    private enum class Role { HOME_PARENT, SEARCH_PARENT, GRID, EXPANDED, SEARCH_ROW, RESUME }
+    private enum class Role { SEARCH_PARENT, GRID, EXPANDED, SEARCH_ROW }
 
     private inner class Screen(val root: View, popup: Boolean = false, private val fromSearch: Boolean = false) {
         private val watchers = mutableMapOf<RecyclerView, Watcher>()
@@ -51,8 +51,6 @@ internal class OriginalThumbnailRatioHook(private val app: Application) :
         init {
             if (popup) root.findViewById<RecyclerView>(R.id.home_expanded_recycler)
                 ?.let { watch(it, Role.EXPANDED) }
-            root.findViewById<RecyclerView>(R.id.home_master_recycler)
-                ?.let { watch(it, Role.HOME_PARENT) }
             root.findViewById<RecyclerView>(R.id.search_master_recycler)
                 ?.let { watch(it, Role.SEARCH_PARENT) }
             root.findViewById<RecyclerView>(R.id.quick_search_master_recycler)
@@ -61,8 +59,6 @@ internal class OriginalThumbnailRatioHook(private val app: Application) :
                 ?.let { watch(it, Role.GRID) }
             root.findViewById<RecyclerView>(R.id.quick_search_autofit_results)
                 ?.let { watch(it, Role.GRID) }
-            root.findViewById<RecyclerView>(R.id.home_watch_child_recyclerview)
-                ?.let { watch(it, Role.RESUME) }
         }
 
         private fun watch(recycler: RecyclerView, role: Role) {
@@ -82,7 +78,7 @@ internal class OriginalThumbnailRatioHook(private val app: Application) :
         private inner class Watcher(
             private val recycler: RecyclerView, private val role: Role
         ) {
-            private val isParent get() = role == Role.HOME_PARENT || role == Role.SEARCH_PARENT
+            private val isParent get() = role == Role.SEARCH_PARENT
             private val cards = IdentityHashMap<View, Card>()
             private val pending = IdentityHashMap<View, Card>()
             private var preDrawTree: ViewTreeObserver? = null
@@ -172,10 +168,6 @@ internal class OriginalThumbnailRatioHook(private val app: Application) :
                     if (isParent) {
                         view.findViewById<RecyclerView>(R.id.home_child_recyclerview)
                             ?.let(::unwatch)
-                        if (role == Role.HOME_PARENT) {
-                            view.findViewById<RecyclerView>(R.id.home_watch_child_recyclerview)
-                                ?.let(::unwatch)
-                        }
                     } else restore(view)
                 }
             }
@@ -238,10 +230,6 @@ internal class OriginalThumbnailRatioHook(private val app: Application) :
                     view.findViewById<RecyclerView>(R.id.home_child_recyclerview)?.let {
                         if (role == Role.SEARCH_PARENT) watch(it, Role.SEARCH_ROW)
                     }
-                    if (role == Role.HOME_PARENT) {
-                        view.findViewById<RecyclerView>(R.id.home_watch_child_recyclerview)
-                            ?.let { watch(it, Role.RESUME) }
-                    }
                     return
                 }
 
@@ -254,7 +242,7 @@ internal class OriginalThumbnailRatioHook(private val app: Application) :
                 val item = if (position == RecyclerView.NO_POSITION) null
                     else adapter.getItemOrNull(position) as? SearchResponse
                 // StremioC owns its catalog/search sizing; leave continue watching independent.
-                if (role != Role.RESUME && item != null &&
+                if (item != null &&
                     ElevateHostAccess.isStremio(item.apiName)) return restore(view)
                 // YouTube's own hook owns expanded catalog sizing; keep search ratios unchanged.
                 if (role == Role.EXPANDED && item?.apiName == "YouTube") return restore(view)
@@ -327,8 +315,6 @@ internal class OriginalThumbnailRatioHook(private val app: Application) :
                 val cardWidth = when (role) {
                     Role.SEARCH_ROW -> HomeChildItemAdapter.maxPosterSize.takeIf { it > 0 }
                         ?: dp(180)
-                    Role.RESUME -> HomeChildItemAdapter.maxPosterSize.takeIf { it > 0 }
-                        ?: dp(180)
                     else -> (recycler as? AutofitRecyclerView)?.itemWidth
                         ?.minus(dp(4))?.takeIf { it > 0 }
                         ?: holder.width.takeIf { it > 0 } ?: return
@@ -336,7 +322,7 @@ internal class OriginalThumbnailRatioHook(private val app: Application) :
                 // Images determine orientation only. Use the native landscape card
                 // height (or the native grid proportion), never the source's raw ratio.
                 val cardHeight = when (role) {
-                    Role.SEARCH_ROW, Role.RESUME -> HomeChildItemAdapter.minPosterSize
+                    Role.SEARCH_ROW -> HomeChildItemAdapter.minPosterSize
                         .takeIf { it > 0 } ?: dp(114)
                     else -> (cardWidth / 1.8f).roundToInt().coerceAtLeast(1)
                 }
@@ -524,7 +510,6 @@ internal class OriginalThumbnailRatioHook(private val app: Application) :
 
     private companion object {
         val supportedScreens = setOf(
-            "com.lagradost.cloudstream3.ui.home.HomeFragment",
             "com.lagradost.cloudstream3.ui.search.SearchFragment",
             "com.lagradost.cloudstream3.ui.quicksearch.QuickSearchFragment"
         )

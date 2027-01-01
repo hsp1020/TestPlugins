@@ -56,7 +56,6 @@ internal class SearchProviderOrderHook(private val app: Application) :
     private val order = mutableListOf<String>()
     private var started = false
     private var activity: FragmentActivity? = null
-    private var home: HomeScreen? = null
     private var search: SearchScreen? = null
     private var pinnedPrefs: SharedPreferences? = null
     private val pinListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
@@ -120,7 +119,6 @@ internal class SearchProviderOrderHook(private val app: Application) :
         if (target != pinned) DataStoreHelper.pinnedProviders = target.toTypedArray()
     }
 
-    private data class Row(val name: String, val nativeIndex: Int)
 
     init {
         runCatching {
@@ -207,16 +205,11 @@ internal class SearchProviderOrderHook(private val app: Application) :
             fm: FragmentManager, fragment: Fragment, view: View, saved: Bundle?
         ) {
             when (fragment.javaClass.name) {
-                ELEVATE_HOME_FRAGMENT -> attachHome(fragment, view)
                 SEARCH_CLASS -> attachSearch(fragment, view)
             }
         }
 
         override fun onFragmentViewDestroyed(fm: FragmentManager, fragment: Fragment) {
-            if (home?.fragment === fragment) {
-                home?.close()
-                home = null
-            }
             if (search?.fragment === fragment) {
                 search?.close()
                 search = null
@@ -231,25 +224,16 @@ internal class SearchProviderOrderHook(private val app: Application) :
         next.supportFragmentManager.registerFragmentLifecycleCallbacks(fragments, true)
         next.supportFragmentManager.visitElevateViews { _, fragment, view ->
             when (fragment.javaClass.name) {
-                ELEVATE_HOME_FRAGMENT -> attachHome(fragment, view)
                 SEARCH_CLASS -> attachSearch(fragment, view)
             }
         }
     }
 
     private fun detachActivity() {
-        home?.close()
-        home = null
         search?.close()
         search = null
         activity?.supportFragmentManager?.unregisterFragmentLifecycleCallbacks(fragments)
         activity = null
-    }
-
-    private fun attachHome(fragment: Fragment, root: View) {
-        if (home?.fragment === fragment && home?.root === root) return
-        home?.close()
-        home = HomeScreen(fragment, root).also { it.open() }
     }
 
     private fun attachSearch(fragment: Fragment, root: View) {
@@ -411,336 +395,6 @@ internal class SearchProviderOrderHook(private val app: Application) :
             vm = null
         }
     }
-
-    private inner class HomeScreen(val fragment: Fragment, val root: View) {
-        private var popup: Popup? = null
-        private val windowFocus = ViewTreeObserver.OnWindowFocusChangeListener { focused ->
-            if (!focused) handler.post { findPopup() }
-        }
-        private val selectors = listOfNotNull(
-            root.findViewById<View>(R.id.home_api_fab),
-            root.findViewById<View>(R.id.home_change_api)
-        )
-
-        fun open() {
-            root.viewTreeObserver.addOnWindowFocusChangeListener(windowFocus)
-            selectors.forEach { button ->
-                button.setOnTouchListener { _, event ->
-                    if (event.actionMasked == MotionEvent.ACTION_UP)
-                        handler.post { findPopup() }
-                    false
-                }
-                button.setOnKeyListener { _, key, event ->
-                    if (event.action == KeyEvent.ACTION_UP &&
-                        key in listOf(KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER)
-                    ) handler.post { findPopup() }
-                    false
-                }
-            }
-        }
-
-        fun close() {
-            popup?.close()
-            popup = null
-            selectors.forEach {
-                it.setOnTouchListener(null)
-                it.setOnKeyListener(null)
-            }
-            root.viewTreeObserver.takeIf { it.isAlive }
-                ?.removeOnWindowFocusChangeListener(windowFocus)
-        }
-
-        private fun findPopup() {
-            if (home !== this || fragment.view !== root || !fragment.isVisible) return
-            val host = fragment.activity ?: return
-            val windows = elevateWindows()
-            val native = windows.asSequence()
-                .filter { elevateWindowOwner(it.context, Int.MAX_VALUE) === host }
-                .mapNotNull { window -> window.findViewById<ListView>(R.id.listview1) }
-                .firstOrNull { list ->
-                    val adapter = list.adapter ?: return@firstOrNull false
-                    if (adapter.count < 2) return@firstOrNull false
-                    val row = runCatching { adapter.getView(0, null, list) }.getOrNull()
-                    row?.findViewById<View>(R.id.pinicon) != null
-                } ?: return
-            if (popup?.native === native) return
-            popup?.close()
-            popup = Popup(native).also {
-                popup = it
-                it.open()
-            }
-        }
-
-        private inner class Popup(val native: ListView) {
-            private val context = native.context
-            private val list = RecyclerView(context).apply {
-                layoutManager = LinearLayoutManager(context)
-            }
-            private val entries = mutableListOf<Row>()
-            private val adapter = Rows()
-            private var touchHelper: ItemTouchHelper? = null
-            private var data: DataSetObserver? = null
-            private var queued = false
-            private var closed = false
-            private val oldVisibility = native.visibility
-            private val detach = object : View.OnAttachStateChangeListener {
-                override fun onViewAttachedToWindow(view: View) = Unit
-                override fun onViewDetachedFromWindow(view: View) {
-                    handler.post {
-                        if (popup === this@Popup) {
-                            popup = null
-                            close()
-                        }
-                    }
-                }
-            }
-
-            fun open() {
-                val frame = native.parent as? FrameLayout ?: return
-                list.adapter = adapter
-                frame.addView(list, frame.indexOfChild(native) + 1, FrameLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
-                ).apply {
-                    topMargin = dp(10)
-                    bottomMargin = dp(60)
-                })
-                native.visibility = View.INVISIBLE
-                native.addOnAttachStateChangeListener(detach)
-                data = object : DataSetObserver() {
-                    override fun onChanged() = update()
-                    override fun onInvalidated() = update()
-                }.also { native.adapter?.registerDataSetObserver(it) }
-                touchHelper = ItemTouchHelper(object : ItemTouchHelper.SimpleCallback(
-                    ItemTouchHelper.UP or ItemTouchHelper.DOWN, 0
-                ) {
-                    override fun isLongPressDragEnabled() = false
-                    override fun onMove(
-                        rv: RecyclerView, source: RecyclerView.ViewHolder,
-                        target: RecyclerView.ViewHolder
-                    ): Boolean {
-                        val from = source.bindingAdapterPosition
-                        val to = target.bindingAdapterPosition
-                        if (from !in entries.indices || to !in entries.indices ||
-                            from < 2 || to < 2) return false
-                        val row = entries.removeAt(from)
-                        entries.add(to, row)
-                        adapter.notifyItemMoved(from, to)
-                        adapter.notifyItemRangeChanged(minOf(from, to), kotlin.math.abs(from - to) + 1)
-                        return true
-                    }
-                    override fun clearView(rv: RecyclerView, vh: RecyclerView.ViewHolder) {
-                        super.clearView(rv, vh)
-                        saveOrder()
-                    }
-                    override fun onSwiped(vh: RecyclerView.ViewHolder, direction: Int) = Unit
-                }).also { it.attachToRecyclerView(list) }
-                update()
-            }
-
-            fun close() {
-                if (closed) return
-                closed = true
-                native.removeOnAttachStateChangeListener(detach)
-                data?.let { observer -> native.adapter?.unregisterDataSetObserver(observer) }
-                data = null
-                touchHelper?.attachToRecyclerView(null)
-                touchHelper = null
-                (list.parent as? ViewGroup)?.removeView(list)
-                if (native.isAttachedToWindow) native.visibility = oldVisibility
-            }
-
-            private fun update() {
-                if (queued) return
-                queued = true
-                native.post {
-                    queued = false
-                    if (popup !== this || !native.isAttachedToWindow) return@post
-                    val source = native.adapter ?: return@post
-                    val names = APIHolder.allProviders.filter { it.hasMainPage }
-                        .map { it.name }.distinct().sortedByDescending { it.length }
-                    val next = (0 until source.count).map { index ->
-                        val label = source.getItem(index)?.toString().orEmpty()
-                        val name = if (index < 2) label
-                            else names.firstOrNull { label.endsWith(it) } ?: label
-                        Row(name, index)
-                    }
-                    val specials = next.take(2)
-                    val ranks = next.drop(2).associate { it.name to rank(it.name) }
-                    val ordered = next.drop(2).sortedWith(
-                        compareBy<Row> { ranks[it.name] ?: Int.MAX_VALUE }
-                            .thenBy { it.name.lowercase() }
-                    )
-                    entries.clear()
-                    entries.addAll(specials + ordered)
-                    if (order.isEmpty() && entries.size > 2) {
-                        saveVisible(entries.drop(2).map { it.name })
-                    }
-                    adapter.notifyDataSetChanged()
-                }
-            }
-
-            private fun saveOrder() {
-                saveVisible(entries.drop(2).map { it.name })
-            }
-
-            private fun move(name: String, destination: Int) {
-                val from = entries.indexOfFirst { it.name == name }
-                if (from < 2) return
-                val to = destination.coerceIn(2, entries.lastIndex)
-                if (from == to) {
-                    saveOrder()
-                    adapter.notifyItemChanged(from)
-                    return
-                }
-                val row = entries.removeAt(from)
-                entries.add(to, row)
-                adapter.notifyItemMoved(from, to)
-                adapter.notifyItemRangeChanged(minOf(from, to), kotlin.math.abs(from - to) + 1)
-                saveOrder()
-            }
-
-            private inner class Rows : RecyclerView.Adapter<Rows.Holder>() {
-                inner class Holder(
-                    val outer: LinearLayout,
-                    val handle: TextView,
-                    val number: EditText,
-                    val content: FrameLayout
-                ) : RecyclerView.ViewHolder(outer)
-
-                override fun getItemCount() = entries.size
-
-                override fun onCreateViewHolder(parent: ViewGroup, type: Int): Holder {
-                    val layout = LinearLayout(context).apply {
-                        orientation = LinearLayout.HORIZONTAL
-                        gravity = Gravity.CENTER_VERTICAL
-                        minimumHeight = dp(52)
-                        setPadding(dp(8), 0, 0, 0)
-                        layoutParams = RecyclerView.LayoutParams(
-                            ViewGroup.LayoutParams.MATCH_PARENT,
-                            ViewGroup.LayoutParams.WRAP_CONTENT
-                        )
-                    }
-                    val handle = TextView(context).apply {
-                        text = "≡"
-                        textSize = 25f
-                        applyElevateNativeFont()
-                        gravity = Gravity.CENTER
-                        isFocusable = isLayout(TV)
-                        isFocusableInTouchMode = isLayout(TV)
-                        if (isLayout(TV)) foreground =
-                            androidx.appcompat.content.res.AppCompatResources.getDrawable(
-                                context, R.drawable.outline_drawable_forced
-                            )
-                        contentDescription = if (isLayout(TV))
-                            "Use up and down to reorder provider" else "Drag provider to reorder"
-                        layoutParams = LinearLayout.LayoutParams(dp(36), dp(48))
-                    }
-                    val number = EditText(context).apply {
-                        inputType = InputType.TYPE_CLASS_NUMBER
-                        imeOptions = EditorInfo.IME_ACTION_DONE
-                        setSingleLine(true)
-                        setSelectAllOnFocus(true)
-                        if (context.resources.configuration.uiMode and
-                                android.content.res.Configuration.UI_MODE_TYPE_MASK ==
-                            android.content.res.Configuration.UI_MODE_TYPE_TELEVISION) {
-                            showSoftInputOnFocus = false
-                        }
-                        gravity = Gravity.CENTER
-                        textSize = 14f
-                        applyElevateNativeFont()
-                        setPadding(dp(2), paddingTop, dp(2), paddingBottom)
-                        layoutParams = LinearLayout.LayoutParams(dp(32), dp(44))
-                    }
-                    val content = FrameLayout(context).apply {
-                        layoutParams = LinearLayout.LayoutParams(
-                            0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f
-                        ).apply { marginStart = dp(6) }
-                    }
-                    layout.addView(handle)
-                    layout.addView(number)
-                    layout.addView(content)
-                    return Holder(layout, handle, number, content).also { holder ->
-                        handle.setOnTouchListener { _, event ->
-                            if (event.actionMasked == MotionEvent.ACTION_DOWN &&
-                                holder.bindingAdapterPosition >= 2)
-                                touchHelper?.startDrag(holder)
-                            false
-                        }
-                        if (isLayout(TV)) handle.setOnKeyListener { _, key, event ->
-                            val from = holder.bindingAdapterPosition
-                            val delta = when (key) {
-                                KeyEvent.KEYCODE_DPAD_UP -> -1
-                                KeyEvent.KEYCODE_DPAD_DOWN -> 1
-                                else -> 0
-                            }
-                            val to = from + delta
-                            if (event.action != KeyEvent.ACTION_DOWN || delta == 0 ||
-                                from < 2 || to !in 2..entries.lastIndex) {
-                                false
-                            } else {
-                                move(entries[from].name, to)
-                                list.post {
-                                    (list.findViewHolderForAdapterPosition(to) as? Holder)
-                                        ?.handle?.requestFocus()
-                                }
-                                true
-                            }
-                        }
-                    }
-                }
-
-                override fun onBindViewHolder(holder: Holder, pos: Int) {
-                    val item = entries[pos]
-                    holder.handle.visibility = if (pos < 2) View.INVISIBLE else View.VISIBLE
-                    holder.number.visibility = if (pos < 2) View.INVISIBLE else View.VISIBLE
-                    holder.number.onFocusChangeListener = null
-                    holder.number.setText((pos - 1).toString())
-                    holder.number.onFocusChangeListener = View.OnFocusChangeListener { _, focused ->
-                        if (!focused && pos >= 2) {
-                            val number = holder.number.text.toString().toIntOrNull()
-                            if (number != null) move(item.name, number + 1)
-                        }
-                    }
-                    holder.number.setOnEditorActionListener { _, action, _ ->
-                        if (action == EditorInfo.IME_ACTION_DONE) {
-                            holder.number.clearFocus()
-                            (context.getSystemService(Context.INPUT_METHOD_SERVICE)
-                                as? InputMethodManager)?.hideSoftInputFromWindow(
-                                    holder.number.windowToken, 0
-                                )
-                            true
-                        } else false
-                    }
-                    val original = native.adapter?.getView(item.nativeIndex, null, native) ?: return
-                    holder.content.removeAllViews()
-                    (original.parent as? ViewGroup)?.removeView(original)
-                    val selected = native.isItemChecked(item.nativeIndex)
-                    original.isActivated = selected
-                    original.findViewById<TextView>(R.id.text1)?.apply {
-                        setCompoundDrawablesRelative(null, null, null, null)
-                        setPaddingRelative(0, paddingTop, paddingEnd, paddingBottom)
-                        isActivated = selected
-                    }
-                    holder.content.addView(original, FrameLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
-                    ))
-                    original.setOnClickListener {
-                        native.performItemClick(original, item.nativeIndex,
-                            native.adapter?.getItemId(item.nativeIndex) ?: item.nativeIndex.toLong())
-                    }
-                    original.setOnLongClickListener {
-                        native.onItemLongClickListener?.onItemLongClick(
-                            native, original, item.nativeIndex,
-                            native.adapter?.getItemId(item.nativeIndex) ?: item.nativeIndex.toLong()
-                        ) ?: false
-                    }
-                }
-            }
-
-            private fun dp(dp: Int) = elevateDp(dp, context.resources.displayMetrics.density)
-        }
-    }
-
 
     override fun onActivityResumed(activity: Activity) {
         if (activity is MainActivity) attachActivity(activity)

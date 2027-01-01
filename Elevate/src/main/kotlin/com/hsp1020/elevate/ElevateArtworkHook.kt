@@ -2,10 +2,8 @@ package com.hsp1020.elevate
 
 import android.app.Activity
 import android.app.Application
-import android.content.Context
 import android.os.Bundle
 import android.view.View
-import android.view.ViewGroup
 import android.widget.ImageView
 import android.widget.TextView
 import coil3.result
@@ -14,12 +12,9 @@ import androidx.fragment.app.FragmentActivity
 import androidx.fragment.app.FragmentManager
 import androidx.lifecycle.Observer
 import androidx.lifecycle.ViewModelProvider
-import androidx.recyclerview.widget.RecyclerView
 import com.lagradost.cloudstream3.CommonActivity
 import com.lagradost.cloudstream3.MainActivity
-import com.lagradost.cloudstream3.R
 import com.lagradost.cloudstream3.mvvm.Resource
-import com.lagradost.cloudstream3.ui.home.HomeViewModel
 import com.lagradost.cloudstream3.ui.result.ResultData
 import com.lagradost.cloudstream3.ui.result.ResultFragment
 import com.lagradost.cloudstream3.ui.result.ResultFragmentPhone
@@ -33,48 +28,8 @@ import com.lagradost.cloudstream3.ui.settings.Globals.isLayout
  */
 internal class ElevateArtworkHook(private val app: Application) : Application.ActivityLifecycleCallbacks {
     private var detailsEnabled = false
-    private var phoneHeroEnabled = false
     private var host: FragmentActivity? = null
     private val details = mutableMapOf<Fragment, Detail>()
-    private var homeRoot: View? = null
-    private var homeList: RecyclerView? = null
-    private var homeHero: PhoneHeroHook? = null
-    private val homeChildren = object : RecyclerView.OnChildAttachStateChangeListener {
-        override fun onChildViewAttachedToWindow(view: View) { attachHomeHero() }
-        override fun onChildViewDetachedFromWindow(view: View) = Unit
-    }
-
-    private fun attachHomeHero() {
-        if (!phoneHeroEnabled) return
-        val parent = homeList ?: return
-        val activity = host ?: return
-        if (!isLayout(PHONE)) {
-            homeHero?.detach()
-            homeHero = null
-            return
-        }
-        val hero = homeHero ?: PhoneHeroHook(activity) { _, _ -> null }.also { homeHero = it }
-        runCatching { hero.attach(parent) }
-    }
-    private fun bindHome(root: View) {
-        if (!phoneHeroEnabled) return
-        if (homeRoot === root) { attachHomeHero(); return }
-        unbindHome()
-        homeRoot = root
-        val list = root.findViewById<RecyclerView>(R.id.home_master_recycler) ?: return
-        homeList = list
-        list.addOnChildAttachStateChangeListener(homeChildren)
-        attachHomeHero()
-        list.post { if (homeList === list) attachHomeHero() }
-    }
-    private fun unbindHome() {
-        homeHero?.detach()
-        homeHero = null
-        homeList?.removeOnChildAttachStateChangeListener(homeChildren)
-        homeList = null
-        homeRoot = null
-    }
-
     private inner class Detail(private val fragment: Fragment, private val root: View) {
         private val model = ViewModelProvider(fragment)[ResultViewModel2::class.java]
         private fun page(): ResultData? =
@@ -156,18 +111,13 @@ internal class ElevateArtworkHook(private val app: Application) : Application.Ac
             fm: FragmentManager, fragment: Fragment, view: View, savedInstanceState: Bundle?
         ) {
             when (fragment.javaClass.name) {
-                ELEVATE_HOME_FRAGMENT -> if (phoneHeroEnabled) bindHome(view)
                 in DETAIL_CLASSES -> if (detailsEnabled) bindDetail(fragment, view)
             }
         }
         override fun onFragmentViewDestroyed(fm: FragmentManager, fragment: Fragment) {
-            if (homeRoot === fragment.view || fragment.javaClass.name == ELEVATE_HOME_FRAGMENT && homeRoot != null) unbindHome()
             details.remove(fragment)?.stop()
         }
-        override fun onFragmentResumed(fm: FragmentManager, fragment: Fragment) {
-            if (phoneHeroEnabled && fragment.javaClass.name == ELEVATE_HOME_FRAGMENT)
-                fragment.view?.let(::bindHome)
-        }
+
     }
     private fun bindDetail(fragment: Fragment, view: View) {
         if (!detailsEnabled || details.containsKey(fragment)) return
@@ -176,23 +126,19 @@ internal class ElevateArtworkHook(private val app: Application) : Application.Ac
     }
     private fun scan(fm: FragmentManager) {
         fm.visitElevateViews { _, fragment, view ->
-            if (phoneHeroEnabled && fragment.javaClass.name == ELEVATE_HOME_FRAGMENT) bindHome(view)
-            else if (detailsEnabled && fragment.javaClass.name in DETAIL_CLASSES)
+            if (detailsEnabled && fragment.javaClass.name in DETAIL_CLASSES)
                 bindDetail(fragment, view)
         }
     }
 
-    fun setFeatures(detail: Boolean, phoneHero: Boolean) {
+    fun setFeatures(detail: Boolean) {
         val hadDetail = detailsEnabled
-        val hadHero = phoneHeroEnabled
         if (hadDetail && !detail) {
             details.values.toList().forEach { it.stop(restoreNative = true) }
             details.clear()
         }
-        if (hadHero && !phoneHero) unbindHome()
         detailsEnabled = detail
-        phoneHeroEnabled = phoneHero
-        if ((!hadDetail && detail) || (!hadHero && phoneHero))
+        if (!hadDetail && detail)
             host?.supportFragmentManager?.let(::scan)
     }
 
@@ -204,7 +150,6 @@ internal class ElevateArtworkHook(private val app: Application) : Application.Ac
         scan(activity.supportFragmentManager)
     }
     private fun detach() {
-        unbindHome()
         host?.supportFragmentManager?.unregisterFragmentLifecycleCallbacks(callbacks)
         details.values.toList().forEach { it.stop(restoreNative = true) }
         details.clear()

@@ -11,9 +11,7 @@ import android.view.ViewTreeObserver
 import android.view.inspector.WindowInspector
 import android.widget.ImageView
 import android.widget.TextView
-import androidx.fragment.app.Fragment
 import androidx.fragment.app.FragmentActivity
-import androidx.fragment.app.FragmentManager
 import androidx.recyclerview.widget.RecyclerView
 import com.lagradost.cloudstream3.CommonActivity
 import com.lagradost.cloudstream3.MainActivity
@@ -36,22 +34,12 @@ internal class AnilifeCardHook(private val app: Application) : Application.Activ
     private val focusListener = ViewTreeObserver.OnWindowFocusChangeListener {
         main.post { discoverDialog() }
     }
-    private val fragments = object : FragmentManager.FragmentLifecycleCallbacks() {
-        override fun onFragmentViewCreated(fm: FragmentManager, f: Fragment, v: View, saved: Bundle?) {
-            if (f.javaClass.name == HOME) {
-                v.findViewById<RecyclerView>(R.id.home_master_recycler)?.let { watch(it, true) }
-            }
-        }
-        override fun onFragmentViewDestroyed(fm: FragmentManager, f: Fragment) {
-            if (f.javaClass.name == HOME) closeAll()
-        }
-    }
     private var composeRegistration: java.io.Closeable? = null
 
     fun start() {
         app.registerActivityLifecycleCallbacks(this)
         (CommonActivity.activity as? MainActivity)?.let(::use)
-        // New host classes are optional on the legacy XML home.
+        // Register for the latest Compose home; XML dialog support is independent.
         if (composeRegistration == null) {
             composeRegistration = runCatching {
                 Class.forName("com.lagradost.cloudstream4.compose.ImmutableSearchResponse")
@@ -69,7 +57,6 @@ internal class AnilifeCardHook(private val app: Application) : Application.Activ
         release()
     }
     private fun release() {
-        host?.supportFragmentManager?.unregisterFragmentLifecycleCallbacks(fragments)
         focusTree?.takeIf { it.isAlive }?.removeOnWindowFocusChangeListener(focusListener)
         focusTree = null
         closeAll()
@@ -84,20 +71,9 @@ internal class AnilifeCardHook(private val app: Application) : Application.Activ
         if (host === activity) return
         release()
         host = activity
-        activity.supportFragmentManager.registerFragmentLifecycleCallbacks(fragments, true)
         focusTree = activity.window.decorView.viewTreeObserver.also {
             if (it.isAlive) it.addOnWindowFocusChangeListener(focusListener)
         }
-        fun scan(manager: FragmentManager) {
-            manager.fragments.forEach { fragment ->
-                if (fragment.javaClass.name == HOME) {
-                    fragment.view?.findViewById<RecyclerView>(R.id.home_master_recycler)
-                        ?.let { watch(it, true) }
-                }
-                if (fragment.isAdded) scan(fragment.childFragmentManager)
-            }
-        }
-        scan(activity.supportFragmentManager)
         main.post { discoverDialog() }
     }
     private fun discoverDialog() {
@@ -109,11 +85,11 @@ internal class AnilifeCardHook(private val app: Application) : Application.Activ
         watchers.keys.toList().filter {
             it.id == R.id.home_expanded_recycler && it !in active
         }.forEach { watchers.remove(it)?.close() }
-        active.forEach { watch(it, false) }
+        active.forEach { watch(it) }
     }
-    private fun watch(list: RecyclerView, parent: Boolean) {
+    private fun watch(list: RecyclerView) {
         if (!watchers.containsKey(list)) {
-            Watcher(list, parent).also { watchers[list] = it; it.open() }
+            Watcher(list).also { watchers[list] = it; it.open() }
         }
     }
     private data class CardState(
@@ -122,7 +98,7 @@ internal class AnilifeCardHook(private val app: Application) : Application.Activ
         val originalImageHeight: Int, val originalTitleWidth: Int,
         var identity: String = "", var posterUrl: String = "", var applied: Boolean = false
     )
-    private inner class Watcher(private val list: RecyclerView, private val parent: Boolean) {
+    private inner class Watcher(private val list: RecyclerView) {
         private val states = IdentityHashMap<View, CardState>()
         private val pending = IdentityHashMap<View, CardState>()
         private var preDrawTree: ViewTreeObserver? = null
@@ -162,11 +138,7 @@ internal class AnilifeCardHook(private val app: Application) : Application.Activ
         private val children = object : RecyclerView.OnChildAttachStateChangeListener {
             override fun onChildViewAttachedToWindow(view: View) { apply(view) }
             override fun onChildViewDetachedFromWindow(view: View) {
-                if (parent) {
-                    view.findViewById<RecyclerView>(R.id.home_child_recyclerview)?.let {
-                        watchers.remove(it)?.close()
-                    }
-                } else restore(view)
+                restore(view)
             }
         }
         fun open() {
@@ -184,12 +156,6 @@ internal class AnilifeCardHook(private val app: Application) : Application.Activ
             pending.clear()
             clearPreDraw()
             states.keys.toList().forEach(::restore)
-            if (parent) {
-                for (i in 0 until list.childCount) {
-                    list.getChildAt(i).findViewById<RecyclerView>(R.id.home_child_recyclerview)
-                        ?.let { watchers.remove(it)?.close() }
-                }
-            }
         }
         private fun sync() {
             if (closed || observed === list.adapter) return
@@ -211,11 +177,6 @@ internal class AnilifeCardHook(private val app: Application) : Application.Activ
             for (i in 0 until list.childCount) apply(list.getChildAt(i))
         }
         private fun apply(view: View) {
-            if (parent) {
-                view.findViewById<RecyclerView>(R.id.home_child_recyclerview)
-                    ?.let { watch(it, false) }
-                return
-            }
             val adapter = list.adapter as? BaseAdapter<*, *> ?: return
             val position = list.getChildAdapterPosition(view)
             val item = if (position == RecyclerView.NO_POSITION) null
@@ -316,5 +277,4 @@ internal class AnilifeCardHook(private val app: Application) : Application.Activ
     override fun onActivityStopped(activity: Activity) = Unit
     override fun onActivitySaveInstanceState(activity: Activity, outState: Bundle) = Unit
 
-    private companion object { const val HOME = "com.lagradost.cloudstream3.ui.home.HomeFragment" }
 }

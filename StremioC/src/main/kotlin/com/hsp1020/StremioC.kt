@@ -2142,31 +2142,6 @@ open class StremioC(
         return last
     }
 
-    internal suspend fun adoptBrowserPage(
-        target: CatalogShortcutTarget, offset: Int,
-        page: List<SearchResponse>, rawCount: Int
-    ): List<SearchResponse>? {
-        if (rawCount < 0) {
-            return null
-        }
-        val stateKey = homeStateKey(target) ?: return null
-        return pageMutex.withLock {
-            val currentSkip = catalogSkipState[stateKey]
-            val active = activePageRequests.keys.count { it.startsWith("$stateKey|page=") }
-            if (currentSkip != offset || active != 0) {
-                return@withLock null
-            }
-
-            val sent = catalogSentIds.getOrPut(stateKey) { lruSet(500) }
-            val accepted = page.filter { sent.add(it.extractPureId()) }
-            val nextSkip = offset + rawCount
-            catalogSkipState[stateKey] = nextSkip
-            val cursors = catalogHomeCursors.getOrPut(stateKey) { ConcurrentHashMap() }
-            accepted.forEach { cursors[it.url] = nextSkip }
-            accepted
-        }
-    }
-
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
         if (!isAddonEnabled()) return newHomePageResponse(
             listOf(HomePageList(request.name, emptyList<SearchResponse>())), hasNext = false)

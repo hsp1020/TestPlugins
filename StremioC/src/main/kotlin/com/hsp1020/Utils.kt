@@ -54,7 +54,6 @@ import android.icu.util.ULocale
 import androidx.preference.PreferenceManager
 import com.lagradost.cloudstream3.ui.settings.getCurrentLocale
 import android.content.res.Resources
-import android.content.res.ColorStateList
 import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
 import android.view.Gravity
@@ -90,7 +89,6 @@ import androidx.appcompat.app.AlertDialog
 import androidx.lifecycle.Observer
 import androidx.lifecycle.ViewModelProvider
 import com.lagradost.cloudstream3.mvvm.Resource
-import com.lagradost.cloudstream3.ui.home.HomeViewModel
 import com.lagradost.cloudstream3.ui.quicksearch.QuickSearchFragment
 import com.lagradost.cloudstream3.ui.result.ResultData
 import com.lagradost.cloudstream3.ui.result.ResultViewModel2
@@ -238,11 +236,9 @@ internal class RatingPlotImageHook(
     private val openCatalog: (CatalogShortcutTarget, CatalogHomeSnapshot?) -> Unit
 ) : Application.ActivityLifecycleCallbacks {
     private val app = context.applicationContext as Application
-    private val prefs = app.getSharedPreferences("StremioC", Context.MODE_PRIVATE)
     private val main = Handler(Looper.getMainLooper())
     private var host: FragmentActivity? = null
     private val watchers = mutableMapOf<Fragment, Watcher>()
-    private val collectionHome = StremioCollectionHome(prefs, openCatalog)
     private val ratioScreens = mutableMapOf<Fragment, StremioThumbnailRatios>()
     private val ratioPopups = mutableMapOf<RecyclerView, StremioThumbnailRatios>()
     private var ratioFocusTree: ViewTreeObserver? = null
@@ -274,30 +270,6 @@ internal class RatingPlotImageHook(
         ratioPopups.values.forEach { it.close() }
         ratioPopups.clear()
     }
-    private val homeEntries = CatalogHomeEntryHook(openCatalog, ::bindHomePreview,
-        collectionHome::onNativeRowAttached, collectionHome::onNativeRowDetached) { master ->
-        val selected = host?.let { ViewModelProvider(it)[HomeViewModel::class.java].apiName.value }
-        collectionHome.sync(host, master, selected?.let { APIHolder.getApiFromNameNull(it) as? StremioC })
-    }
-    private var homeRoot: View? = null
-    private var removeHomeProviderObserver: (() -> Unit)? = null
-
-    private fun syncHomeHooks() {
-        val activity = host
-        val selected = activity?.let { ViewModelProvider(it)[HomeViewModel::class.java].apiName.value }
-        if (selected != null && stremioProviderSnapshot().any {
-                it is StremioC && it.hasMainPage && it.name == selected
-            }) {
-            homeRoot?.let { root ->
-                homeEntries.attach(root)
-                collectionHome.sync(activity, root.findViewById(R.id.home_master_recycler),
-                    APIHolder.getApiFromNameNull(selected) as? StremioC)
-            }
-        } else {
-            homeEntries.detach()
-        }
-    }
-
     private fun scopeHomeSearch(fragment: QuickSearchFragment) {
         val args = fragment.arguments ?: return
         val requested = args.getStringArray(QuickSearchFragment.PROVIDER_KEY) ?: return
@@ -307,7 +279,7 @@ internal class RatingPlotImageHook(
         val home = providers
             .firstOrNull { it.hasMainPage && it.name == requested[0] && it.addonId != null }
             ?: return
-        val currentHome = host?.let { ViewModelProvider(it)[HomeViewModel::class.java].apiName.value }
+        val currentHome = host?.let(::stremioSelectedHomeApi)
         if (currentHome != home.name) return
 
         val catalogs = providers
@@ -318,54 +290,6 @@ internal class RatingPlotImageHook(
             args.putStringArray(QuickSearchFragment.PROVIDER_KEY, catalogs.toTypedArray())
         }
     }
-    private var homePreviewText: TextView? = null
-    private data class HeroTextStyle(
-        val color: ColorStateList, val radius: Float, val dx: Float, val dy: Float, val shadow: Int
-    )
-    private val tvHeroStyles = mutableMapOf<TextView, HeroTextStyle>()
-    private fun styleTvHero(preview: TextView?) {
-        if (preview == null) {
-            tvHeroStyles.forEach { (text, original) ->
-                text.setTextColor(original.color)
-                text.setShadowLayer(original.radius, original.dx, original.dy, original.shadow)
-            }
-            tvHeroStyles.clear()
-            return
-        }
-        val panel = preview.parent as? ViewGroup ?: return
-        tvHeroStyles.keys.removeAll { it.parent == null }
-        fun apply(text: TextView?, color: Int) {
-            if (text == null) return
-            if (text.currentTextColor == color && text.shadowRadius == 4f &&
-                text.shadowDx == 0f && text.shadowDy == 2f &&
-                text.shadowColor == 0xB0000000.toInt()) return
-            tvHeroStyles.putIfAbsent(text, HeroTextStyle(
-                text.textColors, text.shadowRadius, text.shadowDx, text.shadowDy, text.shadowColor
-            ))
-            if (text.currentTextColor != color) text.setTextColor(color)
-            text.setShadowLayer(4f, 0f, 2f, 0xB0000000.toInt())
-        }
-        val context = preview.context
-        val white = ContextCompat.getColor(context, R.color.white)
-        val normal = ContextCompat.getColor(context, R.color.textColor)
-        val muted = ContextCompat.getColor(context, R.color.gray_200)
-        apply(panel.findViewById(R.id.home_preview_text), normal)
-        apply(panel.findViewById(R.id.home_preview_score), white)
-        apply(panel.findViewById(R.id.home_preview_year), muted)
-        apply(panel.findViewById(R.id.home_preview_duration), muted)
-        apply(panel.findViewById(R.id.home_preview_description), normal)
-        apply(panel.findViewById(R.id.home_preview_cast), ContextCompat.getColor(context, R.color.gray_400))
-        panel.findViewById<ViewGroup>(R.id.home_preview_tags)?.let { tags ->
-            for (i in 0 until tags.childCount) apply(tags.getChildAt(i) as? TextView, normal)
-        }
-    }
-    private fun bindHomePreview(view: TextView?) {
-        val next = view.takeIf { isLayout(TV or EMULATOR) }
-        if (homePreviewText !== next) styleTvHero(null)
-        styleTvHero(next)
-        homePreviewText = next
-    }
-
     private val fragmentCallback = object : FragmentManager.FragmentLifecycleCallbacks() {
         override fun onFragmentPreCreated(fm: FragmentManager, f: Fragment, savedInstanceState: Bundle?) {
             if (f is QuickSearchFragment) {
@@ -377,24 +301,11 @@ internal class RatingPlotImageHook(
             fm: FragmentManager, f: Fragment, v: View, savedInstanceState: Bundle?
         ) {
             runCatching {
-                if (f.javaClass.name == "com.lagradost.cloudstream3.ui.home.HomeFragment") {
-                    homeRoot = v
-                    syncHomeHooks()
-                }
                 attach(f, v)
             }
         }
 
-        override fun onFragmentResumed(fm: FragmentManager, f: Fragment) {
-            if (f.javaClass.name == "com.lagradost.cloudstream3.ui.home.HomeFragment")
-                syncHomeHooks()
-        }
-
         override fun onFragmentViewDestroyed(fm: FragmentManager, f: Fragment) {
-            if (f.javaClass.name == "com.lagradost.cloudstream3.ui.home.HomeFragment") {
-                homeRoot = null
-                homeEntries.detach()
-            }
             ratioScreens.remove(f)?.close()
             watchers.remove(f)?.detach()
         }
@@ -411,11 +322,6 @@ internal class RatingPlotImageHook(
     }
 
     private fun detachHost() {
-        removeHomeProviderObserver?.invoke()
-        removeHomeProviderObserver = null
-        homeRoot = null
-        homeEntries.detach()
-        collectionHome.close()
         clearRatioScreens()
         host?.supportFragmentManager?.unregisterFragmentLifecycleCallbacks(fragmentCallback)
         watchers.values.toList().forEach { it.detach() }
@@ -432,25 +338,9 @@ internal class RatingPlotImageHook(
             if (it.isAlive) it.addOnWindowFocusChangeListener(ratioFocus)
         }
         main.post { discoverRatioPopups() }
-        val homeModel = ViewModelProvider(activity)[HomeViewModel::class.java]
-        val homeObserver = Observer<String?> { syncHomeHooks() }
-        homeModel.apiName.observe(activity, homeObserver)
-        val pageObserver = Observer<Resource<Map<String, HomeViewModel.ExpandableHomepageList>>> { page ->
-            if (page is Resource.Loading) collectionHome.refresh()
-            else if (page is Resource.Success) syncHomeHooks()
-        }
-        homeModel.page.observe(activity, pageObserver)
-        removeHomeProviderObserver = {
-            homeModel.apiName.removeObserver(homeObserver)
-            homeModel.page.removeObserver(pageObserver)
-        }
         fun scan(fm: FragmentManager) {
             fm.fragments.forEach { f ->
                 f.view?.let {
-                    if (f.javaClass.name == "com.lagradost.cloudstream3.ui.home.HomeFragment") {
-                        homeRoot = it
-                        syncHomeHooks()
-                    }
                     attach(f, it)
                     }
                 if (f.isAdded) scan(f.childFragmentManager)
@@ -461,7 +351,6 @@ internal class RatingPlotImageHook(
 
     private fun attach(f: Fragment, root: View) {
         if (f.javaClass.name in setOf(
-                "com.lagradost.cloudstream3.ui.home.HomeFragment",
                 "com.lagradost.cloudstream3.ui.search.SearchFragment",
                 "com.lagradost.cloudstream3.ui.quicksearch.QuickSearchFragment"
             ) && f !in ratioScreens) {
@@ -771,7 +660,7 @@ internal class StremioThumbnailRatios(private val density: Float) {
     private val watchers = IdentityHashMap<RecyclerView, Watcher>()
 
     fun attach(root: View) {
-        listOf(R.id.home_master_recycler, R.id.search_master_recycler,
+        listOf(R.id.search_master_recycler,
             R.id.quick_search_master_recycler).forEach { id ->
             root.findViewById<RecyclerView>(id)?.let { watch(it, true) }
         }
