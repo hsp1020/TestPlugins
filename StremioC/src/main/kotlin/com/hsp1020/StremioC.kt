@@ -1210,6 +1210,8 @@ open class StremioC(
         internal val subtitleSourceByUrl = Collections.synchronizedMap(lruCacheMap<String, String>(2400))
         // Download-only metadata; preserve normal source labels and bound memory usage.
         internal val streamFilenameByLink = Collections.synchronizedMap(lruCacheMap<String, String>(256))
+        // Optional playback identity for consumers. Keep ordinary link names/headers unchanged.
+        internal val streamIdentityByLink = Collections.synchronizedMap(lruCacheMap<String, Map<String, String>>(2048))
 
         private data class AddonMetaEntry(val bytes: ByteArray, val at: Long, val ttlMs: Long)
         private val addonMetaCache = LinkedHashMap<String, AddonMetaEntry>(48, 0.75f, true)
@@ -3151,12 +3153,13 @@ open class StremioC(
             emitSubtitles: Boolean = true
         ): Int = coroutineScope {
             val extractorFlights = ExtractorFlightGroup()
+            val captureIdentity = playbackIdentityEnabled()
             val jobs = streams.orEmpty().map { stream -> async(Dispatchers.IO) {
                 val readyLinks = Collections.synchronizedList(mutableListOf<ExtractorLink>())
                 withStreamCallback(category) {
                     stream.runCallback(this@StremioC, source, subtitleHandler,
                         { readyLinks.add(it) }, preferredName, addonUrl, emitLinks, emitSubtitles,
-                        extractorFlights)
+                        extractorFlights, captureIdentity)
                 }
                 readyLinks
             } }
@@ -3236,7 +3239,7 @@ open class StremioC(
                     suspend fun fetchMainStreams(route: Pair<String, String>): Int =
                         runSuspendCatching {
                             val streamRequestUrl = "$cleanBaseUrl/stream/${route.first}/${route.second.urlEncodeLocal()}.json$querySuffix"
-                            val response = customSession.get(streamRequestUrl, timeout = STREAM_REQUEST_TIMEOUT_SECONDS)
+                            val response = customSession.get(streamRequestUrl, headers = playbackIdentityHeaders(currentMainUrl), timeout = STREAM_REQUEST_TIMEOUT_SECONDS)
                             val text = response.text
                             val res = parseStreams(text)
                             val emitted = emitOrderedAddonStreams(res?.streams, name,
@@ -3302,7 +3305,7 @@ open class StremioC(
                                     if (request != null && base.isNotBlank()) {
                                         suspend fun fetchExtraStreams(route: Pair<String, String>): Int = runSuspendCatching {
                                             val requestUrl = "$base/stream/${route.first}/${route.second.urlEncodeLocal()}.json$suffix"
-                                            val response = customSession.get(requestUrl, timeout = STREAM_REQUEST_TIMEOUT_SECONDS)
+                                            val response = customSession.get(requestUrl, headers = playbackIdentityHeaders(addonUrl), timeout = STREAM_REQUEST_TIMEOUT_SECONDS)
                                             val text = response.text
                                             val streams = parseStreams(text)
                                             val emitted = emitOrderedAddonStreams(streams?.streams, source,
@@ -4407,16 +4410,18 @@ open class StremioC(
                             }
                         } else {
                             val requestUrl = "$cleanBaseUrl/stream/$targetType/${encodedId}.json$querySuffix"
-                            val response = customSession.get(requestUrl, timeout = STREAM_REQUEST_TIMEOUT_SECONDS)
+                            val response = customSession.get(requestUrl, headers = playbackIdentityHeaders(addon.url), timeout = STREAM_REQUEST_TIMEOUT_SECONDS)
                             val text = response.text
                             val res = parseStreams(text)
+                            val captureIdentity = playbackIdentityEnabled()
                             res?.streams?.forEach { stream ->
                                 stream.runCallback(
                                     this@StremioC,
                                     addon.name,
                                     { subFile -> emitRanked(subFile, addon.url, if (addon.fromCineStream) 1 else 2) },
                                     callback,
-                                    addonUrl = addon.url
+                                    addonUrl = addon.url,
+                                    captureIdentity = captureIdentity
                                 )
                             }
                         }
@@ -6921,6 +6926,25 @@ open class StremioC(
         }
     }
 
+    private fun playbackIdentityEnabled(): Boolean = runCatching {
+        CloudStreamApp.context?.getSharedPreferences("ElevateFeatures", Context.MODE_PRIVATE)
+            ?.getBoolean("REMEMBER_PLAYBACK_SOURCE", false) == true
+    }.getOrDefault(false)
+
+    private fun playbackIdentityHeaders(addonUrl: String): Map<String, String> = runCatching {
+        val context = CloudStreamApp.context ?: return@runCatching emptyMap()
+        if (!playbackIdentityEnabled()) return@runCatching emptyMap()
+        val prefs = context.getSharedPreferences("StremioC_Manifest", Context.MODE_PRIVATE)
+        val key = stremioCatalogKey(addonUrl)
+        if (prefs.getBoolean("manifest_no_store_" + key, false)) return@runCatching emptyMap()
+        val raw = prefs.getString(key, null) ?: return@runCatching emptyMap()
+        val id = org.json.JSONObject(raw).optString("id")
+        if (!id.split('.').any { it.equals("aiostreams", true) }) return@runCatching emptyMap()
+        // AIOStreams uses the User-Agent prefix to include optional streamData
+        // in the existing response. No extra request or change to its sort order.
+        mapOf("User-Agent" to "AIOStreams-compatible/StremioC")
+    }.getOrDefault(emptyMap())
+
     private fun parseStreams(body: String): StreamsResponse? =
         if (body.isBlank()) null else parseJson<StreamsResponse>(body)
 
@@ -6995,7 +7019,14 @@ open class StremioC(
         @JsonProperty("request") val request: Map<String, String>?,
         @JsonProperty("response") val response: JsonNode? = null
     )
-    private data class BehaviorHints(@JsonProperty("proxyHeaders") val proxyHeaders: ProxyHeaders?, @JsonProperty("headers") val headers: Map<String, String>?, @JsonProperty("filename") val filename: String? = null)
+    private data class BehaviorHints(
+        @JsonProperty("proxyHeaders") val proxyHeaders: ProxyHeaders?,
+        @JsonProperty("headers") val headers: Map<String, String>?,
+        @JsonProperty("filename") val filename: String? = null,
+        @JsonProperty("bingeGroup") val bingeGroup: JsonNode? = null,
+        @JsonProperty("videoHash") val videoHash: JsonNode? = null,
+        @JsonProperty("videoSize") val videoSize: JsonNode? = null
+    )
 
 
     // Share only concurrently running extractor work within one addon's response.
@@ -7053,7 +7084,8 @@ open class StremioC(
         @JsonProperty("fileIdx") val fileIdx: Int? = null,
         @JsonProperty("sources") val sources: List<String> = emptyList(),
         @JsonProperty("subtitles") val subtitles: List<Subtitle> = emptyList(),
-        @JsonProperty("type") val type: JsonNode? = null
+        @JsonProperty("type") val type: JsonNode? = null,
+        @JsonProperty("streamData") val streamData: JsonNode? = null
     ) {
         suspend fun runCallback(
             provider: StremioC,
@@ -7064,7 +7096,8 @@ open class StremioC(
             addonUrl: String? = null,
             emitLinks: Boolean = true,
             emitSubtitles: Boolean = true,
-            extractorFlights: ExtractorFlightGroup? = null
+            extractorFlights: ExtractorFlightGroup? = null,
+            captureIdentity: Boolean = false
         ) {
             val displaySource = sourceName.takeIf { it.isNotBlank() } ?: name ?: ""
             fun rememberFilename(url: String, displayName: String) {
@@ -7072,6 +7105,36 @@ open class StremioC(
                 val filename = behaviorHints?.filename?.trim()?.takeIf { it.isNotEmpty() }
                 if (filename == null) streamFilenameByLink.remove(key)
                 else streamFilenameByLink[key] = filename
+                if (!captureIdentity) {
+                    streamIdentityByLink.remove(key)
+                    return
+                }
+                val metadata = streamData
+                val torrent = metadata?.get("torrent")
+                val parsed = metadata?.get("parsedFile")
+                fun JsonNode?.identityText(): String? = this?.takeIf { it.isTextual || it.isIntegralNumber }
+                    ?.asText()?.trim()?.takeIf { it.isNotEmpty() && it.length <= 1024 }
+                val identity = buildMap<String, String> {
+                    fun putValue(name: String, value: String?) {
+                        value?.trim()?.takeIf { it.isNotEmpty() && it.length <= 1024 }?.let { put(name, it) }
+                    }
+                    putValue("filename", filename ?: metadata?.get("filename").identityText())
+                    putValue("bingeGroup", behaviorHints?.bingeGroup.identityText())
+                    putValue("videoHash", behaviorHints?.videoHash.identityText())
+                    putValue("videoSize", behaviorHints?.videoSize.identityText()?.toLongOrNull()?.takeIf { it > 0 }?.toString()
+                        ?: metadata?.get("size").identityText())
+                    putValue("infoHash", infoHash ?: torrent?.get("infoHash").identityText())
+                    putValue("fileIdx", fileIdx?.takeIf { it >= 0 }?.toString()
+                        ?: torrent?.get("fileIdx").identityText())
+                    putValue("releaseGroup", parsed?.get("releaseGroup").identityText())
+                    putValue("resolution", parsed?.get("resolution").identityText())
+                    putValue("quality", parsed?.get("quality").identityText())
+                    putValue("encode", parsed?.get("encode").identityText())
+                    putValue("addon", metadata?.get("addon").identityText())
+                    putValue("service", metadata?.get("service")?.get("id").identityText())
+                }
+                if (identity.isEmpty()) streamIdentityByLink.remove(key)
+                else streamIdentityByLink[key] = identity
             }
             suspend fun torrentLink(raw: String, type: ExtractorLinkType): String {
                 val withTrackers = StremioTorrentFiles.addTrackers(raw, sources)

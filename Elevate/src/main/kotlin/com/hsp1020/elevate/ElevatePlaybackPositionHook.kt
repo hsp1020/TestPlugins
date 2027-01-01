@@ -33,6 +33,7 @@ internal class ElevatePlaybackPositionHook(private val application: Application)
     private var autoMarkEnabled = false
     private var progressSyncEnabled = false
     private var openingSkipEnabled = false
+    private var rememberPlaybackEnabled = false
     private val owners = LinkedHashSet<FragmentActivity>()
     private val sessions = LinkedHashMap<GeneratorPlayer, Session>()
 
@@ -52,13 +53,15 @@ internal class ElevatePlaybackPositionHook(private val application: Application)
         }
     }
 
-    fun configure(autoMark: Boolean, openingSkip: Boolean, progressSync: Boolean) {
+    fun configure(autoMark: Boolean, openingSkip: Boolean, progressSync: Boolean, rememberPlayback: Boolean = false) {
         if (autoMarkEnabled && !autoMark) sessions.values.forEach { it.finish() }
         val resetWatch = autoMarkEnabled != autoMark
         autoMarkEnabled = autoMark
         openingSkipEnabled = openingSkip
         progressSyncEnabled = progressSync
+        rememberPlaybackEnabled = rememberPlayback
         sessions.values.forEach {
+            it.configureSourceMemory()
             if (resetWatch) it.resetWatch()
             it.refreshOpeningSkip()
         }
@@ -96,17 +99,48 @@ internal class ElevatePlaybackPositionHook(private val application: Application)
         private val fragment: GeneratorPlayer
     ) {
         private val callbackHook = ElevatePlayerCallbacks()
+        private var sourceMemory: ElevateRememberPlayback? = null
+
+        fun configureSourceMemory() {
+            if (rememberPlaybackEnabled) {
+                if (sourceMemory == null) sourceMemory = ElevateRememberPlayback(fragment, model)
+                sourceMemory?.attach()
+            } else {
+                sourceMemory?.disable()
+                sourceMemory = null
+            }
+        }
 
         fun bind(host: PlayerView) {
+            configureSourceMemory()
             callbackHook.bind(host) { delegate, method, args ->
                 when (method.name) {
                     "playerPositionChanged" -> {
+                        sourceMemory?.rendered()
                         playerPositionChanged(delegate, args!![0] as Long, args[1] as Long)
                         null
                     }
                     "playerStatusChanged" -> {
                         playerStatusChanged(delegate)
                         null
+                    }
+                    "playerUpdated" -> {
+                        val result = ElevatePlayerCallbacks.forward(delegate, method, args)
+                        sourceMemory?.playerUpdated(args?.getOrNull(0))
+                        result
+                    }
+                    "playerError" -> {
+                        val memory = sourceMemory
+                        val previous = if (memory != null) ElevateHostAccess.currentLink(fragment) else null
+                        memory?.beforePlayerError()
+                        try { ElevatePlayerCallbacks.forward(delegate, method, args) }
+                        finally { memory?.afterPlayerError(previous) }
+                    }
+                    "hasNextMirror", "nextMirror" -> {
+                        val memory = sourceMemory
+                        if (memory != null) memory.withNativeMirrorOrder {
+                            ElevatePlayerCallbacks.forward(delegate, method, args)
+                        } else ElevatePlayerCallbacks.forward(delegate, method, args)
                     }
                     else -> ElevatePlayerCallbacks.forward(delegate, method, args)
                 }
@@ -284,6 +318,8 @@ internal class ElevatePlaybackPositionHook(private val application: Application)
         fun detach() {
             finish()
             detached = true
+            sourceMemory?.disable()
+            sourceMemory = null
             callbackHook.detach()
         }
     }

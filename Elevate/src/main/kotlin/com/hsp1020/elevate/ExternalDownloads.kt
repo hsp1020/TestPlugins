@@ -266,7 +266,7 @@ internal object ExternalDownloads {
     }.getOrNull()?.takeIf { it.isNotBlank() }
 
     /** Only a clear video filename, not the full multiline source description. */
-    private fun filenameInDescription(name: String): String? =
+    internal fun filenameInDescription(name: String): String? =
         name.lineSequence().mapNotNull { line ->
             val text = line.trim()
             if ("://" in text) return@mapNotNull null
@@ -277,7 +277,7 @@ internal object ExternalDownloads {
         }.firstOrNull()
 
     /** Reject CDN tokens and generic endpoints rather than presenting them as file titles. */
-    private fun filenameInUrl(url: String): String? = runCatching {
+    internal fun filenameInUrl(url: String): String? = runCatching {
         val uri = Uri.parse(url)
         if (uri.scheme !in listOf("http", "https")) return@runCatching null
         val filename = uri.lastPathSegment?.trim().orEmpty()

@@ -339,9 +339,10 @@ class ElevatePlugin : Plugin() {
         val autoMarkEnabled = enabled(ElevateFeature.AUTO_MARK_WATCHED)
         val openingSkipEnabled = enabled(ElevateFeature.OPENING_SKIP_BUTTON)
         val progressSyncEnabled = enabled(ElevateFeature.WATCH_PROGRESS_SYNC)
-        if (autoMarkEnabled || openingSkipEnabled || progressSyncEnabled) {
+        val rememberPlayback = enabled(ElevateFeature.REMEMBER_PLAYBACK_SOURCE)
+        if (autoMarkEnabled || openingSkipEnabled || progressSyncEnabled || rememberPlayback) {
             val positionHook = playbackPositionHook ?: ElevatePlaybackPositionHook(application).also { playbackPositionHook = it }
-            positionHook.configure(autoMarkEnabled, openingSkipEnabled, progressSyncEnabled)
+            positionHook.configure(autoMarkEnabled, openingSkipEnabled, progressSyncEnabled, rememberPlayback)
             positionHook.start()
         } else {
             playbackPositionHook?.stop()

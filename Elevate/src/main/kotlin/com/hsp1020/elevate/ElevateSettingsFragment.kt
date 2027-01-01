@@ -95,6 +95,8 @@ internal enum class ElevateFeature(
         "Summarize previous episodes or a selected playback range with the configured AI engine. Runs only on demand."),
     UPSCALING("Playback & Subtitles", "Video Upscaling",
         "Enhance video with real-time GPU or NPU upscaling. Select the method in the player. Reopen the video after toggling."),
+    REMEMBER_PLAYBACK_SOURCE("Playback & Subtitles", "Remember Playback Source",
+        "Reuse the last played file and prefer the same release or pack for later episodes."),
     SOURCE_ORDERING("Playback & Subtitles", "Source Ordering",
         "Apply CloudStream quality profiles to download, external player and Chromecast source lists."),
     COMPACT_PLAYER_CONTROLS("Playback & Subtitles", "Compact Player Controls",
