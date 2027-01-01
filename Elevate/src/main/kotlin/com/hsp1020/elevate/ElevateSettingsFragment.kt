@@ -63,8 +63,6 @@ internal enum class ElevateFeature(
         "Show TMDB search suggestions in the app language."),
     ARTWORK_TRAILERS("Home & Library", "Detail Backdrop & Trailer Picker",
         "Keep detail backgrounds and logos visible, and play trailers from a separate picker instead of replacing the artwork."),
-    PHONE_HERO_LAYOUT("Home & Library", "Phone Home Hero Layout",
-        "Rearrange the phone Home hero artwork, title, ratings and plot."),
     LIVE_HOME_AUTOPLAY("Home & Library", "Live Home Autoplay",
         "Play live streams directly from Home."),
     ORIGINAL_THUMBNAIL_RATIOS("Home & Library", "Adaptive Thumbnail Layout",

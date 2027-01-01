@@ -170,8 +170,7 @@ internal class StremioComposeHome(
                 "horizontal" to folder.shape.equals("landscape", true),
                 "landscapeThreshold" to 1.15f,
                 "hideTitle" to folder.hideTitle,
-                "fallbackEmoji" to folder.emoji,
-                "subtitle" to folder.catalogCount?.let { "$it catalog" + if (it == 1) "" else "s" }
+                "fallbackEmoji" to folder.emoji
             )
         }
         if (response.posterUrl.isNullOrBlank() ||

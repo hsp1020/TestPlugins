@@ -10,9 +10,9 @@ import java.io.Closeable
 
 @OptIn(kotlin.uuid.ExperimentalUuidApi::class)
 internal object YouTubeComposeCards {
-    private val title = mapOf("titleLines" to 4)
-    private val short = mapOf("horizontal" to false, "aspectRatio" to 9f / 16f, "titleLines" to 4)
-    private val video = mapOf("horizontal" to true, "aspectRatio" to 16f / 9f, "titleLines" to 4)
+    private val title = mapOf("titleLines" to 4, "titleMinLines" to 4)
+    private val short = mapOf("horizontal" to false, "aspectRatio" to 9f / 16f, "titleLines" to 4, "titleMinLines" to 4)
+    private val video = mapOf("horizontal" to true, "aspectRatio" to 16f / 9f, "titleLines" to 4, "titleMinLines" to 4)
 
     fun register(app: Application, play: (SearchResponse) -> Boolean): Closeable =
         ComposeHomeBridge.register(

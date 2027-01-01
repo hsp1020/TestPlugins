@@ -104,7 +104,7 @@ class ElevatePlugin : Plugin() {
     private var actorTranslation: ElevateTranslation? = null
     private var thumbnailRatios: OriginalThumbnailRatioHook? = null
     private var composeHome: ElevateComposeHome? = null
-    private var composeHomeFeatures: List<Boolean>? = null
+    private var composeHomeFeatures: List<Any?>? = null
     private var httpResponseGuard: ElevateHttpResponseGuard? = null
     private var nativeEpisodeOverlay: NativeEpisodeOverlayHook? = null
     private var compactPlayerControls: CompactPlayerControls? = null
@@ -194,6 +194,7 @@ class ElevatePlugin : Plugin() {
                                         syncFeatures()
                                         if (key == ElevateFeature.ARTWORK_TRAILERS.name) metadataSwap?.refreshTrailerPresentation()
                                     }
+                                    syncComposeHome(application)
                                     if (key == ElevateFeaturePrefs.METADATA_SWAP_PROVIDER ||
                                         key == ElevateFeaturePrefs.METADATA_SWAP_ADDON_URL) {
                                         metadataSwap?.refresh()
@@ -627,12 +628,15 @@ class ElevatePlugin : Plugin() {
         val originalRatios = enabled(ElevateFeature.ORIGINAL_THUMBNAIL_RATIOS)
         val liveAutoplay = enabled(ElevateFeature.LIVE_HOME_AUTOPLAY)
         val providerOrder = searchProviderOrder
-        val phoneLayout = enabled(ElevateFeature.PHONE_HERO_LAYOUT)
         val ratings = enhancedRatings
-        val selected = listOf(originalRatios, liveAutoplay, providerOrder != null, phoneLayout, ratings != null)
+        val metadata = metadataSwap
+        val plot = plotTranslation?.takeIf { it.engine != TranslationEngine.None }
+        val heroConfig = listOf(metadata, plot, featurePrefs?.getString(ElevateFeaturePrefs.METADATA_SWAP_PROVIDER, "TMDB"),
+            featurePrefs?.getString(ElevateFeaturePrefs.METADATA_SWAP_ADDON_URL, null))
+        val selected = listOf(originalRatios, liveAutoplay, providerOrder, ratings) + heroConfig
         if (composeHomeFeatures == selected) return
         composeHomeFeatures = selected
-        if (selected.none { it }) {
+        if (!originalRatios && !liveAutoplay && providerOrder == null && ratings == null && metadata == null && plot == null) {
             runCatching { composeHome?.close() }
             composeHome = null
             return
@@ -640,12 +644,12 @@ class ElevatePlugin : Plugin() {
         // Keep the existing participant while an independent feature is still enabled.
         runCatching {
             val existing = composeHome
-            if (existing != null) existing.update(originalRatios, liveAutoplay, providerOrder, phoneLayout, ratings)
+            if (existing != null) existing.update(originalRatios, liveAutoplay, providerOrder, ratings, metadata, plot, heroConfig)
             else {
                 // Validate the installed host before registering the Compose adapter.
                 Class.forName("com.lagradost.cloudstream3.ui.home.HomeFragment2", false,
                     application.classLoader)
-                composeHome = ElevateComposeHome(application, originalRatios, liveAutoplay, providerOrder, phoneLayout, ratings)
+                composeHome = ElevateComposeHome(application, originalRatios, liveAutoplay, providerOrder, ratings, metadata, plot, heroConfig)
             }
         }.onFailure { Log.d("Elevate", "Compose home unavailable", it) }
     }

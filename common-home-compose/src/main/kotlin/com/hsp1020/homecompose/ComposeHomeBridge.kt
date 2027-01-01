@@ -527,8 +527,7 @@ private data class CardSpec(
     val intrinsic: Boolean,
     val onIntrinsic: (Float) -> Unit,
     val hideTitle: Boolean,
-    val fallbackEmoji: String?,
-    val subtitle: String?
+    val fallbackEmoji: String?
 )
 
 @Composable
@@ -550,8 +549,7 @@ private fun rememberCardSpec(registry: Registry, response: ImmutableSearchRespon
         else (policy?.get("horizontal") as? Boolean) ?: explicitRatio?.let { it > threshold } ?: horizontal
     return CardSpec(orientation, ratio, (policy?.get("titleLines") as? Number)?.toInt()?.coerceIn(1, 8),
         (policy?.get("titleMinLines") as? Number)?.toInt()?.coerceIn(1, 8), intrinsic, { value -> if (value.isFinite() && value > 0 && measured != value) measured = value },
-        policy?.get("hideTitle") == true, policy?.get("fallbackEmoji") as? String,
-        policy?.get("subtitle") as? String)
+        policy?.get("hideTitle") == true, policy?.get("fallbackEmoji") as? String)
 }
 
 
@@ -626,14 +624,13 @@ private fun BridgeCard(
             )
         }
     } else null
-    val title: (@Composable () -> Unit)? = if ((spec.titleLines != null || spec.subtitle != null) && showText && bottomContent == null && config.title) {
+    val title: (@Composable () -> Unit)? = if (spec.titleLines != null && showText && bottomContent == null && config.title) {
         {
             Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
                 if (!spec.hideTitle) Text(response.name, style = MaterialTheme.typography.bodyMedium,
                     color = if (config.bottomTitle) MaterialTheme.colorScheme.onBackground else whiteColor,
                     maxLines = spec.titleLines ?: 2, minLines = (spec.titleMinLines ?: 1).coerceAtMost(spec.titleLines ?: 2),
                     overflow = TextOverflow.Ellipsis, textAlign = TextAlign.Center, modifier = Modifier.fillMaxWidth())
-                spec.subtitle?.let { Text(it, style = MaterialTheme.typography.bodySmall, textAlign = TextAlign.Center) }
             }
         }
     } else null

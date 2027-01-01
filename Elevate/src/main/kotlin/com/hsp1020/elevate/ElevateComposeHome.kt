@@ -5,6 +5,11 @@ import com.hsp1020.homecompose.ComposeHomeBridge
 import com.hsp1020.homecompose.hero.ElevateComposeHero
 import com.lagradost.cloudstream3.APIHolder.getApiFromNameNull
 import com.lagradost.cloudstream3.TvType
+import com.lagradost.cloudstream3.LoadResponse
+import com.lagradost.cloudstream3.fixUrl
+import com.lagradost.cloudstream3.ui.APIRepository
+import com.lagradost.cloudstream4.compose.ImmutableSearchResponse
+import kotlinx.coroutines.CancellationException
 import com.lagradost.cloudstream3.newLiveSearchResponse
 import com.lagradost.cloudstream4.compose.SearchResponseOperation
 import java.io.Closeable
@@ -17,13 +22,33 @@ internal class ElevateComposeHome(
     private var originalRatios: Boolean,
     private var liveAutoplay: Boolean,
     private var providerOrder: SearchProviderOrderHook?,
-    private var phoneLayout: Boolean,
     private var ratings: ElevateEnhancedRatings?,
+    private var metadata: ElevateMetadataSwap?,
+    private var plot: ElevatePlotTranslationHook?,
+    private var heroConfig: List<Any?>,
 ) : Closeable {
+    private fun cachedHero(response: ImmutableSearchResponse): LoadResponse? =
+        runCatching {
+            getApiFromNameNull(response.apiName)?.let { api ->
+                APIRepository.findCache(api.name, api.fixUrl(response.url))
+            }
+        }.getOrNull()
+
     private val hero = ElevateComposeHero(
-        { phoneLayout }, { ratings },
-        { owner, response -> (owner as ElevateEnhancedRatings).fetchComposeHero(response) },
-        { owner, values, size -> (owner as ElevateEnhancedRatings).decorateComposeHero(values, size) }
+        { ratings },
+        { owner, response -> (owner as ElevateEnhancedRatings).fetchComposeHero(response, cachedHero(response)) },
+        { owner, values, size -> (owner as ElevateEnhancedRatings).decorateComposeHero(values, size) },
+        { heroConfig.takeIf { metadata != null || plot != null } },
+        { response ->
+            try { metadata?.swapComposeHero(response, cachedHero(response)) ?: response }
+            catch (e: CancellationException) { throw e }
+            catch (_: Exception) { response }
+        },
+        { display, originalTitle ->
+            try { plot?.translateComposeHero(display, originalTitle) ?: display }
+            catch (e: CancellationException) { throw e }
+            catch (_: Exception) { display }
+        }
     )
     private val intrinsic = mapOf(
         "intrinsicRatio" to true, "intrinsicLandscapeOnly" to true,
@@ -72,19 +97,23 @@ internal class ElevateComposeHome(
             providerOrderSave = { providerOrder?.saveComposeOrder(it) },
             providerOrderActive = { providerOrder != null },
             heroRenderer = hero.renderer,
-            heroActive = { phoneLayout || ratings != null },
+            heroActive = { ratings != null || metadata != null || plot != null },
         )
 
     fun update(originalRatios: Boolean, liveAutoplay: Boolean,
-               providerOrder: SearchProviderOrderHook?, phoneLayout: Boolean,
-               ratings: ElevateEnhancedRatings?) {
+               providerOrder: SearchProviderOrderHook?, ratings: ElevateEnhancedRatings?,
+               metadata: ElevateMetadataSwap?, plot: ElevatePlotTranslationHook?,
+               heroConfig: List<Any?>) {
         if (this.originalRatios == originalRatios && this.liveAutoplay == liveAutoplay &&
-            this.providerOrder === providerOrder && this.phoneLayout == phoneLayout && this.ratings === ratings) return
+            this.providerOrder === providerOrder && this.ratings === ratings &&
+            this.metadata === metadata && this.plot === plot && this.heroConfig == heroConfig) return
         this.originalRatios = originalRatios
         this.liveAutoplay = liveAutoplay
         this.providerOrder = providerOrder
-        this.phoneLayout = phoneLayout
         this.ratings = ratings
+        this.metadata = metadata
+        this.plot = plot
+        this.heroConfig = heroConfig
         registration.refresh()
     }
 

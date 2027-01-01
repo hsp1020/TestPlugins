@@ -88,6 +88,24 @@ internal class ElevatePlotTranslationHook(
     private data class RangeKey(val url: String, val locale: String,
         val episodes: Set<EpisodeKey>)
 
+    /** Translate only the selected hero's final visible synopsis using the
+     * existing translator and context/cache, without publishing LiveData. */
+    @OptIn(kotlin.uuid.ExperimentalUuidApi::class)
+    suspend fun translateComposeHero(
+        item: com.lagradost.cloudstream4.compose.ImmutableSearchResponse,
+        originalTitle: String
+    ): com.lagradost.cloudstream4.compose.ImmutableSearchResponse {
+        if (!translates) return item
+        val target = translator.targetLanguage() ?: return item
+        val plot = item.plot?.takeIf(String::isNotBlank) ?: return item
+        val reference = if (translator.usesContext)
+            translationWorkTitles(item.name, item.syncData, item.url, listOf(originalTitle))
+                .takeIf { it.isNotEmpty() }?.let { TranslationContext(workTitles = it) }
+        else null
+        val translated = translator.translateMany(listOf(plot), target, TranslationType.MAIN_PLOT, reference)[plot]
+        return if (translated.isNullOrBlank() || translated == plot) item else item.copy(plot = translated)
+    }
+
     private fun formattedTitle(source: String, translated: String): String {
         val value = translated.html().toString().trim()
         return if (value == source.trim() || value.isBlank()) source else "$value ($source)"

@@ -724,24 +724,31 @@ internal class ElevateEnhancedRatings(
 
     /** Compose uses the immutable native hero, without recreating a provider response
      * or making a second metadata request. PMDB cache and in-flight requests are shared. */
-    suspend fun fetchComposeHero(item: com.lagradost.cloudstream4.compose.ImmutableSearchResponse): List<String> {
-        val movie = item.type in setOf(TvType.Movie, TvType.AnimeMovie) ||
+    suspend fun fetchComposeHero(item: com.lagradost.cloudstream4.compose.ImmutableSearchResponse,
+                                 original: LoadResponse?): List<String> {
+        val movie = (original?.type ?: item.type) in setOf(TvType.Movie, TvType.AnimeMovie) ||
             item.url.contains("/meta/movie/") ||
             runCatching { JSONObject(item.url).optString("type").equals("movie", true) }.getOrDefault(false)
-        val found = ElevateMediaIdentity.collect(extraSync = item.syncData, urls = listOf(item.url),
+        val found = ElevateMediaIdentity.collect(original, extraSync = item.syncData, urls = listOf(item.url),
             mediaTypeHint = item.type)
         val direct = when {
-            found.tmdb != null -> Key("tmdb", found.tmdb, movie)
-            found.imdb != null -> Key("imdb", found.imdb, movie)
+            found.tmdb != null -> Key("tmdb", found.tmdb, movie, exactWorkImdb = found.imdb?.takeUnless { movie })
+            found.imdb != null -> Key("imdb", found.imdb, movie, exactWorkImdb = found.imdb.takeUnless { movie })
             else -> null
         }
         // An immutable TvSeries cannot tell us if its anime IDs originated from
         // an AnimeLoadResponse wrapper. Do not authorize speculative anime IDs.
-        val verified = if (item.type == TvType.TvSeries)
+        val verified = if (original == null && item.type == TvType.TvSeries)
             found.copy(mal = null, anilist = null, kitsu = null) else found
         return try {
-            val target = direct ?: resolveOther(candidates(verified), movie) ?: return emptyList()
-            get(target)
+            val target = direct ?: resolveOther(candidates(verified), movie)
+            if (target == null) {
+                android.util.Log.i("ElevateAnimeTrace", "feature=HERO_RATINGS stage=NO_ID cached=${original != null}")
+                return emptyList()
+            }
+            get(target).also { values ->
+                android.util.Log.i("ElevateAnimeTrace", "feature=HERO_RATINGS stage=RESULT cached=${original != null} count=${values.size}")
+            }
         } catch (e: CancellationException) { throw e }
           catch (_: Exception) { emptyList() }
     }
