@@ -255,16 +255,8 @@ class SyncSettingsFragment : DialogFragment() {
 
         body.addView(settingRow(
             context,
-            "Create GitHub user backup",
-            "Save a dated restore point after verified synchronization"
-        ) {
-            confirmManualBackup()
-        })
-
-        body.addView(settingRow(
-            context,
             "Restore backups",
-            "Device originals, GitHub user backups and automatic history"
+            "Device originals and GitHub backup history"
         ) {
             showBackupHistory()
         })
@@ -447,73 +439,6 @@ class SyncSettingsFragment : DialogFragment() {
             ))
         }
         return field
-    }
-
-    private fun confirmManualBackup() {
-        val host = requireActivity()
-        val config = SyncConfiguration(host)
-        if (!config.active() || SyncAuthGuard.needsReauthentication(config) ||
-            LocalSyncJournal.pending(host) ||
-            config.preferences.getBoolean("github_recovery_in_progress", false)) {
-            AlertDialog.Builder(host).setTitle("GitHub account not ready")
-                .setMessage("Connect GitHub and complete any pending recovery before creating a user backup.")
-                .setPositiveButton("Close", null).show()
-            return
-        }
-        AlertDialog.Builder(host).setTitle("Create GitHub user backup?")
-            .setMessage("First synchronize and verify all changes, then save a permanent " +
-                "restore point in your private GitHub repository. This does not create " +
-                "a second copy of the data or replace existing backups.")
-            .setPositiveButton("Back up now") { _, _ ->
-                lifecycleScope.launch {
-                    val progress = showSyncProgress()
-                    try {
-                        val checkpoint = withContext(Dispatchers.IO) {
-                            val result = SyncCoordinator.synchronize(host.applicationContext, host)
-                            check(result.startsWith("Synced:")) {
-                                "Cannot create user backup: $result"
-                            }
-                            check(!SyncAuthGuard.needsReauthentication(config) &&
-                                !config.preferences.getBoolean("github_recovery_in_progress", false)) {
-                                "GitHub authorization or recovery is incomplete."
-                            }
-                            val store = GithubBackupStore(
-                                GithubOAuthSession.accessToken(config),
-                                config.preferences.getString("github_login", null)
-                                    ?: error("Missing GitHub account"),
-                                deviceName = config.deviceName, deviceId = config.deviceId,
-                                recoverUnauthorized = { rejected ->
-                                    GithubOAuthSession.recoverAfter401(config, rejected)
-                                })
-                            val snapshot = store.current(SyncCipher.saved(config))
-                                ?: error("No verified GitHub backup is available.")
-                            check(config.preferences.getString("github_base_revision", null)
-                                == snapshot.revision) {
-                                "GitHub changed during user backup. Sync again before retrying."
-                            }
-                            store.createManualBackup(snapshot)
-                        }
-                        progress.dialog.dismiss()
-                        AlertDialog.Builder(host).setTitle("GitHub user backup saved")
-                            .setMessage("Restore point: " + displayBackupTime(checkpoint.timestamp) +
-                                "\nRevision: " + checkpoint.id.take(12) +
-                                "\nNo existing backup was replaced.")
-                            .setPositiveButton("View backups") { _, _ -> showBackupHistory() }
-                            .setNegativeButton("Close", null).show()
-                    } catch (cancelled: CancellationException) {
-                        progress.dialog.dismiss()
-                        throw cancelled
-                    } catch (error: Exception) {
-                        progress.dialog.dismiss()
-
-                        AlertDialog.Builder(host).setTitle("GitHub user backup failed")
-                            .setMessage((error.message ?: error.javaClass.simpleName).take(300) +
-                                "\nNo user backup marker was created.")
-                            .setPositiveButton("Close", null).show()
-                    }
-                }
-            }
-            .setNegativeButton("Cancel", null).show()
     }
 
     private fun deviceRow(
@@ -724,6 +649,131 @@ class SyncSettingsFragment : DialogFragment() {
         }
     }
 
+    /** Rounded diagonal pushpin vector; no bitmap, emoji or platform button. */
+    private class BackupPinIcon(private val iconColor: Int, private val pinned: Boolean,
+                                private val iconSize: Int) : Drawable() {
+        private val pen = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = iconColor
+            strokeWidth = 1.65f
+            strokeCap = Paint.Cap.ROUND
+            strokeJoin = Paint.Join.ROUND
+        }
+        private val pin = Path().apply {
+            moveTo(7f, 3.6f)
+            lineTo(17f, 3.6f)
+            quadTo(18f, 3.6f, 18f, 4.6f)
+            lineTo(18f, 5.4f)
+            quadTo(18f, 6.4f, 17f, 6.4f)
+            lineTo(15.8f, 6.4f)
+            lineTo(15.8f, 11.5f)
+            lineTo(18.6f, 14.3f)
+            quadTo(19f, 14.7f, 19f, 15.2f)
+            lineTo(19f, 16f)
+            lineTo(5f, 16f)
+            lineTo(5f, 15.2f)
+            quadTo(5f, 14.7f, 5.4f, 14.3f)
+            lineTo(8.2f, 11.5f)
+            lineTo(8.2f, 6.4f)
+            lineTo(7f, 6.4f)
+            quadTo(6f, 6.4f, 6f, 5.4f)
+            lineTo(6f, 4.6f)
+            quadTo(6f, 3.6f, 7f, 3.6f)
+            close()
+        }
+        override fun draw(canvas: Canvas) {
+            if (bounds.isEmpty) return
+            val scale = minOf(bounds.width(), bounds.height()) / 24f
+            val saved = canvas.save()
+            canvas.translate(bounds.exactCenterX() - 12f * scale, bounds.exactCenterY() - 12f * scale)
+            canvas.scale(scale, scale)
+            canvas.rotate(45f, 12f, 12f)
+            pen.style = if (pinned) Paint.Style.FILL_AND_STROKE else Paint.Style.STROKE
+            canvas.drawPath(pin, pen)
+            pen.style = Paint.Style.STROKE
+            canvas.drawLine(12f, 16f, 12f, 22f, pen)
+            canvas.restoreToCount(saved)
+        }
+        override fun setAlpha(alpha: Int) { pen.alpha = alpha; invalidateSelf() }
+        override fun setColorFilter(colorFilter: ColorFilter?) {
+            pen.colorFilter = colorFilter; invalidateSelf()
+        }
+        @Suppress("DEPRECATION")
+        override fun getOpacity(): Int = PixelFormat.TRANSLUCENT
+        override fun getIntrinsicWidth(): Int = iconSize
+        override fun getIntrinsicHeight(): Int = iconSize
+    }
+
+    private fun backupHistoryRow(context: Context, row: GithubBackupStore.HistoryRow,
+                                 canChangePin: Boolean, pinsKnown: Boolean, restore: () -> Unit,
+                                 togglePin: () -> Unit): LinearLayout =
+        LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            val item = row.revision
+            val title = "GitHub revision · " + displayBackupTime(item.timestamp)
+            val subtitle = if (item.summary == "SyncCS user backup")
+                "Restore point · " + item.id.take(12) else item.summary.take(100)
+            addView(settingRow(context, title, subtitle) { restore() },
+                LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            // Do not draw an unpinned state when the server tag listing failed.
+            if (pinsKnown) {
+                val pin = ImageButton(context).apply {
+                    val ripple = TypedValue()
+                    if (context.theme.resolveAttribute(android.R.attr.selectableItemBackgroundBorderless,
+                            ripple, true) && ripple.resourceId != 0) {
+                        setBackgroundResource(ripple.resourceId)
+                    } else background = null
+                    setImageDrawable(BackupPinIcon(TextView(context).currentTextColor,
+                        row.pinned, dp(context, 24)))
+                    scaleType = android.widget.ImageView.ScaleType.CENTER
+                    contentDescription = (if (row.pinned) "Unpin" else "Pin") + " backup " + item.id.take(12)
+                    isEnabled = canChangePin
+                    isFocusable = canChangePin
+                    setOnClickListener { if (canChangePin) togglePin() }
+                    alpha = if (canChangePin) 1f else 0.45f
+                }
+                addView(pin, LinearLayout.LayoutParams(dp(context, 48), dp(context, 48))
+                    .apply { marginEnd = dp(context, 4) })
+            }
+        }
+
+    private fun confirmBackupPin(picker: AlertDialog, row: GithubBackupStore.HistoryRow,
+                                 expectedAccount: String, expectedDevice: String) {
+        val host = requireActivity()
+        val pinned = !row.pinned
+        fun change() {
+            picker.dismiss()
+            lifecycleScope.launch {
+                val progress = showSyncProgress()
+                try {
+                    withContext(Dispatchers.IO) {
+                        SyncCoordinator.setBackupPinned(host.applicationContext, row.revision.id,
+                            pinned, expectedAccount, expectedDevice)
+                    }
+                    progress.dialog.dismiss()
+                    if (isAdded) showBackupHistory()
+                } catch (cancelled: CancellationException) {
+                    progress.dialog.dismiss()
+                    throw cancelled
+                } catch (error: Exception) {
+                    progress.dialog.dismiss()
+                    if (isAdded) AlertDialog.Builder(host)
+                        .setTitle("Backup pin not confirmed")
+                        .setMessage(error.message.orEmpty().take(300))
+                        .setPositiveButton("Reload") { _, _ -> showBackupHistory() }
+                        .setNegativeButton("Close", null).show()
+                }
+            }
+        }
+        if (pinned) change()
+        else AlertDialog.Builder(host)
+            .setTitle("Unpin this backup?")
+            .setMessage("Remove its saved restore-point marker only. The GitHub commit and " +
+                "backup history are not deleted. Older revisions may no longer appear in this list.")
+            .setPositiveButton("Unpin") { _, _ -> change() }
+            .setNegativeButton("Cancel", null).show()
+    }
+
     private fun showBackupHistory() {
         val host = requireActivity()
         if (LocalSyncJournal.pending(host)) {
@@ -738,9 +788,11 @@ class SyncSettingsFragment : DialogFragment() {
             try {
                 val local = withContext(Dispatchers.IO) { LocalOriginalBackup.list(host) }
                 var historyError: String? = null
-                var userBackupError: String? = null
+                var pinError: String? = null
                 var remote = emptyList<GithubBackupStore.Revision>()
                 var manual = emptyList<GithubBackupStore.Revision>()
+                val expectedAccount = config.preferences.getString("github_account_id", null)
+                val expectedDevice = if (config.active()) config.deviceId else null
                 if (config.active()) {
                     withContext(Dispatchers.IO) {
                         try {
@@ -756,8 +808,7 @@ class SyncSettingsFragment : DialogFragment() {
                                 ?: error("No GitHub backup available.")
                             try {
                                 remote = store.history(current.branch, 30)
-                                    .filter { it.id != current.revision &&
-                                        it.summary.startsWith("SyncCS ") &&
+                                    .filter { it.summary.startsWith("SyncCS ") &&
                                         !it.summary.startsWith("SyncCS device registration") &&
                                         !it.summary.startsWith("SyncCS device disconnection") }
                             } catch (error: Exception) {
@@ -766,15 +817,17 @@ class SyncSettingsFragment : DialogFragment() {
                             try {
                                 manual = store.manualBackups()
                             } catch (error: Exception) {
-                                userBackupError = error.message ?: error.javaClass.simpleName
+                                pinError = error.message ?: error.javaClass.simpleName
                             }
                         } catch (error: Exception) {
                             historyError = error.message ?: error.javaClass.simpleName
-                            userBackupError = historyError
+                            pinError = historyError
                         }
                     }
                 }
                 progress.dialog.dismiss()
+                if (!isAdded || config.preferences.getString("github_account_id", null) != expectedAccount ||
+                    (expectedDevice != null && config.deviceId != expectedDevice)) return@launch
                 val body = column(host)
                 val picker = AlertDialog.Builder(host)
                     .setTitle("Choose backup to restore")
@@ -803,40 +856,30 @@ class SyncSettingsFragment : DialogFragment() {
                         })
                     }
                 }
-                heading("GITHUB USER BACKUPS")
-                when {
-                    !config.active() -> body.addView(secondary(host,
-                        "Connect GitHub to view saved user backups."))
-                    userBackupError != null -> body.addView(secondary(host,
-                        "GitHub user backups unavailable: " + userBackupError.take(160)))
-                    manual.isEmpty() -> body.addView(secondary(host,
-                        "No user backups saved yet. Use Create GitHub user backup."))
-                    else -> manual.forEach { revision ->
-                        body.addView(settingRow(host,
-                            "User backup · " + displayBackupTime(revision.timestamp),
-                            "Restore point · " + revision.id.take(12)
-                        ) {
-                            picker.dismiss()
-                            confirmGithubRestore(revision)
-                        })
-                    }
-                }
                 heading("GITHUB BACKUP HISTORY")
-                when {
-                    !config.active() -> body.addView(secondary(host,
-                        "Connect GitHub to browse recent automatic revisions."))
-                    historyError != null -> body.addView(secondary(host,
-                        "GitHub history unavailable: " + historyError.take(160)))
-                    remote.isEmpty() -> body.addView(secondary(host,
-                        "No earlier SyncCS revisions in the latest 30 commits."))
-                    else -> remote.forEach { revision ->
-                        body.addView(settingRow(host,
-                            "GitHub revision · " + displayBackupTime(revision.timestamp),
-                            revision.summary.take(100)
-                        ) {
-                            picker.dismiss()
-                            confirmGithubRestore(revision)
-                        })
+                if (!config.active()) {
+                    body.addView(secondary(host, "Connect GitHub to browse revisions."))
+                } else {
+                    historyError?.let { body.addView(secondary(host, "GitHub history unavailable: " + it.take(160))) }
+                    pinError?.let { body.addView(secondary(host, "Backup pins unavailable: " + it.take(160))) }
+                    val rows = mergeBackupHistory(remote, manual)
+                    if (rows.isEmpty() && historyError == null && pinError == null) {
+                        body.addView(secondary(host, "No SyncCS backup revisions in the latest 30 commits."))
+                    }
+                    val canChangePin = pinError == null && expectedAccount != null && expectedDevice != null &&
+                        !SyncAuthGuard.needsReauthentication(config) &&
+                        !config.preferences.getBoolean("github_recovery_in_progress", false)
+                    rows.forEach { row ->
+                        body.addView(backupHistoryRow(host, row, canChangePin, pinError == null, restore = {
+                            if (config.preferences.getString("github_account_id", null) == expectedAccount &&
+                                config.deviceId == expectedDevice) {
+                                picker.dismiss()
+                                confirmGithubRestore(row.revision)
+                            } else picker.dismiss()
+                        }, togglePin = {
+                            if (expectedAccount != null && expectedDevice != null)
+                                confirmBackupPin(picker, row, expectedAccount, expectedDevice)
+                        }))
                     }
                 }
                 picker.show()

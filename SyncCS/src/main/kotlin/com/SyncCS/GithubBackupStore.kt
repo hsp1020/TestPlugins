@@ -155,6 +155,7 @@ internal class GithubBackupStore(
                     }
                     throw ApiException(status, "GitHub API HTTP $status (stage=$stage)")
                 }
+                if (status == HttpURLConnection.HTTP_NO_CONTENT) return@authorized JSONObject()
                 val result = conn.inputStream.use { input ->
                     if (url.contains("/git/trees/") && url.contains("recursive=1"))
                         parseTree(input)
@@ -791,7 +792,12 @@ internal class GithubBackupStore(
     private val manualRefPrefix = "refs/tags/synccs/manual/"
     private val manualName = Regex("""\d{8}T\d{6}Z-[0-9a-f]{12}""")
 
-    internal fun parseManualBackups(rows: JSONArray): List<Revision> {
+    private data class ManualRef(val name: String, val revision: Revision)
+
+    internal fun parseManualBackups(rows: JSONArray): List<Revision> =
+        parseManualRefs(rows).map { it.revision }
+
+    private fun parseManualRefs(rows: JSONArray): List<ManualRef> {
         val formatter = java.text.SimpleDateFormat("yyyyMMdd'T'HHmmss'Z'", java.util.Locale.US)
             .apply {
                 timeZone = java.util.TimeZone.getTimeZone("UTC")
@@ -811,15 +817,19 @@ internal class GithubBackupStore(
             if (!id.matches(Regex("[0-9a-f]{40}"))) return@mapNotNull null
             val timestamp = runCatching { formatter.parse(name.substringBefore('-')) }.getOrNull()
                 ?: return@mapNotNull null
-            Revision(id, "SyncCS user backup", display.format(timestamp))
-        }.sortedByDescending { it.timestamp }
+            ManualRef(ref, Revision(id, "SyncCS user backup", display.format(timestamp)))
+        }.sortedByDescending { it.revision.timestamp }
     }
 
-    fun manualBackups(): List<Revision> = authorized { currentToken ->
-        val url = apiRoot + "/git/matching-refs/tags/synccs/manual/"
-        val conn = URL(url).openConnection() as HttpURLConnection
+    fun manualBackups(): List<Revision> = manualRefs().map { it.revision }
+
+    private fun manualRefs(): List<ManualRef> = authorized { currentToken ->
+        val path = "/git/matching-refs/tags/synccs/manual/"
+        transport?.let { return@authorized parseManualRefs(get(path).getJSONArray("refs")) }
+        val conn = URL(apiRoot + path).openConnection() as HttpURLConnection
         conn.connectTimeout = 12000
         conn.readTimeout = 25000
+        conn.instanceFollowRedirects = false
         conn.setRequestProperty("Authorization", "Bearer $currentToken")
         conn.setRequestProperty("Accept", "application/vnd.github+json")
         conn.setRequestProperty("User-Agent", "SyncCS-Backup")
@@ -827,35 +837,77 @@ internal class GithubBackupStore(
             val status = conn.responseCode
             if (status == 404) return@authorized emptyList()
             if (status != 200) {
-                throw ApiException(status, "Cannot load GitHub user backups (HTTP $status).")
+                throw ApiException(status, "Cannot load GitHub backup pins (HTTP $status).")
             }
-            parseManualBackups(JSONArray(String(conn.inputStream.use {
+            parseManualRefs(JSONArray(String(conn.inputStream.use {
                 it.readBytes()
             }, Charsets.UTF_8)))
         } finally { conn.disconnect() }
     }
 
-    fun createManualBackup(snapshot: Snapshot): Revision {
-        require(snapshot.revision.matches(Regex("[0-9a-f]{40}")))
-        check(revision(snapshot.branch) == snapshot.revision) {
-            "GitHub backup changed after syncing. Sync again before creating a user backup."
-        }
-        // The snapshot was obtained through current(), which checked the
-        // registry at this same, still-current revision.
+    /** A pin is only a lightweight tag to an existing encrypted snapshot.
+     * Never modify the backup branch, generation, data, or device registry. */
+    fun setBackupPinned(cipher: SyncCipher, targetRevision: String, pinned: Boolean,
+                        verifySession: () -> Unit) {
+        require(targetRevision.matches(Regex("[0-9a-f]{40}")))
+        verifySession()
+        val snapshot = current(cipher) ?: error("No verified GitHub backup is available.")
+        val branch = snapshot.branch
+        val head = snapshot.revision
         snapshot.devices.requireActive(deviceId)
-        val date = java.text.SimpleDateFormat("yyyyMMdd'T'HHmmss'Z'", java.util.Locale.US)
-            .apply { timeZone = java.util.TimeZone.getTimeZone("UTC") }
-            .format(java.util.Date())
-        val suffix = java.util.UUID.randomUUID().toString().replace("-", "").take(12)
-        val ref = manualRefPrefix + date + "-" + suffix
-        write("/git/refs", "POST", JSONObject()
-            .put("ref", ref).put("sha", snapshot.revision))
+        val matching = manualRefs().filter { it.revision.id == targetRevision }
+        if (pinned && matching.isNotEmpty() || !pinned && matching.isEmpty()) return
 
-        return Revision(snapshot.revision, "SyncCS user backup",
-            date.substring(0, 4) + "-" + date.substring(4, 6) + "-" + date.substring(6, 8) +
-                " " + date.substring(9, 11) + ":" + date.substring(11, 13) +
-                ":" + date.substring(13, 15) + " UTC")
+        if (pinned) {
+            // Verify that the target belongs to this backup history and has
+            // an authenticated snapshot manifest (including the current head).
+            if (targetRevision != head) {
+                val comparison = get("/compare/$targetRevision...$head?per_page=1")
+                check(comparison.optString("status") == "ahead" &&
+                    comparison.optJSONObject("merge_base_commit")?.optString("sha") == targetRevision) {
+                    "Selected backup is no longer in this GitHub history."
+                }
+            }
+            if (targetRevision != head) {
+                check(previous(targetRevision, branch, cipher) != null) {
+                    "Selected backup is incomplete."
+                }
+            }
+            val date = java.text.SimpleDateFormat("yyyyMMdd'T'HHmmss'Z'", java.util.Locale.US)
+                .apply { timeZone = java.util.TimeZone.getTimeZone("UTC") }
+                .format(java.util.Date())
+            val suffix = java.util.UUID.randomUUID().toString().replace("-", "").take(12)
+            verifySession()
+            check(revision(branch) == head) { "GitHub backup changed. Reload backup history and retry." }
+            verifySession()
+            write("/git/refs", "POST", JSONObject()
+                .put("ref", manualRefPrefix + date + "-" + suffix)
+                .put("sha", targetRevision))
+        } else {
+            // Older versions could create several manual tags for the same
+            // snapshot. Remove all and only validated matching pin references.
+            for (pin in matching) {
+                verifySession()
+                check(revision(branch) == head) { "GitHub backup changed. Reload backup history and retry." }
+                val path = pin.name.removePrefix("refs/")
+                try {
+                    val ref = get("/git/ref/$path")
+                    check(ref.optString("ref") == pin.name &&
+                        ref.optJSONObject("object")?.optString("type") == "commit" &&
+                        ref.optJSONObject("object")?.optString("sha") == targetRevision) {
+                        "Backup pin changed. Reload backup history and retry."
+                    }
+                    check(revision(branch) == head) { "GitHub backup changed. Reload backup history and retry." }
+                    verifySession()
+                    api(apiRoot + "/git/refs/$path", "DELETE")
+                } catch (error: ApiException) {
+                    if (error.code != 404) throw error
+                }
+            }
+        }
     }
+
+    data class HistoryRow(val revision: Revision, val pinned: Boolean)
 
     /** Read-only history for explicit user-directed rollback. */
     fun history(branch: String, limit: Int = 20): List<Revision> {
@@ -1117,6 +1169,17 @@ internal class GithubBackupStore(
         return next
     }
 
+}
+
+/** Pins may refer to snapshots older than the bounded recent history. */
+internal fun mergeBackupHistory(recent: List<GithubBackupStore.Revision>,
+                                pins: List<GithubBackupStore.Revision>): List<GithubBackupStore.HistoryRow> {
+    val recentById = recent.associateBy { it.id }
+    val pinnedIds = pins.mapTo(linkedSetOf()) { it.id }
+    return pins.distinctBy { it.id }.map { pin ->
+        GithubBackupStore.HistoryRow(recentById[pin.id] ?: pin, true)
+    } + recent.distinctBy { it.id }.filterNot { it.id in pinnedIds }
+        .map { GithubBackupStore.HistoryRow(it, false) }
 }
 
 internal object GithubDeviceCode {

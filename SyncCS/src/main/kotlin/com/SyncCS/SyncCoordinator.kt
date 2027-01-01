@@ -351,6 +351,43 @@ internal object SyncCoordinator {
         }
     }
 
+    /** Pin edits use the existing transaction lease; no sync or new data commit. */
+    suspend fun setBackupPinned(context: Context, revision: String, pinned: Boolean,
+                                expectedAccount: String, expectedDevice: String) = lock.withLock {
+        val lease = transactionLease(context)
+            ?: error("Another SyncCS instance is updating local data.")
+        try {
+            val config = SyncConfiguration(context)
+            fun verifySession() {
+                check(config.active() && config.deviceId == expectedDevice &&
+                    config.preferences.getString("github_account_id", null) == expectedAccount) {
+                    "Sync account changed. Reload backup history."
+                }
+                config.requireSyncDeviceActive()
+                check(!SyncAuthGuard.needsReauthentication(config) &&
+                    !LocalSyncJournal.pending(context) &&
+                    !config.preferences.getBoolean("github_recovery_in_progress", false)) {
+                    "Complete authorization or recovery before editing backup pins."
+                }
+            }
+            verifySession()
+            val login = config.preferences.getString("github_login", null)
+                ?: error("Missing GitHub login")
+            val token = GithubOAuthSession.accessToken(config)
+            val cipher = SyncCipher.saved(config)
+            verifySession()
+            val store = GithubBackupStore(token, login,
+                deviceName = config.deviceName, deviceId = expectedDevice,
+                recoverUnauthorized = { rejected ->
+                    verifySession()
+                    GithubOAuthSession.recoverAfter401(config, rejected)
+                })
+            store.setBackupPinned(cipher, revision, pinned, ::verifySession)
+        } finally {
+            lease.close()
+        }
+    }
+
     suspend fun restoreOriginal(context: Context, activity: Activity,
                                 entry: LocalOriginalBackup.Entry): String = lock.withLock {
         val lease = transactionLease(context)
