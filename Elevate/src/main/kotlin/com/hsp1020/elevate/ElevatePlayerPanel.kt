@@ -849,53 +849,69 @@ internal class ElevatePlayerPanel(
     }
 
     private fun configureNativeSync() {
-        val cueContainer = nativeSync.getChildAt(0)
-        val controls = nativeSync.getChildAt(1) as LinearLayout
-        val delay = controls.getChildAt(0) as LinearLayout
-        val actions = controls.getChildAt(1) as LinearLayout
-        val stepper = offsetInput.parent as LinearLayout
-        controls.removeAllViews()
-        nativeSync.removeAllViews()
-        nativeSync.orientation = LinearLayout.VERTICAL
-        // Controls wrap at the panel bottom; only the cue list grows.
-        nativeSync.addView(cueContainer, LinearLayout.LayoutParams(-1, 0, 1f))
-        nativeSync.addView(delay, LinearLayout.LayoutParams(-1, -2))
-        nativeSync.addView(actions, LinearLayout.LayoutParams(-1, -2))
-        syncList.setPadding(syncList.paddingLeft, 0, syncList.paddingRight, 0)
+        // Native landscape nests the controls in a wrapper; portrait (including
+        // a portrait PiP activity on a landscape tablet) has them at the root.
+        // Resolve the same native containers from their stable child IDs.
+        val cueContainer = syncList.parent as? ViewGroup
+        val delay = offsetHint.parent as? LinearLayout
+        val stepper = offsetInput.parent as? LinearLayout
+        val actions = nativeSync.findViewById<View>(R.id.reset_btt)?.parent as? LinearLayout
+        val controls = delay?.parent as? LinearLayout
+        val canReflow = cueContainer != null && delay != null && stepper != null && actions != null &&
+            cueContainer.parent === nativeSync && noCues.parent === cueContainer &&
+            stepper.parent === delay && actions !== delay &&
+            (controls === nativeSync && actions.parent === nativeSync ||
+                controls?.parent === nativeSync && actions.parent === controls)
+        if (canReflow && cueContainer != null && delay != null && actions != null && stepper != null) {
+            // Detach only the three known containers from their actual parents.
+            (cueContainer.parent as? ViewGroup)?.removeView(cueContainer)
+            (delay.parent as? ViewGroup)?.removeView(delay)
+            (actions.parent as? ViewGroup)?.removeView(actions)
+            if (controls !== nativeSync && controls?.childCount == 0) nativeSync.removeView(controls)
+            nativeSync.orientation = LinearLayout.VERTICAL
+            // Controls wrap at the panel bottom; only the cue list grows.
+            nativeSync.addView(cueContainer, LinearLayout.LayoutParams(-1, 0, 1f))
+            nativeSync.addView(delay, LinearLayout.LayoutParams(-1, -2))
+            nativeSync.addView(actions, LinearLayout.LayoutParams(-1, -2))
+            syncList.setPadding(syncList.paddingLeft, 0, syncList.paddingRight, 0)
 
-        // Drop the duplicate heading; the native, localized delay hint owns the row.
-        delay.removeViewAt(0)
-        offsetHint.layoutParams = LinearLayout.LayoutParams(-1, -2)
-        offsetHint.gravity = Gravity.CENTER
-        offsetHint.includeFontPadding = false
-        offsetHint.maxLines = 1
-        offsetHint.ellipsize = android.text.TextUtils.TruncateAt.END
-        stepper.layoutParams = LinearLayout.LayoutParams(-1, -2)
-        for (i in 0 until stepper.childCount) {
-            val child = stepper.getChildAt(i)
-            val height = child.layoutParams.height
-            child.layoutParams = LinearLayout.LayoutParams(0, height, if (child === offsetInput) 2f else 1f).apply {
-                gravity = Gravity.CENTER_VERTICAL
+            // Drop only the duplicate native heading, not the delay hint.
+            val title = ctx.getString(R.string.subtitle_offset_title)
+            (0 until delay.childCount).map { delay.getChildAt(it) }
+                .firstOrNull { it is TextView && it !== offsetHint && it.text.toString() == title }
+                ?.let(delay::removeView)
+            offsetHint.layoutParams = LinearLayout.LayoutParams(-1, -2)
+            offsetHint.gravity = Gravity.CENTER
+            offsetHint.includeFontPadding = false
+            offsetHint.maxLines = 1
+            offsetHint.ellipsize = android.text.TextUtils.TruncateAt.END
+            stepper.layoutParams = LinearLayout.LayoutParams(-1, -2)
+            for (i in 0 until stepper.childCount) {
+                val child = stepper.getChildAt(i)
+                val height = child.layoutParams.height
+                child.layoutParams = LinearLayout.LayoutParams(0, height, if (child === offsetInput) 2f else 1f).apply {
+                    gravity = Gravity.CENTER_VERTICAL
+                }
             }
-        }
-        offsetInput.includeFontPadding = false
-        for (i in 0 until actions.childCount) {
-            val button = actions.getChildAt(i) as? MaterialButton ?: continue
-            button.insetTop = 0
-            button.insetBottom = 0
-            button.includeFontPadding = false
-            button.layoutParams = LinearLayout.LayoutParams(0, -2, 1f).apply {
-                setMargins(dp(4), 0, dp(4), 0)
+            offsetInput.includeFontPadding = false
+            for (i in 0 until actions.childCount) {
+                val button = actions.getChildAt(i) as? MaterialButton ?: continue
+                button.insetTop = 0
+                button.insetBottom = 0
+                button.includeFontPadding = false
+                button.layoutParams = LinearLayout.LayoutParams(0, -2, 1f).apply {
+                    setMargins(dp(4), 0, dp(4), 0)
+                }
             }
-        }
-        fun matchTabTextSize(view: View) {
-            if (view is TextView) view.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-            if (view is ViewGroup && view !is RecyclerView) {
-                for (i in 0 until view.childCount) matchTabTextSize(view.getChildAt(i))
+            fun matchTabTextSize(view: View) {
+                if (view is TextView) view.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+                if (view is ViewGroup && view !is RecyclerView) {
+                    for (i in 0 until view.childCount) matchTabTextSize(view.getChildAt(i))
+                }
             }
+            matchTabTextSize(delay)
+            matchTabTextSize(actions)
         }
-        matchTabTextSize(delay)
-        matchTabTextSize(actions)
         syncList.addOnChildAttachStateChangeListener(object : RecyclerView.OnChildAttachStateChangeListener {
             override fun onChildViewAttachedToWindow(view: View) {
                 view.findViewById<TextView>(R.id.subtitle_text)
