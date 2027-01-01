@@ -1905,6 +1905,7 @@ internal class ElevateSubtitleController(
 
                 AnissiaTrace.track(sub.url)?.failure("PLAYER_OUTPUT_FAILED", e, "current=${current()}")
                 traceSubtitleReload("DECODE_FAILED", sub, "type=${e.javaClass.simpleName} current=${current()}")
+                val downloadError = ElevateSubtitleLoader.downloadFailure(e)
                 if (ElevateSubtitleCacheHook.isOnline(sub.url) && OnlineSubtitleResolver.isEpisodeMismatch(e)) {
                     val wasCurrent = current()
                     if (fragment === target && model === vm && vm.state.instance == instance &&
@@ -1921,7 +1922,7 @@ internal class ElevateSubtitleController(
                         if (wasCurrent) CommonActivity.showToast(target.activity, R.string.no_subtitles, android.widget.Toast.LENGTH_SHORT)
                     }
                     traceSubtitleReload("REJECTED_NO_RELOAD", sub, "reason=episode_mismatch current=$wasCurrent")
-                } else if (ElevateSubtitleLoader.downloadFailure(e) != null) {
+                } else if (downloadError != null) {
                     val wasCurrent = current()
                     if (wasCurrent) {
                         // A failed HTTP transfer cannot be repaired by recreating the video.
@@ -1932,7 +1933,11 @@ internal class ElevateSubtitleController(
                         runCatching { ElevateHostAccess.select(target, null, "subtitleDownloadFailure") }
                             .onFailure { android.util.Log.w("ElevateSubReload", "Failed subtitle selection clear failed", it) }
                         panelListener?.invoke(target, sub.url)
-                        CommonActivity.showToast(target.activity, R.string.no_subtitles, android.widget.Toast.LENGTH_SHORT)
+                        target.context?.let { context ->
+                            val localized = context.getString(R.string.download_failed)
+                            val message = downloadError.httpStatus?.let { "$it $localized" } ?: localized
+                            CommonActivity.showToast(message, android.widget.Toast.LENGTH_SHORT)
+                        }
                     }
                     traceSubtitleReload("REJECTED_NO_RELOAD", sub, "reason=download_failure current=$wasCurrent")
                 } else if (current()) {
