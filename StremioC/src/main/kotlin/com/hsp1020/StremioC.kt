@@ -6946,6 +6946,13 @@ open class StremioC(
     }.getOrDefault(emptyMap())
 
     private fun parseStreams(body: String, status: Int, route: String, addonUrl: String): StreamsResponse? {
+        if (status !in 200..299) {
+            // Error responses are not Stremio stream schemas. Keep diagnostics free of URLs and bodies.
+            runCatching {
+                android.util.Log.w("StremioC", "STREAM_HTTP_FAILURE route=$route addon=${streamDiagnosticAddonKey(addonUrl)} http=$status")
+            }
+            return null
+        }
         if (body.isBlank()) return null
         return try {
             parseJson<StreamsResponse>(body)
@@ -6956,6 +6963,10 @@ open class StremioC(
             throw error
         }
     }
+
+    private fun streamDiagnosticAddonKey(addonUrl: String): String =
+        MessageDigest.getInstance("SHA-256").digest(stremioManifestUrl(addonUrl).toByteArray(Charsets.UTF_8))
+            .take(6).joinToString("") { "%02x".format(it) }
 
     private fun logStreamSchemaFailure(body: String, status: Int, route: String, addonUrl: String, error: Exception) {
         val mapping = error as? JsonMappingException
@@ -6991,8 +7002,7 @@ open class StremioC(
         if (parameter != "-" && path.lastOrNull()?.fieldName != parameter)
             node = node?.get(parameter)
         val field = node?.nodeType?.name ?: "MISSING"
-        val addonKey = MessageDigest.getInstance("SHA-256").digest(stremioManifestUrl(addonUrl).toByteArray(Charsets.UTF_8))
-            .take(6).joinToString("") { "%02x".format(it) }
+        val addonKey = streamDiagnosticAddonKey(addonUrl)
         val stream = root?.get("streams")
         android.util.Log.w("StremioC",
             "STREAM_SCHEMA_FAILURE route=$route addon=$addonKey http=$status type=${error.javaClass.simpleName} " +

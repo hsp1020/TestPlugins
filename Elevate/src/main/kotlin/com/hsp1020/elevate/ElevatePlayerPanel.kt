@@ -1419,7 +1419,8 @@ internal class ElevatePlayerPanel(
             preferences.edit().putString(ctx.getString(R.string.subtitles_encoding_key), value).apply()
             updateForcedEncoding(ctx)
             updateEncodingLabel()
-            fragment.player.seekTime(-1)
+            if (ElevateSubtitleHook.active()?.encodingChanged(fragment) != true)
+                fragment.player.seekTime(-1)
         }
     }
 
@@ -1655,6 +1656,7 @@ internal class ElevatePlayerPanel(
         syncImportInstance()
         cancelImports()
         browsingSubtitleGroup = false
+        SubtitleLanguageNormalizer.saveExplicitSubtitleLanguage(fragment, vm.state.instance, sub)
         if (ElevateSubtitleHook.active()?.isOverlaySelection(fragment) == true &&
             sub?.url == fragment.player.getCurrentPreferredSubtitle()?.url) {
             pendingSubtitleUrl = null

@@ -56,6 +56,7 @@ import com.lagradost.cloudstream3.ui.player.SubtitleOrigin
 import com.lagradost.cloudstream3.ui.player.VideoLive
 import com.lagradost.cloudstream3.utils.SubtitleHelper
 import com.lagradost.cloudstream3.ui.settings.getCurrentLocale
+import com.lagradost.cloudstream3.CloudStreamApp.Companion.setKey
 import com.lagradost.cloudstream3.ui.subtitles.SubtitlesFragment.Companion.getAutoSelectLanguageTagIETF
 import com.lagradost.cloudstream3.ui.subtitles.SUBTITLE_AUTO_SELECT_KEY
 import com.lagradost.cloudstream3.utils.PREFERENCES_NAME
@@ -254,7 +255,7 @@ internal class SubtitleLanguageNormalizer(private val application: Application,
     // without modifying nameSuffix, which is part of the native track identity.
     companion object {
         // Main thread only. A choice with no subtitle means an explicit "Off".
-        internal class ManualChoice(val instance: Int, val subtitle: SubtitleData?, val saved: String?) {
+        internal class ManualChoice(val instance: Int, val subtitle: SubtitleData?, var saved: String?) {
             // A projected auto-selection must suppress host reloads without blocking a better late match.
             var automatic = false
         }
@@ -280,6 +281,32 @@ internal class SubtitleLanguageNormalizer(private val application: Application,
 
         internal fun preferredSubtitleLanguage(context: Context? = CloudStreamApp.context): String =
             savedSubtitleLanguage(context) ?: getAutoSelectLanguageTagIETF()
+
+        // Mirror only the preference write from GeneratorPlayer.setSubtitles(sub, true).
+        // The existing selection hook owns the runtime field and renderer; calling
+        // the stock method with true here would break its temporary manual guard.
+        // Imports and translations use the host's userInitiated=false semantics.
+        internal fun saveExplicitSubtitleLanguage(player: GeneratorPlayer, instance: Int, subtitle: SubtitleData?) {
+            runCatching {
+                val ctx = player.context ?: return
+                val language = if (subtitle == null) "" else subtitle.getIETF_tag() ?: return
+                val prefs = ctx.getSharedPreferences(PREFERENCES_NAME, Context.MODE_PRIVATE)
+                val canonical = org.json.JSONObject.quote(language)
+                // Even a tap on the already selected row is explicit. Repair a
+                // non-JSON value only on that user action, never on startup.
+                if (prefs.getString(SUBTITLE_AUTO_SELECT_KEY, null) != canonical) {
+                    setKey(SUBTITLE_AUTO_SELECT_KEY, language)
+                    // The native API catches write errors. Do not change the
+                    // guarded snapshot if the requested preference was not saved.
+                    if (prefs.getString(SUBTITLE_AUTO_SELECT_KEY, null) != canonical) return
+                }
+                // Update the value restored after the guard, not the guarded
+                // native runtime field; the current renderer remains unchanged.
+                manualChoice(player, instance)?.saved = language
+                if (lateGuard[player]?.first == instance)
+                    lateGuard[player] = instance to language
+            }.onFailure { android.util.Log.w("ElevateSubtitleMemory", "Subtitle language preference write failed", it) }
+        }
 
         private fun syncNativeSubtitleLanguage(player: GeneratorPlayer, instance: Int) {
             if (lateGuard.containsKey(player) || manualChoice(player,instance) != null) return
@@ -322,7 +349,10 @@ internal class SubtitleLanguageNormalizer(private val application: Application,
                 subtitle != null && ElevateSubtitleHook.active()?.isOverlaySelection(player) == true) return
             val field = ElevateHostAccess.autoLanguage
             val language = runCatching { field?.get(player) as? String }.getOrNull()
-            val saved = if (previous != null && language == "") previous.saved else language
+            // The persisted stock language may have changed while the old runtime
+            // value was temporarily suppressed (including an explicit Off).
+            val saved = savedSubtitleLanguage(player.context)
+                ?: if (previous != null && language == "") previous.saved else language
             manualChoices[player] = ManualChoice(instance, subtitle, saved)
             // CloudStream accepts ANY active track when this is null. Empty disables
             // language matching for this episode without writing the account preference.

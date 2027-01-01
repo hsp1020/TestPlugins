@@ -84,10 +84,20 @@ internal object ElevateSubtitleLoader {
         val analysisOnly: Boolean = false,
         // Full original script (not Media3's drawing-filtered display copy).
         // Used only by the existing native libass renderer, including retimed output.
-        val assScript: ByteArray? = null
+        val assScript: ByteArray? = null,
+        val encodingPolicy: String? = null
     ) {
         fun matchesDrawingPolicy() = !preserveAssLayout || drawingFixEnabled == AssDrawingFix.enabled
+        fun matchesEncodingPolicy() = encodingPolicy == null || encodingPolicy == currentEncodingPolicy()
+        fun matchesDecodingPolicy() = matchesDrawingPolicy() && matchesEncodingPolicy()
     }
+
+    // Same preference key and automatic (empty) value as the host CustomDecoder.
+    fun currentEncodingPolicy(): String = CloudStreamApp.context?.let { ctx ->
+        androidx.preference.PreferenceManager.getDefaultSharedPreferences(ctx)
+            .getString(ctx.getString(com.lagradost.cloudstream3.R.string.subtitles_encoding_key), null)
+            ?.takeUnless(String::isBlank)
+    }.orEmpty()
 
     data class Entry(val originalUrl: String, val headers: Map<String, String>, val embedded: Boolean,
                      val ttml: Boolean = false)
@@ -389,19 +399,21 @@ internal object ElevateSubtitleLoader {
         decoded.copy(sourceBytes = bytes.takeIf { it.size <= 1024 * 1024 }, sourceEntry = entry)
     }
 
-    suspend fun fromTranslation(fileUrl: String): Prepared = withContext(Dispatchers.IO) {
+    suspend fun fromTranslation(fileUrl: String, encodingSensitive: Boolean = true): Prepared = withContext(Dispatchers.IO) {
         val bytes = readBytes(fileUrl, emptyMap(), MAX_SUB_BYTES)
         val ttml = Uri.parse(fileUrl).lastPathSegment?.substringAfterLast('.')?.lowercase(Locale.ROOT) in
             setOf("ttml", "xml")
-        decode(bytes, ttmlHint = ttml).copy(sourceEntry = Entry(fileUrl, emptyMap(), false, ttml))
+        decode(bytes, ttmlHint = ttml, encodingSensitive = encodingSensitive)
+            .copy(sourceEntry = Entry(fileUrl, emptyMap(), false, ttml))
     }
 
-    suspend fun reparse(prepared: Prepared): Prepared? {
+    suspend fun reparse(prepared: Prepared, sourceReferer: String? = null): Prepared? {
         val entry = prepared.sourceEntry ?: return null
         // Preserve the original sourceBytes contract. A translated display file
         // must not become the original-language input of a later Gemini request.
-        val bytes = prepared.sourceBytes ?: readBytes(entry.originalUrl, entry.headers, MAX_SUB_BYTES)
-        return decode(bytes, entry.embedded, entry.ttml).copy(sourceBytes = prepared.sourceBytes, sourceEntry = entry)
+        val bytes = prepared.sourceBytes ?: readBytes(entry.originalUrl, entry.headers, MAX_SUB_BYTES, sourceReferer)
+        return decode(bytes, entry.embedded, entry.ttml, encodingSensitive = prepared.encodingPolicy != null)
+            .copy(sourceBytes = prepared.sourceBytes, sourceEntry = entry, analysisOnly = prepared.analysisOnly)
     }
 
     suspend fun preview(text: String): Prepared = withContext(Dispatchers.Default) {
@@ -431,7 +443,8 @@ internal object ElevateSubtitleLoader {
         else constructor.newInstance(format, null)
     }
 
-    private suspend fun decode(input: ByteArray, utf8: Boolean = false, ttmlHint: Boolean = false): Prepared = try {
+    private suspend fun decode(input: ByteArray, utf8: Boolean = false, ttmlHint: Boolean = false,
+                               encodingSensitive: Boolean = !utf8): Prepared = try {
         val bytes = if (ElevateSami.enabled) withContext(Dispatchers.Default) { ElevateSami.convert(input) ?: input } else input
         val preview = bytes.copyOfRange(0, minOf(bytes.size, 256)).toString(Charsets.UTF_8)
         check(!preview.contains("<html", true)) { "Unexpected HTML" }
@@ -439,15 +452,16 @@ internal object ElevateSubtitleLoader {
         val type = if (ttmlHint && detected == MimeTypes.APPLICATION_SUBRIP) MimeTypes.APPLICATION_TTML else detected
         val isAss = type == MimeTypes.TEXT_SSA
         val isTtml = type == MimeTypes.APPLICATION_TTML
-        val script = if (isAss && ElevateLibassOverlay.available()) withContext(Dispatchers.Default) {
-            if (utf8) bytes else CloudStreamApp.context?.let { context ->
-                runCatching { ElevateSubtitleTranslation.readSourceText(context, bytes, false)
-                    .toByteArray(Charsets.UTF_8).let { if (it.contentEquals(bytes)) bytes else it } }.getOrNull()
-            } ?: bytes
-        } else null
         var prepared: Prepared
         do {
             prepared = withContext(Dispatchers.Default) {
+                val encoding = if (encodingSensitive && !isTtml) currentEncodingPolicy() else null
+                val script = if (isAss && ElevateLibassOverlay.available()) {
+                    if (utf8) bytes else CloudStreamApp.context?.let { context ->
+                        runCatching { ElevateSubtitleTranslation.readSourceText(context, bytes, false)
+                            .toByteArray(Charsets.UTF_8).let { if (it.contentEquals(bytes)) bytes else it } }.getOrNull()
+                    } ?: bytes
+                } else null
                 val fix = AssDrawingFix.enabled
                 // TTML is XML: the host CustomDecoder rewrites the entire document
                 // for text case/caption settings, which can corrupt XML tags and
@@ -473,9 +487,10 @@ internal object ElevateSubtitleLoader {
                 val timeline = SubtitleTimeline(
                     cues.map { it.startTimeMs }.toLongArray(), cues.map { it.endTimeMs }.toLongArray()
                 )
-                Prepared(cues, timeline, isAss, mimeType = type, drawingFixEnabled = fix, assScript = script)
+                Prepared(cues, timeline, isAss, mimeType = type, drawingFixEnabled = fix,
+                    assScript = script, encodingPolicy = encoding)
             }
-        } while (!prepared.matchesDrawingPolicy())
+        } while (!prepared.matchesDecodingPolicy())
         check(prepared.cues.isNotEmpty()) { "No valid subtitle cues" }
         prepared
     } catch (e: LinkageError) {
