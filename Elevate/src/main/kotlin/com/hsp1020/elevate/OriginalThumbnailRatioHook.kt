@@ -30,8 +30,8 @@ import java.util.IdentityHashMap
 import kotlin.math.roundToInt
 
 /**
- * Honors original thumbnail proportions using the finished Coil result of the
- * already-bound poster. Does not fetch images or replace URLs.
+ * Chooses the native landscape card shape using the finished Coil result of
+ * the already-bound poster. Does not fetch images or replace URLs.
  */
 internal class OriginalThumbnailRatioHook(private val app: Application) :
     Application.ActivityLifecycleCallbacks {
@@ -333,8 +333,13 @@ internal class OriginalThumbnailRatioHook(private val app: Application) :
                         ?.minus(dp(4))?.takeIf { it > 0 }
                         ?: holder.width.takeIf { it > 0 } ?: return
                 }
-                val cardHeight = (cardWidth.toFloat() * height / width).roundToInt()
-                    .coerceAtLeast(1)
+                // Images determine orientation only. Use the native landscape card
+                // height (or the native grid proportion), never the source's raw ratio.
+                val cardHeight = when (role) {
+                    Role.SEARCH_ROW, Role.RESUME -> HomeChildItemAdapter.minPosterSize
+                        .takeIf { it > 0 } ?: dp(114)
+                    else -> (cardWidth / 1.8f).roundToInt().coerceAtLeast(1)
+                }
                 if (role == Role.GRID || adapter is SearchAdapter) {
                     card.layout.setCardWidth(cardWidth)
                     card.layout.setImageHeight(cardHeight)

@@ -20,7 +20,10 @@ internal class ElevateComposeHome(
     private var ratings: ElevateEnhancedRatings?,
 ) : Closeable {
     private val hero = ElevateComposeHero({ phoneLayout }, { ratings })
-    private val intrinsic = mapOf("intrinsicRatio" to true, "intrinsicLandscapeOnly" to true, "landscapeThreshold" to 1f)
+    private val intrinsic = mapOf(
+        "intrinsicRatio" to true, "intrinsicLandscapeOnly" to true,
+        "landscapeThreshold" to 1f, "intrinsicDisplayRatio" to false
+    )
     private val interceptRow = mapOf("interceptRow" to true)
 
     private val registration = ComposeHomeBridge.register(

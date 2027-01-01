@@ -166,6 +166,7 @@ internal class StremioComposeHome(
             val folder = tile.folder
             return mapOf(
                 "intrinsicRatio" to true,
+                "intrinsicDisplayRatio" to false,
                 "horizontal" to folder.shape.equals("landscape", true),
                 "landscapeThreshold" to 1.15f,
                 "hideTitle" to folder.hideTitle,
@@ -175,7 +176,7 @@ internal class StremioComposeHome(
         }
         if (response.posterUrl.isNullOrBlank() ||
             (response.apiName != "StremioC" && APIHolder.getApiFromNameNull(response.apiName) !is StremioC)) return null
-        return mapOf("intrinsicRatio" to true, "landscapeThreshold" to 1.15f)
+        return mapOf("intrinsicRatio" to true, "landscapeThreshold" to 1.15f, "intrinsicDisplayRatio" to false)
     }
 
     private fun placement(row: ImmutableHomePageList): Map<String, Any?>? {
