@@ -4,6 +4,9 @@
  */
 package com.hsp1020.homecompose
 
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.spring
+import androidx.compose.foundation.background
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
@@ -34,7 +37,9 @@ import androidx.compose.material3.ripple
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
@@ -46,6 +51,7 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.focusRestorer
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
@@ -61,6 +67,8 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.zIndex
 import androidx.compose.ui.window.DialogProperties
 import com.lagradost.cloudstream3.plugins.Plugin
 import com.lagradost.cloudstream3.plugins.PluginManager
@@ -174,9 +182,33 @@ internal fun BridgeProviderDialog(
                     val isSelected = selectedAPIName == api.name
                     val (backgroundFocusRequester, button1FocusRequester, button2FocusRequester) = remember { FocusRequester.createRefs() }
                     val interactionSource = remember { MutableInteractionSource() }
+                    var dragged by remember { mutableStateOf(false) }
+                    var dragOffset by remember { mutableFloatStateOf(0f) }
+                    // The lifted row follows the pointer directly. Once released,
+                    // settle its remaining displacement without changing its order.
+                    LaunchedEffect(dragged) {
+                        if (!dragged && dragOffset != 0f) {
+                            Animatable(dragOffset).animateTo(0f, spring(stiffness = 400f)) {
+                                dragOffset = value
+                            }
+                            dragOffset = 0f
+                        }
+                    }
+                    val lifted by remember { derivedStateOf { dragged || dragOffset != 0f } }
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier.fillMaxWidth().rounded()
+                        modifier = Modifier.fillMaxWidth()
+                            .animateItem(
+                                fadeInSpec = null,
+                                placementSpec = if (lifted) null else spring(
+                                    stiffness = 400f, visibilityThreshold = IntOffset(1, 1)
+                                ),
+                                fadeOutSpec = null
+                            )
+                            .zIndex(if (lifted) 1f else 0f)
+                            .graphicsLayer { translationY = dragOffset }
+                            .rounded()
+                            .then(if (lifted) Modifier.background(MaterialTheme.colorScheme.background) else Modifier)
                             .indication(interactionSource = interactionSource, indication = ripple())
                     ) {
                         val group = groupOf(rows, api.isPinned)
@@ -193,7 +225,6 @@ internal fun BridgeProviderDialog(
                                 .firstOrNull { it.key == api.uuid }?.size?.toFloat()
                                 ?.takeIf { it > 0f } ?: fallbackStep
                             val currentStep by rememberUpdatedState(rowStep)
-                            var dragged by remember { mutableStateOf(false) }
                             // Focusable stock-styled button, drag on touch and D-pad movement on TV.
                             FocusIconButton(
                                 transparent = true,
@@ -215,7 +246,7 @@ internal fun BridgeProviderDialog(
                                         var dragPosition = -1
                                         detectVerticalDragGestures(
                                             onDragStart = {
-                                                distance = 0f
+                                                distance = dragOffset
                                                 changed = false
                                                 dragPosition = currentPosition
                                                 dragged = true
@@ -241,6 +272,7 @@ internal fun BridgeProviderDialog(
                                                 changed = true
                                                 distance -= step * currentStep
                                             }
+                                            dragOffset = distance
                                         }
                                     }
                             ) {
