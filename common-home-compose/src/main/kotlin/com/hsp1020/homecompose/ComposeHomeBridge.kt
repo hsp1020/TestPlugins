@@ -203,6 +203,13 @@ typealias HomeRowInterceptor = (SearchResponseAction, ImmutableHomePageList?) ->
 typealias HomeStateInterceptor = (HomeAction, HomeState) -> Boolean
 typealias HomeExtraRows = (HomeState) -> List<ImmutableHomePageList>
 
+// The host ComposableLambda implements multiple FunctionN interfaces, so Kotlin
+// TypeIntrinsics reports its first arity (2) even when Function5 is implemented.
+// Check the exact lowered interface without a second Kotlin function-arity cast.
+@Suppress("UNCHECKED_CAST")
+private fun <T> hostCallback(value: Any?, signature: Class<*>): T? =
+    if (signature.isInstance(value)) value as T else null
+
 /** All values crossing independent plugin classloaders are host/JDK/Kotlin types. */
 private class Registry(val raw: Raw) {
     @Suppress("UNCHECKED_CAST")
@@ -229,7 +236,9 @@ private class Registry(val raw: Raw) {
     @Suppress("UNCHECKED_CAST")
     fun heroRenderer(): HomeHeroRenderer? = participants.values.toList().firstNotNullOfOrNull { p ->
         val active = p["heroActive"] as? Function0<*> ?: return@firstNotNullOfOrNull null
-        if (runCatching { active.invoke() == true }.getOrDefault(false)) p["heroRenderer"] as? HomeHeroRenderer else null
+        if (runCatching { active.invoke() == true }.getOrDefault(false))
+            hostCallback<HomeHeroRenderer>(p["heroRenderer"], Function5::class.java)
+        else null
     }
     @Suppress("UNCHECKED_CAST")
     private fun providerParticipant(names: List<String>): Raw? = participants.values.toList().firstOrNull { p ->
@@ -413,8 +422,6 @@ object ComposeHomeBridge {
                 return false
             }
         }
-        Log.d("ComposeHomeBridge", "Registered home participant $owner, renderer=${registry.owner}" +
-            if (heroRenderer == null) "" else " heroActive=${runCatching { heroActive() }.getOrDefault(false)} heroResolved=${registry.heroRenderer() != null}")
         return true
     }
 
@@ -746,19 +753,12 @@ private fun BridgeCard(
         val useBridge = remember(state.rows, state.continueWatching[state.accountIndex], state.activeApi, state.selectAPIDialog, revision) {
             registry.requiresHome(state, revision)
         }
-        // Resolve the participant callback from the observable shared revision.
-        // A LazyColumn item reading only the mutable registry can retain its old
-        // native lambda even after a later extension registers an enhanced hero.
-        val hero = remember(registry, revision) { registry.heroRenderer() }
-        androidx.compose.runtime.LaunchedEffect(hero, useBridge) {
-            Log.d("ComposeHomeBridge", "HERO_ROUTE connected=${hero != null} bridge=$useBridge renderer=${registry.owner}")
-        }
         val holder = rememberSaveableStateHolder()
-        if (useBridge) holder.SaveableStateProvider("hsp-bridge") { BridgeContent(state, onAction, registry, revision, hero) }
+        if (useBridge) holder.SaveableStateProvider("hsp-bridge") { BridgeContent(state, onAction, registry, revision) }
         else holder.SaveableStateProvider("native-home") { HomeScreen.Content(state, onAction) }
     }
     @Composable
-    private fun BridgeContent(state: HomeState, onAction: (HomeAction) -> Unit, registry: Registry, revision: Int, hero: HomeHeroRenderer?) {
+    private fun BridgeContent(state: HomeState, onAction: (HomeAction) -> Unit, registry: Registry, revision: Int) {
         val downloadsId = hostResource("navigation_downloads", "id")
 
         val fabExpanded = remember { mutableStateOf(true) }
@@ -881,6 +881,7 @@ private fun BridgeCard(
                                 if (state.isLoading) {
                                     PhoneHeroLoading()
                                 } else {
+                                    val hero = registry.heroRenderer()
                                     if (hero != null) key(hero) { hero(state.hero, onAction, true) }
                                     else PhoneHeroRow(row = state.hero, onAction = onAction)
                                 }
@@ -888,6 +889,7 @@ private fun BridgeCard(
                                 if (state.isLoading) {
                                     TvHeroLoading()
                                 } else {
+                                    val hero = registry.heroRenderer()
                                     if (hero != null) key(hero) { hero(state.hero, onAction, false) }
                                     else TvHeroRow(row = state.hero, onAction = onAction)
                                 }

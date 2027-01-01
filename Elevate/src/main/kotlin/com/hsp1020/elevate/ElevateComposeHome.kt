@@ -115,7 +115,6 @@ internal class ElevateComposeHome(
         if (this.originalRatios == originalRatios && this.liveAutoplay == liveAutoplay &&
             this.providerOrder === providerOrder && this.ratings === ratings &&
             this.metadata === metadata && this.plot === plot && this.heroConfig == heroConfig) return
-        val heroChanged = this.ratings !== ratings || this.metadata !== metadata || this.plot !== plot || this.heroConfig != heroConfig
         this.originalRatios = originalRatios
         this.liveAutoplay = liveAutoplay
         this.providerOrder = providerOrder
@@ -123,7 +122,6 @@ internal class ElevateComposeHome(
         this.metadata = metadata
         this.plot = plot
         this.heroConfig = heroConfig
-        if (heroChanged) hero.refresh()
         registration.refresh()
     }
 
