@@ -129,8 +129,20 @@ internal object ElevateSubtitleLoader {
     private val cacheControl = CacheControl.Builder().noCache().noStore().build()
     private const val MAX_SUB_BYTES = 4 * 1024 * 1024
     private class HttpFailure(val status: Int) : IOException("HTTP $status")
+    // Mark failures of the HTTP transport, never exceptions from subtitle parsing/rendering.
+    internal open class DownloadFailure(cause: IOException) : IOException(cause.message, cause)
     // Only an initial request failure, never a failed Referer retry or decode.
-    internal class InitialDownloadFailure(cause: IOException) : IOException(cause.message, cause)
+    internal class InitialDownloadFailure(cause: IOException) : DownloadFailure(cause)
+
+    internal fun downloadFailure(error: Throwable): DownloadFailure? =
+        generateSequence(error) { it.cause?.takeUnless { cause -> cause === it } }
+            .take(16).filterIsInstance<DownloadFailure>().firstOrNull()
+
+    private fun failureDetail(error: IOException): String =
+        if (error is HttpFailure) "status=${error.status}" else "type=${error.javaClass.simpleName}"
+    private fun retryTrace(id: String, stage: String, detail: String) {
+        android.util.Log.i("ElevateSubReferer", "$stage track=$id $detail")
+    }
     private fun retryEnabled() = CloudStreamApp.context?.let {
         ElevateFeaturePrefs.enabled(it, ElevateFeature.SUBTITLE_RETRY)
     } == true
@@ -241,6 +253,7 @@ internal object ElevateSubtitleLoader {
     private suspend fun <T> fetchWithReferers(request: Request,
         referers: List<String>, afterForbidden: Boolean, download: suspend (Request) -> T,
         length: (T) -> Long): T {
+        val id = SubtitleDiagnostics.key(request.url.toString())
         var failure: IOException = HttpFailure(403)
         if (!afterForbidden) {
             try {
@@ -251,31 +264,43 @@ internal object ElevateSubtitleLoader {
                     download(request)
                 }
             } catch (e: HttpFailure) {
-                if (e.status != 403) throw if (referers.isNotEmpty()) InitialDownloadFailure(e) else e
+                currentCoroutineContext().ensureActive()
+                retryTrace(id, "INITIAL_HTTP", failureDetail(e))
+                if (e.status != 403) throw if (referers.isNotEmpty()) InitialDownloadFailure(e) else DownloadFailure(e)
                 failure = e
             } catch (e: IOException) {
-                throw if (referers.isNotEmpty()) InitialDownloadFailure(e) else e
+                currentCoroutineContext().ensureActive()
+                retryTrace(id, "INITIAL_FAILED", failureDetail(e))
+                throw if (referers.isNotEmpty()) InitialDownloadFailure(e) else DownloadFailure(e)
             }
+        } else {
+            retryTrace(id, "NATIVE_HTTP", "status=403")
         }
-        if (!retryEnabled()) throw failure
-        val id = SubtitleDiagnostics.key(request.url.toString())
+        if (!retryEnabled() || referers.isEmpty()) {
+            retryTrace(id, "SKIPPED", "reason=${if (!retryEnabled()) "disabled" else "no_candidates"}")
+            throw DownloadFailure(failure)
+        }
 
         for ((index, referer) in referers.withIndex()) {
             currentCoroutineContext().ensureActive()
-            if (!retryEnabled()) break
+            if (!retryEnabled()) {
+                retryTrace(id, "SKIPPED", "reason=disabled")
+                break
+            }
             val started = android.os.SystemClock.elapsedRealtime()
-            val host = referer.toHttpUrlOrNull()?.host
+            retryTrace(id, "ATTEMPT", "attempt=${index + 1}/${referers.size}")
             try {
                 val bytes = download(request.newBuilder().header("Referer", referer).build())
-
+                retryTrace(id, "SUCCESS", "attempt=${index + 1} bytes=${length(bytes)} elapsedMs=${android.os.SystemClock.elapsedRealtime() - started}")
                 return bytes
             } catch (e: IOException) {
                 currentCoroutineContext().ensureActive()
                 failure = e
-                Unit
+                retryTrace(id, "FAILED", "attempt=${index + 1} ${failureDetail(e)} elapsedMs=${android.os.SystemClock.elapsedRealtime() - started}")
             }
         }
-        throw failure
+        retryTrace(id, "EXHAUSTED", failureDetail(failure))
+        throw DownloadFailure(failure)
     }
 
     private suspend fun fetchBytes(client: OkHttpClient, request: Request, max: Int, trace: AnissiaTrace?): ByteArray =

@@ -1022,6 +1022,7 @@ internal class ElevateSubtitleController(
         val source = ElevateHostAccess.currentLink(target)
         val page = sourcePageReferer(target)
         nativeRetryAttempt = sub.url
+        traceSubtitleReload("NATIVE_REFERER_403", sub)
         val shared = autoDownload?.takeIf { attemptedUrl == sub.url && autoJob?.isActive == true }
         if (shared == null) resetAlignment()
         else Unit
@@ -1063,6 +1064,7 @@ internal class ElevateSubtitleController(
                 if (lateSelectionJob === coroutineContext[Job]) {
                     lateSelectionJob = null
                     if (current()) {
+                        traceSubtitleReload("NATIVE_REFERER_RESULT", sub, "recovered=$recovered")
                         if (recovered && autoEnabled) alignSelected(target)
                         else if (!recovered && autoEnabled) attemptedUrl = sub.url
                         panelListener?.invoke(target, sub.url)
@@ -1864,6 +1866,20 @@ internal class ElevateSubtitleController(
                         if (wasCurrent) CommonActivity.showToast(target.activity, R.string.no_subtitles, android.widget.Toast.LENGTH_SHORT)
                     }
                     traceSubtitleReload("REJECTED_NO_RELOAD", sub, "reason=episode_mismatch current=$wasCurrent")
+                } else if (ElevateSubtitleLoader.downloadFailure(e) != null) {
+                    val wasCurrent = current()
+                    if (wasCurrent) {
+                        // A failed HTTP transfer cannot be repaired by recreating the video.
+                        // Clear only the failed selection; keep its list entry available for retry.
+                        releaseOverlaySelection(clearNative = true)
+                        if (lateSelectionJob === coroutineContext[Job]) lateSelectionJob = null
+                        onManualSubtitle(target, instance, null)
+                        runCatching { ElevateHostAccess.select(target, null, "subtitleDownloadFailure") }
+                            .onFailure { android.util.Log.w("ElevateSubReload", "Failed subtitle selection clear failed", it) }
+                        panelListener?.invoke(target, sub.url)
+                        CommonActivity.showToast(target.activity, R.string.no_subtitles, android.widget.Toast.LENGTH_SHORT)
+                    }
+                    traceSubtitleReload("REJECTED_NO_RELOAD", sub, "reason=download_failure current=$wasCurrent")
                 } else if (current()) {
                     traceSubtitleReload("FALLBACK", sub, "reason=decode_exception")
                     releaseOverlaySelection()

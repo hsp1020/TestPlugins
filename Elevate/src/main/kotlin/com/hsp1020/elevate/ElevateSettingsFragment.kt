@@ -107,8 +107,8 @@ internal enum class ElevateFeature(
         "Automatically add available Korean anime subtitles to the player. Use the Anissia menu for manual downloads."),
     SUBTITLE_TRANSLATION("Playback & Subtitles", "Subtitle Translation",
         "Translate external and embedded text subtitles into the app language."),
-    AUTOMATIC_SUBTITLE_SYNC("Playback & Subtitles", "Subtitle Sync Enhanced",
-        "Remember manual subtitle timing and automatically align external subtitles using indexed MKV subtitle tracks."),
+    SUBTITLE_SYNC_ENHANCED("Playback & Subtitles", "Subtitle Sync Enhanced",
+        "Remember manual subtitle timing, automatically align external subtitles using indexed MKV subtitle tracks, and restore missing subtitle sync lists."),
     EMBEDDED_SUBTITLES("Playback & Subtitles", "Embedded Subtitle Management",
         "Extract, cache and reuse embedded subtitles across video sources for the same episode."),
     SUBTITLE_LANGUAGE_NAMES("Playback & Subtitles", "Subtitle Language Names",
@@ -137,12 +137,14 @@ internal enum class ElevateFeature(
         "Help prevent network connection leaks."),
     NATIVE_LISTENER_CLEANUP("Stability & Repairs", "List Scroll Listener Cleanup",
         "Prevent scrolling issues caused by duplicate listeners."),
-    SUBTITLE_SYNC_REPAIR("Stability & Repairs", "Subtitle Sync List Recovery",
-        "Restore missing subtitle sync lists."),
     ASS_DRAWING_FIX("Stability & Repairs", "ASS/SSA Fix",
         "Fix ASS/SSA drawing artifacts and use the selected subtitle font when libass needs a fallback."),
     SRT_LAYOUT_FIX("Stability & Repairs", "SRT Layout Fix",
-        "Preserve spacing and blank lines used to position SRT subtitles. Reopen the video after changing this setting.")
+        "Preserve spacing and blank lines used to position SRT subtitles. Reopen the video after changing this setting.");
+
+    // Keep the existing persisted key; no migration or duplicate preferences.
+    val preferenceKey: String
+        get() = if (this == SUBTITLE_SYNC_ENHANCED) "AUTOMATIC_SUBTITLE_SYNC" else name
 }
 
 internal object ElevateFeaturePrefs {
@@ -163,7 +165,7 @@ internal object ElevateFeaturePrefs {
     fun defaultEnabled(@Suppress("UNUSED_PARAMETER") feature: ElevateFeature): Boolean = false
     fun enabled(context: Context, feature: ElevateFeature): Boolean {
         val preferences = context.getSharedPreferences(FILE, Context.MODE_PRIVATE)
-        return preferences.getBoolean(feature.name, defaultEnabled(feature))
+        return preferences.getBoolean(feature.preferenceKey, defaultEnabled(feature))
     }
 }
 
@@ -888,7 +890,7 @@ class ElevateSettingsFragment(private val host: FragmentActivity,
                     metadataControls?.visibility = if (isChecked) View.VISIBLE else View.GONE
                     translationControls?.visibility = if (isChecked) View.VISIBLE else View.GONE
                     setOnCheckedChangeListener { _, checked ->
-                        preferences.edit().putBoolean(feature.name, checked).apply()
+                        preferences.edit().putBoolean(feature.preferenceKey, checked).apply()
                         posterControls?.visibility =
                             if (checked) android.view.View.VISIBLE else android.view.View.GONE
                         skipControls?.visibility =

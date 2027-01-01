@@ -93,7 +93,7 @@ class ElevatePlugin : Plugin() {
     private var downloadMetadataCapture: ElevateDownloadMetadataCapture? = null
     private var embeddedSubtitles: EmbeddedSubtitleController? = null
     private var subtitleLanguageNormalizer: SubtitleLanguageNormalizer? = null
-    private var subtitleSyncRepair: SubtitleSyncCueRepair? = null
+    private var subtitleSyncListRecovery: SubtitleSyncCueRepair? = null
     private var assDrawingFix: AssDrawingFix? = null
     private var artworkHook: ElevateArtworkHook? = null
     private var libraryPosters: LibraryPosterHook? = null
@@ -165,7 +165,7 @@ class ElevatePlugin : Plugin() {
                         ElevateFeaturePrefs.GPT_API_KEY -> TranslationEngine.GptApi
                         else -> null
                     }
-                    if (ElevateFeature.entries.any { it.name == key } ||
+                    if (ElevateFeature.entries.any { it.preferenceKey == key } ||
                         ElevateFeaturePrefs.isSubtitleKey(key) ||
                         key == ElevateFeaturePrefs.METADATA_SWAP_PROVIDER ||
                         key == ElevateFeaturePrefs.METADATA_SWAP_ADDON_URL ||
@@ -217,7 +217,7 @@ class ElevatePlugin : Plugin() {
     }
 
     private fun enabled(feature: ElevateFeature): Boolean =
-        featurePrefs?.getBoolean(feature.name, ElevateFeaturePrefs.defaultEnabled(feature))
+        featurePrefs?.getBoolean(feature.preferenceKey, ElevateFeaturePrefs.defaultEnabled(feature))
             ?: ElevateFeaturePrefs.defaultEnabled(feature)
 
     private fun playerPresentation(response: LoadResponse) = metadataSwap?.playerPresentation(response)
@@ -293,7 +293,7 @@ class ElevatePlugin : Plugin() {
         // Alignment/retry alone do not change stock selection policy.
         val panel = enabled(ElevateFeature.PLAYER_PANEL)
         if (!panel && subtitleHook != null) ElevateSubtitleCacheHook.pruneLocalPack(application, include = false)
-        if (panel || manageEmbedded || enabled(ElevateFeature.AUTOMATIC_SUBTITLE_SYNC) ||
+        if (panel || manageEmbedded || enabled(ElevateFeature.SUBTITLE_SYNC_ENHANCED) ||
             enabled(ElevateFeature.SUBTITLE_RETRY) || enabled(ElevateFeature.ANISSIA_SUBTITLES) ||
             enabled(ElevateFeature.ONLINE_SUBTITLES_ENHANCED) ||
             ElevateSubtitleTranslation.translationEnabled(application)) {
@@ -307,7 +307,7 @@ class ElevatePlugin : Plugin() {
                 subtitleHook = hook
                 hook.start()
             }
-            hook.enableAlignment(enabled(ElevateFeature.AUTOMATIC_SUBTITLE_SYNC))
+            hook.enableAlignment(enabled(ElevateFeature.SUBTITLE_SYNC_ENHANCED))
             hook.enableRefererRetry(enabled(ElevateFeature.SUBTITLE_RETRY))
         } else {
             subtitleHook?.stop()
@@ -441,13 +441,13 @@ class ElevatePlugin : Plugin() {
             assDrawingFix = null
         }
         if (drawingWasEnabled != AssDrawingFix.enabled) subtitleHook?.drawingFixChanged()
-        if (enabled(ElevateFeature.SUBTITLE_SYNC_REPAIR)) {
-            if (subtitleSyncRepair == null) {
-                subtitleSyncRepair = SubtitleSyncCueRepair(application).also { it.start() }
+        if (enabled(ElevateFeature.SUBTITLE_SYNC_ENHANCED)) {
+            if (subtitleSyncListRecovery == null) {
+                subtitleSyncListRecovery = SubtitleSyncCueRepair(application).also { it.start() }
             }
         } else {
-            subtitleSyncRepair?.stop()
-            subtitleSyncRepair = null
+            subtitleSyncListRecovery?.stop()
+            subtitleSyncListRecovery = null
         }
         if (enabled(ElevateFeature.METADATA_SWAP)) {
             if (metadataSwap == null) {
@@ -707,8 +707,8 @@ class ElevatePlugin : Plugin() {
         embeddedSubtitles = null
         subtitleLanguageNormalizer?.stop()
         subtitleLanguageNormalizer = null
-        subtitleSyncRepair?.stop()
-        subtitleSyncRepair = null
+        subtitleSyncListRecovery?.stop()
+        subtitleSyncListRecovery = null
         assDrawingFix?.stop()
         assDrawingFix = null
         artworkHook?.stop()
