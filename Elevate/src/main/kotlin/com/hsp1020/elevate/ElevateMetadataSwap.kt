@@ -1,5 +1,6 @@
 package com.hsp1020.elevate
 
+import com.hsp1020.homecompose.hero.HeroPresentation
 import android.app.Activity
 import android.app.Application
 import android.content.Context
@@ -362,19 +363,33 @@ internal class ElevateMetadataSwap(
         return from(region) ?: from("US")
     }
 
+    private data class HeroSwapConfig(val provider: String, val manifest: String, val policy: String?)
+
+    @OptIn(kotlin.uuid.ExperimentalUuidApi::class)
+    private fun heroSwapConfig(item: com.lagradost.cloudstream4.compose.ImmutableSearchResponse,
+                               original: LoadResponse?): HeroSwapConfig? {
+        if (!prefs.getBoolean(ElevateFeature.METADATA_SWAP.name, false)) return null
+        val policy = original?.syncData?.get("metadata_swap_allowed") ?: item.syncData["metadata_swap_allowed"]
+        if (policy == "false") return null
+        val provider = prefs.getString(ElevateFeaturePrefs.METADATA_SWAP_PROVIDER, "TMDB") ?: return null
+        val manifest = prefs.getString(ElevateFeaturePrefs.METADATA_SWAP_ADDON_URL, "").orEmpty()
+        if (provider !in setOf("TMDB", "AIO") || (provider == "AIO" && manifest.isBlank())) return null
+        return HeroSwapConfig(provider, manifest, policy)
+    }
+
+    @OptIn(kotlin.uuid.ExperimentalUuidApi::class)
+    fun shouldSwapComposeHero(item: com.lagradost.cloudstream4.compose.ImmutableSearchResponse,
+                              original: LoadResponse?): Boolean = heroSwapConfig(item, original) != null
+
     /** Work-level hero presentation only. Reuse the same ID resolver, addon/TMDB
      * caches and metadata parser; no episode, actor or trailer playback work. */
     @OptIn(kotlin.uuid.ExperimentalUuidApi::class)
     suspend fun swapComposeHero(
         item: com.lagradost.cloudstream4.compose.ImmutableSearchResponse,
         original: LoadResponse?
-    ): com.lagradost.cloudstream4.compose.ImmutableSearchResponse {
-        if (!prefs.getBoolean(ElevateFeature.METADATA_SWAP.name, false)) return item
-        val policy = original?.syncData?.get("metadata_swap_allowed") ?: item.syncData["metadata_swap_allowed"]
-        if (policy == "false") return item
-        val provider = prefs.getString(ElevateFeaturePrefs.METADATA_SWAP_PROVIDER, "TMDB")
-        val manifest = prefs.getString(ElevateFeaturePrefs.METADATA_SWAP_ADDON_URL, "").orEmpty()
-        if (provider !in setOf("TMDB", "AIO") || (provider == "AIO" && manifest.isBlank())) return item
+    ): HeroPresentation {
+        val fallback = HeroPresentation(item, item.syncData["logo_foreign_language"] == "true", false)
+        val (provider, manifest, policy) = heroSwapConfig(item, original) ?: return fallback
         val movie = (original?.type ?: item.type) in setOf(TvType.Movie, TvType.AnimeMovie) ||
             item.url.contains("/meta/movie/") ||
             runCatching { JSONObject(item.url).optString("type") == "movie" }.getOrDefault(false)
@@ -402,23 +417,24 @@ internal class ElevateMetadataSwap(
                 if (provider == "AIO") addon?.withFallback(tmdb) else tmdb
             }
         } catch (e: CancellationException) { throw e }
-          catch (_: Exception) { null } ?: return item
+          catch (_: Exception) { null } ?: return fallback
 
         // Artwork and its request headers are a unit; never forward origin headers
         // to the metadata provider's artwork. Keep the old art if none was supplied.
         val art = listOf(result.poster, result.background, result.logo).any { !it.isNullOrBlank() }
-        return item.copy(
+        val display = item.copy(
             name = result.title ?: item.name,
             plot = result.overview?.takeIf(String::isNotBlank) ?: item.plot,
             posterUrl = if (art) result.poster else item.posterUrl,
             backgroundPosterUrl = if (art) result.background else item.backgroundPosterUrl,
-            logoUrl = if (art) result.logo?.takeUnless { result.logoForeign } else item.logoUrl,
+            logoUrl = if (art) result.logo else item.logoUrl,
             posterHeaders = if (art) kotlinx.collections.immutable.persistentMapOf() else item.posterHeaders,
             tags = if (result.genres.isNotEmpty()) result.genres.toPersistentList() else item.tags,
             year = result.year?.toIntOrNull() ?: item.year,
             score = result.rating?.let { Score.from10(it) } ?: item.score,
             contentRating = result.certification ?: item.contentRating
         )
+        return HeroPresentation(display, if (art) result.logoForeign else fallback.foreignLogo, false)
     }
 
     private suspend fun metadataFromTmdb(

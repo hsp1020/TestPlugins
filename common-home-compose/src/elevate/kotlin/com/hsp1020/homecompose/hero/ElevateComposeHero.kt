@@ -32,7 +32,6 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.BiasAlignment
@@ -87,6 +86,16 @@ import androidx.compose.ui.viewinterop.AndroidView
 import com.lagradost.cloudstream3.ui.home.HomeScreen
 import android.widget.TextView
 
+/** Display-only metadata; never write these flags into tracker/provider sync IDs. */
+@OptIn(kotlin.uuid.ExperimentalUuidApi::class)
+data class HeroPresentation(
+    val response: ImmutableSearchResponse,
+    val foreignLogo: Boolean,
+    val pending: Boolean
+) {
+    fun showTitle(hasLogo: Boolean): Boolean = !pending && (!hasLogo || foreignLogo)
+}
+
 /** Scoped hero rendering adapted from CloudStream HomeScreen, pinned f2ffe6a21b62d1e79ae0db31db7fe5cfa4eef57c.
  * Native pager, loading, selection, click actions and TV focus paths retained. */
 @OptIn(kotlin.uuid.ExperimentalUuidApi::class, androidx.compose.foundation.ExperimentalFoundationApi::class)
@@ -95,7 +104,8 @@ class ElevateComposeHero(
     private val fetchRatings: suspend (Any, ImmutableSearchResponse) -> List<String>,
     private val decorateRatings: (Any, List<String>, Float) -> CharSequence,
     private val presentationKey: () -> Any?,
-    private val fetchMetadata: suspend (ImmutableSearchResponse) -> ImmutableSearchResponse,
+    private val shouldSwap: (ImmutableSearchResponse) -> Boolean,
+    private val fetchMetadata: suspend (ImmutableSearchResponse) -> HeroPresentation,
     private val translatePlot: suspend (ImmutableSearchResponse, String) -> ImmutableSearchResponse
 ) {
     private val renderCallback: HomeHeroRenderer = { row, onAction, phone -> render(row, onAction, phone) }
@@ -118,15 +128,23 @@ class ElevateComposeHero(
         return values
     }
 
-    @Composable private fun rememberPresentation(hero: ImmutableHero?): ImmutableSearchResponse? {
+    private fun provisional(hero: ImmutableHero): HeroPresentation = HeroPresentation(
+        hero.response,
+        hero.response.syncData["logo_foreign_language"] == "true",
+        hero.error == null && shouldSwap(hero.response)
+    )
+
+    @Composable private fun rememberPresentation(hero: ImmutableHero?): HeroPresentation? {
         val original = hero?.response ?: return null
-        val owner = presentationKey() ?: return original
-        if (!hero.hasLoaded || hero.error != null) return original
+        val initial = provisional(hero)
+        val owner = presentationKey() ?: return initial
+        if (!hero.hasLoaded || hero.error != null) return initial
         val display by key(owner, original) {
-            produceState(original) {
+            produceState(initial) {
                 val display = fetchMetadata(original)
+                // Publish the complete swap before optional plot translation.
                 value = display
-                value = translatePlot(display, original.name)
+                value = display.copy(response = translatePlot(display.response, original.name))
             }
         }
         return display
@@ -184,7 +202,9 @@ class ElevateComposeHero(
                 ) { page ->
                     val uuid = row.sorted.getOrNull(page) ?: return@HorizontalPager
                     val hero = row[uuid] ?: return@HorizontalPager
-                    val display = selectedDisplay?.takeIf { it.uuid == hero.response.uuid } ?: hero.response
+                    val presentation = selectedDisplay?.takeIf { it.response.uuid == hero.response.uuid } ?: provisional(hero)
+                    val display = presentation.response
+                    val loading = hero.isLoading || presentation.pending
                     val interactionSource = remember { MutableInteractionSource() }
                     val isHorizontal =
                         LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
@@ -192,7 +212,7 @@ class ElevateComposeHero(
                         val errorPainter = ColorPainter(Color.Transparent)
                         AsyncImage(
                             model = when {
-                                hero.isLoading -> {
+                                loading -> {
                                     null
                                 }
 
@@ -203,7 +223,8 @@ class ElevateComposeHero(
                             },
                             error = errorPainter,
                             fallback = errorPainter,
-                            contentDescription = display.name,
+                            contentDescription = if (loading) null else display.name,
+                            alpha = if (presentation.pending) 0f else 1f,
                             contentScale = ContentScale.Crop,
                             clipToBounds = true,
                             alignment = Alignment.TopCenter,
@@ -216,7 +237,7 @@ class ElevateComposeHero(
                                  * MaterialTheme.colorScheme.background here */
                                 .background(grayColor)
                                 .let { modifier ->
-                                    if (hero.isLoading) {
+                                    if (loading) {
                                         modifier.gradientEffect(shimmerColor)
                                     } else {
                                         modifier
@@ -289,44 +310,27 @@ class ElevateComposeHero(
                                 )
                                 .fillMaxWidth()
                         ) {
-                            var imageVisible by rememberSaveable(uuid.toString()) { mutableStateOf(true) }
-                            val request = display.logoImageRequest()
-                            if (!hero.isLoading && request != null) {
-                                AsyncImage(
-                                    model = request,
-                                    alpha = if (imageVisible) {
-                                        1.0f
-                                    } else {
-                                        0.0f
-                                    },
-                                    contentDescription = null,
-                                    onError = {
-                                        imageVisible = false
-                                    },
-                                    onLoading = {
-                                        imageVisible = true
-                                    },
-                                    onSuccess = {
-                                        imageVisible = true
-                                    },
-                                    modifier = Modifier.height(100.dp).widthIn(min = 100.dp, max = 200.dp),
-                                    contentScale = ContentScale.Fit
-                                )
-                            }
-                            if ((!imageVisible || request == null) && !hero.isLoading) {
-                                Text(
-                                    text = display.name,
-                                    /** Hardcode the color as we always want white on black
-                                     * no matter the theme */
-                                    color = whiteColor,
-                                    style = MaterialTheme.typography.titleLargeEmphasized,
-                                    textAlign =
-                                        if (isHorizontal) {
-                                            TextAlign.Start
-                                        } else {
-                                            TextAlign.Center
-                                        },
-                                )
+                            val request = if (loading) null else display.logoImageRequest()
+                            var imageVisible by remember(uuid, display.logoUrl, display.posterHeaders) { mutableStateOf(true) }
+                            Column(horizontalAlignment = if (isHorizontal) Alignment.Start else Alignment.CenterHorizontally) {
+                                if (request != null && imageVisible) {
+                                    AsyncImage(
+                                        model = request,
+                                        contentDescription = null,
+                                        onError = { imageVisible = false },
+                                        onSuccess = { imageVisible = true },
+                                        modifier = Modifier.height(100.dp).widthIn(min = 100.dp, max = 200.dp),
+                                        contentScale = ContentScale.Fit
+                                    )
+                                }
+                                if (!loading && presentation.showTitle(request != null && imageVisible)) {
+                                    Text(
+                                        text = display.name,
+                                        color = whiteColor,
+                                        style = MaterialTheme.typography.titleLargeEmphasized,
+                                        textAlign = if (isHorizontal) TextAlign.Start else TextAlign.Center,
+                                    )
+                                }
                             }
                         }
                     }
@@ -338,9 +342,12 @@ class ElevateComposeHero(
 
             val uuid = row.sorted.getOrNull(pagerState.currentPage) ?: return@Column
             val hero = row[uuid] ?: return@Column
-            val display = selectedDisplay?.takeIf { it.uuid == hero.response.uuid } ?: hero.response
+            val presentation = selectedDisplay?.takeIf { it.response.uuid == hero.response.uuid } ?: provisional(hero)
+            val display = presentation.response
+            val loading = hero.isLoading || presentation.pending
 
-            if (hero.isLoading) {
+            val ratingValues = rememberRatings(hero)
+            if (loading) {
                 Column(
                     modifier = Modifier.padding(horizontal = MaterialTheme.padding.medium),
                     verticalArrangement = Arrangement.spacedBy(MaterialTheme.padding.small),
@@ -352,7 +359,6 @@ class ElevateComposeHero(
                     LoadingLine(0.4f)
                 }
             } else {
-                val ratingValues = rememberRatings(hero)
                 FlowRow(
                     itemVerticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(
@@ -465,7 +471,7 @@ class ElevateComposeHero(
             }
         }
 
-        val imageVisible = remember(row.sorted) { mutableStateMapOf<Uuid, Boolean>() }
+        val imageVisible = remember(row.sorted) { mutableStateMapOf<Pair<Uuid, String?>, Boolean>() }
         Column(
             verticalArrangement = Arrangement.spacedBy(MaterialTheme.padding.extraSmall),
             modifier = Modifier.padding(
@@ -495,12 +501,14 @@ class ElevateComposeHero(
                 ) { page ->
                     val uuid = row.sorted.getOrNull(page) ?: return@HorizontalPager
                     val hero = row[uuid] ?: return@HorizontalPager
-                    val display = selectedDisplay?.takeIf { it.uuid == hero.response.uuid } ?: hero.response
+                    val presentation = selectedDisplay?.takeIf { it.response.uuid == hero.response.uuid } ?: provisional(hero)
+                    val display = presentation.response
+                    val loading = hero.isLoading || presentation.pending
                     val interactionSource = remember { MutableInteractionSource() }
 
                     Box(contentAlignment = Alignment.BottomStart) {
                         AsyncImage(
-                            model = if (hero.isLoading) {
+                            model = if (loading) {
                                 null
                             } else {
                                 display.backgroundImageRequest()
@@ -510,7 +518,8 @@ class ElevateComposeHero(
                              * Error is not desirable as it acts as transparent
                              * error = painterResource(R.drawable.poster),
                              * */
-                            contentDescription = display.name,
+                            contentDescription = if (loading) null else display.name,
+                            alpha = if (presentation.pending) 0f else 1f,
                             contentScale = ContentScale.Crop,
                             clipToBounds = true,
                             alignment = BiasAlignment(0f, -0.5f),
@@ -530,7 +539,7 @@ class ElevateComposeHero(
                                     }
                                 }
                                 .let { modifier ->
-                                    if (hero.isLoading) {
+                                    if (loading) {
                                         modifier.loading()
                                     } else {
                                         modifier
@@ -558,32 +567,32 @@ class ElevateComposeHero(
                                 )
                                 .fillMaxWidth()
                         ) {
-                            // var imageVisible by rememberSaveable(uuid.toString()) { mutableStateOf(true) }
-                            val model = if (hero.isLoading) {
+                            val logoKey = uuid to display.logoUrl
+                            val model = if (loading) {
                                 null
                             } else {
                                 display.logoImageRequest()
                             }
 
                             if (model == null) {
-                                imageVisible[hero.response.uuid] = false
+                                imageVisible[logoKey] = false
                             } else {
                                 AsyncImage(
                                     model = model,
-                                    alpha = if (imageVisible[hero.response.uuid] == true) {
+                                    alpha = if (imageVisible[logoKey] == true) {
                                         1.0f
                                     } else {
                                         0.0f
                                     },
                                     contentDescription = null,
                                     onError = {
-                                        imageVisible[hero.response.uuid] = false
+                                        imageVisible[logoKey] = false
                                     },
                                     onLoading = {
-                                        imageVisible[hero.response.uuid] = true
+                                        imageVisible[logoKey] = true
                                     },
                                     onSuccess = {
-                                        imageVisible[hero.response.uuid] = true
+                                        imageVisible[logoKey] = true
                                     },
                                     modifier = Modifier
                                         .height(100.dp)
@@ -601,9 +610,12 @@ class ElevateComposeHero(
 
             val uuid = row.sorted.getOrNull(pagerState.currentPage) ?: return@Column
             val hero = row[uuid] ?: return@Column
-            val display = selectedDisplay?.takeIf { it.uuid == hero.response.uuid } ?: hero.response
+            val presentation = selectedDisplay?.takeIf { it.response.uuid == hero.response.uuid } ?: provisional(hero)
+            val display = presentation.response
+            val loading = hero.isLoading || presentation.pending
 
-            if (imageVisible[hero.response.uuid] != true && !hero.isLoading) {
+            val logoKey = uuid to display.logoUrl
+            if (!loading && presentation.showTitle(imageVisible[logoKey] == true)) {
                 Text(text = display.name, style = MaterialTheme.typography.titleLarge)
             }
 
@@ -612,14 +624,14 @@ class ElevateComposeHero(
                 return@Column
             }
 
-            if (hero.isLoading) {
+            val ratingValues = rememberRatings(hero)
+            if (loading) {
                 Spacer(modifier = Modifier.height(MaterialTheme.padding.extraSmall))
                 LoadingLine(0.4f)
                 LoadingLine()
                 LoadingLine()
                 LoadingLine(0.7f)
             } else {
-                val ratingValues = rememberRatings(hero)
                 FlowRow(
                     itemVerticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(MaterialTheme.padding.small),

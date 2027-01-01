@@ -3,6 +3,7 @@ package com.hsp1020.elevate
 import android.app.Application
 import com.hsp1020.homecompose.ComposeHomeBridge
 import com.hsp1020.homecompose.hero.ElevateComposeHero
+import com.hsp1020.homecompose.hero.HeroPresentation
 import com.lagradost.cloudstream3.APIHolder.getApiFromNameNull
 import com.lagradost.cloudstream3.TvType
 import com.lagradost.cloudstream3.LoadResponse
@@ -47,10 +48,12 @@ internal class ElevateComposeHome(
         { owner, response -> (owner as ElevateEnhancedRatings).fetchComposeHero(response, cachedHero(response)) },
         { owner, values, size -> (owner as ElevateEnhancedRatings).decorateComposeHero(values, size) },
         { heroConfig.takeIf { metadata != null || plot != null } },
+        { response -> runCatching { metadata?.shouldSwapComposeHero(response, cachedHero(response)) == true }.getOrDefault(false) },
         { response ->
-            try { metadata?.swapComposeHero(response, cachedHero(response)) ?: response }
+            val fallback = HeroPresentation(response, response.syncData["logo_foreign_language"] == "true", false)
+            try { metadata?.swapComposeHero(response, cachedHero(response)) ?: fallback }
             catch (e: CancellationException) { throw e }
-            catch (_: Exception) { response }
+            catch (_: Exception) { fallback }
         },
         { display, originalTitle ->
             try { plot?.translateComposeHero(display, originalTitle) ?: display }
