@@ -751,6 +751,25 @@ class SyncSettingsFragment : DialogFragment() {
         override fun getIntrinsicHeight(): Int = iconSize
     }
 
+    /** Same 48dp pin target, with an on-demand native themed progress ring.
+     * No separate animation, timer or loading request; detach stops the drawable. */
+    private class BackupPinControl(context: Context, val button: ImageButton,
+                                   private val ringSize: Int) : FrameLayout(context) {
+        init {
+            addView(button, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+        }
+
+        fun showLoading() {
+            if (childCount != 1) return
+            addView(ProgressBar(context).apply {
+                isIndeterminate = true
+                isClickable = false
+                isFocusable = false
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            }, LayoutParams(ringSize, ringSize, Gravity.CENTER))
+        }
+    }
+
     private fun backupHistoryRow(context: Context, row: GithubBackupStore.HistoryRow,
                                  canChangePin: Boolean, pinsKnown: Boolean, restore: () -> Unit,
                                  togglePin: () -> Unit): LinearLayout =
@@ -780,8 +799,9 @@ class SyncSettingsFragment : DialogFragment() {
                     setOnClickListener { if (canChangePin) togglePin() }
                     alpha = if (canChangePin) 1f else 0.45f
                 }
-                addView(pin, LinearLayout.LayoutParams(dp(context, 48), dp(context, 48))
-                    .apply { marginEnd = dp(context, 4) })
+                addView(BackupPinControl(context, pin, dp(context, 40)),
+                    LinearLayout.LayoutParams(dp(context, 48), dp(context, 48))
+                        .apply { marginEnd = dp(context, 4) })
             }
         }
 
@@ -898,6 +918,7 @@ class SyncSettingsFragment : DialogFragment() {
                         }
                         var firstPin: ImageButton? = null
                         var focusPin: ImageButton? = null
+                        val pinControls = linkedMapOf<String, BackupPinControl>()
                         rows.forEach { row ->
                             val rowView = backupHistoryRow(host, row, canChangePins(), pinsKnown, restore = {
                                 if (!pinBusy) {
@@ -915,12 +936,12 @@ class SyncSettingsFragment : DialogFragment() {
                                     var restorePinFocus = false
                                     // Prevent a second touch/DPAD activation while this
                                     // ref mutation is pending. The dialog stays open.
-                                    for (i in 0 until rowsBody.childCount) {
-                                        val view = rowsBody.getChildAt(i) as? LinearLayout ?: continue
-                                        val pin = view.getChildAt(1) as? ImageButton ?: continue
-                                        if (pin.hasFocus()) restorePinFocus = true
-                                        pin.isEnabled = false
-                                        pin.alpha = 0.45f
+                                    for ((revision, control) in pinControls) {
+                                        if (control.button.hasFocus()) restorePinFocus = true
+                                        control.button.isEnabled = false
+                                        // Keep every original pin visible at its normal opacity;
+                                        // only the revision being changed displays a ring.
+                                        if (revision == row.revision.id) control.showLoading()
                                     }
                                     lifecycleScope.launch {
                                         var failure: String? = null
@@ -959,9 +980,13 @@ class SyncSettingsFragment : DialogFragment() {
                                 }
                             })
                             rowsBody.addView(rowView)
-                            val pin = rowView.getChildAt(1) as? ImageButton
-                            if (firstPin == null) firstPin = pin
-                            if (row.revision.id == focusId) focusPin = pin
+                            val control = rowView.getChildAt(1) as? BackupPinControl
+                            if (control != null) {
+                                pinControls[row.revision.id] = control
+                                val pin = control.button
+                                if (firstPin == null) firstPin = pin
+                                if (row.revision.id == focusId) focusPin = pin
+                            }
                         }
                         // Keyboard/TV focus follows the same revision when it moves.
                         if (focusId != null) (focusPin ?: firstPin)?.requestFocus()
