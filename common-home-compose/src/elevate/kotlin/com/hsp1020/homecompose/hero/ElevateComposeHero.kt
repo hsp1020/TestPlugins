@@ -30,6 +30,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -100,8 +101,16 @@ class ElevateComposeHero(
 ) {
     private val renderCallback: HomeHeroRenderer = { row, onAction, phone -> render(row, onAction, phone) }
     val renderer: Any get() = renderCallback
+    private var revision by mutableIntStateOf(0)
+    fun refresh() { revision++ }
     @Composable fun render(row: SearchableData<Uuid, ImmutableHero>, onAction: (HomeAction) -> Unit, phone: Boolean) {
-        val active = enhancedRatings() != null || presentationKey() != null
+        val settingsRevision = revision
+        val ratingsActive = enhancedRatings() != null
+        val presentationActive = presentationKey() != null
+        val active = ratingsActive || presentationActive
+        LaunchedEffect(settingsRevision) {
+            android.util.Log.d("ElevateAnimeTrace", "feature=HERO_RENDER ratings=$ratingsActive presentation=$presentationActive")
+        }
         if (phone && active) PhoneHeroRow(row, onAction)
         else if (!phone && active) TvHeroRow(row, onAction)
         else if (phone) HomeScreen.PhoneHeroRow(row, onAction)
@@ -112,7 +121,7 @@ class ElevateComposeHero(
         val owner = enhancedRatings() ?: return emptyList()
         if (!hero.hasLoaded || hero.error != null) return emptyList()
         val response = hero.response
-        val values by key(owner, response.apiName, response.url, response.syncData, response.type) {
+        val values by key(revision, owner, response.apiName, response.url, response.syncData, response.type) {
             produceState<List<String>>(emptyList()) { value = fetchRatings(owner, response) }
         }
         return values
@@ -122,11 +131,14 @@ class ElevateComposeHero(
         val original = hero?.response ?: return null
         val owner = presentationKey() ?: return original
         if (!hero.hasLoaded || hero.error != null) return original
-        val display by key(owner, original) {
+        val display by key(revision, owner, original) {
             produceState(original) {
                 val display = fetchMetadata(original)
+                android.util.Log.d("ElevateAnimeTrace", "feature=HERO_PRESENTATION stage=METADATA changed=${display != original}")
                 value = display
-                value = translatePlot(display, original.name)
+                val translated = translatePlot(display, original.name)
+                android.util.Log.d("ElevateAnimeTrace", "feature=HERO_PRESENTATION stage=PLOT changed=${translated.plot != display.plot}")
+                value = translated
             }
         }
         return display

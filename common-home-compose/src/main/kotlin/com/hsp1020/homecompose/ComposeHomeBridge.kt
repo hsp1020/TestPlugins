@@ -23,6 +23,7 @@ import androidx.compose.ui.graphics.painter.BitmapPainter
 import java.io.Closeable
 import java.util.WeakHashMap
 import java.util.concurrent.atomic.AtomicBoolean
+import com.lagradost.cloudstream3.CommonActivity
 import com.lagradost.cloudstream3.ui.home.AndroidRepository
 import com.lagradost.cloudstream3.ui.home.HomeScreen
 import com.lagradost.cloudstream4.compose.CloudStreamThemeAppSettings
@@ -214,6 +215,8 @@ private class Registry(val raw: Raw) {
         set(value) { if (value == null) raw.remove("state") else raw["state"] = value }
     val size get() = participants.size
     val owner get() = raw["owner"] as? String
+    fun contains(owner: String) = owner in participants
+    fun owns(owner: String, registration: Any) = participants[owner]?.get("registration") === registration
     fun register(owner: String, data: Raw) { participants[owner] = data; bump() }
     fun remove(owner: String) { participants.remove(owner); bump() }
     fun render(owner: String): Boolean {
@@ -369,13 +372,18 @@ object ComposeHomeBridge {
         providerOrderSave: HomeProviderSave = {},
         providerOrderActive: () -> Boolean = { false },
         heroRenderer: Any? = null, // Opaque lowered Compose callback across extension class loaders.
-        heroActive: () -> Boolean = { false }
+        heroActive: () -> Boolean = { false },
+        registration: Any = Any()
     ): Boolean {
         val view = root(fragment) ?: return false
         if (!abiCompatible(view)) return false
         val registry = Registry.from(view, true) ?: return false
-        val first = registry.size == 0
+        // The same owner can be reloaded by a different extension classloader.
+        // Replacing its content must never reuse the previous composition slots.
+        if (registry.owns(owner, registration)) return true
+        val mustRender = registry.size == 0 || registry.owner == owner
         registry.register(owner, linkedMapOf<String, Any>(
+            "registration" to registration,
             "presentation" to presentation,
             "intercept" to intercept,
             "rows" to rows,
@@ -388,12 +396,13 @@ object ComposeHomeBridge {
             "providerOrderActive" to providerOrderActive,
             "heroActive" to heroActive,
             "render" to {
+                view.disposeComposition()
                 view.setContent {
                     CloudStreamThemeAppSettings { BridgeRoot(registry) }
                 }
             }
         ).apply { if (heroRenderer != null) put("heroRenderer", heroRenderer) })
-        if (first) {
+        if (mustRender) {
             try { registry.render(owner) }
             catch (failure: Throwable) {
                 if (failure !is Exception && failure !is LinkageError) throw failure
@@ -404,6 +413,7 @@ object ComposeHomeBridge {
                 return false
             }
         }
+        Log.d("ComposeHomeBridge", "Registered home participant $owner, renderer=${registry.owner}")
         return true
     }
 
@@ -411,9 +421,10 @@ object ComposeHomeBridge {
 
     fun refresh(fragment: Fragment) { root(fragment)?.let { Registry.from(it, false)?.bump() } }
 
-    fun uninstall(fragment: Fragment, owner: String) {
+    fun uninstall(fragment: Fragment, owner: String, registration: Any) {
         val view = root(fragment) ?: return
         val registry = Registry.from(view, false) ?: return
+        if (!registry.owns(owner, registration)) return
         val wasOwner = registry.owner == owner
         registry.remove(owner)
         if (registry.size == 0) {
@@ -431,6 +442,7 @@ object ComposeHomeBridge {
     }
 
     private fun restore(view: ComposeView) {
+        view.disposeComposition()
         view.setContent { CloudStreamThemeAppSettings { HomeScreen.Content() } }
     }
 
@@ -457,12 +469,13 @@ object ComposeHomeBridge {
         heroActive: () -> Boolean = { false }
     ): Registration {
         val closed = AtomicBoolean(false)
+        val registration = Any()
         val managers = WeakHashMap<FragmentActivity, FragmentManager.FragmentLifecycleCallbacks>()
         val attached = WeakHashMap<Fragment, Boolean>()
         fun attach(f: Fragment) {
             if (closed.get()) return
-            if (f in attached && root(f)?.let { Registry.from(it, false) } != null) return
-            if (install(f, owner, presentation, intercept, rows, interceptWithState, rowPlacement, rowIntercept, presentationWithContext, providerRank, providerOrderSave, providerOrderActive, heroRenderer, heroActive)) attached[f] = true
+            if (f in attached && root(f)?.let { Registry.from(it, false)?.contains(owner) } == true) return
+            if (install(f, owner, presentation, intercept, rows, interceptWithState, rowPlacement, rowIntercept, presentationWithContext, providerRank, providerOrderSave, providerOrderActive, heroRenderer, heroActive, registration)) attached[f] = true
         }
         fun scan(manager: FragmentManager) {
             manager.fragments.forEach { f ->
@@ -473,6 +486,7 @@ object ComposeHomeBridge {
         fun track(a: Activity) {
             if (closed.get()) return
             val host = a as? FragmentActivity ?: return
+            if (host.isFinishing || host.isDestroyed) return
             if (host !in managers) {
                 val callbacks = object : FragmentManager.FragmentLifecycleCallbacks() {
                     override fun onFragmentViewCreated(fm: FragmentManager, f: Fragment, v: android.view.View, saved: Bundle?) = attach(f)
@@ -496,12 +510,17 @@ object ComposeHomeBridge {
             }
         }
         application.registerActivityLifecycleCallbacks(callbacks)
+        // Plugins can load while MainActivity is already resumed. Lifecycle
+        // registration does not replay past callbacks; attach to the current home once.
+        val attachCurrent = { CommonActivity.activity?.let(::track); Unit }
+        if (Looper.myLooper() == Looper.getMainLooper()) attachCurrent()
+        else android.os.Handler(Looper.getMainLooper()).post { attachCurrent() }
         val closeAction: () -> Unit = closeAction@{
             if (!closed.compareAndSet(false, true)) return@closeAction
             val close = {
                 application.unregisterActivityLifecycleCallbacks(callbacks)
                 managers.toMap().forEach { (host, listener) -> host.supportFragmentManager.unregisterFragmentLifecycleCallbacks(listener) }
-                attached.keys.toList().forEach { uninstall(it, owner) }
+                attached.keys.toList().forEach { uninstall(it, owner, registration) }
                 managers.clear(); attached.clear()
             }
             if (Looper.myLooper() == Looper.getMainLooper()) close()
@@ -855,7 +874,7 @@ private fun BridgeCard(
                                     PhoneHeroLoading()
                                 } else {
                                     val hero = registry.heroRenderer()
-                                    if (hero != null) hero(state.hero, onAction, true)
+                                    if (hero != null) key(hero) { hero(state.hero, onAction, true) }
                                     else PhoneHeroRow(row = state.hero, onAction = onAction)
                                 }
                             } else {
@@ -863,7 +882,7 @@ private fun BridgeCard(
                                     TvHeroLoading()
                                 } else {
                                     val hero = registry.heroRenderer()
-                                    if (hero != null) hero(state.hero, onAction, false)
+                                    if (hero != null) key(hero) { hero(state.hero, onAction, false) }
                                     else TvHeroRow(row = state.hero, onAction = onAction)
                                 }
                             }
