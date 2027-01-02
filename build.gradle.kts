@@ -56,10 +56,19 @@ val composeHomeClasses = composeHomeDir.map { it.dir("bridge-classes") }
 val composeHomeJar = composeHomeDir.map { it.file("bridge.jar") }
 val composePluginApi = composeHomeDir.map { it.file("plugin-api.jar") }
 val composeHomeScript = layout.projectDirectory.file(".github/scripts/prepare_compose_home.py")
-val composeHomeSource = layout.projectDirectory.dir("ComposeHomeBridge/src/main/kotlin")
-val composeHeroSource = layout.projectDirectory.dir("ComposeHomeBridge/src/elevate/kotlin")
-val composeHeroClasses = composeHomeDir.map { it.dir("elevate-hero-classes") }
-val composeHeroJar = composeHomeDir.map { it.file("elevate-hero.jar") }
+val composeHomeSource = layout.projectDirectory.file("ComposeHomeBridge.kt")
+val elevateComposeSource = layout.projectDirectory.dir("Elevate/src/compose/kotlin")
+val elevateComposeClasses = composeHomeDir.map { it.dir("elevate-compose-classes") }
+val elevateComposeJar = composeHomeDir.map { it.file("elevate-compose.jar") }
+fun androidJarPath(): String {
+    val sdk = System.getenv("ANDROID_HOME") ?: System.getenv("ANDROID_SDK_ROOT") ?: run {
+        val props = Properties()
+        val local = rootProject.file("local.properties")
+        if (local.isFile) local.inputStream().use { props.load(it) }
+        props.getProperty("sdk.dir") ?: error("Android SDK path required for Compose bridge")
+    }
+    return File(sdk, "platforms/android-35/android.jar").absolutePath
+}
 val prepareComposeHomeApi = tasks.register<Exec>("prepareComposeHomeApi") {
     inputs.file(composeHomeScript)
     outputs.file(composeHomeApi)
@@ -73,20 +82,11 @@ val compileComposeHomeBridge = tasks.register<Exec>("compileComposeHomeBridge") 
     dependsOn(prepareComposeHomeApi)
     inputs.file(composeHomeApi)
     inputs.file(composeHomeScript)
-    inputs.dir(composeHomeSource)
-    inputs.dir(composeHeroSource)
+    inputs.file(composeHomeSource)
     outputs.dir(composeHomeClasses)
     outputs.file(composeHomeJar)
     outputs.file(composePluginApi)
-    outputs.dir(composeHeroClasses)
-    outputs.file(composeHeroJar)
     doFirst {
-        val sdk = System.getenv("ANDROID_HOME") ?: System.getenv("ANDROID_SDK_ROOT") ?: run {
-            val props = Properties()
-            val local = rootProject.file("local.properties")
-            if (local.isFile) local.inputStream().use { props.load(it) }
-            props.getProperty("sdk.dir") ?: error("Android SDK path required for Compose bridge")
-        }
         commandLine("python3", composeHomeScript.asFile.absolutePath,
             "--compile-bridge",
             "--out", composeHomeApi.get().asFile.absolutePath,
@@ -94,10 +94,27 @@ val compileComposeHomeBridge = tasks.register<Exec>("compileComposeHomeBridge") 
             "--bridge-classes", composeHomeClasses.get().asFile.absolutePath,
             "--bridge-jar", composeHomeJar.get().asFile.absolutePath,
             "--plugin-api", composePluginApi.get().asFile.absolutePath,
-            "--hero-source", composeHeroSource.asFile.absolutePath,
-            "--hero-classes", composeHeroClasses.get().asFile.absolutePath,
-            "--hero-jar", composeHeroJar.get().asFile.absolutePath,
-            "--android-jar", File(sdk, "platforms/android-35/android.jar").absolutePath)
+            "--android-jar", androidJarPath())
+    }
+}
+
+val compileElevateComposeHome = tasks.register<Exec>("compileElevateComposeHome") {
+    dependsOn(compileComposeHomeBridge)
+    inputs.file(composeHomeApi)
+    inputs.file(composeHomeJar)
+    inputs.file(composeHomeScript)
+    inputs.dir(elevateComposeSource)
+    outputs.dir(elevateComposeClasses)
+    outputs.file(elevateComposeJar)
+    doFirst {
+        commandLine("python3", composeHomeScript.asFile.absolutePath,
+            "--compile-elevate",
+            "--out", composeHomeApi.get().asFile.absolutePath,
+            "--bridge-jar", composeHomeJar.get().asFile.absolutePath,
+            "--elevate-source", elevateComposeSource.asFile.absolutePath,
+            "--elevate-classes", elevateComposeClasses.get().asFile.absolutePath,
+            "--elevate-jar", elevateComposeJar.get().asFile.absolutePath,
+            "--android-jar", androidJarPath())
     }
 }
 
@@ -112,17 +129,21 @@ subprojects {
         dependencies {
             add("compileOnly", files(composePluginApi).builtBy(compileComposeHomeBridge))
             add("compileOnly", files(composeHomeJar).builtBy(compileComposeHomeBridge))
-            if (project.name == "Elevate") add("compileOnly", files(composeHeroJar).builtBy(compileComposeHomeBridge))
+            if (project.name == "Elevate") add("compileOnly", files(elevateComposeJar).builtBy(compileElevateComposeHome))
         }
         tasks.withType<KotlinJvmCompile>().configureEach {
             dependsOn(compileComposeHomeBridge)
+            if (project.name == "Elevate") dependsOn(compileElevateComposeHome)
         }
         // CloudStream's make task dexes Kotlin output, not implementation JARs.
         // Add only our bridge class directory, never the host API/AAR classes.
         tasks.named<CompileDexTask>("compileDex") {
             dependsOn(compileComposeHomeBridge)
             input.from(composeHomeClasses)
-            if (project.name == "Elevate") input.from(composeHeroClasses)
+            if (project.name == "Elevate") {
+                dependsOn(compileElevateComposeHome)
+                input.from(elevateComposeClasses)
+            }
         }
     }
 

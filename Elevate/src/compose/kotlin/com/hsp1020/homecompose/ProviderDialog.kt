@@ -85,6 +85,16 @@ import com.lagradost.cloudstream4.viewmodels.SelectAPIDialog
 import com.mihon.material.padding
 import com.mihon.presentation.secondaryItemAlpha
 
+/** Owner-provided, lowered Compose callback crossing only host/Kotlin types. */
+object ProviderDialog {
+    fun renderer(rank: (String) -> Int?, save: (List<String>) -> Unit): Any {
+        val callback: HomeProviderDialogRenderer = { dialog, selected, action ->
+            BridgeProviderDialog(dialog, selected, action, rank, save)
+        }
+        return callback
+    }
+}
+
 /** Keep stock pin priority and matching order while allowing custom ordering
  * within each visible pin group. Synthetic/non-provider entries never move. */
 @OptIn(kotlin.uuid.ExperimentalUuidApi::class)

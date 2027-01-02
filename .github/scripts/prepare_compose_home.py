@@ -159,11 +159,7 @@ def plugin_api(full, out):
                 target.writestr(name, source.read(name))
         target.writestr("META-INF/cloudstream_shared_dex.kotlin_module", module_mapping(parts))
 
-def compile_bridge(args):
-    if not args.bridge_source or not args.bridge_classes or not args.bridge_jar or not args.android_jar:
-        raise ValueError("All bridge compiler paths are required")
-    if not args.out.is_file() or not args.android_jar.is_file():
-        raise FileNotFoundError("Compose host ABI or Android SDK jar missing")
+def compose_compiler():
     cache = pathlib.Path(os.getenv("GRADLE_USER_HOME", pathlib.Path.home()/".gradle"))/"caches"/"hsp-compose-home"
     cache.mkdir(parents=True, exist_ok=True)
     override = os.getenv("CLOUDSTREAM_COMPOSE_KOTLINC")
@@ -183,64 +179,70 @@ def compile_bridge(args):
     compiler_plugin = compiler.parent.parent/"lib"/"compose-compiler-plugin.jar"
     if not compiler_plugin.is_file():
         raise FileNotFoundError("Compose compiler plugin missing")
-    sources = sorted(args.bridge_source.rglob("*.kt"))
-    if not sources:
-        raise FileNotFoundError("Shared Compose bridge source missing")
-    if args.hero_source:
-        if not args.hero_classes or not args.hero_jar:
-            raise ValueError("Elevate hero output paths missing")
-        sources += sorted(args.hero_source.rglob("*.kt"))
-    with tempfile.TemporaryDirectory(prefix="compose-bridge-") as td:
+    return compiler, compiler_plugin
+
+def compile_sources(args, sources, classes, jar, module, extra_classpath=()):
+    if not sources or not all(source.is_file() for source in sources):
+        raise FileNotFoundError("Compose source missing")
+    if not args.out.is_file() or not args.android_jar or not args.android_jar.is_file():
+        raise FileNotFoundError("Compose host ABI or Android SDK jar missing")
+    compiler, compiler_plugin = compose_compiler()
+    with tempfile.TemporaryDirectory(prefix="compose-compile-") as td:
         stage = pathlib.Path(td)/"classes"
         stage.mkdir()
-        cp = os.pathsep.join((str(args.android_jar.resolve()), str(args.out.resolve())))
+        cp = os.pathsep.join(map(str, (args.android_jar.resolve(), args.out.resolve(), *extra_classpath)))
         subprocess.run(["bash", str(compiler), "-cp", cp, "-Xplugin="+str(compiler_plugin),
-                        "-jvm-target", "11", "-module-name", "hsp_compose_home_bridge",
+                        "-jvm-target", "11", "-module-name", module,
                         *map(str, sources), "-d", str(stage)], check=True)
-        if args.hero_source:
-            # Both renderers need Kotlin 2.4's Compose lowering, but only
-            # Elevate receives the hero class definitions.
-            subdir = pathlib.Path("com/hsp1020/homecompose/hero")
-            hero_stage = stage / subdir
-            if not hero_stage.is_dir():
-                raise RuntimeError("Elevate hero classes missing")
-            shutil.rmtree(args.hero_classes, ignore_errors=True)
-            (args.hero_classes / subdir).parent.mkdir(parents=True, exist_ok=True)
-            shutil.move(str(hero_stage), str(args.hero_classes / subdir))
-            args.hero_jar.parent.mkdir(parents=True, exist_ok=True)
-            with zipfile.ZipFile(args.hero_jar, "w", compression=zipfile.ZIP_DEFLATED) as out:
-                for file in sorted(args.hero_classes.rglob("*.class")):
-                    out.write(file, file.relative_to(args.hero_classes))
-        # KotlinCompile consumes the JAR as compileOnly; compileDex explicitly
-        # receives the same class directory as program input for each plugin.
-        # Host and Compose libraries are never program inputs.
-        shutil.rmtree(args.bridge_classes, ignore_errors=True)
-        shutil.copytree(stage, args.bridge_classes)
-        args.bridge_jar.parent.mkdir(parents=True, exist_ok=True)
-        with zipfile.ZipFile(args.bridge_jar, "w", compression=zipfile.ZIP_DEFLATED) as out:
+        # Only these source classes are D8 program inputs; the host ABI and
+        # bridge dependency JAR remain compile-only.
+        shutil.rmtree(classes, ignore_errors=True)
+        shutil.copytree(stage, classes)
+        jar.parent.mkdir(parents=True, exist_ok=True)
+        with zipfile.ZipFile(jar, "w", compression=zipfile.ZIP_DEFLATED) as out:
             for file in sorted(stage.rglob("*")):
                 if file.is_file():
                     out.write(file, file.relative_to(stage))
+    print("Compiled", module, jar, sha(jar))
+
+def compile_bridge(args):
+    if not args.bridge_source or not args.bridge_classes or not args.bridge_jar:
+        raise ValueError("All bridge compiler paths are required")
+    compile_sources(args, [args.bridge_source], args.bridge_classes, args.bridge_jar,
+                    "hsp_compose_home_bridge")
     if args.plugin_api:
         plugin_api(args.out, args.plugin_api)
-    print("Compiled shared bridge", args.bridge_jar, sha(args.bridge_jar))
+
+def compile_elevate(args):
+    if not args.elevate_source or not args.elevate_classes or not args.elevate_jar or not args.bridge_jar:
+        raise ValueError("All Elevate Compose compiler paths are required")
+    if not args.bridge_jar.is_file():
+        raise FileNotFoundError("Shared bridge JAR missing")
+    compile_sources(args, sorted(args.elevate_source.rglob("*.kt")),
+                    args.elevate_classes, args.elevate_jar, "hsp_elevate_compose",
+                    (args.bridge_jar.resolve(),))
 
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--out", required=True, type=pathlib.Path)
     p.add_argument("--local-inputs", type=pathlib.Path, help="Use already downloaded APK/DEX/AAR proof directory.")
-    p.add_argument("--compile-bridge", action="store_true")
+    mode = p.add_mutually_exclusive_group()
+    mode.add_argument("--compile-bridge", action="store_true")
+    mode.add_argument("--compile-elevate", action="store_true")
     p.add_argument("--bridge-source", type=pathlib.Path)
     p.add_argument("--bridge-classes", type=pathlib.Path)
     p.add_argument("--bridge-jar", type=pathlib.Path)
     p.add_argument("--plugin-api", type=pathlib.Path)
-    p.add_argument("--hero-source", type=pathlib.Path)
-    p.add_argument("--hero-classes", type=pathlib.Path)
-    p.add_argument("--hero-jar", type=pathlib.Path)
+    p.add_argument("--elevate-source", type=pathlib.Path)
+    p.add_argument("--elevate-classes", type=pathlib.Path)
+    p.add_argument("--elevate-jar", type=pathlib.Path)
     p.add_argument("--android-jar", type=pathlib.Path)
     args = p.parse_args()
     if args.compile_bridge:
         compile_bridge(args)
+        return
+    if args.compile_elevate:
+        compile_elevate(args)
         return
     out = args.out.resolve()
     out.parent.mkdir(parents=True, exist_ok=True)

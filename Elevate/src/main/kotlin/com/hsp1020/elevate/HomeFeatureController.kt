@@ -2,6 +2,7 @@ package com.hsp1020.elevate
 
 import android.app.Application
 import com.hsp1020.homecompose.ComposeHomeBridge
+import com.hsp1020.homecompose.ProviderDialog
 import com.hsp1020.homecompose.hero.ElevateComposeHero
 import com.hsp1020.homecompose.hero.HeroPresentation
 import com.lagradost.cloudstream3.APIHolder.getApiFromNameNull
@@ -18,7 +19,7 @@ import java.io.Closeable
 /** Only the home card features with a matching native Compose callback.
  * Other home hooks remain independent; no synthetic state or navigation. */
 @OptIn(kotlin.uuid.ExperimentalUuidApi::class)
-internal class ElevateComposeHome(
+internal class HomeFeatureController(
     app: Application,
     private var originalRatios: Boolean,
     private var liveAutoplay: Boolean,
@@ -70,13 +71,13 @@ internal class ElevateComposeHome(
     private val registration = ComposeHomeBridge.register(
             application = app,
             owner = "Elevate",
+            fallbackPresentation = true,
             presentationWithContext = { card, role ->
                 val resume = role == "resume"
                 val catalog = role == "home" || role == "expanded"
                 val expanded = role == "expanded" || role == "resume-expanded"
                 val ratio = originalRatios && !card.posterUrl.isNullOrBlank() &&
-                    (resume || (expanded && card.apiName != "YouTube" && card.apiName != "Anilife" &&
-                        !ElevateHostAccess.isStremio(card.apiName)))
+                    (resume || expanded)
                 val click = liveAutoplay && catalog && card.type == TvType.Live
                 when {
                     ratio && click -> intrinsic + interceptRow
@@ -104,12 +105,16 @@ internal class ElevateComposeHome(
                 }
                 launchLiveHomeCard(response)
             },
-            providerRank = { providerOrder?.composeRank(it) },
-            providerOrderSave = { providerOrder?.saveComposeOrder(it) },
             providerOrderActive = { providerOrder != null },
+            providerDialogRenderer = ProviderDialog.renderer({ providerOrder?.composeRank(it) }, ::saveProviderOrder),
             heroRenderer = hero.renderer,
             heroActive = { ratings != null || metadata != null || plot != null },
         )
+
+    private fun saveProviderOrder(names: List<String>) {
+        providerOrder?.saveComposeOrder(names)
+        registration.refresh()
+    }
 
     fun update(originalRatios: Boolean, liveAutoplay: Boolean,
                providerOrder: SearchProviderOrderHook?, ratings: ElevateEnhancedRatings?,

@@ -51,7 +51,11 @@ internal class StremioComposeHome(
     private var preferenceUpdate: Job? = null
     private val registration = ComposeHomeBridge.register(
         application, "StremioC", presentationWithContext = { card, role ->
-            if (role == "home" || role == "expanded") presentation(card) else null
+            when (role) {
+                "home", "expanded" -> presentation(card)
+                "resume-expanded" -> if (isProvider(card)) mapOf("intrinsicRatio" to false) else null
+                else -> null
+            }
         },
         interceptWithState = ::intercept, rows = ::rows, rowPlacement = ::placement
     )
@@ -160,6 +164,9 @@ internal class StremioComposeHome(
             .flatMap { it.tiles.asSequence() }
             .firstOrNull { it.response.uuid == response.uuid && it.response.url == response.url }
 
+    private fun isProvider(response: ImmutableSearchResponse): Boolean =
+        response.apiName.equals("StremioC", true) || APIHolder.getApiFromNameNull(response.apiName) is StremioC
+
     private fun presentation(response: ImmutableSearchResponse): Map<String, Any?>? {
         val tile = tileFor(response)
         if (tile != null) {
@@ -174,7 +181,7 @@ internal class StremioComposeHome(
             )
         }
         if (response.posterUrl.isNullOrBlank() ||
-            (response.apiName != "StremioC" && APIHolder.getApiFromNameNull(response.apiName) !is StremioC)) return null
+            !isProvider(response)) return null
         return mapOf("intrinsicRatio" to true, "landscapeThreshold" to 1.15f, "intrinsicDisplayRatio" to false)
     }
 

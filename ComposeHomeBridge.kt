@@ -189,14 +189,16 @@ import kotlinx.coroutines.launch
 
 private const val TAG_KEY = 0x7e484f4d
 private const val PROTOCOL = "hsp-compose-home-v1"
+private const val BRIDGE_REVISION = 2
 private const val HOME_CLASS = "com.lagradost.cloudstream3.ui.home.HomeFragment2"
 private typealias Raw = MutableMap<String, Any>
+private val CARD_GEOMETRY = setOf("intrinsicRatio", "intrinsicLandscapeOnly", "landscapeThreshold",
+    "intrinsicDisplayRatio", "intrinsicLandscapeAspect", "intrinsicPortraitAspect", "aspectRatio", "horizontal")
 
 typealias HomePresentation = (ImmutableSearchResponse) -> Map<String, Any?>?
 typealias HomeInterceptor = (HomeAction) -> Boolean
 typealias HomeHeroRenderer = @Composable (SearchableData<Uuid, ImmutableHero>, (HomeAction) -> Unit, Boolean) -> Unit
-typealias HomeProviderRank = (String) -> Int?
-typealias HomeProviderSave = (List<String>) -> Unit
+typealias HomeProviderDialogRenderer = @Composable (SelectAPIDialog, String?, (HomeAction) -> Unit) -> Unit
 typealias HomeContextPresentation = (ImmutableSearchResponse, String) -> Map<String, Any?>?
 typealias HomeRowPlacement = (ImmutableHomePageList) -> Map<String, Any?>?
 typealias HomeRowInterceptor = (SearchResponseAction, ImmutableHomePageList?) -> Boolean
@@ -232,33 +234,27 @@ private class Registry(val raw: Raw) {
         render.invoke()
         return true
     }
-    fun nextOwner() = participants.keys.firstOrNull()
+    // Old installed bridge copies share the same protocol/tag but cannot
+    // consume owner render callbacks added in this revision. Prefer the newest
+    // available shell when installing or handing ownership off.
+    private fun version(data: Raw?) = (data?.get("bridgeRevision") as? Number)?.toInt() ?: 1
+    val ownerRevision get() = version(owner?.let(participants::get))
+    fun nextOwner() = participants.entries.maxByOrNull { version(it.value) }?.key
+    // Explicit provider policies always precede generic presentation/click
+    // defaults, regardless of which extension owns or installed the shell.
+    private fun policyParticipants() = participants.values.toList().sortedBy { it["fallbackPresentation"] == true }
+    fun providerDialogRenderer(): HomeProviderDialogRenderer? = participants.values.toList().firstNotNullOfOrNull { p ->
+        val active = p["providerOrderActive"] as? Function0<*> ?: return@firstNotNullOfOrNull null
+        if (runCatching { active.invoke() == true }.getOrDefault(false))
+            hostCallback<HomeProviderDialogRenderer>(p["providerDialogRenderer"], Function5::class.java)
+        else null
+    }
     @Suppress("UNCHECKED_CAST")
     fun heroRenderer(): HomeHeroRenderer? = participants.values.toList().firstNotNullOfOrNull { p ->
         val active = p["heroActive"] as? Function0<*> ?: return@firstNotNullOfOrNull null
         if (runCatching { active.invoke() == true }.getOrDefault(false))
             hostCallback<HomeHeroRenderer>(p["heroRenderer"], Function5::class.java)
         else null
-    }
-    @Suppress("UNCHECKED_CAST")
-    private fun providerParticipant(names: List<String>): Raw? = participants.values.toList().firstOrNull { p ->
-        val active = p["providerOrderActive"] as? Function0<*>
-        val rank = p["providerRank"] as? HomeProviderRank
-        runCatching { active?.invoke() == true || (rank != null && names.any { rank(it) != null }) }.getOrDefault(false)
-    }
-    fun providerOrderEnabled(): Boolean = participants.values.toList().any { p ->
-        runCatching { (p["providerOrderActive"] as? Function0<*>)?.invoke() == true }.getOrDefault(false)
-    }
-    fun providerOrderActive(dialog: SelectAPIDialog?): Boolean = dialog != null && providerParticipant(dialog.data.data.values.map { it.name }) != null
-    @Suppress("UNCHECKED_CAST")
-    fun providerRank(name: String): Int? = participants.values.toList().firstNotNullOfOrNull { p ->
-        runCatching { (p["providerRank"] as? HomeProviderRank)?.invoke(name) }.getOrNull()
-    }
-    @Suppress("UNCHECKED_CAST")
-    fun saveProviderOrder(names: List<String>) {
-        val p = providerParticipant(names) ?: return
-        runCatching { (p["providerOrderSave"] as? HomeProviderSave)?.invoke(names) }
-        bump()
     }
     @Suppress("UNCHECKED_CAST")
     fun placement(row: ImmutableHomePageList): Map<String, Any?> =
@@ -268,14 +264,14 @@ private class Registry(val raw: Raw) {
         }.orEmpty()
     @Suppress("UNCHECKED_CAST")
     fun consumeRow(action: SearchResponseAction, row: ImmutableHomePageList?): Boolean =
-        participants.values.toList().any { p ->
+        policyParticipants().any { p ->
             val h = p["rowIntercept"] as? HomeRowInterceptor
             runCatching { h?.invoke(action, row) == true }.getOrDefault(false)
         }
     fun requiresRow(row: ImmutableHomePageList) = row.items.any { presentation(it, "home") != null || presentation(it, "expanded") != null } || placement(row).isNotEmpty()
     fun hasExtra(state: HomeState, revision: Int) = extraRows(state, revision).isNotEmpty()
     fun requiresHome(state: HomeState, revision: Int): Boolean =
-        heroRenderer() != null || providerOrderEnabled() || providerOrderActive(state.selectAPIDialog) || hasExtra(state, revision) || state.rows.sorted.mapNotNull { state.rows[it] }.any(::requiresRow) ||
+        heroRenderer() != null || providerDialogRenderer() != null || hasExtra(state, revision) || state.rows.sorted.mapNotNull { state.rows[it] }.any(::requiresRow) ||
             state.continueWatching[state.accountIndex]?.data?.values?.any { presentation(it, "resume") != null || presentation(it, "resume-expanded") != null } == true
     fun combinedRows(state: HomeState, extra: List<ImmutableHomePageList>): List<ImmutableHomePageList> {
         val native = state.rows.sorted.mapNotNull { state.rows[it] }
@@ -291,16 +287,28 @@ private class Registry(val raw: Raw) {
     @Suppress("UNCHECKED_CAST")
     fun presentation(response: ImmutableSearchResponse, role: String = "home"): Map<String, Any?>? {
         val result = LinkedHashMap<String, Any?>()
-        // Merge independent properties; the earlier explicit value wins.
-        for (p in participants.values.toList()) {
-            val handler = p["presentation"] as? HomePresentation
-            val value = runCatching { handler?.invoke(response) }.getOrNull()
-            value?.forEach { (k, v) -> if (v != null && k !in result) result[k] = v }
+        // Geometry is a single policy: if a provider defines intrinsicRatio
+        // (including false), generic sizing must not fill missing geometry keys.
+        val ordered = policyParticipants()
+        for (fallback in listOf(false, true)) {
+            val group = ordered.filter { (it["fallbackPresentation"] == true) == fallback }
+            val explicitGeometry = fallback && CARD_GEOMETRY.any(result::containsKey)
+            fun merge(value: Map<String, Any?>?) {
+                value?.forEach { (k, v) ->
+                    if (v != null && k !in result && (!explicitGeometry || k !in CARD_GEOMETRY)) result[k] = v
+                }
+            }
+            for (p in group) {
+                val handler = p["presentation"] as? HomePresentation
+                merge(runCatching { handler?.invoke(response) }.getOrNull())
+            }
+            for (p in group) {
+                val handler = p["presentationWithContext"] as? HomeContextPresentation
+                merge(runCatching { handler?.invoke(response, role) }.getOrNull())
+            }
         }
-        for (p in participants.values.toList()) {
-            val contextHandler = p["presentationWithContext"] as? HomeContextPresentation
-            runCatching { contextHandler?.invoke(response, role) }.getOrNull()?.forEach { (k, v) -> if (v != null && k !in result) result[k] = v }
-        }
+        // A negative geometry claim prevents generic sizing but alone needs no renderer.
+        if (result["intrinsicRatio"] == false) result.remove("intrinsicRatio")
         return result.takeIf { it.isNotEmpty() }
     }
     @Suppress("UNCHECKED_CAST")
@@ -377,11 +385,11 @@ object ComposeHomeBridge {
         rowPlacement: HomeRowPlacement = { null },
         rowIntercept: HomeRowInterceptor = { _, _ -> false },
         presentationWithContext: HomeContextPresentation = { _, _ -> null },
-        providerRank: HomeProviderRank = { null },
-        providerOrderSave: HomeProviderSave = {},
         providerOrderActive: () -> Boolean = { false },
         heroRenderer: Any? = null, // Opaque lowered Compose callback across extension class loaders.
         heroActive: () -> Boolean = { false },
+        providerDialogRenderer: Any? = null,
+        fallbackPresentation: Boolean = false,
         registration: Any = Any()
     ): Boolean {
         val view = root(fragment) ?: return false
@@ -390,9 +398,10 @@ object ComposeHomeBridge {
         // The same owner can be reloaded by a different extension classloader.
         // Replacing its content must never reuse the previous composition slots.
         if (registry.owns(owner, registration)) return true
-        val mustRender = registry.size == 0 || registry.owner == owner
+        val mustRender = registry.size == 0 || registry.owner == owner || registry.ownerRevision < BRIDGE_REVISION
         registry.register(owner, linkedMapOf<String, Any>(
             "registration" to registration,
+            "bridgeRevision" to BRIDGE_REVISION,
             "presentation" to presentation,
             "intercept" to intercept,
             "rows" to rows,
@@ -400,17 +409,19 @@ object ComposeHomeBridge {
             "rowPlacement" to rowPlacement,
             "rowIntercept" to rowIntercept,
             "presentationWithContext" to presentationWithContext,
-            "providerRank" to providerRank,
-            "providerOrderSave" to providerOrderSave,
             "providerOrderActive" to providerOrderActive,
             "heroActive" to heroActive,
+            "fallbackPresentation" to fallbackPresentation,
             "render" to {
                 view.disposeComposition()
                 view.setContent {
                     CloudStreamThemeAppSettings { BridgeRoot(registry) }
                 }
             }
-        ).apply { if (heroRenderer != null) put("heroRenderer", heroRenderer) })
+        ).apply {
+            if (heroRenderer != null) put("heroRenderer", heroRenderer)
+            if (providerDialogRenderer != null) put("providerDialogRenderer", providerDialogRenderer)
+        })
         if (mustRender) {
             try { registry.render(owner) }
             catch (failure: Throwable) {
@@ -470,11 +481,11 @@ object ComposeHomeBridge {
         rowPlacement: HomeRowPlacement = { null },
         rowIntercept: HomeRowInterceptor = { _, _ -> false },
         presentationWithContext: HomeContextPresentation = { _, _ -> null },
-        providerRank: HomeProviderRank = { null },
-        providerOrderSave: HomeProviderSave = {},
         providerOrderActive: () -> Boolean = { false },
         heroRenderer: Any? = null, // Opaque lowered Compose callback across extension class loaders.
-        heroActive: () -> Boolean = { false }
+        heroActive: () -> Boolean = { false },
+        providerDialogRenderer: Any? = null,
+        fallbackPresentation: Boolean = false
     ): Registration {
         val closed = AtomicBoolean(false)
         val registration = Any()
@@ -483,7 +494,7 @@ object ComposeHomeBridge {
         fun attach(f: Fragment) {
             if (closed.get()) return
             if (f in attached && root(f)?.let { Registry.from(it, false)?.contains(owner) } == true) return
-            if (install(f, owner, presentation, intercept, rows, interceptWithState, rowPlacement, rowIntercept, presentationWithContext, providerRank, providerOrderSave, providerOrderActive, heroRenderer, heroActive, registration)) attached[f] = true
+            if (install(f, owner, presentation, intercept, rows, interceptWithState, rowPlacement, rowIntercept, presentationWithContext, providerOrderActive, heroRenderer, heroActive, providerDialogRenderer, fallbackPresentation, registration)) attached[f] = true
         }
         fun scan(manager: FragmentManager) {
             manager.fragments.forEach { f ->
@@ -784,7 +795,8 @@ private fun BridgeCard(
         ) { contentPadding ->
             Box {
                 state.selectAPIDialog?.let { dialog ->
-                    if (registry.providerOrderActive(dialog)) BridgeProviderDialog(dialog, state.activeApi, onAction, registry::providerRank, registry::saveProviderOrder)
+                    val renderer = registry.providerDialogRenderer()
+                    if (renderer != null) renderer(dialog, state.activeApi, onAction)
                     else SelectAPIDialog(dialog = dialog, selectedAPIName = state.activeApi, onAction = onAction)
                 }
 

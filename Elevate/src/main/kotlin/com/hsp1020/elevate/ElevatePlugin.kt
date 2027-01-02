@@ -103,7 +103,7 @@ class ElevatePlugin : Plugin() {
     private var plotTranslation: ElevatePlotTranslationHook? = null
     private var actorTranslation: ElevateTranslation? = null
     private var thumbnailRatios: OriginalThumbnailRatioHook? = null
-    private var composeHome: ElevateComposeHome? = null
+    private var composeHome: HomeFeatureController? = null
     private var composeHomeFeatures: List<Any?>? = null
     private var httpResponseGuard: ElevateHttpResponseGuard? = null
     private var nativeEpisodeOverlay: NativeEpisodeOverlayHook? = null
@@ -644,7 +644,7 @@ class ElevatePlugin : Plugin() {
                 // Validate the installed host before registering the Compose adapter.
                 Class.forName("com.lagradost.cloudstream3.ui.home.HomeFragment2", false,
                     application.classLoader)
-                composeHome = ElevateComposeHome(application, originalRatios, liveAutoplay, providerOrder, ratings, metadata, plot, heroConfig)
+                composeHome = HomeFeatureController(application, originalRatios, liveAutoplay, providerOrder, ratings, metadata, plot, heroConfig)
             }
         }.onFailure { Log.d("Elevate", "Compose home unavailable", it) }
     }

@@ -23,6 +23,7 @@ internal object AnilifeComposeCards {
             else when (role) {
                 "home" -> adaptive
                 "expanded" -> expanded
+                "resume-expanded" -> mapOf("intrinsicRatio" to false)
                 else -> null
             }
         },
