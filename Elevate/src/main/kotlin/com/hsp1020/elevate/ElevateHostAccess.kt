@@ -74,7 +74,7 @@ internal object ElevateHostAccess {
             val index = field(extractor.javaClass, "perTrackCues")?.get(extractor) as? SparseArray<*>
                 ?: return@readEmbeddedIndex indexReject(null, "stage=mkv reason=per-track-cues-unavailable")
             ids.keys.mapNotNull { id -> (index.get(id) as? List<*>)?.let { id to it } }
-                .filter { it.second.size in 40..10000 }
+                .filter { it.second.size in 40..AutomaticSubtitleSync.MAX_CUES }
                 .mapNotNull { (id, cues) ->
                     val type = cues.first()?.javaClass ?: return@mapNotNull null
                     val time = field(type, "timeUs") ?: return@mapNotNull null

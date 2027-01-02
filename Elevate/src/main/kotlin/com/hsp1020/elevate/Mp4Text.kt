@@ -42,9 +42,9 @@ internal object Mp4Text {
         else -> Int.MAX_VALUE
     }
 
-    private fun validTable(table: TrackSampleTable): Boolean {
+    private fun validTable(table: TrackSampleTable, limit: Int = MAX_SAMPLES): Boolean {
         val n = table.sampleCount
-        return n in 1..MAX_SAMPLES && table.offsets.size == n &&
+        return n in 1..limit && table.offsets.size == n &&
             table.sizes.size == n && table.timestampsUs.size == n
     }
 
@@ -93,7 +93,8 @@ internal object Mp4Text {
             MimeTypes.APPLICATION_VOBSUB -> 11
             else -> return null
         }
-        if (!validTable(table)) return null
+        // Count clear samples too. The payload extraction budget stays unchanged.
+        if (!validTable(table, 2 * AutomaticSubtitleSync.MAX_CUES)) return null
         val values = LongArray(table.sampleCount)
         var count = 0
         for (i in 0 until table.sampleCount) {
@@ -102,7 +103,7 @@ internal object Mp4Text {
             if (start >= 0 && end(table, i) > start && table.sizes[i] in minimum..MAX_SAMPLE)
                 values[count++] = start / 1000
         }
-        return if (count in 40..10000) values.copyOf(count) else null
+        return if (count in 40..AutomaticSubtitleSync.MAX_CUES) values.copyOf(count) else null
     }
 
     // Media3's MP4 text parsers expect positive, bounded atom sizes.

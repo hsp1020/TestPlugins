@@ -23,7 +23,7 @@ internal object ManualSubtitleSync {
     }
 
     fun key(size: Int, cueAt: (Int) -> Triple<Long, Long, List<String>>): String? {
-        if (size !in 1..10000) return null
+        if (size !in 1..AutomaticSubtitleSync.MAX_CUES) return null
         val digest = MessageDigest.getInstance("SHA-256")
         val buffer = ByteBuffer.allocate(8)
         fun number(value: Long) {

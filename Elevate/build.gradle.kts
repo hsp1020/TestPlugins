@@ -334,7 +334,23 @@ tasks.named<Zip>("make") {
     }
 }
 
+// The prerelease classes.jar omits two host types referenced by Elevate.
+// Reuse the verified APK declarations prepared for the Compose bridge.
+// Keep these compile-only and out of the plugin's D8 inputs.
+val elevateHostApi by tasks.registering(Jar::class) {
+    dependsOn(rootProject.tasks.named("prepareComposeHomeApi"))
+    val api = rootProject.layout.buildDirectory.file("compose-home-api/compile-api.jar")
+    from(api.map { zipTree(it) }) {
+        include("com/lagradost/cloudstream3/ui/APIRepository*.class",
+            "com/lagradost/cloudstream3/utils/videoskip/SkipType*.class")
+    }
+    archiveFileName.set("elevate-host-api.jar")
+    destinationDirectory.set(layout.buildDirectory.dir("intermediates/elevateHostApi"))
+}
+
 dependencies {
+    compileOnly(files(elevateHostApi))
+    testImplementation("junit:junit:4.13.2")
     anissiaArchiveLibraries.forEach { coordinate ->
         compileOnly(coordinate)
         add(embeddedAnissiaArchives.name, "$coordinate@jar")

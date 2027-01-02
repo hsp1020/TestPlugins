@@ -94,7 +94,6 @@ import com.lagradost.cloudstream3.ui.settings.Globals.isLayout
 import com.lagradost.cloudstream3.utils.UIHelper.navigate
 import com.lagradost.cloudstream3.utils.UIHelper.colorFromAttribute
 import kotlin.math.roundToInt
-import kotlin.math.roundToLong
 import android.widget.AdapterView
 import android.widget.ArrayAdapter
 import android.widget.HeaderViewListAdapter
@@ -633,8 +632,7 @@ internal class ElevateSubtitleController(
             val mid = (lo + hi) ushr 1
             if (cues[mid].startTimeMs <= position) lo = mid + 1 else hi = mid
         }
-        val shift = fit.shifts[(lo - 1).coerceAtLeast(0)]
-        return ((position - shift) / fit.rate - position).roundToLong()
+        return fit.offsetAt(position, (lo - 1).coerceAtLeast(0))
     }
 
     private fun resetAlignment(sourceChanged: Boolean = false) {
@@ -755,7 +753,7 @@ internal class ElevateSubtitleController(
                 Unit
                 if (!current() || cachedCues(url, analysis = true) !== cached)
                     return@launch stop("raw-changed")
-                if (raw.cues.size !in 1..10000) return@launch stop("raw-cue-count")
+                if (raw.cues.size !in 1..AutomaticSubtitleSync.MAX_CUES) return@launch stop("raw-cue-count")
                 if (cached == null) cacheResult(url, raw)
                 if (mayRestore) restoreManual(f, url, raw)
                 traceSubtitleSync("RAW", url, "cues=${raw.cues.size} manualRestored=${manualRestored != null} offsetMs=${f.player.getSubtitleOffset()}")
@@ -801,7 +799,7 @@ internal class ElevateSubtitleController(
                             val file = embedded.translationSource(f, vm, candidate, analysisOnly = true)
                             val parsed = ElevateSubtitleLoader.fromTranslation(file.url)
                             if (!current()) return@launch
-                            if (parsed.cues.size in 40..10000) {
+                            if (parsed.cues.size in 40..AutomaticSubtitleSync.MAX_CUES) {
                                 val times = LongArray(parsed.cues.size) { parsed.cues[it].startTimeMs }
                                 times.sort()
                                 ttmlReferences[id] = ElevateHostAccess.SyncTrack(id, info, times)
@@ -817,11 +815,11 @@ internal class ElevateSubtitleController(
                 val (reference, fit) = match ?: return@launch stop("no-fit")
                 traceSubtitleSync("FIT", url, "ref=${reference.id} refCues=${reference.starts.size} score=${fit.score} rate=${fit.rate} shifts=${fit.shifts.size} minShiftMs=${fit.shifts.minOrNull()} maxShiftMs=${fit.shifts.maxOrNull()}")
                 val referenceKey = kotlinx.coroutines.withContext(Dispatchers.Default) {
-                    AutomaticSubtitleSync.cacheKey(starts, listOf(reference))
+                    AutomaticSubtitleSync.referenceKey(starts, reference)
                 }
                 if (!current() || cachedCues(url, analysis = true) !== raw) return@launch stop("fit-source-changed")
                 if (manualRestored != null && manualRevision != manualRestoreRevision) return@launch stop("manual-revision-changed-before-fit")
-                if (fit.rate == 1.0 && fit.shifts.all { kotlin.math.abs(it) < 250 }) {
+                if (fit.alreadyAligned()) {
                     resolveRememberedOffset(f, referenceKey)
                     return@launch stop("already-aligned")
                 }
@@ -829,7 +827,9 @@ internal class ElevateSubtitleController(
                 val result = kotlinx.coroutines.withContext(Dispatchers.Default) {
                     Unit
                     val cues = raw.cues.mapIndexed { i, cue ->
-                        cue.copy(startTimeMs = fit.time(cue.startTimeMs, i), endTimeMs = fit.time(cue.endTimeMs, i))
+                        val start = fit.time(cue.startTimeMs, i)
+                        val end = fit.time(cue.endTimeMs, i).coerceAtLeast(start + 1)
+                        cue.copy(startTimeMs = start, endTimeMs = end)
                     }
                     val ass = if (nativeAss) raw.assScript?.let { script ->
                         val retimed = AssOverlayTiming.retime(script, starts, fit::time)
