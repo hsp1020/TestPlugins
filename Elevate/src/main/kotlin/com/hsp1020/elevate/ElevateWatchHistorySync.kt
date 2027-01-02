@@ -64,7 +64,8 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
     private val probes = mutableMapOf<Fragment, SeasonSyncProbe>()
     private val nativeScopes = mutableMapOf<Fragment, ElevateNativeSyncScope>()
     private fun prepare(fragment: Fragment) {
-        if (fragment is com.lagradost.cloudstream3.ui.result.ResultFragmentPhone && fragment !in nativeScopes)
+        if (fragment is com.lagradost.cloudstream3.ui.result.ResultFragmentPhone && fragment !in nativeScopes &&
+            (fragment.view == null || hasPhonePanel(fragment.requireView())))
             ElevateNativeSyncScope.install(fragment, player = false)?.let { nativeScopes[fragment] = it }
     }
     private val fragments = object : FragmentManager.FragmentLifecycleCallbacks() {
@@ -105,6 +106,9 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
         return false
     }
 
+    private fun hasPhonePanel(root: View): Boolean =
+        (root.findViewById<View>(R.id.result_sync_names) as? TextView)?.parent is LinearLayout
+
     private fun attach(fragment: Fragment, root: View) {
         if (!isDetail(fragment) || probes.containsKey(fragment)) return
         val tv = fragment.javaClass.name.endsWith("ResultFragmentTv")
@@ -112,13 +116,27 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
             android.util.Log.i(historyLogTag, "HISTORY_HOOK event=SKIP reason=TV_PANEL_MISSING")
             return
         }
-        if (!tv && root.findViewById<View>(R.id.result_sync_names) == null) {
+        if (!tv && !hasPhonePanel(root)) {
             android.util.Log.i(historyLogTag, "HISTORY_HOOK event=SKIP reason=PHONE_PANEL_MISSING")
+            nativeScopes.remove(fragment)?.restore(refresh = true)
             return
         }
-        android.util.Log.i(historyLogTag, "HISTORY_HOOK event=ATTACH tv=$tv")
         prepare(fragment)
-        probes[fragment] = SeasonSyncProbe(fragment, root, nativeScopes[fragment]).also { it.start() }
+        // If the native guard could not be installed, leave the phone UI native.
+        if (!tv && nativeScopes[fragment] == null) return
+        android.util.Log.i(historyLogTag, "HISTORY_HOOK event=ATTACH tv=$tv")
+        try {
+            val probe = SeasonSyncProbe(fragment, root, nativeScopes[fragment])
+            probes[fragment] = probe
+            probe.start()
+        } catch (e: Exception) {
+            try {
+                probes.remove(fragment)?.stop()
+            } finally {
+                nativeScopes.remove(fragment)?.restore(refresh = true)
+            }
+            android.util.Log.w(historyLogTag, "HISTORY_HOOK event=SKIP reason=ATTACH_FAILED", e)
+        }
     }
 
     fun start() {
@@ -134,9 +152,9 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
         activity.supportFragmentManager.registerFragmentLifecycleCallbacks(fragments, true)
         fun scan(fm: FragmentManager) {
             fm.fragments.forEach { f ->
-                f.view?.let { attach(f, it) }
                 if (f.isAdded) {
                     prepare(f)
+                    f.view?.let { attach(f, it) }
                     scan(f.childFragmentManager)
                 }
             }

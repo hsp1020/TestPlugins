@@ -273,12 +273,6 @@ internal fun subtitleNetworkAvailable(context: Context): Boolean = runCatching {
     }
 }.getOrDefault(false)
 
-internal fun importNativeSubtitles(fragment: GeneratorPlayer, rows: List<SubtitleData>) {
-    AnissiaTrace.track(rows.first().url)?.event("PLAYER_NATIVE_IMPORT", "reload=true count=${rows.size}")
-    GeneratorPlayer::class.java.getDeclaredMethod("addAndSelectSubtitles", Array<SubtitleData>::class.java)
-        .apply { isAccessible = true }.invoke(fragment, rows.toTypedArray() as Any)
-}
-
 /** Only downloaded, validated subtitle payloads are given to the native player. */
 private object AnissiaFiles {
     private const val TTL = ElevateSubtitleTranslation.CACHE_TTL_MS

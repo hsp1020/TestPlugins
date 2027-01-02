@@ -488,20 +488,9 @@ internal class ElevatePlayerPanel(
     private fun importRows(rows: List<SubtitleData>): Boolean {
         val sub = rows.firstOrNull() ?: return false
         if (!fragment.isAdded || vm.state.instance != importInstance) return false
-        val before = ElevateHostAccess.capturePlaybackIntent(fragment)
         ElevateSubtitleHook.active()?.rememberExplicit(fragment, vm, sub)
-        val projected = ElevateSubtitleHook.tryImport(fragment, rows)
-
-        val imported = projected || (!ElevateSubtitleHook.customRendererEnabled(fragment) && run {
-            // Guard the host observer before the native fallback publishes its list.
-            onManualSubtitle(importInstance, sub)
-            runCatching {
-                importNativeSubtitles(fragment, rows)
-                ElevateHostAccess.restorePlaybackIntent(fragment, before)
-            }.onFailure { android.util.Log.w("ElevatePanel", "Native subtitle import failed", it) }.isSuccess
-        })
-        if (!imported && ElevateSubtitleHook.customRendererEnabled(fragment))
-            CommonActivity.showToast(fragment.activity, R.string.no_subtitles, android.widget.Toast.LENGTH_SHORT)
+        val imported = ElevateSubtitleHook.tryImport(fragment, rows)
+        if (!imported) CommonActivity.showToast(fragment.activity, R.string.no_subtitles, android.widget.Toast.LENGTH_SHORT)
         browsingSubtitleGroup = false
         pendingSubtitleUrl = null
         if (tab == Tab.SUBTITLES && !inSync) renderSubtitles()
@@ -821,7 +810,8 @@ internal class ElevatePlayerPanel(
     private fun refreshNativeSubtitleOutput() {
         // The native subtitle-sync Apply action nudges the position by 1ms
         // to rebuild the text renderer's cues after changing the delay.
-        fragment.player.seekTime(1L, PlayerEventSource.UI)
+        if (ElevateSubtitleHook.active()?.isOverlaySelection(fragment) != true)
+            fragment.player.seekTime(1L, PlayerEventSource.UI)
     }
 
     private val syncOffsetWatcher = object : TextWatcher {
@@ -1659,30 +1649,21 @@ internal class ElevatePlayerPanel(
         syncImportInstance()
         cancelImports()
         browsingSubtitleGroup = false
-        SubtitleLanguageNormalizer.saveExplicitSubtitleLanguage(fragment, vm.state.instance, sub)
         if (ElevateSubtitleHook.active()?.isOverlaySelection(fragment) == true &&
             sub?.url == fragment.player.getCurrentPreferredSubtitle()?.url) {
+            SubtitleLanguageNormalizer.saveExplicitSubtitleLanguage(fragment, vm.state.instance, sub)
             pendingSubtitleUrl = null
             if (tab == Tab.SUBTITLES && !inSync) renderSubtitles()
             return
         }
-        val before = ElevateHostAccess.capturePlaybackIntent(fragment)
-
         ElevateSubtitleHook.active()?.rememberExplicit(fragment, vm, sub)
         onManualSubtitle(vm.state.instance, sub)
+        SubtitleLanguageNormalizer.saveExplicitSubtitleLanguage(fragment, vm.state.instance, sub)
         pendingSubtitleUrl = sub?.url
         pendingSubtitleInstance = vm.state.instance
         runCatching {
-            val requiresReload = ElevateSubtitleHook.needsReload(fragment, sub, "manual") == true
-
-            if (requiresReload) {
-                currentLink()?.let { link ->
-                    ElevateHostAccess.loadLink.invoke(fragment, link, true)
-                    ElevateHostAccess.restorePlaybackIntent(fragment, before)
-                    // Native reload replaces Media3 Player; transfer our existing listener.
-                    observeCuePlayer(tab == Tab.SUBTITLES)
-                }
-            }
+            val result = ElevateSubtitleHook.selectOwnedSubtitle(fragment, sub, "manual")
+            if (!result.accepted) pendingSubtitleUrl = null
         }.onFailure {
             pendingSubtitleUrl = null
             android.util.Log.w("ElevatePanelSelect", "Subtitle selection failed", it)

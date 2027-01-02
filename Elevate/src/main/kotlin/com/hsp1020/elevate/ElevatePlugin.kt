@@ -293,16 +293,15 @@ class ElevatePlugin : Plugin() {
         // Alignment/retry alone do not change stock selection policy.
         val panel = enabled(ElevateFeature.PLAYER_PANEL)
         if (!panel && subtitleHook != null) ElevateSubtitleCacheHook.pruneLocalPack(application, include = false)
-        if (panel || manageEmbedded || enabled(ElevateFeature.REMEMBER_PLAYBACK_SOURCE) || enabled(ElevateFeature.SUBTITLE_SYNC_ENHANCED) ||
+        val ownsSelection = panel || manageEmbedded || enabled(ElevateFeature.REMEMBER_PLAYBACK_SOURCE) ||
             enabled(ElevateFeature.CUSTOM_SUBTITLE_RENDERER) || enabled(ElevateFeature.ANISSIA_SUBTITLES) ||
-            enabled(ElevateFeature.ONLINE_SUBTITLES_ENHANCED) ||
-            ElevateSubtitleTranslation.translationEnabled(application)) {
+            enabled(ElevateFeature.ONLINE_SUBTITLES_ENHANCED) || ElevateSubtitleTranslation.translationEnabled(application)
+        if (ownsSelection || enabled(ElevateFeature.SUBTITLE_SYNC_ENHANCED)) {
             val existing = subtitleHook
             val hook = existing ?: ElevateSubtitleHook(application,
                 resources ?: application.resources, ::manualSubtitle, ::playerPresentation,
                 { response, season -> actorHook?.playerCharacters(response, season) })
-            hook.enableNoReload(panel || manageEmbedded || enabled(ElevateFeature.CUSTOM_SUBTITLE_RENDERER) || enabled(ElevateFeature.ANISSIA_SUBTITLES) ||
-                enabled(ElevateFeature.ONLINE_SUBTITLES_ENHANCED) || ElevateSubtitleTranslation.translationEnabled(application))
+            hook.enableNoReload(ownsSelection)
             if (existing == null) {
                 subtitleHook = hook
                 hook.start()
@@ -348,13 +347,10 @@ class ElevatePlugin : Plugin() {
             playbackPositionHook?.stop()
             playbackPositionHook = null
         }
-        if (historySyncEnabled || progressSyncEnabled) {
+        if (progressSyncEnabled) {
             if (watchProgressReporter == null) {
-                watchProgressReporter = ElevateWatchProgressReporter(application).also {
-                    it.configure(historySyncEnabled, progressSyncEnabled)
-                    it.start()
-                }
-            } else watchProgressReporter?.configure(historySyncEnabled, progressSyncEnabled)
+                watchProgressReporter = ElevateWatchProgressReporter(application).also { it.start() }
+            }
         } else {
             watchProgressReporter?.stop()
             watchProgressReporter = null

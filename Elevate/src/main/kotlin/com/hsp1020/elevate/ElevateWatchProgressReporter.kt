@@ -47,24 +47,9 @@ internal class ElevateWatchProgressReporter(private val application: Application
     private var host: FragmentActivity? = null
     private val registeredManagers = mutableSetOf<FragmentManager>()
     private val nativeScopes = mutableMapOf<Fragment, ElevateNativeSyncScope>()
-    private var historyEnabled = false
-    private var progressEnabled = false
-
-    fun configure(history: Boolean, progress: Boolean) {
-        val changed = history != historyEnabled || progress != progressEnabled
-        val wasProgress = progressEnabled
-        historyEnabled = history
-        progressEnabled = progress
-        nativeScopes.values.forEach { it.configurePlayer(history, progress) }
-        if (progress) startSender() else if (wasProgress) detach()
-        if (changed && progress) host?.let(::use)
-    }
-
     private fun prepare(fragment: Fragment) {
-        if (fragment is GeneratorPlayer && fragment !in nativeScopes &&
-            (historyEnabled || progressEnabled))
-            ElevateNativeSyncScope.install(fragment, player = true, history = historyEnabled,
-                progress = progressEnabled, initial = fragment.view == null)
+        if (fragment is GeneratorPlayer && fragment !in nativeScopes)
+            ElevateNativeSyncScope.install(fragment, player = true)
                 ?.let { nativeScopes[fragment] = it }
     }
     private fun restoreNativeScopes() {
@@ -137,6 +122,7 @@ internal class ElevateWatchProgressReporter(private val application: Application
         }
     }
 
+    @Volatile private var disabled = false
     private var senderStarted = false
 
     private fun startSender() {
@@ -497,11 +483,11 @@ internal class ElevateWatchProgressReporter(private val application: Application
         }
         override fun onFragmentViewDestroyed(fm: FragmentManager, f: Fragment) {
             detach(f)
-            nativeScopes[f]?.resetPlayerView()
         }
     }
 
     fun start() {
+        startSender()
         application.registerActivityLifecycleCallbacks(this)
         (PipLibraryNavigation.currentPlayerHost()
             ?: CommonActivity.activity as? FragmentActivity)?.let(::use)
@@ -583,7 +569,8 @@ internal class ElevateWatchProgressReporter(private val application: Application
     fun watch(fragment: Fragment) {
         if (fragment !is GeneratorPlayer) return
         prepare(fragment)
-        if (!progressEnabled) return
+        // Never send Elevate progress if this player could not acquire ownership.
+        if (fragment !in nativeScopes) return
         if (fragment === this.fragment) {
             attachPlayer()
             refreshEpisode()
@@ -628,6 +615,7 @@ internal class ElevateWatchProgressReporter(private val application: Application
     }
 
     fun stop() {
+        disabled = !ElevateFeaturePrefs.enabled(application, ElevateFeature.WATCH_PROGRESS_SYNC)
         registeredManagers.forEach { it.unregisterFragmentLifecycleCallbacks(fragments) }
         registeredManagers.clear()
         host = null
@@ -731,7 +719,7 @@ internal class ElevateWatchProgressReporter(private val application: Application
     }
 
     private suspend fun send(report: Report) {
-        if (!ElevateFeaturePrefs.enabled(application, ElevateFeature.WATCH_PROGRESS_SYNC)) {
+        if (disabled || !ElevateFeaturePrefs.enabled(application, ElevateFeature.WATCH_PROGRESS_SYNC)) {
             return
         }
         val item = report.item.offline?.let { resolveDownloaded(report.item) ?: run {
@@ -838,6 +826,7 @@ internal class ElevateWatchProgressReporter(private val application: Application
         if (report.event == "stop")
             body.put("played", report.played ?: ElevateWatchProgressRules.completed(report.position, report.duration))
         val type = if (item.movie) "movie" else "series"
+        if (disabled || !ElevateFeaturePrefs.enabled(application, ElevateFeature.WATCH_PROGRESS_SYNC)) return
         val response = app.post(
             report.target + "/playback/" + type + "/" + Uri.encode(videoId) + ".json",
             headers = mapOf("Content-Type" to "application/json"),
