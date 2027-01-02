@@ -33,6 +33,10 @@ internal object ElevateWatchProgressRules {
     fun expectedDurationMs(response: LoadResponse?, episode: ResultEpisode?): Long? =
         expectedDurationMs((response as? MovieLoadResponse)?.duration ?: episode?.runTime)
 
+    // A missing reference cannot disprove valid local playback; the five-minute floor is for external reports.
+    fun approvedLocalRuntime(actualMs: Long, expectedMs: Long?): Boolean =
+        actualMs > 0L && (expectedMs == null || approvedRuntime(actualMs, expectedMs))
+
     fun approvedRuntime(actualMs: Long, expectedMs: Long?): Boolean {
         if (actualMs <= 0L) return false
         val minimum = expectedMs?.let { (it + 1L) / 2L } ?: 300_000L

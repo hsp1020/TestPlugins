@@ -232,7 +232,7 @@ internal class ElevatePlaybackPositionHook(private val application: Application)
             val expected = if (!detached && (progressSyncEnabled || autoMarkEnabled)) {
                 ElevateWatchProgressRules.playbackDuration(application, file, generator?.response, episode)
             } else null
-            val approved = ElevateWatchProgressRules.approvedRuntime(duration, expected)
+            val approved = ElevateWatchProgressRules.approvedLocalRuntime(duration, expected)
             // Only Progress Sync owns native progress protection. The native
             // callback writes position, watched state and resume data together.
             // Do not feed it a rejected stream, even temporarily.
@@ -335,7 +335,7 @@ internal class ElevatePlaybackPositionHook(private val application: Application)
                 val file = generator?.meta as? ExtractorUri
                 val expected = ElevateWatchProgressRules.playbackDuration(application, file, generator?.response, episode)
                 val duration = fragment.playerView?.player?.duration
-                if (duration == null || ElevateWatchProgressRules.approvedRuntime(duration, expected))
+                if (duration == null || ElevateWatchProgressRules.approvedLocalRuntime(duration, expected))
                     saveNext()
             }
         }

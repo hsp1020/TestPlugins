@@ -822,6 +822,7 @@ internal class YouTubeCardHook(private val app: Application) : Application.Activ
         val generation = ++directGeneration
         clearPopupReturnListener()
         expandedReturnDialog = null
+        popupAwaitingPlayer = false
         popupReturning = false
         val activity = host ?: run {
             return
@@ -888,8 +889,6 @@ internal class YouTubeCardHook(private val app: Application) : Application.Activ
                 clearPendingTimeSeek("replaced")
                 pendingTimeSeek = PendingTimeSeek(videoId, startAtMs)
             }
-            expandedReturnDialog = popupDialog
-            popupAwaitingPlayer = popupDialog != null
             val playerArgs = GeneratorPlayer.newInstance(
                 RepoLinkGenerator(episodes, page = page),
                 selectedIndex,
@@ -910,16 +909,20 @@ internal class YouTubeCardHook(private val app: Application) : Application.Activ
                 expandedReturnDialog = null
                 popupDialog?.show()
                 return@launch
-            } else if (popupDialog != null && launchStandalonePlayer(activity, playerArgs)) {
             } else {
-                registerReturn(navHost.navController, session)
-                // Avoid a native pop animation flashing between playback and Home/Search.
-                val noTransition = NavOptions.Builder()
-                    .setEnterAnim(0).setExitAnim(0)
-                    .setPopEnterAnim(0).setPopExitAnim(0).build()
-                navHost.navController.navigate(
-                    R.id.global_to_navigation_player, playerArgs, noTransition
-                )
+                // Only a new fullscreen launch needs the popup hidden and restored.
+                expandedReturnDialog = popupDialog
+                popupAwaitingPlayer = popupDialog != null
+                if (popupDialog == null || !launchStandalonePlayer(activity, playerArgs)) {
+                    registerReturn(navHost.navController, session)
+                    // Avoid a native pop animation flashing between playback and Home/Search.
+                    val noTransition = NavOptions.Builder()
+                        .setEnterAnim(0).setExitAnim(0)
+                        .setPopEnterAnim(0).setPopExitAnim(0).build()
+                    navHost.navController.navigate(
+                        R.id.global_to_navigation_player, playerArgs, noTransition
+                    )
+                }
             }
             prefetchDirectEpisodes(session, api, generation)
         } catch (e: Exception) {
@@ -1036,10 +1039,13 @@ internal class YouTubeCardHook(private val app: Application) : Application.Activ
             if (f.javaClass.name == PLAYER_SCREEN) {
                 playerFragment = f
                 val popup = expandedReturnDialog
+                val generation = directGeneration
                 if (popupAwaitingPlayer && popup != null) view.doOnPreDraw {
-                    if (popupAwaitingPlayer && expandedReturnDialog === popup) {
+                    if (popupAwaitingPlayer && expandedReturnDialog === popup &&
+                        generation == directGeneration && playerFragment === f && f.view === view) {
                         popupAwaitingPlayer = false
-                        popup.hide()
+                        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N ||
+                            f.activity?.isInPictureInPictureMode != true) popup.hide()
                     }
                 }
                 watchPendingTimeSeek(f)
@@ -2338,7 +2344,8 @@ internal class YouTubeCardHook(private val app: Application) : Application.Activ
             if (host === activity) screens.values.forEach { it.restoreChannelPressOnResume() }
             use(activity)
             restoreExternalPopup()
-        } else if (activity === externalDirectPlaybackHost) {
+        } else if (activity === externalDirectPlaybackHost &&
+            (Build.VERSION.SDK_INT < Build.VERSION_CODES.N || !activity.isInPictureInPictureMode)) {
             expandedReturnDialog?.hide()
         }
     }
