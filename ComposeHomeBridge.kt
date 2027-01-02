@@ -101,6 +101,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -189,7 +190,7 @@ import kotlinx.coroutines.launch
 
 private const val TAG_KEY = 0x7e484f4d
 private const val PROTOCOL = "hsp-compose-home-v1"
-private const val BRIDGE_REVISION = 2
+private const val BRIDGE_REVISION = 3
 private const val HOME_CLASS = "com.lagradost.cloudstream3.ui.home.HomeFragment2"
 private typealias Raw = MutableMap<String, Any>
 private val CARD_GEOMETRY = setOf("intrinsicRatio", "intrinsicLandscapeOnly", "landscapeThreshold",
@@ -680,6 +681,86 @@ private fun BridgeCard(
     )
 }
 
+/** The host uses one cancellable homepage query for all rows. Serialize only
+ * Expand actions while the bridge is rendering; first-page loading stays native. */
+private class HomePaginationRequests {
+    private data class Page(val name: String, val number: Int)
+    private var api: String? = null
+    private var account: Int? = null
+    private var active: Page? = null
+    private var waitingForRefresh: Any? = null
+    private val pending = LinkedHashMap<String, Int>()
+
+    fun clear() {
+        api = null
+        account = null
+        active = null
+        waitingForRefresh = null
+        pending.clear()
+    }
+
+    fun resetForReload(state: HomeState) {
+        clear()
+        api = state.activeApi
+        account = state.accountIndex
+        // Do not dispatch stale row effects before the asynchronous reload starts.
+        waitingForRefresh = state.rows.data
+    }
+
+    private fun ready(state: HomeState): Boolean {
+        if (api != state.activeApi || account != state.accountIndex) {
+            clear()
+            api = state.activeApi
+            account = state.accountIndex
+        }
+        if (state.isLoading) {
+            active = null
+            pending.clear()
+            waitingForRefresh = null
+            return false
+        }
+        waitingForRefresh?.let { previousRows ->
+            if (previousRows === state.rows.data || state.rows.data.values.any { it.page != 1 || it.isLoading }) return false
+            // A fast refresh may finish before Compose observes the loading state.
+            waitingForRefresh = null
+        }
+        active?.let { request ->
+            val row = state.rows[request.name]
+            // The host advances page on success and clears hasNext on failure/end.
+            // Reserve the slot even before the asynchronous host sets isLoading.
+            if (row == null || !row.isEnabled || !row.hasNext || row.page != request.number) {
+                active = null
+            }
+        }
+        return true
+    }
+
+    private fun next(state: HomeState): HomeAction.Expand? {
+        if (active != null || state.rows.data.values.any { it.isLoading }) return null
+        val iterator = pending.iterator()
+        while (iterator.hasNext()) {
+            val (name, page) = iterator.next()
+            iterator.remove()
+            val row = state.rows[name] ?: continue
+            if (!row.isEnabled || !row.hasNext || row.page != page) continue
+            active = Page(name, page)
+            return HomeAction.Expand(name)
+        }
+        return null
+    }
+
+    fun request(state: HomeState, name: String): HomeAction.Expand? {
+        if (!ready(state)) return null
+        val row = state.rows[name] ?: return null
+        if (!row.isEnabled || !row.hasNext || row.isLoading || active?.name == name) return null
+        pending[name] = row.page
+        return next(state)
+    }
+
+    fun advance(state: HomeState): HomeAction.Expand? =
+        if (ready(state)) next(state) else null
+}
+
 @Composable
     private fun BridgeRoot(registry: Registry) {
         val db = rememberDatabase()
@@ -693,7 +774,6 @@ private fun BridgeCard(
         val homeViewModel = viewModel(modelClass = HomeViewModel::class, factory = factory)
         //HandleReload(homeViewModel::onAction)
         val state by homeViewModel.state.collectAsState()
-        SideEffect { registry.currentState = state }
         ObserveEffect(homeViewModel.effect) { effect ->
             when (effect) {
                 is HomeEffect.Error -> {
@@ -758,11 +838,34 @@ private fun BridgeCard(
         }
 
         val revision by registry.revision.collectAsState()
-        val onAction = remember(registry, homeViewModel) { { action: HomeAction ->
-            if (!registry.consume(action, homeViewModel.state.value)) homeViewModel.onAction(action)
-        } }
         val useBridge = remember(state.rows, state.continueWatching[state.accountIndex], state.activeApi, state.selectAPIDialog, revision) {
             registry.requiresHome(state, revision)
+        }
+        val pagination = remember(homeViewModel) { HomePaginationRequests() }
+        val renderedState by rememberUpdatedState(state)
+        val onAction: (HomeAction) -> Unit = remember(registry, homeViewModel, useBridge, pagination) { { action: HomeAction ->
+            val current = homeViewModel.state.value
+            if (!registry.consume(action, current)) {
+                when {
+                    action is HomeAction.Expand && useBridge && current.rows[action.rowName] != null -> {
+                        // Ignore effects from a row/page that was replaced after rendering.
+                        if (current.activeApi == renderedState.activeApi && current.accountIndex == renderedState.accountIndex &&
+                            current.rows[action.rowName]?.page == renderedState.rows[action.rowName]?.page) {
+                            pagination.request(current, action.rowName)?.let(homeViewModel::onAction)
+                        }
+                    }
+                    else -> {
+                        if (action is HomeAction.SelectApi || action is HomeAction.Reload) pagination.resetForReload(current)
+                        homeViewModel.onAction(action)
+                    }
+                }
+            }
+        } }
+        SideEffect {
+            registry.currentState = state
+            // Use the existing home state composition, not polling or a new observer.
+            if (useBridge) pagination.advance(homeViewModel.state.value)?.let(homeViewModel::onAction)
+            else pagination.clear()
         }
         val holder = rememberSaveableStateHolder()
         if (useBridge) holder.SaveableStateProvider("hsp-bridge") { BridgeContent(state, onAction, registry, revision) }
