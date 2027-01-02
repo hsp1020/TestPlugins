@@ -124,6 +124,17 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import android.text.TextPaint
+import android.graphics.Typeface
+import android.graphics.Canvas
+import android.graphics.Paint
+import android.text.StaticLayout
+import android.text.Layout
+import android.text.TextDirectionHeuristics
+import androidx.compose.ui.draw.drawWithCache
+import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
+import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.lifecycle.ViewModel
@@ -566,7 +577,9 @@ private data class CardSpec(
     val intrinsic: Boolean,
     val onIntrinsic: (Float) -> Unit,
     val hideTitle: Boolean,
-    val fallbackEmoji: String?
+    val fallbackEmoji: String?,
+    val posterBadges: List<String>?,
+    val displayTitle: String?
 )
 
 @Composable
@@ -588,7 +601,9 @@ private fun rememberCardSpec(registry: Registry, response: ImmutableSearchRespon
         else (policy?.get("horizontal") as? Boolean) ?: explicitRatio?.let { it > threshold } ?: horizontal
     return CardSpec(orientation, ratio, (policy?.get("titleLines") as? Number)?.toInt()?.coerceIn(1, 8),
         (policy?.get("titleMinLines") as? Number)?.toInt()?.coerceIn(1, 8), intrinsic, { value -> if (value.isFinite() && value > 0 && measured != value) measured = value },
-        policy?.get("hideTitle") == true, policy?.get("fallbackEmoji") as? String)
+        policy?.get("hideTitle") == true, policy?.get("fallbackEmoji") as? String,
+        (policy?.get("posterBadges") as? List<*>)?.map { it as? String ?: "" }?.takeIf { it.size == 4 && it.any(String::isNotBlank) },
+        policy?.get("displayTitle") as? String)
 }
 
 
@@ -622,6 +637,95 @@ private fun hostResource(name: String, type: String): Int {
     return remember(context, name, type) { context.resources.getIdentifier(name, type, context.packageName) }
 }
 
+/** Native-size badge typography measured from YouTube's rendered badge-shape:
+ * 12px/500, 18px line height, 1x4px padding, 4px radius/inset, black 60%.
+ * Only text drawing; the original poster request/size/click remain unchanged. */
+private fun posterBadgePaint(textSizePx: Float): TextPaint = TextPaint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+    typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+    textSize = textSizePx
+    color = android.graphics.Color.WHITE
+}
+
+private fun fitPosterBadge(text: String, available: Float, paint: TextPaint): String {
+    if (text.isBlank() || available <= 0f) return ""
+    if (paint.measureText(text) <= available) return text
+    val suffix = ".."
+    val room = available - paint.measureText(suffix)
+    if (room <= 0f) return if (paint.measureText(suffix) <= available) suffix else ""
+    val count = paint.breakText(text, true, room, null)
+    if (count <= 0) return suffix
+    // Do not split emoji, combining marks, or joined scripts.
+    val boundaries = android.icu.text.BreakIterator.getCharacterInstance().apply { setText(text) }
+    var end = if (boundaries.isBoundary(count)) count else boundaries.preceding(count)
+    while (end > 0) {
+        val candidate = text.substring(0, end).trimEnd() + suffix
+        if (paint.measureText(candidate) <= available) return candidate
+        end = boundaries.preceding(end)
+    }
+    return suffix
+}
+
+private fun fitPosterBadgePair(left: String, right: String, available: Float, padding: Float, gap: Float, paint: TextPaint): Pair<String, String> {
+    if (left.isBlank()) return "" to fitPosterBadge(right, available - padding * 2, paint)
+    if (right.isBlank()) return fitPosterBadge(left, available - padding * 2, paint) to ""
+    // Reserve the actual right badge width first; allow each side to use the remaining width.
+    val total = available - padding * 4 - gap
+    if (total <= 0f) return "" to ""
+    val leftWidth = paint.measureText(left)
+    val rightWidth = paint.measureText(right)
+    if (leftWidth + rightWidth <= total - 2f) return left to right
+    val rightText = fitPosterBadge(right, total - minOf(leftWidth, total * 0.35f) - 2f, paint)
+    val leftText = fitPosterBadge(left, total - paint.measureText(rightText) - 2f, paint)
+    return leftText to rightText
+}
+
+/** Single cached text overlay shared by the existing Compose and View card paths.
+ * No child views, bitmap copies, image requests, or per-frame text measurement. */
+class PosterBadgePainter(textSize: Float, private val lineHeight: Float, private val padding: Float, private val vertical: Float) {
+    private val paint = posterBadgePaint(textSize)
+    private val back = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0x99000000.toInt() }
+    private data class Label(val layout: StaticLayout, val right: Boolean, val bottom: Boolean)
+    private var labels: List<Label> = emptyList()
+    private var width = 0
+    private var height = 0
+    private var last: List<String>? = null
+    private var bottomInset = 0f
+
+    fun update(badges: List<String>, width: Int, height: Int, bottomInset: Float) {
+        if (last == badges && this.width == width && this.height == height && this.bottomInset == bottomInset) return
+        last = badges; this.width = width; this.height = height; this.bottomInset = bottomInset
+        val available = width - padding * 2
+        fun layout(text: String): StaticLayout? {
+            if (text.isBlank() || available <= 0) return null
+            val w = kotlin.math.ceil(paint.measureText(text).toDouble()).toInt().coerceAtLeast(1)
+            return StaticLayout.Builder.obtain(text, 0, text.length, paint, w)
+                .setAlignment(Layout.Alignment.ALIGN_NORMAL).setTextDirection(TextDirectionHeuristics.FIRSTSTRONG_LTR)
+                .setIncludePad(false).setMaxLines(1).build()
+        }
+        val top = fitPosterBadgePair(badges[0], badges[1], available, padding, padding, paint)
+        val bottom = fitPosterBadgePair(badges[2], badges[3], available, padding, padding, paint)
+        labels = listOfNotNull(layout(top.first)?.let { Label(it, false, false) }, layout(top.second)?.let { Label(it, true, false) },
+            layout(bottom.first)?.let { Label(it, false, true) }, layout(bottom.second)?.let { Label(it, true, true) })
+    }
+
+    fun draw(canvas: Canvas) {
+        for (label in labels) {
+            val h = maxOf(lineHeight, label.layout.height.toFloat()) + vertical * 2
+            val w = label.layout.width + padding * 2
+            if (w > width - padding * 2 || h > height - padding * 2) continue
+            // Narrow/short posters must not show two rows overlapping.
+            if (label.bottom && (h + padding * 2 + bottomInset > height || (labels.any { !it.bottom } && h * 2 + padding * 3 + bottomInset > height))) continue
+            val x = if (label.right) width - padding - w else padding
+            val y = if (label.bottom) height - padding - h - bottomInset else padding
+            canvas.drawRoundRect(x, y, x + w, y + h, padding, padding, back)
+            canvas.save()
+            canvas.translate(x + padding, y + (h - label.layout.height) / 2)
+            label.layout.draw(canvas)
+            canvas.restore()
+        }
+    }
+}
+
 @Composable
 private fun BridgeCard(
     spec: CardSpec,
@@ -640,12 +744,18 @@ private fun BridgeCard(
     val config = LocalItemConfiguration.current
     // Stay on native image loading by default. For original-aspect policies, the single
     // custom image slot reports decoded dimensions; no extra network lookup or polling.
-    val image: (@Composable () -> Unit)? = if (spec.intrinsic || spec.fallbackEmoji != null) {
+    val image: (@Composable () -> Unit)? = if (spec.intrinsic || spec.fallbackEmoji != null || spec.posterBadges != null) {
         {
             val fallback = BitmapPainter(if (spec.horizontal) config.horizontalFallbackPoster else config.verticalFallbackPoster)
             var imageFailed by remember(response.apiName, response.url, response.posterUrl, response.posterHeaders) { mutableStateOf(false) }
+            val badges = spec.posterBadges
+            val posterModifier = if (badges == null) Modifier.fillMaxSize() else Modifier.fillMaxSize().drawWithCache {
+                val painter = PosterBadgePainter(12.sp.toPx(), 18.sp.toPx(), 4.dp.toPx(), 1.dp.toPx())
+                painter.update(badges, size.width.toInt(), size.height.toInt(), if (bottomContent != null || (config.title && !config.bottomTitle)) 50.dp.toPx() else 0f)
+                onDrawWithContent { drawContent(); drawIntoCanvas { painter.draw(it.nativeCanvas) } }
+            }
             if ((response.posterUrl.isNullOrBlank() || imageFailed) && spec.fallbackEmoji != null) {
-                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                Box(posterModifier, contentAlignment = Alignment.Center) {
                     Text(spec.fallbackEmoji, style = MaterialTheme.typography.displaySmall)
                 }
             } else AsyncImage(
@@ -657,16 +767,17 @@ private fun BridgeCard(
                 onSuccess = { result ->
                     val w = result.result.image.width
                     val h = result.result.image.height
-                    if (w > 8 && h > 8) spec.onIntrinsic(w.toFloat() / h)
+                    if ((spec.intrinsic || spec.fallbackEmoji != null) && w > 8 && h > 8) spec.onIntrinsic(w.toFloat() / h)
                 },
-                modifier = Modifier.fillMaxSize()
+                modifier = posterModifier
             )
         }
     } else null
-    val title: (@Composable () -> Unit)? = if (spec.titleLines != null && showText && bottomContent == null && config.title) {
+    val title: (@Composable () -> Unit)? = if (showText && config.title && ((spec.titleLines != null && bottomContent == null) ||
+        (spec.displayTitle != null && (bottomContent == null || config.bottomTitle)))) {
         {
             Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
-                if (!spec.hideTitle) Text(response.name, style = MaterialTheme.typography.bodyMedium,
+                if (!spec.hideTitle) Text(spec.displayTitle ?: response.name, style = MaterialTheme.typography.bodyMedium,
                     color = if (config.bottomTitle) MaterialTheme.colorScheme.onBackground else whiteColor,
                     maxLines = spec.titleLines ?: 2, minLines = (spec.titleMinLines ?: 1).coerceAtMost(spec.titleLines ?: 2),
                     overflow = TextOverflow.Ellipsis, textAlign = TextAlign.Center, modifier = Modifier.fillMaxWidth())

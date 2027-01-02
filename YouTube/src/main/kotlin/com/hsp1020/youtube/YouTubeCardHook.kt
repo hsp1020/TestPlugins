@@ -13,6 +13,12 @@ import android.os.Looper
 import android.os.Bundle
 import android.net.Uri
 import android.graphics.Color
+import android.graphics.Canvas
+import android.graphics.ColorFilter
+import android.graphics.PixelFormat
+import android.graphics.drawable.Drawable
+import android.util.TypedValue
+import com.hsp1020.homecompose.PosterBadgePainter
 import android.text.Editable
 import android.text.Spanned
 import android.text.SpannableStringBuilder
@@ -1940,7 +1946,7 @@ internal class YouTubeCardHook(private val app: Application) : Application.Activ
                     } else {
                         directClicks.remove(view)
                         // Keep expanded grid sizes stable while items are temporarily detached.
-                        if (role != Role.DIALOG_GRID) restore(view)
+                        if (role != Role.DIALOG_GRID) restore(view) else modified[view]?.clearPresentation()
                     }
                 }
             }
@@ -2065,6 +2071,8 @@ internal class YouTubeCardHook(private val app: Application) : Application.Activ
                 val title = view.findViewById<TextView>(R.id.imageText) ?: return
                 val image = view.findViewById<ImageView>(R.id.imageView) ?: return
                 val state = modified[view] ?: CardState(title, card, image).also { modified[view] = it }
+                val presentation = YoutubeProvider.cardPresentation(item.name, item.url)
+                state.applyPresentation(item.url, item.name, presentation, item is DataStoreHelper.ResumeWatchingResult)
                 val lines = 4
                 val titleChanged = (Build.VERSION.SDK_INT >= 29 && title.isSingleLine) ||
                     title.maxLines != lines || title.minLines != 1
@@ -2276,6 +2284,45 @@ internal class YouTubeCardHook(private val app: Application) : Application.Activ
         private val horizontal = Build.VERSION.SDK_INT >= 29 && title.isSingleLine
         private var changedCard = false
         private var changedImage = false
+        private var badgeDrawable: PosterBadgeDrawable? = null
+        private var originalTitle: CharSequence? = null
+        private var shownTitle: String? = null
+        private var boundUrl: String? = null
+        private var boundRawTitle: String? = null
+
+        fun applyPresentation(url: String, rawTitle: String, presentation: YoutubeProvider.Companion.CardPresentation?, resume: Boolean) {
+            if (boundUrl != url || boundRawTitle != rawTitle) {
+                // The adapter has already rebound the cell. Never restore a previous video's title here.
+                boundUrl = url; boundRawTitle = rawTitle
+                originalTitle = null; shownTitle = null
+            }
+            if (presentation == null) { clearPresentation(); return }
+            if (presentation.title != rawTitle && (title.text.toString() == rawTitle || title.text.toString() == shownTitle)) {
+                if (title.text.toString() != presentation.title) {
+                    if (title.text.toString() != shownTitle) originalTitle = title.text
+                    title.text = presentation.title
+                    shownTitle = presentation.title
+                }
+            } else if (shownTitle != null && title.text.toString() != shownTitle) {
+                originalTitle = null; shownTitle = null
+            }
+            if (!presentation.hasBadges) { badgeDrawable?.let { image.overlay.remove(it) }; badgeDrawable = null; return }
+            val drawable = badgeDrawable ?: PosterBadgeDrawable(image).also { badgeDrawable = it; image.overlay.add(it) }
+            // Preserve native over-poster titles/progress. Actual image bounds only.
+            var parent = title.parent
+            var overImage = false
+            while (parent is View && parent !== card) parent = parent.parent
+            if (parent === card && title.visibility == View.VISIBLE) overImage = true
+            val inset = if (resume || overImage) maxOf((title.parent as? View)?.height ?: 0, (50f * image.resources.displayMetrics.density).toInt()).toFloat() else 0f
+            drawable.update(presentation, inset, image.width, image.height)
+        }
+
+        fun clearPresentation() {
+            badgeDrawable?.let { image.overlay.remove(it) }
+            badgeDrawable = null
+            if (shownTitle != null && title.text.toString() == shownTitle) originalTitle?.let { title.text = it }
+            shownTitle = null; originalTitle = null
+        }
 
         fun setCardWidth(width: Int) {
             val params = card.layoutParams
@@ -2329,11 +2376,32 @@ internal class YouTubeCardHook(private val app: Application) : Application.Activ
         }
 
         fun restore() {
+            clearPresentation()
             title.maxLines = max
             title.minLines = min
             if (horizontal) title.setSingleLine(true)
             restoreSize()
         }
+    }
+
+    private class PosterBadgeDrawable(image: ImageView) : Drawable() {
+        private val metrics = image.resources.displayMetrics
+        private val painter = PosterBadgePainter(TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, 12f, metrics),
+            TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, 18f, metrics), 4f * metrics.density, metrics.density)
+        private var last: YoutubeProvider.Companion.CardPresentation? = null
+        private var bottomInset = 0f
+
+        fun update(presentation: YoutubeProvider.Companion.CardPresentation, bottomInset: Float, width: Int, height: Int) {
+            if (last == presentation && this.bottomInset == bottomInset && bounds.width() == width && bounds.height() == height) return
+            last = presentation; this.bottomInset = bottomInset
+            setBounds(0, 0, width, height)
+            painter.update(listOf(presentation.topLeft, presentation.topRight, presentation.bottomLeft, presentation.bottomRight), width, height, bottomInset)
+            invalidateSelf()
+        }
+        override fun draw(canvas: Canvas) = painter.draw(canvas)
+        override fun setAlpha(alpha: Int) = Unit
+        override fun setColorFilter(colorFilter: ColorFilter?) = Unit
+        @Suppress("DEPRECATION") override fun getOpacity(): Int = PixelFormat.TRANSLUCENT
     }
 
     private fun dp(value: Int): Int =

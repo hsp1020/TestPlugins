@@ -21,7 +21,7 @@ internal object YouTubeComposeCards {
             application = app,
             owner = "YouTube",
             presentationWithContext = { card, role ->
-                when {
+                val base = when {
                     card.apiName != "YouTube" -> null
                     role == "resume-expanded" -> when {
                         card.url.contains("/shorts/") -> resumeShort
@@ -32,6 +32,16 @@ internal object YouTubeComposeCards {
                     card.url.contains("/shorts/") -> short
                     card.url.contains("/watch?v=") -> video
                     else -> title
+                }
+                if (card.apiName != "YouTube" || role !in setOf("home", "expanded", "resume", "resume-expanded")) base
+                else {
+                    val presentation = YoutubeProvider.cardPresentation(card.name, card.url)
+                    if (presentation == null || (!presentation.hasBadges && presentation.title == card.name)) base
+                    else buildMap<String, Any?> {
+                        base?.let(::putAll)
+                        if (presentation.hasBadges) put("posterBadges", listOf(presentation.topLeft, presentation.topRight, presentation.bottomLeft, presentation.bottomRight))
+                        if (presentation.title != card.name) put("displayTitle", presentation.title)
+                    }
                 }
             },
             rowIntercept = intercept@{ result, clickedRow ->
