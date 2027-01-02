@@ -44,46 +44,71 @@ internal object PlaybackSubtitleMemory {
         ?.takeIf { it.length >= 3 && it.any(Char::isLetter) &&
             !it.matches(Regex("(?i)(?:unknown|default|subtitle|subtitles|track|auto|none|[a-z]{2,3})[ ._-]*\\d*")) }
 
-    fun identity(ctx: Context, player: GeneratorPlayer, sub: SubtitleData): Row? {
-        val lang = SubtitleLanguageNormalizer.languageTag(sub)
-        val tracks = SubtitleLanguageNormalizer.textTracks(player.playerView?.player?.currentTracks)
-        val track = tracks[sub.url] ?: tracks[sub.getId()]
-        val format = track?.let { (group, i) -> group.getTrackFormat(i) }
-        val (sdh, forced) = SubtitleLanguageNormalizer.embeddedFlags(format, "${sub.originalName} ${sub.nameSuffix}")
-        val flags = "${sdh}:${forced}"
+    private fun videoIdentity(player: GeneratorPlayer): String? {
+        val link = ElevateHostAccess.currentLink(player)?.first ?: return null
+        val meta = runCatching { ElevateHostAccess.playbackMetadataReader()(link.url, link.name) }.getOrNull()
+        return meta?.get("videoHash")?.let(PlaybackSourceMemory::videoHash)?.let { digest(it) }
+            ?: meta?.get("infoHash")?.let(PlaybackSourceMemory::infoHash)?.let { hash ->
+                meta?.get("fileIdx")?.toIntOrNull()?.takeIf { it >= 0 }?.let { digest(hash, it.toString()) }
+            } ?: digest(link.url)
+    }
+
+    private class IdentityBatch(player: GeneratorPlayer) {
+        val tracks by lazy { SubtitleLanguageNormalizer.textTracks(player.playerView?.player?.currentTracks) }
+        val video by lazy { videoIdentity(player) }
+    }
+
+    fun identity(ctx: Context, player: GeneratorPlayer, sub: SubtitleData): Row? =
+        identity(ctx, sub, IdentityBatch(player), null)
+
+    private fun identity(ctx: Context, sub: SubtitleData, batch: IdentityBatch, expectedType: String?): Row? {
+        fun accepts(type: String) = expectedType == null || expectedType == type
+        val lang by lazy { SubtitleLanguageNormalizer.languageTag(sub) }
+        val track by lazy { batch.tracks[sub.url] ?: batch.tracks[sub.getId()] }
+        val format by lazy { track?.let { (group, i) -> group.getTrackFormat(i) } }
+        val flags by lazy {
+            val (sdh, forced) = SubtitleLanguageNormalizer.embeddedFlags(format, "${sub.originalName} ${sub.nameSuffix}")
+            "${sdh}:${forced}"
+        }
         if (sub.origin == SubtitleOrigin.EMBEDDED_IN_VIDEO) {
-            val link = ElevateHostAccess.currentLink(player)?.first ?: return null
-            val meta = runCatching { ElevateHostAccess.playbackMetadataReader()(link.url, link.name) }.getOrNull()
-            val video = meta?.get("videoHash")?.let(PlaybackSourceMemory::videoHash)?.let { digest(it) }
-                ?: meta?.get("infoHash")?.let(PlaybackSourceMemory::infoHash)?.let { hash ->
-                    meta?.get("fileIdx")?.toIntOrNull()?.takeIf { it >= 0 }?.let { digest(hash, it.toString()) }
-                } ?: digest(link.url)
+            if (!accepts("embedded")) return null
+            val video = batch.video ?: return null
             val id = format?.id ?: sub.url
             return Row("embedded", digest(video, id, lang, flags), lang?.let { digest(it, flags) },
                 lang, video, flags)
         }
+        if (expectedType == "embedded") return null
         if (isAnissiaDownloadedSubtitle(ctx, sub)) {
+            if (!accepts("anissia")) return null
             val maker = canonicalAnissiaLabel(sub.nameSuffix).split(" · ").lastOrNull()?.let(::label)
             val original = if (ElevateSubtitleCacheHook.isAnissia(sub.url)) ElevateSubtitleCacheHook.localTrack(ctx, sub.url)?.url ?: sub.url else sub.url
             return Row("anissia", digest(original.substringAfterLast('/')), maker?.let { digest(it, lang) }, lang, null, flags)
         }
+        if (expectedType == "anissia") return null
         if (ElevateSubtitleCacheHook.isOnline(sub.url)) {
+            if (!accepts("online")) return null
             val item = ElevateSubtitleCacheHook.onlineInfo(ctx, sub.url) ?: return null
             val release = label(item.release)?.replace(Regex("(?i)\\bs?\\d{1,2}[ ._-]*e\\d{1,3}\\b|\\b(?:ep|episode)[ ._-]*\\d{1,3}\\b"), "")
             return Row("online", digest(item.provider, item.data, item.season?.toString(), item.episode?.toString(), lang),
                 release?.takeIf { it.isNotBlank() }?.let { digest(item.provider, it, lang, flags) }, lang, null, flags)
         }
+        if (expectedType == "online") return null
+        val local = ElevateSubtitleCacheHook.isLocal(sub.url) || sub.origin == SubtitleOrigin.DOWNLOADED_FILE
+        if ((expectedType == "local" && !local) || (expectedType == "external" && local)) return null
         val translation = ElevateSubtitleCacheHook.rememberedTranslationConfig(ctx, sub.url)
         if (translation != null) {
+            if (!accepts("translation")) return null
             val cacheName = if (ElevateSubtitleCacheHook.isLocal(sub.url)) sub.url.substringAfterLast('/')
                 else runCatching { java.net.URI(sub.url).path.substringAfterLast('/') }.getOrNull()
             return Row("translation", digest(cacheName ?: sub.url, translation, lang),
                 lang?.let { digest(translation, it) }, lang, null, flags)
         }
-        if (ElevateSubtitleCacheHook.isLocal(sub.url) || sub.origin == SubtitleOrigin.DOWNLOADED_FILE) {
+        if (local) {
+            if (!accepts("local")) return null
             // A local/translated file belongs to this episode. Never select a previous episode's file.
             return Row("local", digest(sub.url), null, lang, null, flags)
         }
+        if (!accepts("external")) return null
         val host = runCatching { java.net.URI(sub.url).host }.getOrNull()
         val suffix = label(sub.nameSuffix)?.takeUnless { it == label(sub.originalName) ||
             SubtitleLanguageNormalizer.normalizeLanguageCode(it) != null }
@@ -91,6 +116,21 @@ internal object PlaybackSubtitleMemory {
         // offers exact matching only; no speculative same-language cross-episode choice.
         val family = if (host != null && suffix != null) digest(host.lowercase(java.util.Locale.ROOT), suffix, lang, flags) else null
         return Row("external", digest(sub.url), family, lang, null, flags)
+    }
+
+    fun candidates(ctx: Context, player: GeneratorPlayer, subtitles: Iterable<SubtitleData>,
+                   saved: Row, sameEpisode: Boolean): List<Pair<SubtitleData, Row>> {
+        if (!sameEpisode && saved.family == null) return emptyList()
+        val batch = IdentityBatch(player)
+        // Exact local/external IDs are URL digests, irrespective of the language label.
+        // These types never use a weaker family match within the same episode.
+        val exactUrlOnly = sameEpisode && (saved.type == "local" || saved.type == "external")
+        return subtitles.asSequence()
+            .filter { (it.origin == SubtitleOrigin.EMBEDDED_IN_VIDEO) == (saved.type == "embedded") }
+            .filter { !exactUrlOnly || digest(it.url) == saved.exact }
+            .mapNotNull { sub -> identity(ctx, sub, batch, saved.type)?.let { sub to it } }
+            .distinctBy { (sub, row) -> sub.url to row }
+            .toList()
     }
 
     /** Ambiguous matches never override the native ranking. */
@@ -251,9 +291,7 @@ internal class RememberSubtitleSession(private val scope: CoroutineScope) {
         val ctx = player.context ?: return
         val off = saved.type == "off"
         val chosen = if (off) null else PlaybackSubtitleMemory.choose(saved, sameEpisode,
-            vm.state.subtitles.mapNotNull { sub ->
-                PlaybackSubtitleMemory.identity(ctx, player, sub)?.let { sub to it }
-            }.distinctBy { (sub, row) -> sub.url to row })
+            PlaybackSubtitleMemory.candidates(ctx, player, vm.state.subtitles, saved, sameEpisode))
         if (!off && chosen == null) {
             if (!waitingLogged) {
                 waitingLogged = true
