@@ -143,7 +143,7 @@ class AutomaticSubtitleSyncTest {
             val times = LongArray(raw.size) { raw[it] + improved[it] }
             val candidate = Sync.Fit(1.0, .99, improved)
             val proposal = SubtitleAlignment.Proposal(candidate, times, false, null)
-            return SubtitleAlignment.choose(raw, raw, ref, old, proposal)!!
+            return SubtitleAlignment.choose(raw, raw, ref, old, proposal)
         }
         assertSame(improved, choose().shifts)
         improved[0] += 1500
@@ -172,5 +172,62 @@ class AutomaticSubtitleSyncTest {
         assertEquals(1.0, fit.score, 1.0 / 750)
         val restored = Sync.decodeFit(Sync.encodeFit(winner, fit), raw, refs)!!.second
         assertTrue(raw.indices.all { restored.time(raw[it], it) == winner.starts[it] })
+    }
+
+    @Test
+    fun agreementCannotEliminateTheBestTrack() = runBlocking {
+        val raw = starts(250)
+        // Two different sources agree within 300 ms but both have jitter.
+        val left =
+            track(LongArray(raw.size) { raw[it] + 20000 + if (it % 2 == 0) 100 else -100 }, 1)
+        val right =
+            track(LongArray(raw.size) { raw[it] + 20000 + if (it % 2 == 0) -100 else 100 }, 2)
+        val best = track(LongArray(raw.size) { raw[it] + 3500 }, 3)
+        val refs = listOf(left, best, right)
+        for (order in listOf(refs, refs.reversed(), listOf(best, left, right))) {
+            val (selected, fit) = Sync.choose(raw, order)!!
+            assertEquals(3, selected.id)
+            assertTrue(fit.shifts.all { it == 3500L })
+        }
+    }
+
+    @Test
+    fun peerAgreementBreaksAPerfectTieRegardlessOfInputOrder() = runBlocking {
+        val raw = starts(180)
+        val refs =
+            listOf(
+                track(raw, 1),
+                track(LongArray(raw.size) { raw[it] + 20000 }, 2),
+                track(LongArray(raw.size) { raw[it] + 20500 }, 3),
+            )
+        assertEquals(2, Sync.choose(raw, refs)!!.first.id)
+        assertEquals(2, Sync.choose(raw, refs.reversed())!!.first.id)
+    }
+
+    @Test
+    fun unrelatedDialogueAndSharedIntroCannotActivateFallback() = runBlocking {
+        val raw = starts(3000)
+        val reversedGaps = LongArray(raw.size) { raw.last() - raw[raw.lastIndex - it] + 1000 }
+        val shared = raw.size / 5
+        val intro =
+            LongArray(raw.size) {
+                if (it < shared) raw[it] else reversedGaps[it] - reversedGaps[shared] + raw[shared]
+            }
+        for (other in listOf(reversedGaps, intro)) {
+            var rejection: String? = null
+            assertNull(Sync.align(raw, other) { rejection = it })
+            assertEquals("insufficient-timing-evidence", rejection)
+        }
+        assertNull(Sync.choose(raw, listOf(track(reversedGaps), track(intro, 2))))
+    }
+
+    @Test
+    fun shortTracksNeedEvidenceEvenWhenBlockVarianceIsUnavailable() = runBlocking {
+        val raw = starts(40)
+        val near = LongArray(raw.size) { raw[it] + 6000 + if (it % 2 == 0) 40 else -40 }
+        val far = LongArray(raw.size) { raw.last() - raw[raw.lastIndex - it] }
+        val fit = Sync.align(raw, near)!!
+        assertTrue(raw.indices.all { abs(fit.time(raw[it], it) - near[it]) <= 100 })
+        assertNull(Sync.align(raw, far))
     }
 }

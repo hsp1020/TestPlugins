@@ -52,7 +52,7 @@ internal object AutomaticSubtitleSync {
         fingerprint(1L, raw, listOf(track))
 
     fun cacheKey(raw: LongArray, refs: List<ElevateHostAccess.SyncTrack>) =
-        fingerprint(2L, raw, refs)
+        fingerprint(3L, raw, refs)
 
     private fun fingerprint(version: Long, raw: LongArray, refs: List<ElevateHostAccess.SyncTrack>): String {
         val hash = MessageDigest.getInstance("SHA-256")
@@ -201,7 +201,7 @@ internal object AutomaticSubtitleSync {
             Candidate(track, tier, .40 * count + .25 * ratio(duration, span) +
                 .20 * density + .15 * timing - (if (track.info.sdh) .05 else 0.0))
         }.sortedWith(compareBy<Candidate> { it.tier }.thenByDescending { it.suitability }
-            .thenBy { it.track.info.sdh })
+            .thenBy { it.track.info.sdh }.thenBy { it.track.id })
 
         val groups = mutableListOf<Candidate>()
         for (candidate in ranked) {
@@ -210,9 +210,10 @@ internal object AutomaticSubtitleSync {
         }
 
         val regular = groups.filter { it.tier == 0 }
-        // Only reject isolated full-dialogue sources if independent peers agree.
+        // Agreement can break a tie, but two similar tracks can be from
+        // the same wrong cut. Never discard a source before scoring it.
         val confirmed = hashSetOf<Int>()
-        for (i in regular.indices) {
+        if (regular.size >= 3) for (i in regular.indices) {
             for (j in i + 1 until regular.size) {
                 context.ensureActive()
                 val a = regular[i].track
@@ -224,18 +225,17 @@ internal object AutomaticSubtitleSync {
                 }
             }
         }
-        val rejected = if (regular.size >= 3 && confirmed.size >= 2)
-            regular.filter { it.track.id !in confirmed }.mapTo(hashSetOf()) { it.track.id }
-        else emptySet()
 
         for (tier in 0..2) {
-            val candidates = groups.filter { it.tier == tier && it.track.id !in rejected }
+            val candidates = groups.filter { it.tier == tier }
             if (candidates.isEmpty()) continue
             var winner: Pair<Candidate, Fit>? = null
             fun quality(pair: Pair<Candidate, Fit>) = pair.second.score -
                 (if (pair.first.track.info.sdh) .010 else 0.0)
             val order = compareBy<Pair<Candidate, Fit>> { quality(it) }
-                .thenBy { !it.first.track.info.sdh }.thenBy { it.first.suitability }
+                .thenBy { !it.first.track.info.sdh }
+                .thenBy { it.first.track.id in confirmed }
+                .thenBy { it.first.suitability }
             // Every fit owns its scratch arrays. Keep ranking and early-exit
             // decisions in original candidate order, independent of job completion order.
             val cpu = Runtime.getRuntime().availableProcessors().coerceAtLeast(1)
@@ -255,10 +255,11 @@ internal object AutomaticSubtitleSync {
                         val fit = pending.removeFirst().await()
                         if (fit != null) {
                             val result = candidate to fit
-                            if (winner == null || order.compare(result, winner!!) > 0) winner = result
-                            // Candidates are already in suitability order. Only an
-                            // unpenalized perfect score cannot lose to a later track.
-                            if (fit.score == 1.0 && !candidate.track.info.sdh) break
+                            val current = winner
+                            if (current == null || order.compare(result, current) > 0) winner = result
+                            // A later confirmed track can still win a perfect tie.
+                            if (fit.score == 1.0 && !candidate.track.info.sdh &&
+                                (confirmed.isEmpty() || candidate.track.id in confirmed)) break
                         }
                         val next = index + parallelism
                         if (next < candidates.size) pending.addLast(start(next))
@@ -290,12 +291,13 @@ internal object AutomaticSubtitleSync {
         }
         if (!eligible(target, reference)) return reject("onsets-or-duration")
         val proposal = SubtitleAlignment.fit(raw, target, reference)
-        if (proposal != null && proposal.confident) return proposal.fit
-        if (maxOf(target.size, reference.size) > LEGACY_LIMIT)
-            return proposal?.fit ?: reject("no-anchor")
+            ?: return reject("insufficient-timing-evidence")
+        // The legacy solver refines a supported pair. Its in-sample score
+        // cannot establish that two unrelated tracks belong together.
+        if (proposal.confident || maxOf(target.size, reference.size) > LEGACY_LIMIT)
+            return proposal.fit
         val prior = legacy(raw, target, reference)
         return SubtitleAlignment.choose(raw, target, reference, prior, proposal)
-            ?: reject("no-anchor")
     }
 
     private suspend fun legacy(raw: LongArray, target: LongArray, reference: LongArray): Fit? {

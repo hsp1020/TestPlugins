@@ -133,16 +133,17 @@ internal object SubtitleAlignment {
         y: LongArray,
         validation: Boolean,
         shift: Long = 0,
+        tolerance: Int = TOLERANCE,
     ): DoubleArray {
         val res = DoubleArray((x.size + BLOCK - 1) / BLOCK)
         var j = 0
         for (i in x.indices) {
             if (validation && i % 4 != 3) continue
             val t = x[i] + shift
-            while (j < y.size && y[j] < t - TOLERANCE) j++
+            while (j < y.size && y[j] < t - tolerance) j++
             if (j >= y.size) break
             while (j < y.lastIndex && abs(y[j + 1] - t) < abs(y[j] - t)) j++
-            if (abs(y[j] - t) <= TOLERANCE) res[i / BLOCK] += 1 - abs(y[j++] - t) / 750.0
+            if (abs(y[j] - t) <= tolerance) res[i / BLOCK] += 1 - abs(y[j++] - t) / (2.5 * tolerance)
         }
         return res
     }
@@ -158,6 +159,48 @@ internal object SubtitleAlignment {
             sq += d * d
         }
         return if (n < 2) -1.0 else sum - z * sqrt(max(0.0, (n * sq - sum * sum) / (n - 1)))
+    }
+
+    private const val CONTROL_STEPS = 8
+    private const val CONTROL_Z = 2.71
+    // A gain confined to fraction f of k equal regions has z² <= (k-1)f/(1-f).
+    // Cap k so a shared intro covering only the legacy anchor fraction (1/4)
+    // cannot become arbitrarily significant just by adding more cues.
+    private val regionLimit = 1 + (3 * CONTROL_Z * CONTROL_Z).toInt()
+
+    private fun supported(
+        pred: LongArray, ref: LongArray, observed: DoubleArray, tolerance: Int = TOLERANCE
+    ): Boolean {
+        val controls = DoubleArray(observed.size)
+        val shifts = 2 * CONTROL_STEPS
+        for (h in -CONTROL_STEPS..CONTROL_STEPS) if (h != 0) {
+            val shifted = scores(pred, ref, true, h * 4L * TOLERANCE, tolerance)
+            for (i in shifted.indices) controls[i] += shifted[i] / shifts
+        }
+
+        // Every fourth onset was withheld. Compare its mean bounded reward
+        // with the shifted controls, smoothing their pooled rate by half a
+        // success and half a failure. Binary KL is an evidence score here,
+        // not a calibrated probability for correlated subtitle events.
+        val count = pred.size / 4
+        val p = observed.sum() / count
+        val q = (controls.sum() * shifts + 0.5) / (count * shifts + 1.0)
+        if (p <= q) return false
+        val divergence = p * ln(p / q) +
+            if (p == 1.0) 0.0 else (1 - p) * ln((1 - p) / (1 - q))
+        // Reuse the cost of choosing one offset from the search range.
+        if (count * divergence <= switchCost) return false
+        // A partial second block cannot estimate between-block variance.
+        if (pred.size < 2 * BLOCK) return true
+        if (gain(observed, controls, CONTROL_Z) <= 0) return false
+        if (observed.size <= regionLimit) return true
+
+        fun regions(values: DoubleArray): DoubleArray {
+            val sums = DoubleArray(regionLimit)
+            for (i in values.indices) sums[i * regionLimit / values.size] += values[i]
+            return sums
+        }
+        return gain(regions(observed), regions(controls), CONTROL_Z) > 0
     }
 
     // Do not reward a flexible path just for snapping each cue to a reference.
@@ -204,8 +247,8 @@ internal object SubtitleAlignment {
         val withheld: LongArray?,
     )
 
-    fun choose(raw: LongArray, a: LongArray, b: LongArray, old: Fit?, alt: Proposal?): Fit? {
-        if (old == null) return alt?.fit
+    fun choose(raw: LongArray, a: LongArray, b: LongArray, old: Fit?, alt: Proposal): Fit {
+        if (old == null) return alt.fit
         var j = 0
         val baseline =
             LongArray(a.size) { i ->
@@ -214,7 +257,7 @@ internal object SubtitleAlignment {
             }
         val score = quality(a, b, baseline)
         val prior = Fit(old.rate, score, old.shifts)
-        if (alt == null || score > STRONG || alt.fit.score <= score) return prior
+        if (score > STRONG || alt.fit.score <= score) return prior
         val after = coverage(alt.times, b)
         val before = coverage(baseline, b)
         if (after.sum() < before.sum()) return prior
@@ -476,9 +519,7 @@ internal object SubtitleAlignment {
             if (abs(delta - center) <= RANGE && a.indices.all { b[it] - a[it] == delta })
                 return Proposal(Fit(1.0, 1.0, LongArray(raw.size) { delta }), b, true, null)
         }
-        // Paired block gain requires at least two observations.
-        if (n <= BLOCK) return null
-        val blocks = n / BLOCK
+        val blocks = max(1, n / BLOCK)
         val (common, lines) = hypotheses(a, b, center, blocks)
         val global = common.maxBy { it.strength }
         val model = segment(a, b, common, lines, global)
@@ -496,17 +537,9 @@ internal object SubtitleAlignment {
         val support = test.sum() * 4 / min(n, m)
         // Compare held-out events to time-shifted controls. On weak evidence,
         // the interval path must predict those events without seeing their starts.
-        fun passes(pred: LongArray, obs: DoubleArray): Boolean {
-            val controls = DoubleArray(obs.size)
-            for (h in -8..8) if (h != 0) {
-                val s = scores(pred, b, true, h * 4L * TOLERANCE)
-                for (i in s.indices) controls[i] += s[i] / 16
-            }
-            return gain(obs, controls, 2.71) > 0
-        }
         var withheld: LongArray? = null
-        val trusted = passes(candidate, test)
-        if (support < STRONG) {
+        val trusted = supported(candidate, b, test)
+        if (support < STRONG && test.size >= 2) {
             val pathOut = warp(a, b, rich, false)
             // Neighbor interpolation measures path regularity, not independent validation.
             val seq = projected(a, pathOut)
@@ -514,14 +547,22 @@ internal object SubtitleAlignment {
             if (gain(hold, test) > 0) {
                 val thin = warp(a, b, rich, true)
                 val validation = scores(thin, b, true)
-                if (passes(thin, validation)) {
+                if (supported(thin, b, validation)) {
                     candidate = pathOut
                     test = validation
                     withheld = thin
                 }
             }
         }
-        if (!trusted && withheld == null) return null
+        if (!trusted && withheld == null) {
+            // Alternating timing jitter can systematically put all withheld
+            // cues on one side of the training median. Recheck the same
+            // unsnapped prediction at the training radius against equally
+            // widened controls. The 300 ms ranking and fast path stay strict.
+            val radius = 2 * TOLERANCE
+            val wider = scores(candidate, b, true, tolerance = radius)
+            if (!supported(candidate, b, wider, radius)) return null
+        }
         if (candidate === rich) refineCuts(a, b, rich, model)
         if (candidate.indices.any { it > 0 && candidate[it] < candidate[it - 1] }) return null
         val score = quality(a, b, candidate)
@@ -539,7 +580,7 @@ internal object SubtitleAlignment {
         val speeds = local?.takeUnless { indices -> indices.all { rates[it.toInt()] == global.r } }
         val fit = Fit(global.r, score, shifts, raw, speeds)
         if (shifts.any { it !in center - 2L * RANGE..center + 2L * RANGE }) return null
-        val confident = score > STRONG && test.sum() * 4 > STRONG * min(n, m)
+        val confident = (trusted || withheld != null) && score > STRONG && test.sum() * 4 > STRONG * min(n, m)
         return Proposal(fit, candidate, confident, withheld)
     }
 }
