@@ -143,7 +143,16 @@ internal object PlaybackSourceMemory {
         if (hash != null && index != null) return "torrent:$hash:$index"
         val video = videoHash(metadata?.get("videoHash"))?.takeUnless { it.all { c -> c == '0' } }
         val size = metadata?.get("videoSize")?.toLongOrNull()?.takeIf { it > 0 }
-        return if (video != null && size != null) "video:$video:$size" else null
+        if (video != null && size != null) return "video:$video:$size"
+        // The same immutable torrent can omit its file index (for example -1).
+        // Reuse the existing named-file evidence, but keep the exact supplied
+        // path/case and size to avoid merging distinct members. The caller also
+        // hashes the complete native track index and codec parameters.
+        val filename = metadata?.get("filename")?.trim()
+            ?.takeIf { namedFile(it) != null }
+        if (hash != null && filename != null && size != null)
+            return "torrent-name:$hash:${digest(filename)}:$size"
+        return null
     }
 
     fun genericSource(filename: String?, displayFilename: String?, infoHash: String?,

@@ -104,7 +104,7 @@ internal class EmbeddedTextSession(
 
         private fun store(ctx: Context, key: String, extension: String, bytes: ByteArray) = synchronized(diskLock) {
             runCatching {
-                if (bytes.size !in 1..CACHE_MAX) return@runCatching
+                if (bytes.size !in 1..CACHE_MAX) return@runCatching false
                 val dir = File(ctx.cacheDir, "elevate-mkv-srt").apply { mkdirs() }
                 val target = File(dir, "$key.$extension")
                 val temp = File.createTempFile("write-", ".tmp", dir)
@@ -122,8 +122,8 @@ internal class EmbeddedTextSession(
                     if (i >= 32 || total > 16L * 1024 * 1024 ||
                         now - file.lastModified() !in 0L..CACHE_TTL) file.delete()
                 }
-            }
-            Unit
+                cachedFile(ctx, key, extension) != null
+            }.getOrDefault(false)
         }
 
         private val textTypes = setOf("application/x-subrip", "text/x-ssa", "text/vtt",
@@ -143,7 +143,7 @@ internal class EmbeddedTextSession(
     private data class Key(val source: String, val track: Int)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private class Reader(val remote: MatroskaText?, val request: Request? = null,
-                         val fileIdentity: String? = null) {
+                         val fileIdentity: String? = null, val evidence: String = "local") {
         val gate = Mutex()
     }
     private val rangeClient by lazy { MatroskaText.rangeClient(app.baseClient) }
@@ -360,10 +360,17 @@ internal class EmbeddedTextSession(
                         app.defaultHeaders.forEach { (k, v) -> header(k, v) }
                         remote.getAllHeaders().forEach { (k, v) -> header(k, v) }
                     }.build()
+                    val metadata = ElevateHostAccess.playbackMetadataReader()(remote.url, remote.name)
+                    val identity = PlaybackSourceMemory.exactFileIdentity(remote.url, metadata)
+                    // Log only field presence, never source URLs or credentials.
+                    val evidence = "hash=${PlaybackSourceMemory.infoHash(metadata?.get("infoHash")) != null} " +
+                        "index=${metadata?.get("fileIdx")?.toIntOrNull()} " +
+                        "filename=${PlaybackSourceMemory.namedFile(metadata?.get("filename")) != null} " +
+                        "videoHash=${PlaybackSourceMemory.videoHash(metadata?.get("videoHash")) != null} " +
+                        "size=${metadata?.get("videoSize")?.toLongOrNull()?.let { it > 0 } == true}"
                     Reader(MatroskaText.remote(rangeClient, request) { ranges ->
                         ElevateHostAccess.cachedMkvRanges(uri, ranges)
-                    }, request, PlaybackSourceMemory.exactFileIdentity(remote.url,
-                        ElevateHostAccess.playbackMetadataReader()(remote.url, remote.name)))
+                    }, request, identity, evidence)
                 }).also { reader = it }
                 captured.add(key)
                 sourceReader.gate.withLock {
@@ -396,6 +403,10 @@ internal class EmbeddedTextSession(
                             asset = null
                         }
                         val beforeRead = elapsed()
+                        val identityKind = fileIdentity?.substringBefore(':') ?: "request"
+                        android.util.Log.i("ElevateEmbeddedCache",
+                            "LOOKUP $id mode=$identityKind key=${diskKey?.take(12)} hit=${stored != null} " +
+                                "indexMs=$indexMs queueMs=$queueMs ${sourceReader.evidence}")
 
                         stage = "extract"
                         val bytes = if (stored != null) {
@@ -417,7 +428,11 @@ internal class EmbeddedTextSession(
                                 diskKey = null
                                 asset = null
                             }
-                            diskKey?.let { store(ctx, it, native.extension, bytes) }
+                            diskKey?.let { hash ->
+                                val written = store(ctx, hash, native.extension, bytes)
+                                android.util.Log.i("ElevateEmbeddedCache",
+                                    "STORE $id key=${hash.take(12)} ok=$written bytes=${bytes.size}")
+                            }
                         }
                         ensureActive()
                         stage = "write"
@@ -428,13 +443,19 @@ internal class EmbeddedTextSession(
                                 update("mkv-local-v1|$uri|${key.track}|${native.extension}|".toByteArray(Charsets.UTF_8))
                                 update(bytes)
                             }.digest().joinToString("") { "%02x".format(it.toInt() and 255) }
-                            if (diskKey == null && cachedFile(ctx, savedKey, native.extension) == null)
-                                store(ctx, savedKey, native.extension, bytes)
+                            if (diskKey == null && cachedFile(ctx, savedKey, native.extension) == null) {
+                                val written = store(ctx, savedKey, native.extension, bytes)
+                                android.util.Log.i("ElevateEmbeddedCache",
+                                    "STORE $id key=${savedKey.take(12)} ok=$written bytes=${bytes.size} mode=content")
+                            }
                             if (cachedFile(ctx, savedKey, native.extension) != null) {
                                 registeredKey = savedKey
                                 registeredBytes = bytes
                             }
                         }
+                        android.util.Log.i("ElevateEmbeddedCache",
+                            "READY $id hit=${stored != null} key=${(registeredKey ?: diskKey)?.take(12)} " +
+                                "readMs=${elapsed() - beforeRead} totalMs=${elapsed()} bytes=${bytes.size}")
                         dir.mkdirs()
                         File.createTempFile("track-", ".${native.extension}", dir).apply {
                             writeBytes(bytes)
@@ -463,10 +484,13 @@ internal class EmbeddedTextSession(
                     }
                 }
             } catch (e: CancellationException) {
+                android.util.Log.i("ElevateEmbeddedCache", "CANCEL $id stage=$stage totalMs=${elapsed()}")
                 throw e
             } catch (e: LinkageError) {
+                android.util.Log.w("ElevateEmbeddedCache", "FAIL $id stage=$stage type=${e.javaClass.simpleName} totalMs=${elapsed()}")
                 throw IOException("Embedded subtitle extractor unavailable", e)
             } catch (e: Exception) {
+                android.util.Log.w("ElevateEmbeddedCache", "FAIL $id stage=$stage type=${e.javaClass.simpleName} totalMs=${elapsed()}")
                 throw e
             } finally {
 
