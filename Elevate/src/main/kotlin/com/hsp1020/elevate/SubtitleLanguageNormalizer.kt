@@ -831,6 +831,47 @@ internal class SubtitleLanguageNormalizer(private val application: Application,
         // The bounded cache is shared by playback and download presentation.
         private val externalDetails = LruCache<String, String>(1024)
         private val numberedDownloadedDetail = Regex("""^\d+\s*\((.*)\)$""")
+        private val numberedSubtitleLabel = Regex("""^(.+?)\s+(\d+)(?:\s*\(.*)?$""")
+        private val cloudStreamDownloadMarker = Regex("""\[CS--?\d+\]\s*""")
+
+        // The downloaded filename and local import use the same numbered label.
+        // A release description after the number is never a language hint.
+        private fun downloadedLabelParts(label: String): Pair<String, String> {
+            val match = numberedSubtitleLabel.matchEntire(label)
+            val language = match?.groupValues?.get(1)?.trim() ?: label
+            val suffix = match?.let { label.removePrefix(it.groupValues[1]).trim() }.orEmpty()
+            return language to suffix
+        }
+
+        /** Classify only a filename's language label; never guess from the release/title. */
+        internal fun localImportLanguage(sub: SubtitleData): SubtitleData {
+            val filename = sub.originalName
+            val stem = filename.substringBeforeLast('.', filename).trim()
+            val marker = cloudStreamDownloadMarker.find(stem)
+            val label = if (marker == null) stem else stem.substring(marker.range.last + 1).trim()
+            val (language, suffix) = downloadedLabelParts(label)
+            fun exactTag(name: String): String? {
+                if (name.isBlank()) return null
+                return SubtitleHelper.fromCodeToLangTagIETF(name.replace('_', '-'))
+                    ?: SubtitleHelper.fromLanguageToTagIETF(name)
+                    ?: languageAliases.asSequence().filter { (alias, _) ->
+                        alias.equals(name, true) || alias.substringBefore(" (").trim().equals(name, true)
+                    }
+                        .map { it.second }.distinct().take(2).toList().singleOrNull()
+                    ?: SubtitleHelper.languages.asSequence().filter {
+                        SubtitleHelper.fromTagToLanguageName(it.IETF_tag).equals(name, true)
+                    }.map { it.IETF_tag }.distinct().take(2).toList().singleOrNull()
+                    ?: name.takeIf { '(' in it || " - " in it }?.let(::variant)
+            }
+            // A named region/script before the number remains part of the label.
+            // Unnumbered descriptions may follow a known language in parentheses.
+            val tag = exactTag(language) ?: if (suffix.isEmpty())
+                exactTag(language.substringBefore('(').trim()) else null
+            if (tag.isNullOrBlank() || tag.equals("und", true)) return sub
+            val displayed = SubtitleHelper.fromTagToLanguageName(tag) ?: language
+            return sub.copy(originalName = displayed, nameSuffix = filename, languageCode = tag)
+        }
+
         private val descriptionStart = Regex("""\s+(?=\(|\[)|\s+[—–-]\s+|\s+\|\s+""")
 
         private fun localImportDetail(context: Context, sub: SubtitleData): String? {
@@ -841,7 +882,7 @@ internal class SubtitleLanguageNormalizer(private val application: Application,
                 val path = Uri.parse(sub.url).path?.let { java.io.File(it) }
                 if (path != null && path.parentFile == java.io.File(context.cacheDir, LocalSubtitleImport.CACHE_DIRECTORY) &&
                     LocalSubtitleImport.payloadExtension(path.name) != null) {
-                    return displayName(sub.originalName)
+                    return displayName(sub.nameSuffix.takeIf { it.isNotBlank() } ?: sub.originalName)
                 }
             }
             return null
@@ -1583,7 +1624,6 @@ internal class SubtitleLanguageNormalizer(private val application: Application,
         if (!sami && !panel && (!external || shortPrefix == null)) return
         val stem = display.substringBeforeLast('.').trim()
         if (stem.isEmpty()) return
-        val numberedSubtitle = Regex("""^(.+?)\s+(\d+)(?:\s*\(.*)?$""")
         val instance = vm.state.instance
         val key = "$instance:$id:$display:$sami:$external:$panel"
         if (key == scannedOfflineKey) return
@@ -1619,10 +1659,8 @@ internal class SubtitleLanguageNormalizer(private val application: Application,
                         }
                         val label = base.drop(prefix.length).trimStart(' ', '.').trimEnd()
                             .ifBlank { if (isSami) "SAMI" else if (missingNativeFormat) application.getString(R.string.default_subtitles) else "" }
-                        val match = numberedSubtitle.matchEntire(label)
-                        val language = match?.groupValues?.get(1)?.trim() ?: label
+                        val (language, suffix) = downloadedLabelParts(label)
                         if (!isSelectableLabel(language)) return@mapNotNull null
-                        val suffix = match?.let { label.removePrefix(it.groupValues[1]).trim() }.orEmpty()
                         val uri = file.uri() ?: return@mapNotNull null
                         SubtitleData(language, suffix,
                             uri.toString(), SubtitleOrigin.DOWNLOADED_FILE, SubtitleFormat.playbackMimeForName(name),

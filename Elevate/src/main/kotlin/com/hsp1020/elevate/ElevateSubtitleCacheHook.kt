@@ -191,7 +191,9 @@ internal object ElevateSubtitleCacheHook {
 
     private fun changedLocalRow(prior: SubtitleData, row: SubtitleData): Boolean =
         isLocal(row.url) && (prior.mimeType != row.mimeType ||
-            isAnissia(row.url) && prior.nameSuffix != row.nameSuffix)
+            isAnissia(row.url) && prior.nameSuffix != row.nameSuffix ||
+            isLocalPack(row.url) && (prior.originalName != row.originalName ||
+                prior.nameSuffix != row.nameSuffix || prior.languageCode != row.languageCode))
 
     private fun addToCache(key: Pair<String, Int>, rows: List<SubtitleData>) {
         val current = cache(key)
@@ -394,8 +396,11 @@ internal object ElevateSubtitleCacheHook {
     fun localPackLabel(ctx: Context, url: String): String? {
         if (!isLocalPack(url)) return null
         return runCatching {
-            index(ctx).getString(url.removePrefix(LOCAL), null)?.let { JSONObject(it).optString("target") }
-                ?.takeIf { it.isNotBlank() }
+            index(ctx).getString(url.removePrefix(LOCAL), null)?.let {
+                val meta = JSONObject(it)
+                meta.optString("suffix").takeIf { !meta.isNull("suffix") && it.isNotBlank() }
+                    ?: meta.optString("target").takeIf { !meta.isNull("target") && it.isNotBlank() }
+            }
         }.getOrNull()
     }
 
@@ -571,8 +576,12 @@ internal object ElevateSubtitleCacheHook {
             val file = (if (anissia) anissiaFile(ctx, name) else localPackFile(ctx, meta)) ?: return null
             val mime = SubtitleFormat.playbackMime(file)
             val suffix = meta.getString("suffix").let { if (anissia) canonicalAnissiaLabel(it) else it }
-            return SubtitleData(meta.getString("target"), suffix, Uri.fromFile(file).toString(),
+            val row = SubtitleData(meta.getString("target"), suffix, Uri.fromFile(file).toString(),
                 SubtitleOrigin.DOWNLOADED_FILE, mime, emptyMap(), meta.optString("lang"))
+            // Old local imports stored the filename as their language label.
+            // Restore that label in memory only; keep the index and payload unchanged.
+            return if (!anissia && (meta.isNull("lang") || row.languageCode.isNullOrBlank()))
+                SubtitleLanguageNormalizer.localImportLanguage(row) else row
         }
         if (isEmbedded(url)) {
             if (!embeddedEnabled(ctx)) return null

@@ -167,8 +167,9 @@ internal class ElevatePanelImports(
     }
 
     private fun localImportedTrack(entry: SubtitleArchiveResolver.ArchiveEntry, file: File) =
-        SubtitleData(entry.name, "", Uri.fromFile(file).toString(), SubtitleOrigin.DOWNLOADED_FILE,
-            SubtitleFormat.playbackMimeForName(file.name), emptyMap(), null)
+        SubtitleLanguageNormalizer.localImportLanguage(
+            SubtitleData(entry.name, "", Uri.fromFile(file).toString(), SubtitleOrigin.DOWNLOADED_FILE,
+                SubtitleFormat.playbackMimeForName(file.name), emptyMap(), null))
 
     private fun registerLocalImportedTrack(key: Pair<String, Int>, entry: SubtitleArchiveResolver.ArchiveEntry,
                                           track: SubtitleData): SubtitleData? =
