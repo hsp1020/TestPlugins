@@ -390,7 +390,6 @@ class YoutubeProvider(
             val short = url.contains("/shorts/")
             if (!short && !url.contains("/watch?v=")) return null
             val id = YoutubeUtils.extractYoutubeId(url) ?: return null
-            val meta = boundCardMetadata(url, if (resume) cardMetadataLocale ?: Loc.requestLocale().key else null, id = id) ?: CardMetadata()
             // Number belongs to the specific result, never another list's matching ID.
             val prefix = if (short) shortCardPrefix.find(name) else null
             val number = prefix?.groupValues?.getOrNull(1).orEmpty().ifBlank {
@@ -399,8 +398,10 @@ class YoutubeProvider(
             val legacyViews = prefix?.groupValues?.getOrNull(2).orEmpty().takeUnless { it == "N/A" }.orEmpty()
             val displayTitle = if (prefix != null) name.substring(prefix.range.last + 1)
                 else if (short && resume && number.isNotBlank()) name.removePrefix("#$number ") else name
+            if (resume) return CardPresentation(displayTitle, "", "", "", "")
+            val meta = boundCardMetadata(url, id = id) ?: CardMetadata()
             val views = meta.views.ifBlank { legacyViews }
-            val duration = meta.duration.ifBlank { if (resume) badgeDuration(resumeSeconds) else "" }
+            val duration = meta.duration
             val left = if (number.isNotBlank()) "Short#$number" else meta.channel
             // Shorts have two primary rows with full available width. Optional age/time
             // are only drawn when they fit alongside the primary number/view label.
@@ -1665,50 +1666,11 @@ class YoutubeProvider(
             views = rawViews
         }
 
-        if (views.isBlank() || date.isBlank()) {
-            val rows = videoData.getMapKey("metadata")?.getMapKey("lockupMetadataViewModel")?.getMapKey("metadata")?.getMapKey("contentMetadataViewModel")?.getListKey("metadataRows")
-            if (rows != null && rows.isNotEmpty()) {
-                if (rows.size == 1) {
-                    val singleRow = rows.getOrNull(0)
-                    if (singleRow != null) {
-                        val parts = singleRow.getListKey("metadataParts") ?: YoutubeUtils.getListKeyFromAny(singleRow, "metadataParts") as? List<*>
-                        val firstPart = parts?.getOrNull(0) as? Map<*, *>
-                        if (firstPart != null) {
-                            val rawViews = getText(firstPart.getMapKey("text") ?: firstPart["text"])
-                            if (rawViews.isNotBlank() && rawViews != duration) {
-                                views = rawViews
-                            }
-                        }
-                        val secondPart = parts?.getOrNull(1) as? Map<*, *>
-                        if (secondPart != null) {
-                            val rawDate = getText(secondPart.getMapKey("text") ?: secondPart["text"])
-                            if (rawDate.isNotBlank() && rawDate != duration) {
-                                date = rawDate
-                            }
-                        }
-                    }
-                } else {
-                    rows.forEachIndexed { index, row ->
-                        val parts = row.getListKey("metadataParts") ?: YoutubeUtils.getListKeyFromAny(row, "metadataParts") as? List<*>
-                        parts?.forEachIndexed { pIndex, part ->
-                            if (part is Map<*, *>) {
-                                val t = getText(part.getMapKey("text"))
-                                if (t.isNotBlank() && t != duration && t != channel) {
-                                    if (index == 0) {
-                                        channel = t
-                                    } else if (index == 1) {
-                                        if (pIndex == 0) {
-                                            views = t
-                                        } else {
-                                            date = t
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+        if (channel.isBlank() || views.isBlank() || views == "N/A" || date.isBlank()) {
+            val (lockupChannel, lockupViews, lockupDate) = extractLockupMetadata(videoData, duration)
+            channel = channel.ifBlank { lockupChannel }
+            views = views.takeUnless { it == "N/A" }.orEmpty().ifBlank { lockupViews }
+            date = date.ifBlank { lockupDate }
         }
 
         val cleanDur = duration.stripWhitespace()
@@ -1837,82 +1799,72 @@ class YoutubeProvider(
         return null
     }
 
-    private fun extractLockupMetadata(lockup: Map<*, *>) : Triple<String, String, String> {
+    // A channel link can occur inside an attributed text command/run. Inspect only
+    // that text, not the entire card (whose avatar may always have a channel link).
+    private fun hasChannelEndpoint(value: Any?, depth: Int = 0): Boolean {
+        if (depth > 16) return false
+        return when (value) {
+            is Map<*, *> -> (value.getMapKey("browseEndpoint")?.getString("browseId")?.startsWith("UC") == true) ||
+                value.values.any { hasChannelEndpoint(it, depth + 1) }
+            is List<*> -> value.any { hasChannelEndpoint(it, depth + 1) }
+            else -> false
+        }
+    }
+
+    private fun extractLockupMetadata(lockup: Map<*, *>, duration: String): Triple<String, String, String> {
+        val model = lockup.getMapKey("metadata")?.getMapKey("lockupMetadataViewModel")
+        val rows = model?.getMapKey("metadata")?.getMapKey("contentMetadataViewModel")
+            ?.get("metadataRows") as? List<*>
+
+        fun parts(row: Any?): List<Map<*, *>> {
+            val map = row as? Map<*, *> ?: return emptyList()
+            val parts = map["metadataParts"] as? List<*>
+                ?: YoutubeUtils.getListKeyFromAny(map, "metadataParts") as? List<*>
+                ?: return emptyList()
+            return parts.map { it as? Map<*, *> ?: emptyMap<Any, Any>() }
+        }
+        fun text(part: Map<*, *>?): String = getText(part?.get("text")).stripWhitespace()
+            .takeUnless { it == duration || it == "N/A" }.orEmpty()
+        fun isViews(part: Map<*, *>): Boolean = when (part.getMapKey("leadingIcon")?.getString("name")) {
+            "PLAY_ARROW_OUTLINED", "PLAY_ARROW" -> true
+            else -> false
+        }
+        fun isChannel(part: Map<*, *>): Boolean = hasChannelEndpoint(part["text"])
+
+        val first = parts(rows?.firstOrNull())
+        val second = parts(rows?.getOrNull(1))
         var channel = ""
         var views = ""
         var date = ""
 
-        try {
-            val rows = lockup.getMapKey("metadata")
-                ?.getMapKey("lockupMetadataViewModel")
-                ?.getMapKey("metadata")
-                ?.getMapKey("contentMetadataViewModel")
-                ?.getListKey("metadataRows")
-
-            if (rows != null && rows.isNotEmpty()) {
-                if (rows.size == 1) {
-                    val singleRow = rows.getOrNull(0)
-                    if (singleRow != null) {
-                        val parts = singleRow.getListKey("metadataParts")
-                            ?: YoutubeUtils.getListKeyFromAny(singleRow, "metadataParts") as? List<*>
-                        
-                        val firstPart = parts?.getOrNull(0) as? Map<*, *>
-                        if (firstPart != null) {
-                            val rawViews = getText(firstPart.getMapKey("text") ?: firstPart["text"])
-                            if (rawViews.isNotBlank()) {
-                                views = rawViews
-                            }
-                        }
-                        
-                        val secondPart = parts?.getOrNull(1) as? Map<*, *>
-                        if (secondPart != null) {
-                            date = getText(secondPart.getMapKey("text") ?: secondPart["text"])
-                        }
-                    }
-                } else {
-                    val firstRow = rows.getOrNull(0)
-                    if (firstRow != null) {
-                        val parts = firstRow.getListKey("metadataParts")
-                            ?: YoutubeUtils.getListKeyFromAny(firstRow, "metadataParts") as? List<*>
-                        val firstPart = parts?.getOrNull(0) as? Map<*, *>
-                        if (firstPart != null) {
-                            channel = getText(firstPart.getMapKey("text") ?: firstPart["text"])
-                        }
-                    }
-
-                    val secondRow = rows.getOrNull(1)
-                    if (secondRow != null) {
-                        val parts = secondRow.getListKey("metadataParts")
-                            ?: YoutubeUtils.getListKeyFromAny(secondRow, "metadataParts") as? List<*>
-                        
-                        val firstPart = parts?.getOrNull(0) as? Map<*, *>
-                        if (firstPart != null) {
-                            val rawViews = getText(firstPart.getMapKey("text") ?: firstPart["text"])
-                            if (rawViews.isNotBlank()) {
-                                views = rawViews
-                            }
-                        }
-                        
-                        val secondPart = parts?.getOrNull(1) as? Map<*, *>
-                        if (secondPart != null) {
-                            date = getText(secondPart.getMapKey("text") ?: secondPart["text"])
-                        }
-                    }
-                }
+        if (second.isNotEmpty() && first.none(::isViews) && first.size < 3) {
+            // Separate channel and statistics rows (watch recommendations).
+            channel = text(first.firstOrNull(::isChannel) ?: first.firstOrNull())
+            val viewIndex = second.indexOfFirst(::isViews).takeIf { it >= 0 } ?: 0
+            views = text(second.getOrNull(viewIndex))
+            date = text(second.getOrNull(viewIndex + 1))
+        } else {
+            // Combined channel/statistics row (Home) or statistics-only row
+            // (channel videos). Prefer language-neutral endpoint/icon signals.
+            val viewPart = first.indexOfFirst(::isViews)
+            val linkedChannel = first.indexOfFirst(::isChannel)
+            val channelIndex = when {
+                linkedChannel >= 0 -> linkedChannel
+                viewPart > 0 -> 0
+                viewPart < 0 && first.size >= 3 -> 0
+                else -> -1
             }
-        } catch (_: Exception) {
-        }
-
-        if (views.isEmpty() || views == "N/A") {
-            val direct = getText(
-                lockup.getMapKey("metadata")?.getMapKey("lockupMetadataViewModel")
-                    ?.getMapKey("viewCount")
-            )
-            if (direct.isNotBlank()) {
-                views = direct
+            val viewIndex = if (viewPart >= 0) viewPart else
+                first.indices.firstOrNull { it != channelIndex } ?: -1
+            channel = text(first.getOrNull(channelIndex))
+            views = text(first.getOrNull(viewIndex))
+            if (viewIndex >= 0) {
+                val dateIndex = (viewIndex + 1 until first.size).firstOrNull { it != channelIndex }
+                date = text(dateIndex?.let { first[it] })
             }
         }
 
+        if (views.isBlank()) views = getText(model?.get("viewCount")).stripWhitespace()
         return Triple(channel, views, date)
     }
 
@@ -2105,7 +2057,8 @@ class YoutubeProvider(
                 if (title.isBlank()) {
                     return null
                 }
-                var (channel, views, date) = extractLockupMetadata(lockup)     
+                val extracted = getCardMetadata(lockup)
+                var channel = extracted.channel
                 if (channel.isBlank()) {
                     val label = lockup.getMapKey("accessibility")?.getMapKey("accessibilityData")
                         ?.getString("label") ?: ""
@@ -2118,9 +2071,8 @@ class YoutubeProvider(
                 val finalTitle: String
                 val poster: String
 
-                val extracted = getCardMetadata(lockup)
                 val nested = lockup.getMapKey("content")?.getMapKey("shortsLockupViewModel")
-                val baseMeta = CardMetadata(extracted.duration.ifBlank { extractDurationFromOverlays(lockup.getMapKey("content")) }, views.ifBlank { extracted.views }, date.ifBlank { extracted.date }, channel.ifBlank { extracted.channel }.ifBlank { channelHint.orEmpty() })
+                val baseMeta = CardMetadata(extracted.duration.ifBlank { extractDurationFromOverlays(lockup.getMapKey("content")) }, extracted.views, extracted.date, channel.ifBlank { channelHint.orEmpty() })
                 val meta = if (isShorts && nested != null) getShortCardMetadata(nested, baseMeta) else baseMeta
 
                 val membershipLabel = getMembershipLabel(lockup) ?: getMembershipLabel(renderer)
