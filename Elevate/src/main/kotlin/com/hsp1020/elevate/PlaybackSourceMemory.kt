@@ -130,6 +130,22 @@ internal object PlaybackSourceMemory {
         return MagnetIdentity(hash, if (hash != null) indices.singleOrNull() else null)
     }
 
+    /** A subtitle extraction can be reused only for an independently
+     * identified file; release names and episode-level matches are insufficient. */
+    internal fun exactFileIdentity(url: String, metadata: Map<String, String>?): String? {
+        val magnet = magnetIdentity(url)
+        val provided = infoHash(metadata?.get("infoHash"))
+        if (magnet.infoHash != null && provided != null && magnet.infoHash != provided) return null
+        val hash = (magnet.infoHash ?: provided)?.takeUnless { it.all { c -> c == '0' } }
+        val providedIndex = metadata?.get("fileIdx")?.toIntOrNull()?.takeIf { it >= 0 }
+        if (magnet.fileIdx != null && providedIndex != null && magnet.fileIdx != providedIndex) return null
+        val index = magnet.fileIdx ?: providedIndex
+        if (hash != null && index != null) return "torrent:$hash:$index"
+        val video = videoHash(metadata?.get("videoHash"))?.takeUnless { it.all { c -> c == '0' } }
+        val size = metadata?.get("videoSize")?.toLongOrNull()?.takeIf { it > 0 }
+        return if (video != null && size != null) "video:$video:$size" else null
+    }
+
     fun genericSource(filename: String?, displayFilename: String?, infoHash: String?,
                       fileIdx: Int?, videoHash: String?, releaseGroup: String?): Boolean =
         namedFile(filename) == null && namedFile(displayFilename) == null &&

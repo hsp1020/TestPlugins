@@ -937,7 +937,7 @@ internal class ElevateSubtitleController(
             "onEvents" -> {
                 val events = args?.getOrNull(1) as? Player.Events
                 if (args?.getOrNull(0) !== observedPlayer) return@newProxyInstance null
-                updateRefreshedSubtitle(events?.contains(Player.EVENT_CUES) == true)
+                updateRefreshedSubtitle()
                 if (events != null &&
                     (events.contains(Player.EVENT_TRACKS_CHANGED) || events.contains(Player.EVENT_CUES) ||
                         events.contains(Player.EVENT_PLAYBACK_STATE_CHANGED))) {
@@ -987,7 +987,7 @@ internal class ElevateSubtitleController(
             }
             "onRenderedFirstFrame" -> {
                 applyPendingExternal()
-                updateRefreshedSubtitle(false)
+                updateRefreshedSubtitle()
                 null
             }
 
@@ -1050,8 +1050,6 @@ internal class ElevateSubtitleController(
         val enabled = customRenderer(target)
         if (lastCustomRenderer && !enabled) {
             val selected = target.player.getCurrentPreferredSubtitle()
-            if (selected != null && refreshedOverlay.usesLive(target, selected.url))
-                refreshedOverlay.detach()
             val media = target.playerView?.player
             if (selected != null && isOverlaySelection(target) && media != null &&
                 SubtitleLanguageNormalizer.textTracks(media.currentTracks).containsKey(selected.getId())) {
@@ -1070,7 +1068,7 @@ internal class ElevateSubtitleController(
     /** The selected external subtitle is decoded up front, regardless of whether
      * CloudStream already has a physical track. Embedded streaming tracks retain
      * their Media3 decoder but share the display owner. */
-    private fun renderCustomSelection(target: GeneratorPlayer, sub: SubtitleData, cuesChanged: Boolean): Boolean {
+    private fun renderCustomSelection(target: GeneratorPlayer, sub: SubtitleData): Boolean {
         if (!customRenderer(target) || mirrorTransition) return false
         val media = target.playerView?.player ?: return false
         if (media !== observedPlayer || media.playbackState != Player.STATE_READY ||
@@ -1095,10 +1093,22 @@ internal class ElevateSubtitleController(
         val mime = EmbeddedTextSession.originalMime(group.getTrackFormat(index)) ?: sub.mimeType
         val physicalAss = mime in setOf("text/x-ssa", "application/x-ssa") &&
             ElevateLibassOverlay.support(target.player) != null
-        val attached = refreshedOverlay.attachLive(target, sub.url, mime, physicalAss, cuesChanged)
-        if (attached && physicalAss && ElevateLibassOverlay.physicalTrackReady(target.player, media))
+        // The host TextRenderer sends live cues directly to its SubtitleView, not
+        // Player.currentCues. Do not hide that output or attach an empty overlay.
+        if (physicalAss && ElevateLibassOverlay.physicalTrackReady(target.player, media))
             rememberConfirmed(sub.url)
-        return attached
+        return true
+    }
+
+    /** Called by the existing TextRenderer output, after the cue was delivered. */
+    fun onNativeCues(target: GeneratorPlayer, media: Player, hasCues: Boolean) {
+        if (!hasCues || fragment !== target || target.playerView?.player !== media ||
+            mirrorTransition || preview != null || !customRenderer(target)) return
+        val sub = target.player.getCurrentPreferredSubtitle() ?: return
+        if (selected(target) != sub.url || refreshedOverlay.isAttached(target, sub.url)) return
+        val tracks = SubtitleLanguageNormalizer.textTracks(media.currentTracks)
+        val (group, index) = tracks[sub.url] ?: tracks[sub.getId()] ?: return
+        if (group.isTrackSelected(index) && group.isTrackSupported(index)) rememberConfirmed(sub.url)
     }
 
     /** Failure of a subtitle must never recreate the current video when the
@@ -1428,7 +1438,7 @@ internal class ElevateSubtitleController(
             ?.notifyDataSetChanged()
     }
 
-    private fun updateRefreshedSubtitle(cuesChanged: Boolean = true) {
+    private fun updateRefreshedSubtitle() {
         val target = fragment ?: return
         if (model?.state?.instance != lastInstance) {
             clearRefreshState()
@@ -1468,12 +1478,12 @@ internal class ElevateSubtitleController(
         }
         val prepared = currentUrl?.let(::visibleCues)
         if (current != null && customRenderer(target) && externalEnabled(target, current)) {
-            if (renderCustomSelection(target, current, cuesChanged))
+            if (renderCustomSelection(target, current))
                 visibleCues(current.url)?.let { applyOutput(target, current.url, it) }
         } else if (prepared != null && currentUrl != null) applyOutput(target, currentUrl, prepared)
-        else if (current != null && customRenderer(target)) renderCustomSelection(target, current, cuesChanged)
+        else if (current != null && customRenderer(target)) renderCustomSelection(target, current)
         alignSelected(target)
-        refreshedOverlay.onPlayerEvent(cuesChanged)
+        refreshedOverlay.onPlayerEvent()
         confirmRenderedSelection(target)
         runAppliedRefresh()
     }
@@ -2556,10 +2566,11 @@ internal class ElevateSubtitleController(
         }
         val current = target.player.getCurrentPreferredSubtitle() ?: return
         if (current.url != url) return
-        // Preserve native ASS layout when simply opening the sync list or resetting to zero.
-        if (!customRenderer(target) && current.origin == SubtitleOrigin.EMBEDDED_IN_VIDEO && target.player.getSubtitleOffset() == 0L)
-            refreshedOverlay.detach()
-        else refreshedOverlay.attach(target, url, result, onFirstCue = onFirstCue)
+        // Reading the embedded timeline for the sync dialog must not replace its
+        // already-visible live decoder output at the original offset.
+        if (current.origin == SubtitleOrigin.EMBEDDED_IN_VIDEO && target.player.getSubtitleOffset() == 0L) {
+            if (refreshedOverlay.isAttached(target, url)) refreshedOverlay.detach()
+        } else refreshedOverlay.attach(target, url, result, onFirstCue = onFirstCue)
     }
 
     private fun cacheResult(url: String, result: ElevateSubtitleLoader.Prepared) {
@@ -2840,6 +2851,8 @@ internal class ElevateSubtitleHook(
             if (active != null) return active.summaryCues(candidate)
             return ElevateSummarySubtitles.read(candidate, vm, presentation)
         }
+        fun onNativeCues(player: GeneratorPlayer, media: Player, hasCues: Boolean) =
+            current?.controller?.onNativeCues(player, media, hasCues)
         fun active(): ElevateSubtitleHook? = current
         fun ownsSelection(): Boolean = current?.controller?.noReloadEnabled() == true
         fun customRendererEnabled(player: GeneratorPlayer): Boolean = player.context?.let {

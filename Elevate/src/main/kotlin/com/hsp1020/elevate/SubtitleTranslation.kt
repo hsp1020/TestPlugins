@@ -14,9 +14,6 @@ internal object SubtitleTranslation {
     // gemini-3.1-flash-lite. Keep the smaller plot/actor output budget independent.
     private const val OUTPUT_TOKENS = 65_536
     private const val MAX_REPAIR_REQUESTS = 2
-    data class Result(val text: String, val translated: Int, val total: Int) {
-        val complete: Boolean get() = translated == total
-    }
     private val timing = Regex("""^\s*(?:\d+:)?\d{1,2}:\d{2}[.,]\d+\s*-->\s*(?:\d+:)?\d{1,2}:\d{2}[.,]\d+.*""")
     private val markup = Regex("""\{[^{}\r\n]*\}|<[^<>\r\n]+>|\\[Nnh]|\n|\[T\d+\]""")
     // Fullwidth dialogue brackets are literal punctuation, not HTML tags. Keep
@@ -666,7 +663,7 @@ internal object SubtitleTranslation {
     // timeline rendering; failed cues retain their original dialogue.
     suspend fun translateBatched(source: String, target: String, sourceLang: String,
                                  engine: TranslationEngine, translator: ElevateTranslation,
-                                 previewEnabled: () -> Boolean, preview: (String) -> Unit): Result {
+                                 previewEnabled: () -> Boolean, preview: (String) -> Unit): String {
         val (lines, cues, separator, ttml) = parseDocument(source)
         val values = arrayOfNulls<String>(cues.size)
         val auto = engine == TranslationEngine.Auto
@@ -768,16 +765,14 @@ internal object SubtitleTranslation {
                 preview(render(lines, cues, values, separator, ttml))
             }
         }
-        val translated = values.count { it != null }
-        check(translated > 0) { "No validated subtitle cues" }
-
-        return Result(render(lines, cues, values, separator, ttml), translated, cues.size)
+        check(values.any { it != null }) { "No validated subtitle cues" }
+        return render(lines, cues, values, separator, ttml)
     }
 
     suspend fun translate(source: String, target: String,
                           promptContext: String, sourceLang: String, previewEnabled: () -> Boolean,
                           preview: (String) -> Unit, engine: TranslationEngine, parallelism: Int,
-                          request: suspend (JSONObject, Stream) -> Unit): Result {
+                          request: suspend (JSONObject, Stream) -> Unit): String {
         val (lines, cues, separator, ttml) = parseDocument(source)
         val values = arrayOfNulls<String>(cues.size)
         // SSE callbacks run on different OkHttp threads. Serialize only the shared
@@ -938,15 +933,14 @@ internal object SubtitleTranslation {
                     }
                 if (error != null) {
                     // Allow already-started disjoint requests to finish; never start a
-                    // new wave or retry a failed paid POST. Preserve partial output.
+                    // new wave or retry a failed paid POST. Keep accepted cues.
                     if (values.none { it != null }) throw error
                     break
                 }
                 start = end
             }
-            val translated = values.count { it != null }
-            check(translated > 0) { "No validated subtitle cues" }
-            return Result(render(), translated, cues.size)
+            check(values.any { it != null }) { "No validated subtitle cues" }
+            return render()
         } catch (e: CancellationException) {
             throw e
         }

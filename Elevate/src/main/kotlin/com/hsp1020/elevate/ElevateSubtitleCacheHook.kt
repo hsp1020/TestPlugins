@@ -356,8 +356,41 @@ internal object ElevateSubtitleCacheHook {
         bindCached(ctx, key, name, track, meta)
     }
 
+    private fun embeddedSourceTrack(suffix: String): Pair<String, Int>? {
+        val track = suffix.substringAfterLast(" · ").toIntOrNull() ?: return null
+        val label = suffix.substringBeforeLast(" · ")
+        val filename = PlaybackSourceMemory.namedFile(ExternalDownloads.filenameInDescription(label))
+        return (filename ?: label) to track
+    }
+
+    // Called on the extraction's existing IO path. Only inspect candidates for
+    // this episode, the same file label, track, language, format and byte size.
+    // Exact content equality is required; leave different releases/tracks intact.
+    private fun duplicateEmbeddedBindings(ctx: Context, key: Pair<String, Int>, hash: String,
+                                  extension: String, suffix: String, language: String?,
+                                  asset: String?, bytes: ByteArray): List<String> {
+        val sourceTrack = embeddedSourceTrack(suffix) ?: return emptyList()
+        val canonical = EMBEDDED + hash + ".srt"
+        return index(ctx).all.mapNotNull { (name, raw) ->
+            if (name == canonical || !name.startsWith(EMBEDDED)) return@mapNotNull null
+            val meta = runCatching { JSONObject(raw as String) }.getOrNull() ?: return@mapNotNull null
+            if (!meta.optBoolean(key.toString()) || meta.optString("extension") != extension ||
+                meta.optString("lang") != language.orEmpty()) return@mapNotNull null
+            val otherTrack = embeddedSourceTrack(meta.optString("suffix")) ?: return@mapNotNull null
+            if (otherTrack.second != sourceTrack.second) return@mapNotNull null
+            val otherAsset = meta.optString("asset").takeIf(String::isNotBlank)
+            if (asset != null && otherAsset != null) {
+                if (asset != otherAsset) return@mapNotNull null
+            } else if (otherTrack.first != sourceTrack.first) return@mapNotNull null
+            val file = embeddedFile(ctx, name, meta) ?: return@mapNotNull null
+            if (file.length() != bytes.size.toLong()) return@mapNotNull null
+            name.takeIf { runCatching { bytes.contentEquals(file.readBytes()) }.getOrDefault(false) }
+        }
+    }
+
     @Synchronized
-    fun bindEmbedded(ctx: Context, key: Pair<String, Int>, hash: String, extension: String, track: SubtitleData) {
+    fun bindEmbedded(ctx: Context, key: Pair<String, Int>, hash: String, extension: String, track: SubtitleData,
+                     asset: String?, bytes: ByteArray) {
         if (!embeddedEnabled(ctx) || EmbeddedTextSession.cachedFile(ctx, hash, extension) == null) {
             Unit
             return
@@ -365,9 +398,34 @@ internal object ElevateSubtitleCacheHook {
         // The host downloader chooses only srt/vtt from the URL. The actual
         // cached file and HTTP payload retain the native format.
         val name = EMBEDDED + hash + ".srt"
+        // Compare and bind under the same lock so simultaneous mirror results
+        // cannot both register an identical subtitle.
+        val duplicates = duplicateEmbeddedBindings(ctx, key, hash, extension,
+            track.nameSuffix, track.languageCode, asset, bytes)
         val meta = JSONObject(index(ctx).getString(name, null) ?: "{}").put("extension", extension)
+        asset?.let { meta.put("asset", it) }
 
         bindCached(ctx, key, name, track, meta)
+        // Keep old files/metadata readable for an active or remembered URL.
+        // Unbind only this episode; the existing expiry policy removes the files.
+        val prefs = index(ctx)
+        val removed = hashSetOf<String>()
+        val edit = prefs.edit()
+        for (duplicate in duplicates) {
+            if (duplicate == name || !duplicate.startsWith(EMBEDDED)) continue
+            val old = runCatching { JSONObject(prefs.getString(duplicate, null) ?: return@runCatching null) }
+                .getOrNull() ?: continue
+            if (!old.optBoolean(key.toString())) continue
+            old.remove(key.toString())
+            edit.putString(duplicate, old.toString())
+            removed.add(LOCAL + duplicate)
+        }
+        if (removed.isNotEmpty()) {
+            edit.apply()
+            cache(key)?.let { entry -> synchronized(entry) {
+                entry.subtitleCache.removeAll { it.url in removed }
+            } }
+        }
     }
 
     // The user's explicit Apply All uses the same persistent index and native

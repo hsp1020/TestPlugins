@@ -240,10 +240,8 @@ internal object ElevateSubtitleTranslation {
     private fun name(lang: String) = SubtitleHelper.fromTagToEnglishLanguageName(lang) ?: lang
     private val translatableFormats = setOf(SubtitleFormat.SRT, SubtitleFormat.VTT,
         SubtitleFormat.ASS, SubtitleFormat.SSA, SubtitleFormat.TTML)
-    internal fun isTranslationFileName(name: String, partial: Boolean = false): Boolean {
-        val stem = name.substringBeforeLast('.', "")
-        val key = if (partial) stem.removeSuffix("-partial") else stem
-        return key.matches(Regex("[a-f0-9]{64}")) &&
+    internal fun isTranslationFileName(name: String): Boolean {
+        return name.substringBeforeLast('.', "").matches(Regex("[a-f0-9]{64}")) &&
             SubtitleFormat.fromExtension(name.substringAfterLast('.', "")) in translatableFormats
     }
 
@@ -331,12 +329,10 @@ internal object ElevateSubtitleTranslation {
                         previewEnabled, preview)
                 } finally { translator.stop() }
             }
-            check(translated.complete || !retranslate || !hasComplete) { "Incomplete retranslation" }
-            val output = translated.text.toByteArray(Charsets.UTF_8)
-            // Partial output is playable in the current episode, but must never
-            // replace a completed file or enter its persistent download index.
-            check(SubtitleFormat.detect(translated.text) == format) { "Translation changed subtitle format" }
-            val outputPath = if (translated.complete) path else File(dir, "$key-partial.${format.extension}")
+            // Unresolved cues retain their source dialogue. Publish all usable
+            // translations under the same cache identity and track label.
+            val output = translated.toByteArray(Charsets.UTF_8)
+            check(SubtitleFormat.detect(translated) == format) { "Translation changed subtitle format" }
             check(output.size <= MAX_BYTES)
             ensureActive()
             val file = withContext(Dispatchers.IO) {
@@ -344,25 +340,27 @@ internal object ElevateSubtitleTranslation {
                 try {
                     tmp.writeBytes(output)
                     ensureActive()
-                    check(tmp.renameTo(outputPath)) { "Unable to store subtitle" }
-                    outputPath
+                    check(tmp.renameTo(path)) { "Unable to store subtitle" }
+                    path
                 } finally { tmp.delete() }
             }
-            val track = fileTrack(file, lang, if (translated.complete) suffix else "$suffix · Partial")
-            if (translated.complete) {
-                marker.writeText(suffix)
-                gate.published = true
-            }
+            val track = fileTrack(file, lang, suffix)
+            marker.writeText(suffix)
+            gate.published = true
             synchronized(translationGates) {
                 // Never remove files registered with the current video.
                 val protected = protectedUrls + track.url
-                val files = dir.listFiles()?.filter { isTranslationFileName(it.name, partial = true) }
+                // Eviction also counts orphaned generated files from older builds.
+                // Only the canonical hash filename is eligible for cache lookup.
+                val files = dir.listFiles()?.filter {
+                    isTranslationFileName(it.nameWithoutExtension.substringBefore('-') + "." + it.extension)
+                }
                     ?.sortedByDescending { it.lastModified() }.orEmpty()
                 var total = files.sumOf { it.length() }
                 var count = files.size
                 for (candidate in files.asReversed()) {
                     if (count <= 32 && total <= 32L * 1024L * 1024L) break
-                    if (candidate.nameWithoutExtension.removeSuffix("-partial") in translationGates ||
+                    if (candidate.nameWithoutExtension.substringBefore('-') in translationGates ||
                         Uri.fromFile(candidate).toString() in protected ||
                         ElevateSubtitleCacheHook.isProtectedAlias(candidate.name, protected)) continue
                     val size = candidate.length()
@@ -374,7 +372,7 @@ internal object ElevateSubtitleTranslation {
                     }
                 }
             }
-            if (translated.complete) remember(track) else track
+            remember(track)
         }
     }
 

@@ -511,8 +511,6 @@ internal class ElevateSubtitleOverlay {
     private var overlay: SubtitleView? = null
     private var nativeAss: ElevateLibassOverlay? = null
     private var nativeMode = false
-    private var liveMime: String? = null
-    private var physicalAss = false
     private var lastPrepared: ElevateSubtitleLoader.Prepared? = null
     private var host: FragmentActivity? = null
     private var targetUrl: String? = null
@@ -533,10 +531,10 @@ internal class ElevateSubtitleOverlay {
         original?.post { if (fragment != null) { applyAppearance(); rendered = null; synchronize() } }
     }
 
-    fun onPlayerEvent(cuesChanged: Boolean = true) {
+    fun onPlayerEvent() {
         if (fragment != null) {
             ensureOutputVisible()
-            synchronize(cuesChanged)
+            synchronize()
         }
     }
 
@@ -562,7 +560,7 @@ internal class ElevateSubtitleOverlay {
             if (view.alpha != 1f) view.alpha = 1f
         }
         // Native libass is a different view and keeps the physical track selected.
-        if (!physicalAss) nativeAss?.ensure()
+        nativeAss?.ensure()
     }
 
     fun usesTimeline(candidate: GeneratorPlayer, url: String, expected: SubtitleTimeline): Boolean =
@@ -571,7 +569,7 @@ internal class ElevateSubtitleOverlay {
     fun isAttached(candidate: GeneratorPlayer, url: String): Boolean =
         fragment === candidate && candidate.playerView?.player === mediaPlayer &&
             targetUrl == url && ((nativeMode && nativeAss != null) ||
-                (overlay != null && overlay?.parent === original) || physicalAss)
+                (overlay != null && overlay?.parent === original))
 
     fun bind(candidate: GeneratorPlayer) {
         if (fragment == null) return
@@ -599,10 +597,8 @@ internal class ElevateSubtitleOverlay {
             targetUrl == subtitleUrl && isAttached(candidate, subtitleUrl)) {
             previewAllowed = allowed
             if (onFirstCue != null) firstCueCallback = onFirstCue
-            if (liveMime == null) {
-                if (lastPrepared !== prepared) configureOutput(prepared)
-                return
-            }
+            if (lastPrepared !== prepared) configureOutput(prepared)
+            return
         }
 
         detach()
@@ -629,49 +625,7 @@ internal class ElevateSubtitleOverlay {
         Unit
     }
 
-    /** Media3 remains the streaming decoder/timeline source; Elevate owns the visible Cue view.
-     * Physical ASS already has a separate libass output, so keep that single engine visible. */
-    fun attachLive(candidate: GeneratorPlayer, subtitleUrl: String, mime: String, usePhysicalAss: Boolean,
-                   cuesChanged: Boolean): Boolean {
-        val player = candidate.playerView?.player ?: return false
-        val native = candidate.subView ?: return false
-        val output = native.getChildAt(0) ?: return false
-        if (candidate.player.getCurrentPreferredSubtitle()?.url != subtitleUrl) return false
-        if (fragment === candidate && mediaPlayer === player && original === native &&
-            targetUrl == subtitleUrl && liveMime == mime && physicalAss == usePhysicalAss &&
-            isAttached(candidate, subtitleUrl)) return true
-        detach()
-        val support = ElevateLibassOverlay.support(candidate.player)
-        val bridge = if (usePhysicalAss) null else support?.let { ElevateLibassOverlay.open(it, player) }
-        if (support != null && bridge == null && !usePhysicalAss) return false
-        fragment = candidate
-        mediaPlayer = player
-        original = native
-        originalOutput = output
-        originalOutputAlpha = output.alpha
-        targetUrl = subtitleUrl
-        liveMime = mime
-        physicalAss = usePhysicalAss
-        nativeAss = bridge
-        output.alpha = 0f
-        host = candidate.activity as? FragmentActivity
-        host?.addOnPictureInPictureModeChangedListener(pipListener)
-        SubtitlesFragment.applyStyleEvent += styleListener
-        if (!physicalAss) {
-            bridge?.suppress()
-            showCueView()
-        }
-        ensureOutputVisible()
-        synchronize(cuesChanged)
-        return isAttached(candidate, subtitleUrl)
-    }
-
-    fun usesLive(candidate: GeneratorPlayer, url: String): Boolean =
-        liveMime != null && isAttached(candidate, url)
-
     private fun configureOutput(prepared: ElevateSubtitleLoader.Prepared) {
-        liveMime = null
-        physicalAss = false
         lastPrepared = prepared
         cues = prepared.cues
         timeline = prepared.timeline
@@ -746,25 +700,13 @@ internal class ElevateSubtitleOverlay {
     private fun Cue.Builder.applyOverlayStyle(style: SaveCaptionStyle) =
         SrtLayoutFix.styleCue(this, lastPrepared?.mimeType == MimeTypes.APPLICATION_SUBRIP, style)
 
-    private fun synchronize(cuesChanged: Boolean = true) {
+    private fun synchronize() {
         main.removeCallbacks(tick)
         val candidate = fragment ?: return
         val player = mediaPlayer ?: return
         if (candidate.playerView?.player !== player ||
             !outputAllowed(candidate, targetUrl)) {
             detach()
-            return
-        }
-        liveMime?.let { mime ->
-            if (!physicalAss && cuesChanged) {
-                val style = SubtitlesFragment.getCurrentSavedStyle()
-                // Preserve bitmap bounds and native streaming layout; only apply the SRT whitespace rule to text.
-                val decoded = player.currentCues.cues
-                val visible = if (mime == MimeTypes.APPLICATION_SUBRIP)
-                    SrtLayoutFix.nativeCues(decoded, style) ?: decoded
-                else decoded
-                overlay?.setCues(visible)
-            }
             return
         }
         val offset = candidate.player.getSubtitleOffset()
@@ -845,8 +787,6 @@ internal class ElevateSubtitleOverlay {
         nativeAss?.close()
         nativeAss = null
         nativeMode = false
-        liveMime = null
-        physicalAss = false
         lastPrepared = null
         removeCueView()
         originalOutput?.alpha = originalOutputAlpha

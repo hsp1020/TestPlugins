@@ -30,7 +30,8 @@ internal class EmbeddedTextSession(
 
         // Include request identity and the complete native index, not just track number
         // or title. The hashed key contains no plaintext URL or credentials.
-        private fun cacheKey(request: Request, track: Int, native: EmbeddedTextIndex): String {
+        private fun cacheKey(request: Request?, fileIdentity: String?, track: Int, native: EmbeddedTextIndex): String? {
+            if (request == null && fileIdentity == null) return null
             val digest = java.security.MessageDigest.getInstance("SHA-256")
             fun add(value: String) {
                 val bytes = value.toByteArray(Charsets.UTF_8)
@@ -41,14 +42,20 @@ internal class EmbeddedTextSession(
                 is MatroskaText.TrackIndex -> if (native.ass) "mkv-ass-v2" else "mkv-srt-v1"
                 is Mp4Text.Index -> "mp4-srt-v1"
             })
-            add(request.url.toString())
-            val names = request.headers.names().sorted()
-            add(names.size.toString())
-            for (name in names) {
-                add(name)
-                val values = request.headers.values(name)
-                add(values.size.toString())
-                values.forEach(::add)
+            if (fileIdentity != null) {
+                add("file-identity-v1")
+                add(fileIdentity)
+            } else {
+                val fallback = request ?: return null
+                add(fallback.url.toString())
+                val names = fallback.headers.names().sorted()
+                add(names.size.toString())
+                for (name in names) {
+                    add(name)
+                    val values = fallback.headers.values(name)
+                    add(values.size.toString())
+                    values.forEach(::add)
+                }
             }
             add(track.toString())
             when (native) {
@@ -135,7 +142,8 @@ internal class EmbeddedTextSession(
 
     private data class Key(val source: String, val track: Int)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
-    private class Reader(val remote: MatroskaText?, val request: Request? = null) {
+    private class Reader(val remote: MatroskaText?, val request: Request? = null,
+                         val fileIdentity: String? = null) {
         val gate = Mutex()
     }
     private val rangeClient by lazy { MatroskaText.rangeClient(app.baseClient) }
@@ -354,15 +362,18 @@ internal class EmbeddedTextSession(
                     }.build()
                     Reader(MatroskaText.remote(rangeClient, request) { ranges ->
                         ElevateHostAccess.cachedMkvRanges(uri, ranges)
-                    }, request)
+                    }, request, PlaybackSourceMemory.exactFileIdentity(remote.url,
+                        ElevateHostAccess.playbackMetadataReader()(remote.url, remote.name)))
                 }).also { reader = it }
                 captured.add(key)
-                progress[key] = 0
-                if (source == uri) notifyProgress(sub.url)
                 sourceReader.gate.withLock {
                     val queueMs = elapsed() - indexMs
                     stage = "disk"
                     var registeredKey: String? = null
+                    var registeredBytes: ByteArray? = null
+                    var asset: String? = null
+                    val suffix = listOf(ctx.getString(R.string.subtitles_from_embedded), label, sub.url)
+                        .filter { it.isNotBlank() }.joinToString(" · ")
                     val file = withContext(Dispatchers.IO) {
                         val report: suspend (Int) -> Unit = { percent ->
                             withContext(Dispatchers.Main.immediate) {
@@ -372,28 +383,46 @@ internal class EmbeddedTextSession(
                                 }
                             }
                         }
-                        val diskKey = sourceReader.request?.let { cacheKey(it, key.track, native) }
-                        val stored = diskKey?.let { readStored(ctx, it, native.extension) }
+                        val localIdentity = if (remote == null) localFileIdentity(ctx, uri) else null
+                        val fileIdentity = sourceReader.fileIdentity ?: localIdentity
+                        asset = fileIdentity?.let(PlaybackSourceMemory::digest)
+                        var diskKey = cacheKey(sourceReader.request, fileIdentity, key.track, native)
+                        var stored = diskKey?.let { readStored(ctx, it, native.extension) }
+                        // Some content providers open a fresh backing file for each
+                        // descriptor. Such an identity is not safe for cache reuse.
+                        if (stored != null && localIdentity != null && localFileIdentity(ctx, uri) != localIdentity) {
+                            stored = null
+                            diskKey = null
+                            asset = null
+                        }
                         val beforeRead = elapsed()
 
                         stage = "extract"
                         val bytes = if (stored != null) {
-                            report(100)
                             stored
                         } else {
+                            report(0)
                             val extracted = withTimeoutOrNull(90000L) {
                                 val extractor = sourceReader.remote
                                 if (extractor != null) extractor.extract(key.track, native, report, diskKey)
                                 else local(ctx, uri, key.track, native, report)
                             } ?: throw IOException("extraction-timeout")
                             ensureActive()
-                            diskKey?.let { store(ctx, it, native.extension, extracted) }
                             extracted
+                        }
+                        // Do not store under an unstable filesystem identity. Keep
+                        // the original content-derived fallback for those providers.
+                        if (stored == null) {
+                            if (localIdentity != null && localFileIdentity(ctx, uri) != localIdentity) {
+                                diskKey = null
+                                asset = null
+                            }
+                            diskKey?.let { store(ctx, it, native.extension, bytes) }
                         }
                         ensureActive()
                         stage = "write"
-                        // Offline sources have no HTTP request key. Give only their extracted
-                        // bytes a bounded disk-cache entry when an episode can be identified.
+                        // Sources without a reliable pre-extraction identity can still
+                        // register their exact extracted bytes under the existing fallback key.
                         if (media != null) {
                             val savedKey = diskKey ?: java.security.MessageDigest.getInstance("SHA-256").apply {
                                 update("mkv-local-v1|$uri|${key.track}|${native.extension}|".toByteArray(Charsets.UTF_8))
@@ -401,7 +430,10 @@ internal class EmbeddedTextSession(
                             }.digest().joinToString("") { "%02x".format(it.toInt() and 255) }
                             if (diskKey == null && cachedFile(ctx, savedKey, native.extension) == null)
                                 store(ctx, savedKey, native.extension, bytes)
-                            if (cachedFile(ctx, savedKey, native.extension) != null) registeredKey = savedKey
+                            if (cachedFile(ctx, savedKey, native.extension) != null) {
+                                registeredKey = savedKey
+                                registeredBytes = bytes
+                            }
                         }
                         dir.mkdirs()
                         File.createTempFile("track-", ".${native.extension}", dir).apply {
@@ -410,8 +442,6 @@ internal class EmbeddedTextSession(
                     }
                     ensureActive()
                     check(epoch == session && episode == vm.state.instance) { "episode-changed" }
-                    val suffix = listOf(ctx.getString(R.string.subtitles_from_embedded), label, sub.url)
-                        .filter { it.isNotBlank() }.joinToString(" · ")
                     sub.copy(url = Uri.fromFile(file).toString(), nameSuffix = suffix,
                         origin = SubtitleOrigin.DOWNLOADED_FILE, mimeType = native.mimeType,
                         headers = emptyMap()).also {
@@ -419,8 +449,14 @@ internal class EmbeddedTextSession(
                         ready[key] = it
 
                         if (media != null) registeredKey?.let { hash ->
-                            runCatching { ElevateSubtitleCacheHook.bindEmbedded(ctx, media, hash, native.extension, it) }
-                                
+                            val bytes = registeredBytes ?: return@let
+                            try {
+                                withContext(Dispatchers.IO) {
+                                    ensureActive()
+                                    ElevateSubtitleCacheHook.bindEmbedded(ctx, media, hash, native.extension, it, asset, bytes)
+                                }
+                            } catch (cancelled: CancellationException) { throw cancelled }
+                            catch (_: Exception) { }
                         }
 
                         if (source != uri) publishPortable(f, vm)
@@ -447,6 +483,21 @@ internal class EmbeddedTextSession(
         task.start()
         return task
     }
+
+    /** Regular, seekable local files have a stable inode, size and modification
+     * identity. Content providers that cannot expose this retain the safe
+     * content-hash-after-extraction path. No extra media download. */
+    private fun localFileIdentity(ctx: Context, location: String): String? = runCatching {
+        if (android.os.Build.VERSION.SDK_INT < 27) return null
+        val uri = Uri.parse(location)
+        if (uri.scheme != "file" && uri.scheme != "content") return null
+        ctx.contentResolver.openFileDescriptor(uri, "r")?.use { fd ->
+            val stat = android.system.Os.fstat(fd.fileDescriptor)
+            if (!android.system.OsConstants.S_ISREG(stat.st_mode) || stat.st_ino == 0L || stat.st_size <= 0) null
+            else "local:${stat.st_dev}:${stat.st_ino}:${stat.st_size}:" +
+                "${stat.st_mtim.tv_sec}:${stat.st_mtim.tv_nsec}:${stat.st_ctim.tv_sec}:${stat.st_ctim.tv_nsec}"
+        }
+    }.getOrNull()
 
     private suspend fun local(ctx: Context, location: String, track: Int,
                               native: EmbeddedTextIndex, progress: suspend (Int) -> Unit): ByteArray {

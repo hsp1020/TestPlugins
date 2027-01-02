@@ -12,6 +12,9 @@ import androidx.fragment.app.FragmentActivity
 import androidx.fragment.app.FragmentManager
 import androidx.media3.common.Format
 import androidx.media3.common.MimeTypes
+import androidx.media3.common.text.Cue
+import androidx.media3.common.text.CueGroup
+import androidx.media3.exoplayer.text.TextOutput
 import androidx.media3.common.util.Consumer
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
@@ -29,6 +32,8 @@ import androidx.media3.extractor.text.Subtitle
 import androidx.media3.extractor.text.SubtitleDecoder
 import androidx.media3.extractor.text.SubtitleParser
 import com.lagradost.cloudstream3.ui.player.AbstractPlayerFragment
+import com.lagradost.cloudstream3.ui.player.GeneratorPlayer
+import com.lagradost.cloudstream3.ui.subtitles.SubtitlesFragment
 import com.lagradost.cloudstream3.ui.player.CustomSubtitleDecoderFactory
 import com.lagradost.cloudstream3.ui.player.CustomDecoder
 import com.lagradost.cloudstream3.ui.player.DelegatingSubtitleDecoder
@@ -59,6 +64,8 @@ internal class AssDrawingFix(private val application: Application) : Application
         }
 
         private val rendererFactory by lazy { field(TextRenderer::class.java, "subtitleDecoderFactory") }
+        private val rendererOutput by lazy { field(TextRenderer::class.java, "output") }
+        private val rendererFormat by lazy { field(TextRenderer::class.java, "streamFormat") }
         private val parserField by lazy { field(DelegatingSubtitleDecoder::class.java, "parser") }
         private val extractorParserField by lazy {
             field(UpdatedDefaultExtractorsFactory::class.java, "subtitleParserFactory")
@@ -159,6 +166,40 @@ internal class AssDrawingFix(private val application: Application) : Application
         }
     }
 
+    /** Keep the real TextOutput and existing SubtitleView. Only replace a cue
+     * group when the existing SRT layout correction needs to preserve padding. */
+    private class LayoutOutput(
+        private val original: TextOutput, private val renderer: TextRenderer,
+        private val target: AbstractPlayerFragment<*>, private val player: ExoPlayer,
+        private val gate: Gate
+    ) : TextOutput {
+        @Suppress("DEPRECATION", "OVERRIDE_DEPRECATION")
+        override fun onCues(cues: List<Cue>) = original.onCues(cues)
+
+        override fun onCues(cueGroup: CueGroup) {
+            val current = gate.active && target.playerView?.player === player
+            val corrected = if (current && SrtLayoutFix.enabled &&
+                cueGroup.cues.any { SrtLayoutFix.hasPadding(it.text) }) runCatching {
+                val format = rendererFormat?.get(renderer) as? Format
+                val mime = EmbeddedTextSession.originalMime(format)
+                    ?: target.player.getCurrentPreferredSubtitle()?.mimeType
+                if (mime == MimeTypes.APPLICATION_SUBRIP) {
+                    val view = target.subView
+                    val cues = SrtLayoutFix.nativeCues(cueGroup.cues,
+                        SubtitlesFragment.getCurrentSavedStyle())
+                    if (view != null && cues != null) {
+                        view.setCues(cues)
+                        true
+                    } else false
+                } else false
+            }.onFailure { warn("SRT layout output", it) }.getOrDefault(false) else false
+            if (!corrected) original.onCues(cueGroup)
+            if (current && target is GeneratorPlayer && target.subView != null)
+                ElevateSubtitleHook.onNativeCues(target, player,
+                    cueGroup.cues.any { !it.text.isNullOrBlank() || it.bitmap != null })
+        }
+    }
+
     private class Session {
         val callbacks = ElevatePlayerCallbacks()
         private var player: ExoPlayer? = null
@@ -178,6 +219,20 @@ internal class AssDrawingFix(private val application: Application) : Application
                 for (i in 0 until next.rendererCount) {
                     val renderer = next.getRenderer(i) as? TextRenderer ?: continue
                     textRendererPresent = true
+                    if (SrtLayoutFix.enabled) {
+                        try {
+                            val outputMember = rendererOutput
+                            val output = outputMember?.get(renderer) as? TextOutput
+                            if (outputMember != null && output != null) {
+                                val layout = LayoutOutput(output, renderer, target, next, active)
+                                outputMember.set(renderer, layout)
+                                restore.add {
+                                    if (outputMember.get(renderer) === layout) outputMember.set(renderer, output)
+                                }
+                            }
+                        } catch (failure: Exception) { warn("SRT layout output", failure) }
+                        catch (failure: LinkageError) { warn("SRT layout output", failure) }
+                    }
                     val original = member?.get(renderer) as? CustomSubtitleDecoderFactory ?: continue
                     val wrapper = DecoderFactory(original, active)
                     member.set(renderer, wrapper)
