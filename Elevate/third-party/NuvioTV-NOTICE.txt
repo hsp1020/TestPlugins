@@ -1,0 +1,10 @@
+NuvioTV audio VAD implementation
+Copyright NuvioTV contributors
+https://github.com/NuvioMedia/NuvioTV/tree/268a3bcf4bd0ac48436aa09d1675d7b2fb7d068e/app/src/main/java/com/nuvio/tv/ui/screens/player/audiosync
+GPL-3.0, see NuvioTV-GPL-3.0.txt.
+Elevate reuses SileroVad.kt, Fft.kt and the streaming resampling front-end
+SpeechAnalyzer.kt, with package changes and unused player-facing callbacks
+removed. The GPL applies to this code and the combined distributed Elevate
+plugin; corresponding source is published in TestPlugins/Elevate.
+The model weights have their separate MIT notice.
+No Nuvio player, source collection or subtitle alignment implementation is included.

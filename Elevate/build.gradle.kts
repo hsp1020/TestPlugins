@@ -122,6 +122,9 @@ tasks.named<CompileDexTask>("compileDex") {
     input.from(anissiaArchiveDexInput)
 }
 tasks.named<Zip>("make") {
+    from(layout.projectDirectory.file("third-party/Silero-VAD-NOTICE.txt")) { into("META-INF/audio-licenses/silero") }
+    from(layout.projectDirectory.file("third-party/NuvioTV-NOTICE.txt")) { into("META-INF/audio-licenses/nuvio") }
+    from(layout.projectDirectory.file("third-party/NuvioTV-GPL-3.0.txt")) { into("META-INF/audio-licenses/nuvio") }
     from(layout.projectDirectory.file("third-party/Junrar-LICENSE.txt")) { into("META-INF/archive-licenses/junrar") }
     // Separate each archive's license and notice even when the source names match.
     anissiaArchiveLibraries.forEach { coordinate ->

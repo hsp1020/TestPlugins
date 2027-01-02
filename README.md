@@ -49,7 +49,7 @@ For local plugin testing, you need to grant the app "All Files Access" on newer 
 
 ## License
 
-Everything in this repo is released into the public domain. You may use it however you want with no conditions whatsoever
+Original project code is released into the public domain. Third-party components retain their respective licenses. The Elevate distribution incorporating NuvioTV GPL-3.0 voice activity detection code is distributed under GPL-3.0; see Elevate/third-party/NuvioTV-NOTICE.txt and NuvioTV-GPL-3.0.txt.
 
 
 ## Attribution

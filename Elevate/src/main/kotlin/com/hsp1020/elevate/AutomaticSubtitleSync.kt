@@ -120,6 +120,40 @@ internal object AutomaticSubtitleSync {
         return ref to fit
     }
 
+    // Never alter the embedded reference fingerprint or the manual reference
+    // format. Voice references use separate versioned inputs in the same cache.
+    fun audioReferenceKey(starts: LongArray, ends: LongArray, profile: String): String {
+        val hash = MessageDigest.getInstance("SHA-256")
+        hash.update("audio-reference-v1:".toByteArray())
+        hash.update(profile.toByteArray())
+        val buffer = ByteBuffer.allocate(16)
+        for(i in starts.indices){
+            buffer.clear();buffer.putLong(starts[i]).putLong(ends[i]);hash.update(buffer.array())
+        }
+        return hash.digest().joinToString("") { "%02x".format(it.toInt() and 0xff) }
+    }
+
+    fun encodeAudioFit(fit: Fit): String =
+        listOf("audio-v1",fit.rate.toString(),fit.score.toString(),fit.shifts.joinToString(",")).joinToString("\n")
+
+    fun decodeAudioFit(body: String, starts: LongArray, ends: LongArray): Fit? {
+        val parts=body.split('\n',limit=5)
+        if(parts.size!=4||parts[0]!="audio-v1"||starts.size!=ends.size||starts.size !in 10..2048)return null
+        val rate=parts[1].toDoubleOrNull()?.takeIf{r->rates.any{it==r}}?:return null
+        val score=parts[2].toDoubleOrNull()?.takeIf{it.isFinite()&&it in 0.0..1.0}?:return null
+        val values=parts[3].split(',',limit=starts.size+1)
+        if(values.size!=starts.size)return null
+        val shifts=LongArray(values.size){values[it].toLongOrNull()?.takeIf{v->v in -120000L..120000L}?:return null}
+        val fit=Fit(rate,score,shifts)
+        var previous=-1L
+        for(i in starts.indices){
+            val start=fit.time(starts[i],i);val end=fit.time(ends[i],i)
+            if(start<0||start<previous||end<=start)return null
+            previous=start
+        }
+        return fit
+    }
+
     // Ignore stacked typesetting/karaoke when voting, then map every styled cue.
     fun onsets(times: LongArray): LongArray {
         val out = LongArray(times.size)
