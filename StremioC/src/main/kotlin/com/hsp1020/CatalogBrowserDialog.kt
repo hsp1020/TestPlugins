@@ -1030,7 +1030,23 @@ internal class CatalogBrowserDialog(
         inlineInput?.clearFocus()
     }
     private var links = emptyList<LinkItem>()
-    private data class CatalogSource(val url: String, val provider: StremioC, val catalog: StremioC.Catalog)
+    private data class CatalogSource(val url: String, val provider: StremioC, val catalog: StremioC.Catalog,
+        val presentation: StremioCatalogPresentation) {
+        val displayType: String get() = presentation.type.trim().let { type ->
+            val normalized = type.lowercase(java.util.Locale.ROOT)
+            when (normalized) {
+                "movie", "series", "anime", "tv" -> normalized
+                else -> type
+            }
+        }
+    }
+
+    private fun catalogSource(url: String, provider: StremioC, catalog: StremioC.Catalog) =
+        CatalogSource(url, provider, catalog, stremioCatalogPresentation(prefs, stremioCatalogKey(url), catalog))
+
+    private fun CatalogSource.matches(target: CatalogShortcutTarget): Boolean =
+        catalog.id == target.catalogId && catalog.type == target.type &&
+            stremioManifestUrl(url.fixSourceUrl()) == stremioManifestUrl(target.addonUrl.fixSourceUrl())
     private var catalogs = emptyList<CatalogSource>()
     private var selectedType = initialCatalog?.type ?: "movie"
     private val directTarget = initialCatalog?.takeIf { !it.genre.isNullOrBlank() && !it.type.equals("collection", true) }
@@ -1842,7 +1858,7 @@ internal class CatalogBrowserDialog(
                                 if (directTarget != null) {
 
                                     val linked = directTarget
-                                    listOf(CatalogSource(url, source, StremioC.Catalog(
+                                    listOf(catalogSource(url, source, StremioC.Catalog(
                                         name = linked.catalogId,
                                         id = linked.catalogId,
                                         type = linked.type,
@@ -1866,7 +1882,7 @@ internal class CatalogBrowserDialog(
                                             prefs.getBoolean("tab_enabled_${key}_$tab", true)
                                     }.sortedBy { catalog ->
                                         rank["${catalog.id}_${catalog.type}_default"] ?: Int.MAX_VALUE
-                                    }.map { CatalogSource(url, source, it) }
+                                    }.map { catalogSource(url, source, it) }
                                 }
                             }
                         } catch (e: CancellationException) { throw e
@@ -1884,12 +1900,13 @@ internal class CatalogBrowserDialog(
                 retry.visibility = View.VISIBLE
                 return@launch
             }
-            val types = result.mapNotNull { it.catalog.type }.distinct().sortedWith(
+            val types = result.map { it.displayType }.distinct().sortedWith(
                 compareBy<String> {
                     when (it.lowercase()) { "movie" -> 0; "series" -> 1; "anime" -> 2; else -> 3 }
                 }.thenBy { it.lowercase() }
             )
-            selectedType = selectedType.takeIf { it in types } ?: types.first()
+            val requestedType = pendingCatalog?.let { target -> result.firstOrNull { it.matches(target) }?.displayType }
+            selectedType = requestedType ?: selectedType.takeIf { it in types } ?: types.first()
             typeSelector.choices("Catalog type", types.map { type ->
                 when (type.lowercase()) {
                     "movie" -> "Movies"
@@ -1911,22 +1928,18 @@ internal class CatalogBrowserDialog(
         addonUrl = null
         catalog = null
         genre = null
-        val entries = catalogs.filter { it.catalog.type == type }
-        val requested = pendingCatalog?.takeIf { it.type == type }
+        val entries = catalogs.filter { it.displayType == type }
+        val requested = pendingCatalog
         if (requested == null && pendingFolderId != null) {
             pendingFolderId = null
             updateCollectionSelectors()
         }
         val target = requested?.let { request ->
-            entries.firstOrNull { entry ->
-                entry.catalog.id == request.catalogId &&
-                    stremioManifestUrl(entry.url.fixSourceUrl()) ==
-                    stremioManifestUrl(request.addonUrl.fixSourceUrl())
-            }
+            entries.firstOrNull { it.matches(request) }
         }
         val initial = if (requested?.genre != null) target else target ?: entries.firstOrNull()
         catalogSelector.choices("Catalog name", entries.map { entry ->
-            val name = entry.catalog.name ?: entry.catalog.id ?: "Untitled"
+            val name = entry.presentation.name.ifBlank { "Untitled" }
             if (directTarget != null) name else
                 "$name - " + (links.firstOrNull { it.link == entry.url }?.name ?: entry.url)
         }, initial?.let { entries.indexOf(it) } ?: -1) {

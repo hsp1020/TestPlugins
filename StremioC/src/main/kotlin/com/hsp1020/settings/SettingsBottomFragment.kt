@@ -202,11 +202,22 @@ class SettingsBottomFragment(
 
     private data class ConfigFlatTab(
         val key: String,
-        val displayName: String,
+        val originalName: String,
+        val originalType: String,
+        var catalogName: String,
+        var catalogType: String,
         var isChecked: Boolean = true,
         var showOnHome: Boolean = true,
         val homeSelectable: Boolean = true
-    )
+    ) {
+        val displayName: String get() = StremioCatalogPresentation(
+            stremioCatalogEditedValue("name", catalogName, originalName) ?: originalName,
+            stremioCatalogEditedValue("type", catalogType, originalType) ?: originalType).label
+        val homeMedia: Boolean get() = isChecked && showOnHome && homeSelectable &&
+            !originalType.equals("collection", true)
+        val initialLabel = displayName
+        val initiallyHomeMedia = homeMedia
+    }
 
 
     private fun dp(value: Int) = (value * hostContext.resources.displayMetrics.density + 0.5f).toInt()
@@ -1934,12 +1945,15 @@ class SettingsBottomFragment(
                         val id = cat.id ?: ""
                         val type = cat.type ?: "movie"
                         val name = cat.name ?: id
-                        val displayType = type.replaceFirstChar { it.uppercase() }
+                        val presentation = stremioCatalogPresentation(sharedPref, uniqueId, cat)
                         val homeSelectable = cat.homeSelectable()
 
                         flatTabs.add(ConfigFlatTab(
                             key = "${id}_${type}_default", 
-                            displayName = "$name - $displayType",
+                            originalName = name,
+                            originalType = type,
+                            catalogName = presentation.name,
+                            catalogType = presentation.type,
                             isChecked = sharedPref.getBoolean("tab_enabled_${uniqueId}_${id}_${type}_default", true),
                             showOnHome = sharedPref.getBoolean("tab_home_${uniqueId}_${id}_${type}_default", true),
                             homeSelectable = homeSelectable
@@ -2025,9 +2039,19 @@ class SettingsBottomFragment(
             }
 
             inner class VH(val view: LinearLayout, val checkbox: CheckBox, val etOrder: EditText,
-                val dragHandle: ImageView, val homeIcon: ImageView, val catalogName: TextView
+                val dragHandle: ImageView, val homeIcon: ImageView,
+                val catalogName: EditText, val catalogType: EditText
             ) : RecyclerView.ViewHolder(view) {
                 var displayedOrder = 0
+                var nameWatcher: TextWatcher? = null
+                var typeWatcher: TextWatcher? = null
+
+                fun clearCatalogWatchers() {
+                    nameWatcher?.let(catalogName::removeTextChangedListener)
+                    typeWatcher?.let(catalogType::removeTextChangedListener)
+                    nameWatcher = null
+                    typeWatcher = null
+                }
             }
 
             override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): VH {
@@ -2094,13 +2118,28 @@ class SettingsBottomFragment(
                             android.R.attr.selectableItemBackgroundBorderless, ripple, true
                         ) && ripple.resourceId != 0) setBackgroundResource(ripple.resourceId)
                 }
-                val catalogName = TextView(context).apply {
-                    textSize = 14f
-                    setTextColor(hostContext.colorFromAttribute(HostR.attr.textColor))
-                    maxLines = 2
-                    ellipsize = android.text.TextUtils.TruncateAt.END
+                fun catalogInput(label: String) = EditText(context).apply {
+                    inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+                    imeOptions = EditorInfo.IME_ACTION_DONE
+                    contentDescription = label
+                    isSingleLine = true
                     gravity = Gravity.CENTER_VERTICAL
-                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                    setPadding(dp(6), 0, dp(6), 0)
+                    background = getCardBg()
+                    setOnEditorActionListener { _, actionId, _ ->
+                        if (actionId == EditorInfo.IME_ACTION_DONE) {
+                            clearFocus()
+                            hideKeyboard(this)
+                            true
+                        } else false
+                    }
+                }
+                val catalogName = catalogInput("Catalog name")
+                val catalogType = catalogInput("Catalog type")
+                val separator = TextView(context).apply {
+                    text = " - "
+                    setTextColor(hostContext.colorFromAttribute(HostR.attr.textColor))
+                    gravity = Gravity.CENTER
                 }
                 layout.addView(dragHandle)
                 layout.addView(inputSlot(etOrder).apply {
@@ -2110,11 +2149,17 @@ class SettingsBottomFragment(
                 })
                 layout.addView(checkbox)
                 layout.addView(homeIcon)
-                layout.addView(catalogName)
+                layout.addView(inputSlot(catalogName).apply {
+                    layoutParams = LinearLayout.LayoutParams(0, dp(48), 2f)
+                })
+                layout.addView(separator)
+                layout.addView(inputSlot(catalogType).apply {
+                    layoutParams = LinearLayout.LayoutParams(0, dp(48), 1f)
+                })
                 normalizeTypeface(layout)
                 prepareControls(layout)
-                horizontalFocus(etOrder, checkbox, homeIcon)
-                return VH(layout, checkbox, etOrder, dragHandle, homeIcon, catalogName).also { holder ->
+                horizontalFocus(etOrder, checkbox, homeIcon, catalogName, catalogType)
+                return VH(layout, checkbox, etOrder, dragHandle, homeIcon, catalogName, catalogType).also { holder ->
                     holder.dragHandle.setOnTouchListener { _, event ->
                         if (event.actionMasked == android.view.MotionEvent.ACTION_DOWN &&
                             holder.adapterPosition != RecyclerView.NO_POSITION)
@@ -2152,7 +2197,22 @@ class SettingsBottomFragment(
                 holder.checkbox.setOnCheckedChangeListener(null)
                 holder.checkbox.isChecked = tab.isChecked
                 holder.checkbox.contentDescription = tab.displayName
-                holder.catalogName.text = tab.displayName
+                holder.clearCatalogWatchers()
+                holder.catalogName.hint = tab.originalName
+                holder.catalogType.hint = tab.originalType
+                if (holder.catalogName.text.toString() != tab.catalogName) holder.catalogName.setText(tab.catalogName)
+                if (holder.catalogType.text.toString() != tab.catalogType) holder.catalogType.setText(tab.catalogType)
+                fun watcher(update: (String) -> Unit) = object : TextWatcher {
+                    override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+                    override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
+                        update(s?.toString().orEmpty())
+                        updateHomeIcon()
+                        holder.checkbox.contentDescription = tab.displayName
+                    }
+                    override fun afterTextChanged(s: Editable?) {}
+                }
+                holder.nameWatcher = watcher { tab.catalogName = it }.also(holder.catalogName::addTextChangedListener)
+                holder.typeWatcher = watcher { tab.catalogType = it }.also(holder.catalogType::addTextChangedListener)
                 val itemColor = hostContext.colorFromAttribute(if (tab.isChecked) HostR.attr.colorPrimary else HostR.attr.textColor)
                 holder.checkbox.setTextColor(hostContext.colorFromAttribute(HostR.attr.textColor))
                 holder.etOrder.setTextColor(hostContext.colorFromAttribute(HostR.attr.textColor))
@@ -2214,6 +2274,11 @@ class SettingsBottomFragment(
                 }
             }
 
+            override fun onViewRecycled(holder: VH) {
+                holder.clearCatalogWatchers()
+                super.onViewRecycled(holder)
+            }
+
             override fun getItemCount() = visibleTabs.size
 
             fun shiftItemInRecyclerView(tabKey: String, newOrder: Int) {
@@ -2224,7 +2289,7 @@ class SettingsBottomFragment(
                     val focused = rv.findFocus()
                     val focusedIndex = focused?.let { rv.findContainingViewHolder(it)?.adapterPosition }
                     val focusedKey = focusedIndex?.let { visibleTabs.getOrNull(it)?.key }
-                    val orderFocused = focused is EditText
+                    val focusedHolder = focused?.let { rv.findContainingViewHolder(it) as? VH }
                     val item = visibleTabs[oldPos]
 
                     val isEnabled = item.isChecked 
@@ -2265,8 +2330,14 @@ class SettingsBottomFragment(
                     if (focusedKey != null) rv.doOnNextLayout {
                         if (activeDialog?.isShowing == true && rv.hasFocus()) restoreRow(rv,
                             visibleTabs.indexOfFirst { it.key == focusedKey }) { row ->
-                                val parent = row as ViewGroup
-                                if (orderFocused) (parent.getChildAt(1) as FrameLayout).getChildAt(0) else parent.getChildAt(2)
+                                val holder = rv.getChildViewHolder(row) as VH
+                                when (focused) {
+                                    focusedHolder?.etOrder -> holder.etOrder
+                                    focusedHolder?.catalogName -> holder.catalogName
+                                    focusedHolder?.catalogType -> holder.catalogType
+                                    focusedHolder?.homeIcon -> holder.homeIcon
+                                    else -> holder.checkbox
+                                }
                             }
                     }
                 }
@@ -2333,6 +2404,16 @@ class SettingsBottomFragment(
             saveBtn.isEnabled = false
             rv.post {
             if (!dialog.isShowing || closing) return@post
+            // Host pagination uses the displayed row label as its identity. Do not
+            // introduce a collision with an enabled media catalog on this addon.
+            val conflict = masterTabs.filter { it.homeMedia }.groupBy { it.displayName }
+                .entries.firstOrNull { (_, rows) -> rows.size > 1 &&
+                    rows.any { !it.initiallyHomeMedia || it.displayName != it.initialLabel } }
+            if (conflict != null) {
+                saveBtn.isEnabled = true
+                showToast("Duplicate catalog name and type: ${conflict.key}", Toast.LENGTH_LONG)
+                return@post
+            }
             val editor = prefs.edit()
             val keysToSave = JSONArray()
 
@@ -2340,6 +2421,8 @@ class SettingsBottomFragment(
                 keysToSave.put(it.key) 
                 editor.putBoolean("tab_enabled_${uniqueId}_${it.key}", it.isChecked)
                 editor.putBoolean("tab_home_${uniqueId}_${it.key}", it.showOnHome)
+                saveStremioCatalogOverride(editor, uniqueId, it.key, "name", it.catalogName, it.originalName)
+                saveStremioCatalogOverride(editor, uniqueId, it.key, "type", it.catalogType, it.originalType)
             }
 
             val currentKeys = masterTabs.map { it.key }.toSet()

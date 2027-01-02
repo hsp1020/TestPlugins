@@ -346,10 +346,8 @@ class StremioCPlugin : Plugin() {
 
                         val occupied = stremioProviderSnapshot().mapTo(HashSet()) { it.name }
                         searchCatalogs.forEach { catalog ->
-                            val catalogName = catalog.name?.trim().orEmpty()
-                                .ifBlank { catalog.id.orEmpty() }
-                            val typeName = catalog.type.orEmpty().replaceFirstChar { it.uppercase() }
-                            val label = "${catalogName} - ${typeName}"
+                            val presentation = stremioCatalogPresentation(prefs, key, catalog)
+                            val label = presentation.copy(name = presentation.name.trim().ifBlank { catalog.id.orEmpty() }).label
                             var uniqueLabel = label
                             var suffix = 2
                             while (!occupied.add(uniqueLabel)) {

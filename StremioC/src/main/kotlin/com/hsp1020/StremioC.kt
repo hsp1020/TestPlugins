@@ -41,6 +41,9 @@ import com.lagradost.cloudstream3.newEpisode
 import com.lagradost.cloudstream3.newHomePageResponse
 import com.lagradost.cloudstream3.newMovieLoadResponse
 import com.lagradost.cloudstream3.newMovieSearchResponse
+import com.lagradost.cloudstream3.newLiveSearchResponse
+import com.lagradost.cloudstream3.newTvSeriesSearchResponse
+import com.lagradost.cloudstream3.newAnimeSearchResponse
 import com.lagradost.cloudstream3.newSubtitleFile
 import com.lagradost.cloudstream3.newTvSeriesLoadResponse
 import com.lagradost.cloudstream3.runAllAsync
@@ -476,7 +479,7 @@ open class StremioC(
     private val searchResultProvider: StremioC? = null
 ) : MainAPI() {
     override val supportedTypes get() = if (mainUrl.isNotBlank() && isAddonEnabled()) {
-        setOf(TvType.Movie, TvType.TvSeries, TvType.Others)
+        setOf(TvType.Movie, TvType.TvSeries, TvType.Others, TvType.Live, TvType.Anime)
     } else {
         emptySet()
     }
@@ -2097,8 +2100,7 @@ open class StremioC(
             if (catalog.type.equals("collection", true) || !catalog.homeSelectable()) return@forEach
             val catalogId = catalog.id ?: ""
             val catalogType = catalog.type ?: "movie"
-            val catalogName = catalog.name ?: catalogId
-            val displayType = catalogType.replaceFirstChar { it.uppercase() }
+            val presentation = stremioCatalogPresentation(prefs, uniqueKey, catalog)
             val extras = listOfNotNull(
                 catalog.homeGenre()?.let { "genre=${it.urlEncodeLocal()}" },
                 if (catalog.supportsExtra("skip")) "skip=###" else null
@@ -2106,7 +2108,7 @@ open class StremioC(
 
             flatTabs.add(FlatTab(
                 key = "${catalogId}_${catalogType}_default",
-                displayName = "$catalogName - $displayType",
+                displayName = presentation.label,
                 urlPath = "/catalog/${catalogType.urlEncodeLocal()}/${catalogId.urlEncodeLocal()}" +
                     (if (extras.isNotEmpty()) "/$extras" else "") + ".json"
             ))
@@ -2152,7 +2154,8 @@ open class StremioC(
                 val addonKey = stremioCatalogKey(mainUrl)
                 val homeSettings = prefs.all.filterKeys {
                     it == "catalog_order_$addonKey" || it.startsWith("tab_enabled_${addonKey}_") ||
-                        it.startsWith("tab_home_${addonKey}_")
+                        it.startsWith("tab_home_${addonKey}_") ||
+                        it.startsWith("tab_name_${addonKey}_") || it.startsWith("tab_type_${addonKey}_")
                 }.toSortedMap()
                 val signature = (raw + homeSettings.toString()).toUniqueKey()
                 preparedMainPageData?.let { prepared ->
@@ -2225,7 +2228,11 @@ open class StremioC(
         request: MainPageRequest
     ): HomePageResponse {
         val stateKey = getCatalogStateKey(request)
-        val key = "$stateKey|page=$page"
+        val (catalogType, catalogId) = stremioCatalogRoute(request.data)
+        val cardType = stremioCatalogCardType(catalogType, catalogTypeOverride(catalogId, catalogType))
+        // The paging state remains keyed by the original path. Do not join an
+        // in-flight request that would return the old row label or card class.
+        val key = "$stateKey|page=$page|$cardType|${request.name}"
         var owner = false
 
         val flight = pageMutex.withLock {
@@ -2243,7 +2250,7 @@ open class StremioC(
                 } else catalogGenerations[stateKey] ?: 0L
                 val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
                 val deferred = scope.async(start = CoroutineStart.LAZY) {
-                    fetchTabCatalogData(request, page, generation)
+                    fetchTabCatalogData(request, page, generation, catalogType, cardType)
                 }
                 PageFlight(scope, deferred, 1).also { activePageRequests[key] = it }
             }
@@ -2268,7 +2275,9 @@ open class StremioC(
     private suspend fun fetchTabCatalogData(
         request: MainPageRequest,
         page: Int,
-        generation: Long
+        generation: Long,
+        catalogType: String,
+        cardType: TvType
     ): HomePageResponse {
         val stateKey = getCatalogStateKey(request)
 
@@ -2277,7 +2286,7 @@ open class StremioC(
         }
 
         if (page > 1 && !catalogSkipState.containsKey(stateKey)) {
-            fetchTabCatalogData(request, 1, generation)
+            fetchTabCatalogData(request, 1, generation, catalogType, cardType)
         }
 
         if ((catalogGenerations[stateKey] ?: 0L) != generation) {
@@ -2286,8 +2295,7 @@ open class StremioC(
 
         val currentSkip = catalogSkipState[stateKey] ?: 0
         val targetPath = request.data.replace("###", currentSkip.toString())
-        val catalogType = request.data.substringAfter("/catalog/", "movie").substringBefore('/')
-        val resultPair = fetchCatalogItems(targetPath, catalogType)
+        val resultPair = fetchCatalogItems(targetPath, catalogType, cardType = cardType)
 
         if ((catalogGenerations[stateKey] ?: 0L) != generation) {
             return newHomePageResponse(emptyList(), hasNext = false)
@@ -2322,10 +2330,15 @@ open class StremioC(
         }
     }
 
+    private fun catalogTypeOverride(id: String, originalType: String): String? =
+        CloudStreamApp.context?.getSharedPreferences("StremioC", Context.MODE_PRIVATE)
+            ?.let { stremioCatalogOverride(it, stremioCatalogKey(mainUrl), "${id}_${originalType}_default", "type") }
+
     private suspend fun fetchCatalogItems(
-        path: String, fallbackType: String = "movie", origin: String = "home"
+        path: String, fallbackType: String = "movie", origin: String = "home",
+        cardType: TvType = stremioCatalogCardType(fallbackType, null)
     ): Pair<List<SearchResponse>, Int> {
-        val cacheKey = "$mainUrl|$fallbackType|$path"
+        val cacheKey = "$mainUrl|$fallbackType|$cardType|$path"
         synchronized(recentHomeResults) {
             recentHomeResults[cacheKey]?.takeIf {
                 System.currentTimeMillis() - it.savedAt in 0L..HOME_RESULTS_REUSE_MS
@@ -2344,7 +2357,7 @@ open class StremioC(
                     ?: "[${type.replaceFirstChar { it.uppercase() }}] $id"
                 val metaUrl = getUnifiedMetaUrl(type, id)
                 rememberDetailLoadHint(metaUrl, type, id, meta.moviedb_id?.toString() ?: meta.tmdbIdExt)
-                newMovieSearchResponse(title, metaUrl, TvType.Others) { posterUrl = meta.poster }
+                catalogCard(title, metaUrl, meta.poster, cardType)
             }
             val result = items to metas.size
             if (items.isNotEmpty() && items.size <= 100) {
@@ -2355,6 +2368,14 @@ open class StremioC(
             result
         }
     }
+
+    internal fun catalogCard(title: String, url: String, poster: String?, type: TvType): SearchResponse =
+        when (type) {
+            TvType.Live -> newLiveSearchResponse(title, url, type) { posterUrl = poster }
+            TvType.TvSeries -> newTvSeriesSearchResponse(title, url, type) { posterUrl = poster }
+            TvType.Anime -> newAnimeSearchResponse(title, url, type) { posterUrl = poster }
+            else -> newMovieSearchResponse(title, url, type) { posterUrl = poster }
+        }
 
     internal suspend fun browseManifest(): Manifest? {
         if (!isAddonEnabled()) return null
@@ -2430,7 +2451,10 @@ open class StremioC(
 
     internal suspend fun browsePage(catalog: Catalog, genre: String?, offset: Int): Pair<List<SearchResponse>, Int> =
         if (!isAddonEnabled()) emptyList<SearchResponse>() to 0
-        else fetchCatalogItems(catalog.browsePath(genre, offset), requireNotNull(catalog.type), "browser")
+        else requireNotNull(catalog.type).let { originalType ->
+            fetchCatalogItems(catalog.browsePath(genre, offset), originalType, "browser",
+                stremioCatalogCardType(originalType, catalogTypeOverride(catalog.id.orEmpty(), originalType)))
+        }
 
     override suspend fun search(query: String): List<SearchResponse>? {
         if (disableSearch) return emptyList()
@@ -4841,6 +4865,8 @@ open class StremioC(
         }
 
         suspend fun search(query: String, provider: StremioC, resultProvider: StremioC = provider): List<SearchResponse> {
+            val originalType = type ?: "movie"
+            val cardType = stremioCatalogCardType(originalType, provider.catalogTypeOverride(id.orEmpty(), originalType))
             val allMetasWithType = coroutineScope {
                 activeTypes.map { type ->
                     async(Dispatchers.IO) {
@@ -4851,7 +4877,7 @@ open class StremioC(
             }
             return allMetasWithType.filterNot { (meta, type) -> (meta.type ?: type).equals("collection", true) }
                 .distinctBy { it.first.id }.map { (meta, type) ->
-                meta.toSearchResponse(resultProvider, typeName = type)
+                meta.toSearchResponse(resultProvider, typeName = type, cardType = cardType)
             }
         }
 
@@ -5042,7 +5068,8 @@ open class StremioC(
 
         fun toSearchResponse(
             provider: StremioC,
-            typeName: String? = null
+            typeName: String? = null,
+            cardType: TvType? = null
         ): SearchResponse {
             val targetType = this.type ?: typeName ?: "movie"
             val metaUrl = provider.getUnifiedMetaUrl(targetType, this.id ?: "")
@@ -5058,9 +5085,7 @@ open class StremioC(
 
             val finalName = baseName
 
-            return provider.newMovieSearchResponse(finalName, metaUrl, TvType.Others) { 
-                posterUrl = poster 
-            }
+            return provider.catalogCard(finalName, metaUrl, poster, cardType ?: stremioCatalogCardType(targetType, null))
         }
 
         private fun relatedTitles(provider: StremioC, detail: CatalogEntry,
@@ -7554,6 +7579,66 @@ fun getSafeAllProviders(): List<MainAPI> {
 }
 
 private data class FlatTab(val key: String, val displayName: String, val urlPath: String)
+
+internal data class StremioCatalogPresentation(val name: String, val type: String) {
+    val label: String get() = "$name - ${type.replaceFirstChar { it.uppercase() }}"
+}
+
+internal fun stremioCatalogRoute(path: String): Pair<String, String> {
+    val route = path.substringAfter("/catalog/", "")
+    val type = route.substringBefore('/').ifBlank { "movie" }
+    val idAndExtras = route.substringAfter('/', "")
+    val id = if ('/' in idAndExtras) idAndExtras.substringBefore('/')
+        else idAndExtras.removeSuffix(".json")
+    // Our request paths are encoded by urlEncodeLocal; avoid modifying the actual request.
+    return android.net.Uri.decode(type) to android.net.Uri.decode(id)
+}
+
+internal fun stremioCatalogOverrideKey(addonKey: String, tabKey: String, field: String): String =
+    "tab_${field}_${addonKey}_$tabKey"
+
+internal fun stremioCatalogOverride(prefs: SharedPreferences, addonKey: String, tabKey: String, field: String): String? =
+    prefs.getString(stremioCatalogOverrideKey(addonKey, tabKey, field), null)?.trim()?.takeIf { it.isNotEmpty() }
+
+internal fun stremioCatalogEditedValue(field: String, value: String, original: String): String? {
+    if (value == original) return null
+    val edit = value.trim()
+    val unchanged = if (field == "type") edit.equals(original.trim(), ignoreCase = true) else edit == original
+    return edit.takeUnless { it.isEmpty() || unchanged }
+}
+
+internal fun saveStremioCatalogOverride(editor: SharedPreferences.Editor, addonKey: String,
+    tabKey: String, field: String, value: String, original: String) {
+    val key = stremioCatalogOverrideKey(addonKey, tabKey, field)
+    val edit = stremioCatalogEditedValue(field, value, original)
+    if (edit == null) editor.remove(key) else editor.putString(key, edit)
+}
+
+internal fun stremioCatalogPresentation(
+    prefs: SharedPreferences, addonKey: String, catalog: StremioC.Catalog
+): StremioCatalogPresentation {
+    val id = catalog.id.orEmpty()
+    val type = catalog.type ?: "movie"
+    val tab = "${id}_${type}_default"
+    return StremioCatalogPresentation(
+        stremioCatalogOverride(prefs, addonKey, tab, "name") ?: catalog.name ?: id,
+        stremioCatalogOverride(prefs, addonKey, tab, "type") ?: type)
+}
+
+// Only the exact tv token is live. Keep untouched non-live catalogs as Others;
+// explicit user edits can select the corresponding supported card type.
+internal fun stremioCatalogCardType(originalType: String, overrideType: String?): TvType {
+    val edited = overrideType?.trim()?.takeIf { it.isNotEmpty() }
+    val type = (edited ?: originalType).trim().lowercase(java.util.Locale.ROOT)
+    if (type == "tv") return TvType.Live
+    if (edited == null || type == originalType.trim().lowercase(java.util.Locale.ROOT)) return TvType.Others
+    return when (type) {
+        "movie" -> TvType.Movie
+        "series" -> TvType.TvSeries
+        "anime" -> TvType.Anime
+        else -> TvType.Others
+    }
+}
 
 internal fun stremioManifestUrl(source: String): String {
     val base = source.substringBefore("?").trimEnd('/').removeSuffix("/manifest.json")

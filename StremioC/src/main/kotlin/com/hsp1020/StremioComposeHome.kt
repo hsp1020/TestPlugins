@@ -3,13 +3,11 @@ package com.hsp1020
 import android.app.Application
 import android.content.Context
 import android.content.SharedPreferences
-import android.net.Uri
 import androidx.appcompat.app.AppCompatActivity
 import com.hsp1020.homecompose.ComposeHomeBridge
 import com.lagradost.cloudstream3.APIHolder
 import com.lagradost.cloudstream3.CommonActivity
 import com.lagradost.cloudstream3.TvType
-import com.lagradost.cloudstream3.newMovieSearchResponse
 import com.lagradost.cloudstream4.compose.ImmutableHomePageList
 import com.lagradost.cloudstream4.compose.ImmutableSearchResponse
 import com.lagradost.cloudstream4.compose.SearchResponseOperation
@@ -64,7 +62,8 @@ internal class StremioComposeHome(
         val selected = provider ?: return@OnSharedPreferenceChangeListener
         val addon = stremioCatalogKey(selected.mainUrl)
         if (key == null || key == "catalog_order_$addon" ||
-            key.startsWith("tab_enabled_${addon}_") || key.startsWith("tab_home_${addon}_")) {
+            key.startsWith("tab_enabled_${addon}_") || key.startsWith("tab_home_${addon}_") ||
+            key.startsWith("tab_name_${addon}_") || key.startsWith("tab_type_${addon}_")) {
             preferenceUpdate?.cancel(null)
             preferenceUpdate = scope.launch { invalidate() }
         }
@@ -124,9 +123,7 @@ internal class StremioComposeHome(
         result: List<Pair<StremioC.Catalog, Pair<List<StremioCollectionFolder>, Int>>>
     ): List<CollectionRow> {
         val anchorNames = source.mainPage.associate { entry ->
-            val route = entry.data.substringAfter("/catalog/", "")
-            val type = Uri.decode(route.substringBefore('/'))
-            val id = Uri.decode(route.substringAfter('/', "").substringBefore('/').removeSuffix(".json"))
+            val (type, id) = stremioCatalogRoute(entry.data)
             (id to type) to entry.name
         }
         return result.filter { it.second.first.isNotEmpty() }
@@ -151,7 +148,8 @@ internal class StremioComposeHome(
                     ), itemTarget, snapshot.copy(target = itemTarget))
                 }
                 CollectionRow(ImmutableHomePageList(
-                    order = order, name = catalog.name ?: catalogId, uuid = Uuid.random(),
+                    order = order, name = stremioCatalogPresentation(prefs, stremioCatalogKey(source.mainUrl), catalog).name,
+                    uuid = Uuid.random(),
                     isEnabled = true, page = 1, hasNext = false, isLoading = false,
                     isHorizontalImages = false, items = tiles.map { it.response }.toPersistentList(),
                     apiName = source.name
@@ -189,17 +187,14 @@ internal class StremioComposeHome(
         val collection = loaded.firstOrNull { it.row.uuid == row.uuid && it.row.apiName == row.apiName }
         if (collection == null) {
             val source = APIHolder.getApiFromNameNull(row.apiName) as? StremioC ?: return null
-            val route = source.mainPage.firstOrNull { it.name == row.name }?.data
-                ?.substringAfter("/catalog/", "").orEmpty()
-            val type = Uri.decode(route.substringBefore('/')).takeIf { it.isNotBlank() } ?: return null
-            val id = Uri.decode(route.substringAfter('/', "").substringBefore('/').removeSuffix(".json"))
-                .takeIf { it.isNotBlank() } ?: return null
+            val path = source.mainPage.firstOrNull { it.name == row.name }?.data
+                ?.takeIf { it.startsWith("/catalog/") } ?: return null
+            val (type, id) = stremioCatalogRoute(path)
+            if (id.isBlank()) return null
             val target = CatalogShortcutTarget(source.mainUrl, type, id)
             return mapOf("onHeaderClick" to {
                 val items = row.items.map { response ->
-                    source.newMovieSearchResponse(response.name, response.url, response.type ?: TvType.Others) {
-                        posterUrl = response.posterUrl
-                    }
+                    source.catalogCard(response.name, response.url, response.posterUrl, response.type ?: TvType.Others)
                 }
                 val cursor = source.homeCursorFor(target, items)
                 val snapshot = cursor?.let { CatalogHomeSnapshot(target, items, it, row.hasNext) }
