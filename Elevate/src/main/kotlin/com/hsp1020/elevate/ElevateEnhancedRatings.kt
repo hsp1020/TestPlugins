@@ -209,7 +209,8 @@ internal class ElevateEnhancedRatings(
             val rawResponse = runCatching { responseField?.get(model) as? LoadResponse }
                 .getOrNull()
             val response = rawResponse
-                ?.takeIf { it.url == page.url && it.type !in setOf(TvType.Movie, TvType.AnimeMovie) }
+                ?.takeIf { it.url == page.url && !ElevateMediaIdentity.actualMovie(
+                    it.type in setOf(TvType.Movie, TvType.AnimeMovie), it, extraSync = page.syncData) }
             if (response == null) {
                 traceGate("RESPONSE_UNAVAILABLE ctx=${page.url.hashCode()} present=${rawResponse != null} match=${rawResponse?.url == page.url} type=${rawResponse?.type}")
                 reset(); return
@@ -543,8 +544,9 @@ internal class ElevateEnhancedRatings(
         val found = ElevateMediaIdentity.collect(
             response, extraSync = page.syncData, urls = listOf(page.url)
         )
-        val movie = response?.type in setOf(TvType.Movie, TvType.AnimeMovie) ||
-            (response == null && page.url.contains("/meta/movie/"))
+        val movie = ElevateMediaIdentity.actualMovie(
+            response?.type in setOf(TvType.Movie, TvType.AnimeMovie) ||
+                (response == null && page.url.contains("/meta/movie/")), response, extraSync = page.syncData)
         val sourceImdbRating = found.imdb?.let { imdb ->
             page.syncData["metadata_imdb_title_rating"]?.let { raw ->
                 runCatching { JSONObject(raw) }.getOrNull()
@@ -726,9 +728,11 @@ internal class ElevateEnhancedRatings(
      * or making a second metadata request. PMDB cache and in-flight requests are shared. */
     suspend fun fetchComposeHero(item: com.lagradost.cloudstream4.compose.ImmutableSearchResponse,
                                  original: LoadResponse?): List<String> {
-        val movie = (original?.type ?: item.type) in setOf(TvType.Movie, TvType.AnimeMovie) ||
-            item.url.contains("/meta/movie/") ||
-            runCatching { JSONObject(item.url).optString("type").equals("movie", true) }.getOrDefault(false)
+        val movie = ElevateMediaIdentity.actualMovie(
+            (original?.type ?: item.type) in setOf(TvType.Movie, TvType.AnimeMovie) ||
+                item.url.contains("/meta/movie/") ||
+                runCatching { JSONObject(item.url).optString("type").equals("movie", true) }.getOrDefault(false),
+            original, extraSync = item.syncData)
         val found = ElevateMediaIdentity.collect(original, extraSync = item.syncData, urls = listOf(item.url),
             mediaTypeHint = item.type)
         val direct = when {

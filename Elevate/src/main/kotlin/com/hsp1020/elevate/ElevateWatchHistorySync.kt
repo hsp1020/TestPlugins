@@ -1532,16 +1532,19 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
             mediaIds = ElevateMediaIdentity.collect(response,
                 extraSync = page.syncData, urls = listOf(page.url),
                 preserveUnverifiedAnimeIds = speculativeAnimeIds)
-            sourceMappings = ElevateMediaIdentity.seasonMappings(page.syncData, mediaIds)
-            episodeBased = response?.type !in setOf(TvType.Movie, TvType.AnimeMovie) &&
-                !page.url.contains("/meta/movie/", ignoreCase = true)
+            val wasEpisodeBased = episodeBased
+            episodeBased = !ElevateMediaIdentity.actualMovie(
+                response?.type in setOf(TvType.Movie, TvType.AnimeMovie) ||
+                    page.url.contains("/meta/movie/", ignoreCase = true), response, extraSync = page.syncData)
+            sourceMappings = if (episodeBased) ElevateMediaIdentity.seasonMappings(page.syncData, mediaIds)
+                else emptyMap()
             // Episode data is season-local. A page-level MAL/Kitsu ID is not
             // automatically valid for every season in a multi-season title.
             val found = linkedMapOf<Int, MutableMap<String, MutableSet<String>>>()
             val proof = linkedMapOf<Int, Set<String>>()
             val parts = linkedMapOf<Int, MutableMap<String, MutableMap<Int, MutableSet<String>>>>()
             val display = linkedMapOf<Int, MutableSet<Int>>()
-            val episodes = ElevateMediaIdentity.episodes(response)
+            val episodes = if (episodeBased) ElevateMediaIdentity.episodes(response) else emptyList()
             responseSeasons = episodes.mapNotNull {
                 it.season ?: if (response is AnimeLoadResponse) null else 1
             }
@@ -1574,7 +1577,8 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
             // The source list is published before the swap finishes and is independent
             // of the reflection-derived LoadResponse episode list.
             val sourceStatus = page.syncData["metadata_episode_source_status"]
-            if (sourceStatus != rawSyncs["metadata_episode_source_status"]) {
+            if (!episodeBased) sourceEpisodeKeys = emptyMap()
+            else if (!wasEpisodeBased || sourceStatus != rawSyncs["metadata_episode_source_status"]) {
                 sourceEpisodeKeys = sourceStatus?.let { raw ->
                     runCatching {
                         val rows = JSONArray(raw)
@@ -1699,7 +1703,7 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
             // a multi-season anime as a single-season one. When the real season
             // list arrives, the old season-only guard prevents ID remapping and
             // MAL/AniList/Kitsu tracker setup until the user changes seasons.
-            val chosen = ElevateWatchHistoryRules.selectedSeason(
+            val chosen = if (!episodeBased) 1 else ElevateWatchHistoryRules.selectedSeason(
                 seasonNumbers, selectionIndex, episodeBased,
                 allowSingleZeroAnime = animePage && responseSeasons.isEmpty()
             ) ?: if (seasonNumbers.isEmpty() && episodeBased)
@@ -1712,7 +1716,7 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
             val accounts = AccountManager.syncApis.mapNotNull { repo ->
                 repo.authUser()?.let { repo.idPrefix to it.id.toString() }
             }.toMap()
-            val special = isSpecialSeason(chosen)
+            val special = episodeBased && isSpecialSeason(chosen)
             val displayKeys = displayEpisodeKeys[chosen].orEmpty()
             // Read only the shipped snapshot, not the network or the resolver's API cache.
             // Track the selected-season hint so a late metadata update re-runs classification.
@@ -1722,7 +1726,7 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
                 ElevateWatchHistoryRules.sourceKitsuHint(mediaIds.imdb, chosen, displayKeys.minOrNull(),
                     ElevateAnimeIdResolver.sourceKitsuImdbIdentities(rawSyncs["metadata_kitsu_imdb_episodes"]))
             } else null
-            val inputs = SeasonInput(chosen, maxOf(seasonNumbers.size, responseSeasons.size) > 1,
+            val inputs = SeasonInput(chosen, episodeBased && maxOf(seasonNumbers.size, responseSeasons.size) > 1,
                 episodeBased, animePage, speculativeAnimeIds, special,
                 rawSyncs.filterKeys { it in allowed }, mediaIds,
                 seasonEpisodeIds[chosen].orEmpty(), accounts, sourceMappings[chosen],
@@ -1773,9 +1777,9 @@ internal class ElevateWatchHistoryHook(private val application: Application) :
             val displayKeys = displayEpisodeKeys[sn].orEmpty()
             val sourceKeys = sourceEpisodeKeys[sn].orEmpty()
             val splitHint = !nativeStandalone && partHints.values.any { it.values.distinct().size > 1 }
-            val multi = maxOf(seasonNumbers.size, responseSeasons.size) > 1 || splitHint
+            val multi = episodeBased && (maxOf(seasonNumbers.size, responseSeasons.size) > 1 || splitHint)
             val probeResponse = runCatching { responseField?.get(resultModel) as? LoadResponse }.getOrNull()
-            val probeEpisode = ElevateMediaIdentity.episodes(probeResponse).firstOrNull {
+            val probeEpisode = if (!episodeBased) null else ElevateMediaIdentity.episodes(probeResponse).firstOrNull {
                 (it.season ?: if (probeResponse is AnimeLoadResponse) 0 else 1) == sn &&
                     (it.episode ?: 0) > 0
             }?.episode

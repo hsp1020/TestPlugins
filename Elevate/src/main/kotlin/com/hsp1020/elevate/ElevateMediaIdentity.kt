@@ -147,6 +147,60 @@ internal object ElevateMediaIdentity {
     // Exclude unverified native/sync IDs; verified Simkl mapping supplies anime IDs later.
     fun ignoreNativeAnimeIds(response: LoadResponse?): Boolean =
         response is AnimeLoadResponse && response.type == TvType.TvSeries
+    /**
+     * A provider may expose a verified movie as a list of selectable files.
+     * Keep that representation; only work-level queries use the verified type.
+     * Reject conflicting title/episode evidence, never infer a type from file counts.
+     */
+    private fun verifiedMovieTmdbId(response: LoadResponse?, episodeData: String?,
+        extraSync: Map<String, String>?, expectedTmdb: String? = null): String? {
+        fun strictId(value: String?) = value?.trim()?.toLongOrNull()?.takeIf { it > 0L }?.toString()
+        fun claim(sync: Map<String, String>?): Pair<String, String>? {
+            val id = strictId(sync?.get("metadata_tmdb_id")) ?: return null
+            val type = sync?.get("metadata_tmdb_type")?.takeIf { it == "movie" || it == "tv" } ?: return null
+            return id to type
+        }
+        fun payload(raw: String?) = raw?.let { runCatching { JSONObject(it) }.getOrNull() }
+        val row = payload(episodeData)
+        val rowTmdb = strictId(row?.first("tmdbId"))
+        val rowVerified = strictId(row?.first("verifiedStreamTmdbId"))
+        val rowClaim = row?.first("metadataTmdbType")?.takeIf {
+            rowTmdb != null && rowTmdb == rowVerified && (it == "movie" || it == "tv")
+        }?.let { rowTmdb!! to it }
+        if (row?.first("metadataTmdbType") != null && rowClaim == null) return null
+        val claims = listOfNotNull(claim(response?.syncData), claim(extraSync), rowClaim).distinct()
+        val (id, kind) = claims.singleOrNull() ?: return null
+        if (kind != "movie") return null
+        if (listOfNotNull(expectedTmdb, number(response?.getTMDbId(), "tmdb"),
+                parseSync(response?.syncData).tmdb, parseSync(extraSync).tmdb, rowTmdb,
+                parseUrl(response?.url).tmdb).any { it != id }) return null
+        val parent = imdb(response?.getImdbId()) ?: parseSync(response?.syncData).imdb
+            ?: parseSync(extraSync).imdb ?: imdb(row?.first("imdbId"))
+        fun contradicts(item: JSONObject?): Boolean {
+            if (item == null) return false
+            if (item.first("type") == "series" || item.first("type") == "tv" ||
+                item.first("metadataTmdbType") == "tv") return true
+            val rawId = item.first("id")
+            if (rawId?.matches(Regex("tt[0-9]+:[0-9]+:[0-9]+")) == true ||
+                item.first("episodeImdbId") != null) return true
+            // A source may have synthesized stream coordinates from its file
+            // list. A tuple in the actual source ID is distinct evidence.
+            val streamParent = imdb(item.first("streamImdbEpisodeId")?.substringBefore(':'))
+            if (parent != null && listOfNotNull(imdb(rawId), imdb(item.first("imdbId")),
+                    imdb(item.first("seriesImdbParent")), streamParent).any { it != parent }) return true
+            if (item.first("metadataTmdbType") == "movie" &&
+                (strictId(item.first("tmdbId")) != id || strictId(item.first("verifiedStreamTmdbId")) != id)) return true
+            return number(item.first("tmdbId"), "tmdb")?.let { it != id } == true
+        }
+        if (contradicts(row)) return null
+        if (episodeData == null && episodes(response).any { contradicts(payload(it.data)) }) return null
+        return id
+    }
+
+    fun actualMovie(nativeMovie: Boolean, response: LoadResponse? = null,
+        episodeData: String? = null, extraSync: Map<String, String>? = null): Boolean =
+        nativeMovie || verifiedMovieTmdbId(response, episodeData, extraSync) != null
+
     fun collect(
         response: LoadResponse? = null, episodeData: String? = null,
         extraSync: Map<String, String>? = null, urls: List<String> = emptyList(),
@@ -176,7 +230,8 @@ internal object ElevateMediaIdentity {
             ids.merge(parseUrl(url))
         }
         val existing = input.merge(fromUrls)
-        val mediaType = when (response?.type ?: mediaTypeHint) {
+        val verifiedMovie = verifiedMovieTmdbId(response, episodeData, extraSync, existing.tmdb)
+        val mediaType = if (verifiedMovie != null) "movie" else when (response?.type ?: mediaTypeHint) {
             TvType.Movie, TvType.AnimeMovie -> "movie"
             TvType.TvSeries, TvType.Anime, TvType.OVA -> "tv"
             else -> null
@@ -186,7 +241,7 @@ internal object ElevateMediaIdentity {
                 mediaType != null && sync?.get("metadata_tmdb_type") == mediaType
             }
         }
-        return existing.copy(tmdb = existing.tmdb ?: hint,
+        return existing.copy(tmdb = existing.tmdb ?: verifiedMovie ?: hint,
             original = fromUrls.original ?: input.original)
     }
     /** Optional source-provided data, never a substitute for exact episode verification.
@@ -315,10 +370,13 @@ internal object ElevateMediaIdentity {
         val types = setOf(TvType.Anime, TvType.AnimeMovie, TvType.OVA)
         if (response?.type in types || episode?.tvType in types || extraType in types)
             return decision(true, "NATIVE_ANIME_TYPE")
+        val movie by lazy { actualMovie(
+            response?.type in setOf(TvType.Movie, TvType.AnimeMovie) ||
+                extraType in setOf(TvType.Movie, TvType.AnimeMovie),
+            response, episode?.data ?: extraEpisodeData, sync) }
         val known = animation ?: response?.syncData?.get("tmdb_animation")?.toBooleanStrictOrNull()
             ?: sync?.get("tmdb_animation")?.toBooleanStrictOrNull()
-            ?: ids.tmdb?.let { ElevateTmdbMetadata.memoryAnimation(it, response?.type in setOf(TvType.Movie, TvType.AnimeMovie) ||
-                extraType in setOf(TvType.Movie, TvType.AnimeMovie)) }
+            ?: ids.tmdb?.let { ElevateTmdbMetadata.memoryAnimation(it, movie) }
         if (known == false) return decision(false, "EXPLICIT_NON_ANIMATION", false)
         val tags = (response?.tags.orEmpty() + extraTags.orEmpty()).map { it.lowercase() }
         val episodeFlag = (episode?.data ?: extraEpisodeData)?.let {
@@ -326,8 +384,7 @@ internal object ElevateMediaIdentity {
         } == true
         val language = originalLanguage ?: sync?.get("original_language")
             ?: response?.syncData?.get("original_language")
-            ?: ids.tmdb?.let { ElevateTmdbMetadata.memoryOriginalLanguage(it,
-                response?.type in setOf(TvType.Movie, TvType.AnimeMovie) || extraType in setOf(TvType.Movie, TvType.AnimeMovie)) }
+            ?: ids.tmdb?.let { ElevateTmdbMetadata.memoryOriginalLanguage(it, movie) }
         return when {
             cachedAnime == true -> decision(true, "CACHED_ANIME", known)
             episodeFlag -> decision(true, "EPISODE_FLAG", known)

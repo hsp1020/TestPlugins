@@ -266,7 +266,8 @@ internal class ElevateAudioTrackSelector(
         val declaredMovie = runCatching {
             JSONObject(response?.url.orEmpty()).optString("type") == "movie"
         }.getOrDefault(false)
-        lookupMovie = offlineIdentity?.movie ?: (type in setOf(TvType.Movie, TvType.AnimeMovie) || declaredMovie)
+        lookupMovie = offlineIdentity?.movie ?: ElevateMediaIdentity.actualMovie(
+            type in setOf(TvType.Movie, TvType.AnimeMovie) || declaredMovie, response, episode?.data)
         player?.let { select(it.currentTracks) } ?: refreshPlayer()
     }
 

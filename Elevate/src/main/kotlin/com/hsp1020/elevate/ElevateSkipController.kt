@@ -683,10 +683,15 @@ internal class ElevateSkipController(private val application: Application) :
             com.lagradost.cloudstream3.utils.videoskip.SkipType.MixedOpening -> "AUTO_SKIP_OPENING"
             com.lagradost.cloudstream3.utils.videoskip.SkipType.Recap -> "AUTO_SKIP_RECAP"
             com.lagradost.cloudstream3.utils.videoskip.SkipType.Credits ->
-                if ((model?.state?.generatorState?.response?.type
-                        ?: (model?.state?.generatorState?.meta as? ExtractorUri)?.tvType) in setOf(
-                        com.lagradost.cloudstream3.TvType.Movie,
-                        com.lagradost.cloudstream3.TvType.AnimeMovie)) {
+                if (ElevateMediaIdentity.actualMovie(
+                        (model?.state?.generatorState?.response?.type
+                            ?: (model?.state?.generatorState?.meta as? ExtractorUri)?.tvType) in setOf(
+                            TvType.Movie, TvType.AnimeMovie),
+                        model?.state?.generatorState?.response,
+                        (model?.state?.generatorState?.meta as? ResultEpisode)?.data) ||
+                    (model?.state?.generatorState?.meta as? ExtractorUri)?.let {
+                        ElevateOfflineMedia.identity(application, it)?.movie
+                    } == true) {
                     "AUTO_SKIP_MOVIE_CREDITS"
                 } else "AUTO_SKIP_ENDING"
             com.lagradost.cloudstream3.utils.videoskip.SkipType.Preview -> ""
@@ -1204,7 +1209,9 @@ internal object ElevateSkipRepository {
         val imdbSeason: Int? = null, val imdbEpisode: Int? = null,
         val episodeMal: String? = null, val episodeAniList: String? = null,
         val singleSeason: Boolean = false,
-        val providedMapping: ElevateAnimeIdResolver.Mapping? = null
+        val providedMapping: ElevateAnimeIdResolver.Mapping? = null,
+        // Only the remote lookup changes; local per-file cache coordinates remain.
+        val fileListMovie: Boolean = false
     ) {
         val key: String
             get() = listOf(imdb, tmdb, mal, anilist, kitsu, simkl, original,
@@ -1236,8 +1243,10 @@ internal object ElevateSkipRepository {
         val episodeIds = ElevateMediaIdentity.collect(episodeData = episode.data)
         val singleSeason = (response as? com.lagradost.cloudstream3.TvSeriesLoadResponse)
             ?.episodes?.mapNotNull { it.season }?.distinct()?.size == 1
-        val movie = response.type in setOf(TvType.Movie, TvType.AnimeMovie) ||
+        val nativeMovie = response.type in setOf(TvType.Movie, TvType.AnimeMovie) ||
             episode.tvType in setOf(TvType.Movie, TvType.AnimeMovie)
+        val movie = ElevateMediaIdentity.actualMovie(nativeMovie, response, episode.data)
+        val fileListMovie = movie && !nativeMovie
         return Identity(ids.imdb, ids.tmdb, ids.mal, ids.anilist, ids.kitsu,
             episode.season ?: ids.imdbSeason, episode.episode,
             ElevateMediaIdentity.anime(response, episode, ids, traceFeature = "SKIP_ONLINE",
@@ -1248,8 +1257,9 @@ internal object ElevateSkipRepository {
                 }),
             movie, duration, episode.totalEpisodeIndex, ids.simkl, ids.original,
             ids.imdbSeason, ids.imdbEpisode, episodeIds.mal, episodeIds.anilist,
-            singleSeason, ElevateMediaIdentity.seasonMapping(response.syncData, ids,
-                ids.imdbSeason ?: episode.season))
+            singleSeason, if (fileListMovie) null else
+                ElevateMediaIdentity.seasonMapping(response.syncData, ids, ids.imdbSeason ?: episode.season),
+            fileListMovie = fileListMovie)
     }
 
     fun titleIdentity(response: LoadResponse, movie: Boolean, anime: Boolean): Identity? {
@@ -1268,8 +1278,13 @@ internal object ElevateSkipRepository {
         val ctx = CloudStreamApp.context
         ctx?.let {
             ElevateOfflineMedia.identity(it, file)?.let { saved ->
-                return saved.copy(season = file.season ?: saved.season,
-                    episode = file.episode ?: saved.episode, duration = duration)
+                if (saved.movie || loadedResponse == null ||
+                    !ElevateMediaIdentity.actualMovie(false, loadedResponse,
+                        ElevateOfflineMedia.matchingEpisode(loadedResponse, file)?.data)) {
+                    return saved.copy(season = file.season ?: saved.season,
+                        episode = file.episode ?: saved.episode, duration = duration,
+                        fileListMovie = saved.movie && type !in setOf(TvType.Movie, TvType.AnimeMovie))
+                }
             }
         }
         val key = listOf(header.apiName, header.url, file.parentId, file.id,
@@ -1292,13 +1307,14 @@ internal object ElevateSkipRepository {
                 null
             }
         }
-        val movie = type in setOf(TvType.Movie, TvType.AnimeMovie)
         val episodes = ElevateOfflineMedia.episodes(response)
         val matched = ElevateOfflineMedia.matchingEpisode(response, file)
-        if (!movie && matched == null && (episodes.isNotEmpty() ||
+        val nativeMovie = type in setOf(TvType.Movie, TvType.AnimeMovie)
+        val movie = ElevateMediaIdentity.actualMovie(nativeMovie, response, matched?.data)
+        if (!nativeMovie && matched == null && (episodes.isNotEmpty() ||
                 (ctx != null && ElevateOfflineMedia.needsLegacyEpisodeMapping(ctx, file)))) return null
-        val data = if (movie) (response as? com.lagradost.cloudstream3.MovieLoadResponse)?.dataUrl
-            else matched?.data
+        val data = (response as? com.lagradost.cloudstream3.MovieLoadResponse)?.dataUrl
+            ?.takeIf { movie } ?: matched?.data
         val collected = ElevateMediaIdentity.collect(response, data,
             urls = listOf(header.url), episodeFirst = true)
             .merge(ElevateMediaIdentity.Ids(imdb = directImdb))
@@ -1313,13 +1329,15 @@ internal object ElevateSkipRepository {
         val anime = ElevateMediaIdentity.anime(response, null, ids, extraType = type,
             cachedAnime = ctx?.let { ElevateOfflineMedia.anime(it, header.id) }, extraEpisodeData = data,
             traceFeature = "SKIP_OFFLINE")
+        val fileListMovie = movie && !nativeMovie
         val found = if (ids.asMap().isEmpty()) null else Identity(
             ids.imdb, ids.tmdb, ids.mal, ids.anilist, ids.kitsu,
             file.season ?: matched?.season ?: ids.imdbSeason, file.episode ?: 0,
             anime, movie, 0L, null, ids.simkl, ids.original, ids.imdbSeason,
             ids.imdbEpisode, episodeIds.mal, episodeIds.anilist,
             episodes.mapNotNull { it.season }.distinct().size == 1,
-            ElevateMediaIdentity.seasonMapping(response?.syncData, ids, ids.imdbSeason ?: file.season)
+            if (fileListMovie) null else ElevateMediaIdentity.seasonMapping(response?.syncData, ids, ids.imdbSeason ?: file.season),
+            fileListMovie = fileListMovie
         )
         synchronized(offlineIds) {
             offlineIds[key] = Timed(found, now + if (found != null) DAY else MISS)
@@ -1371,8 +1389,7 @@ internal object ElevateSkipRepository {
     private suspend fun mapped(
         i: Identity, trace: String
     ): ElevateAnimeIdResolver.EpisodeMapping? {
-        if (!i.anime) {
-
+        if (!i.anime || i.fileListMovie) {
             return null
         }
 
@@ -1569,7 +1586,7 @@ internal object ElevateSkipRepository {
     private suspend fun aniSkip(
         i: Identity, mapped: ElevateAnimeIdResolver.EpisodeMapping?, trace: String
     ): List<VideoSkipStamp> {
-        if (!i.anime) {
+        if (!i.anime || i.fileListMovie) {
 
             return emptyList()
         }
@@ -1624,7 +1641,7 @@ internal object ElevateSkipRepository {
     private suspend fun animeSkip(
         i: Identity, mapped: ElevateAnimeIdResolver.EpisodeMapping?, trace: String
     ): List<VideoSkipStamp> {
-        if (!i.anime) {
+        if (!i.anime || i.fileListMovie) {
 
             return emptyList()
         }

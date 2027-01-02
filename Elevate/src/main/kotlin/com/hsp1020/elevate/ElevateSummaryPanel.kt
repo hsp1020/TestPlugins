@@ -223,7 +223,10 @@ internal class ElevateSummaryPanel(
         val state = vm.state.generatorState
         val offline = state?.meta as? ExtractorUri
         val type = state?.response?.type ?: offline?.tvType
-        val series = type?.isMovieType() != true &&
+        val movie = ElevateMediaIdentity.actualMovie(type?.isMovieType() == true ||
+            (state?.response == null && offline?.let { ElevateOfflineMedia.identity(ctx, it)?.movie } == true),
+            state?.response, (state?.meta as? ResultEpisode)?.data)
+        val series = !movie &&
             (state?.meta is ResultEpisode || fragment.isThereEpisodes() || (offline?.episode ?: 0) > 0)
         previous.visibility = if (series) View.VISIBLE else View.GONE
     }

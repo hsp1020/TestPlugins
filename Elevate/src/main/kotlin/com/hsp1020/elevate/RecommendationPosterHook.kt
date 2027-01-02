@@ -525,10 +525,11 @@ internal class RecommendationPosterHook(private val application: Application) :
                                 val simkl = shared.simkl
                                 if (!result.available && simkl == null) null else {
 
-                                    DetailIds(result, simkl, when (response.type) {
-                                        TvType.Others -> card.type in setOf(TvType.Movie, TvType.AnimeMovie)
-                                        else -> response.type in setOf(TvType.Movie, TvType.AnimeMovie)
-                                    })
+                                    DetailIds(result, simkl, ElevateMediaIdentity.actualMovie(
+                                        when (response.type) {
+                                            TvType.Others -> card.type in setOf(TvType.Movie, TvType.AnimeMovie)
+                                            else -> response.type in setOf(TvType.Movie, TvType.AnimeMovie)
+                                        }, response))
                                 }
                             }
                         } catch (cancelled: TimeoutCancellationException) {

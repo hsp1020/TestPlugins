@@ -148,7 +148,10 @@ internal object ElevateSummary {
         val snapshot = response?.let(presentation)
         val originalEpisode = state.meta as? ResultEpisode
         val offline = state.meta as? ExtractorUri
-        val isMovie = (response?.type ?: offline?.tvType)?.isMovieType() == true
+        val isMovie = ElevateMediaIdentity.actualMovie(
+            (response?.type ?: offline?.tvType)?.isMovieType() == true ||
+                (response == null && offline?.let { ElevateOfflineMedia.identity(app, it)?.movie } == true),
+            response, originalEpisode?.data, snapshot?.sync)
         val episode = originalEpisode?.let { snapshot?.present(it) ?: it }
         val title = snapshot?.title ?: response?.name ?: offline?.headerName ?: episode?.headerName
         val mainPlot = snapshot?.text?.takeIf { it.isNotBlank() } ?: response?.plot

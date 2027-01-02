@@ -235,8 +235,10 @@ internal class ElevateActorHook(
         val kind = runCatching {
             JSONObject(response?.url ?: page.url).optString("type").lowercase()
         }.getOrNull()
-        val movie = type in setOf(TvType.Movie, TvType.AnimeMovie) ||
-            (type == null || type == TvType.Others) && kind == "movie"
+        val movie = ElevateMediaIdentity.actualMovie(
+            type in setOf(TvType.Movie, TvType.AnimeMovie) ||
+                (type == null || type == TvType.Others) && kind == "movie",
+            response, extraSync = page.syncData)
         val nativeAnime = type in setOf(TvType.Anime, TvType.AnimeMovie, TvType.OVA) ||
             (type in setOf(TvType.Others, TvType.Cartoon) &&
                 ids.animeIds)
@@ -601,12 +603,14 @@ internal class ElevateActorHook(
         private fun update(page: ResultData) {
             val response = runCatching { responseField?.get(model) as? LoadResponse }
                 .getOrNull()?.takeIf { it.url == page.url }
-            val season = model.selectedSeasonIndex.value?.takeIf { it >= 0 }
+            val movie = ElevateMediaIdentity.actualMovie(
+                response?.type in setOf(TvType.Movie, TvType.AnimeMovie), response, extraSync = page.syncData)
+            val season = if (movie) null else model.selectedSeasonIndex.value?.takeIf { it >= 0 }
                 ?.let { model.seasonSelections.value?.getOrNull(it)?.second }
-            val multiSeason = (model.seasonSelections.value?.size ?: 0) > 1
+            val multiSeason = !movie && (model.seasonSelections.value?.size ?: 0) > 1
             val ids = ids(page, response)
             val identity = page.url + "|" + ids + "|" + (response?.type ?: "unknown") +
-                "|" + (season ?: "pending") + "|" + multiSeason
+                "|" + (season ?: "pending") + "|" + multiSeason + "|" + movie
             if (identity == pageIdentity) {
                 attachClicks()
                 return
@@ -633,7 +637,7 @@ internal class ElevateActorHook(
             }
             // Episode-based anime need the native season selection before lookup.
             // Waiting prevents an initial season-1 cast from flashing on season 2.
-            if ((response is TvSeriesLoadResponse || response is AnimeLoadResponse) &&
+            if (!movie && (response is TvSeriesLoadResponse || response is AnimeLoadResponse) &&
                 (response.type in setOf(TvType.Anime, TvType.OVA) ||
                     (response.type in setOf(TvType.Others, TvType.Cartoon) &&
                         ids.animeIds) ||

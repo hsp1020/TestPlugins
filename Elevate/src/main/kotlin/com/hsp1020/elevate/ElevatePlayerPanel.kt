@@ -582,15 +582,19 @@ internal class ElevatePlayerPanel(
             if (first) com.lagradost.cloudstream3.CommonActivity.showToast(fragment.activity, R.string.loading, android.widget.Toast.LENGTH_SHORT)
             withSubtitleMetadata { response ->
                 val type = episode?.tvType ?: offline?.tvType ?: response?.type
+                val movie = ElevateMediaIdentity.actualMovie(type?.isMovieType() == true ||
+                    (state?.response == null && offline?.let { ElevateOfflineMedia.identity(ctx, it)?.movie } == true),
+                    response, episode?.data)
                 val query = SubtitleSearch(
                     query = name.orEmpty(),
                     lang = SubtitleLanguageNormalizer.preferredSubtitleLanguage(ctx).ifBlank { null },
                     imdbId = response?.getImdbId(),
-                    tmdbId = response?.getTMDbId()?.toIntOrNull(),
+                    tmdbId = response?.getTMDbId()?.toIntOrNull() ?: if (movie)
+                        ElevateMediaIdentity.collect(response, episode?.data).tmdb?.toIntOrNull() else null,
                     malId = response?.getMalId()?.toIntOrNull(),
                     aniListId = response?.getAniListId()?.toIntOrNull(),
-                    epNumber = if (type?.isMovieType() == true) null else episode?.episode ?: offline?.episode,
-                    seasonNumber = if (type?.isMovieType() == true) null else episode?.season ?: offline?.season,
+                    epNumber = if (movie) null else episode?.episode ?: offline?.episode,
+                    seasonNumber = if (movie) null else episode?.season ?: offline?.season,
                     year = vm.currentSubtitleYear.value
                 )
                 if (first) newImports().first(query) else newImports().online(query)

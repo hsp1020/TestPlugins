@@ -139,8 +139,10 @@ internal object ElevateSummarySubtitles {
             ?: language(ElevateOfflineMedia.originalLanguage(ctx, offline?.parentId))
             ?: run {
                 val ids = ElevateMediaIdentity.collect(response, episode?.data)
-                val movie = (episode?.tvType ?: offline?.tvType ?: response?.type) in
-                    setOf(TvType.Movie, TvType.AnimeMovie)
+                val movie = ElevateMediaIdentity.actualMovie(
+                    (episode?.tvType ?: offline?.tvType ?: response?.type) in setOf(TvType.Movie, TvType.AnimeMovie) ||
+                        (response == null && offline?.let { ElevateOfflineMedia.identity(ctx, it)?.movie } == true),
+                    response, episode?.data)
                 val tmdb = ids.tmdb ?: ids.imdb?.let { ElevateIdResolver.cachedTmdbForImdb(it, movie) }
                 tmdb?.let { language(ElevateTmdbMetadata.memoryOriginalLanguage(it, movie)) }
             }

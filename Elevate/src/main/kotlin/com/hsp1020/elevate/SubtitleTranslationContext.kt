@@ -103,7 +103,11 @@ internal object SubtitleTranslationContext {
         // For an AIO rebuild, use the actual mapped row for numbering as well as text.
         val episode = row?.let { swap?.episodes?.get(it.id to it.data) ?: it }
         val type = response?.type ?: episode?.tvType ?: offline?.tvType
-        val movie = type?.isMovieType()
+        val savedMovie = if (response == null && offline != null)
+            com.lagradost.cloudstream3.CloudStreamApp.context?.let { ElevateOfflineMedia.identity(it, offline)?.movie }
+        else null
+        val movie = if (ElevateMediaIdentity.actualMovie(type?.isMovieType() == true || savedMovie == true,
+                response, row?.data, swap?.sync)) true else type?.isMovieType()
         val out = JSONObject()
         fun field(key: String, value: String?) {
             clean(value)?.let { out.put(key, limit(it)) }

@@ -156,7 +156,8 @@ internal class ElevateWatchProgressReporter(private val application: Application
         val collected = ElevateMediaIdentity.collect(response, episode.data, episodeFirst = true)
         val ids = collected.asMap().toMutableMap()
         val policy = progressPolicy(response.syncData, episode.data)
-        val movie = episode.tvType in setOf(TvType.Movie, TvType.AnimeMovie)
+        val movie = ElevateMediaIdentity.actualMovie(
+            episode.tvType in setOf(TvType.Movie, TvType.AnimeMovie), response, episode.data)
         val imdbNumbers = if (collected.imdbSeason != null || collected.imdbEpisode != null)
             collected.imdbSeason to collected.imdbEpisode else null
         val urlId = Regex("/meta/(?:movie|series)/([^/?]+)[.]json").find(response.url)
@@ -689,9 +690,12 @@ internal class ElevateWatchProgressReporter(private val application: Application
                 mapped.anilist?.let { ids.putIfAbsent("anilist", it) }
             }
         }
-        val movie = file.tvType in setOf(TvType.Movie, TvType.AnimeMovie) ||
-            header.type in setOf(TvType.Movie, TvType.AnimeMovie) ||
-            detail?.type in setOf(TvType.Movie, TvType.AnimeMovie)
+        val movie = ElevateMediaIdentity.actualMovie(
+            file.tvType in setOf(TvType.Movie, TvType.AnimeMovie) ||
+                header.type in setOf(TvType.Movie, TvType.AnimeMovie) ||
+                detail?.type in setOf(TvType.Movie, TvType.AnimeMovie) ||
+                (detail == null && ElevateOfflineMedia.identity(application, file)?.movie == true),
+            detail, episodeData)
         val anime = ElevateMediaIdentity.anime(detail, null, ElevateMediaIdentity.fromMap(ids),
             extraType = if (header.type in setOf(TvType.Anime, TvType.AnimeMovie, TvType.OVA)) header.type else file.tvType,
             extraEpisodeData = episodeData, traceFeature = "PROGRESS_OFFLINE")
@@ -708,8 +712,8 @@ internal class ElevateWatchProgressReporter(private val application: Application
             providedMapping = ElevateMediaIdentity.seasonMapping(detail?.syncData, collected,
                 imdbNumbers?.first ?: file.season),
             expectedDurationMs = ElevateWatchProgressRules.expectedDurationMs(
-                if (movie) (detail as? MovieLoadResponse)?.duration
-                else matchedEpisode?.runTime
+                (if (movie) (detail as? MovieLoadResponse)?.duration else null)
+                    ?: matchedEpisode?.runTime
             ) ?: item.expectedDurationMs
         )
         downloadedMappings[cacheKey] = now to resolved

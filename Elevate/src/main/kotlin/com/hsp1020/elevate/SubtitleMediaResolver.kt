@@ -95,7 +95,8 @@ internal object SubtitleMediaResolver {
     if (title.isNullOrBlank()) return null
     val row = episode?.let { shown?.present(it) ?: it }
     val type = row?.tvType ?: offline?.tvType ?: metadata?.type ?: header?.type
-    val movie = type?.isMovieType() == true
+    val movie = ElevateMediaIdentity.actualMovie(type?.isMovieType() == true ||
+        (metadata == null && saved?.movie == true), metadata, episode?.data, shown?.sync)
     val sync = metadata?.syncData.orEmpty() + shown?.sync.orEmpty()
     val ids = ElevateMediaIdentity.collect(metadata, episodeData = episode?.data, extraSync = shown?.sync,
         urls = listOfNotNull(header?.url)).merge(saved?.let {
@@ -106,7 +107,7 @@ internal object SubtitleMediaResolver {
     } ?: ElevateMediaIdentity.Ids())
     val season = if (movie) null else row?.season ?: offline?.season
     val number = if (movie) null else row?.episode ?: offline?.episode
-    val sourceSeason = ids.imdbSeason ?: season
+    val sourceSeason = if (movie) null else ids.imdbSeason ?: season
     fun year(value: String?) = value?.take(4)?.toIntOrNull()?.takeIf { it in 1800..2100 }
     val seasonYear = sourceSeason?.let { sn ->
         runCatching { org.json.JSONObject(sync["metadata_season_years"].orEmpty()).optInt(sn.toString()) }

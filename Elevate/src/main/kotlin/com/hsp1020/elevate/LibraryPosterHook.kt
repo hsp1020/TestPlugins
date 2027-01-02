@@ -414,7 +414,11 @@ internal class LibraryPosterHook(private val appContext: Application) :
             !xrdbVersionChecked) return
         pending[image] = scope.launch {
             try {
-                val movie = item.type == TvType.Movie || item.type == TvType.AnimeMovie
+                val syncData = withContext(Dispatchers.IO) {
+                    DataStoreHelper.getBookmarkedData(item.id)?.takeIf { it.url == item.url }?.syncData
+                }
+                val movie = ElevateMediaIdentity.actualMovie(
+                    item.type in setOf(TvType.Movie, TvType.AnimeMovie), extraSync = syncData)
                 val sourceAnimeId = if (setting.service == PosterService.XRDB)
                     xrdbOriginalAnimeId(item.url, item.syncId) else null
                 val version = if (setting.service == PosterService.XRDB) xrdbVersion else null
@@ -422,7 +426,7 @@ internal class LibraryPosterHook(private val appContext: Application) :
 
                 val simklAnime = if (setting.service == PosterService.XRDB &&
                     sourceAnimeId == null) withContext(Dispatchers.IO) {
-                    simklAnimeIds(item, cachedSections)
+                    simklAnimeIds(item, cachedSections, movie)
                 } else null
                 val animeSources = listOfNotNull(
                     sourceAnimeId,
@@ -431,7 +435,7 @@ internal class LibraryPosterHook(private val appContext: Application) :
                     simklAnime?.kitsu?.let { "kitsu:$it" }
                 ).distinct()
                 val ids = if (animeSources.isEmpty()) withContext(Dispatchers.IO) {
-                    resolve(item, cachedSections, setting.service == PosterService.XRDB)?.preferImdb(movie, "LIBRARY_POSTER")
+                    resolve(item, cachedSections, setting.service == PosterService.XRDB, syncData, movie)?.preferImdb(movie, "LIBRARY_POSTER")
                 } else null
                 if (revision != token || bound[image] !== marker ||
                     !image.isAttachedToWindow) return@launch
@@ -465,7 +469,7 @@ internal class LibraryPosterHook(private val appContext: Application) :
                 // Fetch remaining Simkl anime IDs only after the first cached artwork fails.
                 val expandedAnime = if (simklAnime != null &&
                     (simklAnime.anilist == null || simklAnime.kitsu == null))
-                    withContext(Dispatchers.IO) { simklAnimeIds(item, cachedSections, fillMissing = true) }
+                    withContext(Dispatchers.IO) { simklAnimeIds(item, cachedSections, movie, fillMissing = true) }
                 else simklAnime
                 val moreAnimeSources = if (simklAnime != null) listOfNotNull(
                     expandedAnime?.mal?.let { "mal:$it" },
@@ -473,7 +477,7 @@ internal class LibraryPosterHook(private val appContext: Application) :
                     expandedAnime?.kitsu?.let { "kitsu:$it" }
                 ).distinct() else animeSources
                 val resolved = if (animeSources.isNotEmpty()) withContext(Dispatchers.IO) {
-                    resolve(item, cachedSections, true)
+                    resolve(item, cachedSections, true, syncData, movie)
                 } else ids
                 val combined = if (expandedAnime != null) PosterIds(
                     resolved?.imdb ?: expandedAnime.imdb,
@@ -575,7 +579,8 @@ internal class LibraryPosterHook(private val appContext: Application) :
         }
     }
 
-    private suspend fun resolve(item: SyncAPI.LibraryItem, sections: Lazy<Map<String, PosterIds>>, forXrdb: Boolean): PosterIds? {
+    private suspend fun resolve(item: SyncAPI.LibraryItem, sections: Lazy<Map<String, PosterIds>>,
+        forXrdb: Boolean, syncData: Map<String, String>?, movie: Boolean): PosterIds? {
         fun positive(value: String?): String? = value?.trim()
             ?.takeIf { it.toLongOrNull()?.let { n -> n > 0 } == true }
         fun ids(
@@ -590,8 +595,6 @@ internal class LibraryPosterHook(private val appContext: Application) :
         fun usable(value: PosterIds?): Boolean =
             value != null && (forXrdb || canonical(value))
 
-        val syncData = DataStoreHelper.getBookmarkedData(item.id)
-            ?.takeIf { it.url == item.url }?.syncData
         val collected = ElevateMediaIdentity.collect(
             extraSync = syncData, urls = listOf(item.url, item.syncId.orEmpty())
         )
@@ -618,8 +621,7 @@ internal class LibraryPosterHook(private val appContext: Application) :
             }
             if (usable(cached) && canonical(cached)) return cached
             if (cached != null) alternate = cached
-            val remote = ElevateIdResolver.simkl(numeric,
-                item.type == TvType.Movie || item.type == TvType.AnimeMovie)
+            val remote = ElevateIdResolver.simkl(numeric, movie)
             val mapped = remote?.let { ids(it.imdb, it.tmdb, it.mal, it.anilist, it.kitsu) }
             if (usable(mapped) && canonical(mapped)) return mapped
             if (mapped != null) alternate = mapped
@@ -673,7 +675,7 @@ internal class LibraryPosterHook(private val appContext: Application) :
 
     /** Trust Simkl's anime section, not incidental anime IDs on movie/TV entries. */
     private suspend fun simklAnimeIds(
-        item: SyncAPI.LibraryItem, sections: Lazy<Map<String, PosterIds>>, fillMissing: Boolean = false
+        item: SyncAPI.LibraryItem, sections: Lazy<Map<String, PosterIds>>, movie: Boolean, fillMissing: Boolean = false
     ): PosterIds? {
         val host = runCatching { URI(item.url).host?.lowercase()?.removePrefix("www.") }
             .getOrNull()
@@ -690,7 +692,6 @@ internal class LibraryPosterHook(private val appContext: Application) :
         if (cacheType != null && cacheType != "anime") return null
         if (!fillMissing && cached?.mal != null) return cached
 
-        val movie = item.type == TvType.Movie || item.type == TvType.AnimeMovie
         val remote = ElevateIdResolver.simkl(id, movie,
             if (cacheType == "anime") "anime" else null)
             ?.takeIf { it.segment == "anime" } ?: return cached

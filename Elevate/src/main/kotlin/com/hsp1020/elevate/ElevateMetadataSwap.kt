@@ -390,9 +390,11 @@ internal class ElevateMetadataSwap(
     ): HeroPresentation {
         val fallback = HeroPresentation(item, item.syncData["logo_foreign_language"] == "true", false)
         val (provider, manifest, policy) = heroSwapConfig(item, original) ?: return fallback
-        val movie = (original?.type ?: item.type) in setOf(TvType.Movie, TvType.AnimeMovie) ||
-            item.url.contains("/meta/movie/") ||
-            runCatching { JSONObject(item.url).optString("type") == "movie" }.getOrDefault(false)
+        val movie = ElevateMediaIdentity.actualMovie(
+            (original?.type ?: item.type) in setOf(TvType.Movie, TvType.AnimeMovie) ||
+                item.url.contains("/meta/movie/") ||
+                runCatching { JSONObject(item.url).optString("type") == "movie" }.getOrDefault(false),
+            original, extraSync = item.syncData)
         var ids = ElevateMediaIdentity.collect(original, extraSync = item.syncData,
             urls = listOf(item.url), mediaTypeHint = item.type)
         if (original == null && item.type == TvType.TvSeries)
@@ -792,7 +794,8 @@ internal class ElevateMetadataSwap(
                 prefs.getString(ElevateFeaturePrefs.METADATA_SWAP_PROVIDER, "TMDB") != "TMDB") return
             val page = original ?: return
             val response = nativeResponse as? TvSeriesLoadResponse ?: return
-            if (response.url != page.url || response.type !in setOf(TvType.Anime, TvType.OVA)) return
+            if (response.url != page.url || response.type !in setOf(TvType.Anime, TvType.OVA) ||
+                ElevateMediaIdentity.actualMovie(false, response, extraSync = page.syncData)) return
             val visible = originalEpisodes ?: return
             val ids = ElevateMediaIdentity.collect(response, extraSync = page.syncData, urls = listOf(page.url))
             val imdb = ids.imdb?.takeIf { it.matches(Regex("tt[0-9]+")) } ?: return
@@ -887,7 +890,9 @@ internal class ElevateMetadataSwap(
                         if (current != null && swapped != null) {
                             // setMeta() republishes the same LoadResponse. Keep its updated
                             // sync data, but reuse the swap fields already resolved.
-                            val movie = nativeResponse?.type in setOf(TvType.Movie, TvType.AnimeMovie)
+                            val movie = ElevateMediaIdentity.actualMovie(
+                                nativeResponse?.type in setOf(TvType.Movie, TvType.AnimeMovie),
+                                nativeResponse, extraSync = page.syncData)
                             val refreshed = current.toPage(page, movie, !ElevateFeaturePrefs.enabled(
                                 application, ElevateFeature.ACTOR_INFORMATION))
                             swapped = refreshed
@@ -926,8 +931,8 @@ internal class ElevateMetadataSwap(
                             episode.withPresentation(it)
                         } ?: episode
                     }
-                    if ((pendingPage != null || metadata != null) &&
-                        resolvedHostResult == null) {
+                    if ((pendingPage != null || metadata != null) && resolvedHostResult == null &&
+                        !ElevateMediaIdentity.actualMovie(false, nativeResponse, extraSync = original?.syncData)) {
                         val masked = list.map { it.copy(poster = null) }
                         swappedEpisodes = masked
                         nativeEpisodes(masked, finalForTranslation = false)
@@ -1184,8 +1189,10 @@ internal class ElevateMetadataSwap(
                 val response = currentResponse?.takeIf { it.url == page.url }
                 val ids = ElevateMediaIdentity.collect(
                     response, extraSync = page.syncData, urls = listOf(page.url))
-                val movie = response?.type in setOf(TvType.Movie, TvType.AnimeMovie) ||
-                    runCatching { JSONObject(page.url).optString("type") == "movie" }.getOrDefault(false)
+                val movie = ElevateMediaIdentity.actualMovie(
+                    response?.type in setOf(TvType.Movie, TvType.AnimeMovie) ||
+                        runCatching { JSONObject(page.url).optString("type") == "movie" }.getOrDefault(false),
+                    response, extraSync = page.syncData)
                 val locale = tmdbAppLocale(fragment.requireContext())
                 val preserveCrew = response?.type in setOf(TvType.Anime, TvType.AnimeMovie, TvType.OVA) ||
                     ids.animeIds
@@ -1476,6 +1483,15 @@ internal class ElevateMetadataSwap(
         private fun updateEpisodes() {
             val source = metadata ?: return
             val baseRef = originalEpisodes
+            // Work-level movie metadata must never rebuild a provider's file picker as episodes.
+            if (ElevateMediaIdentity.actualMovie(false, nativeResponse, extraSync = original?.syncData)) {
+                baseRef?.let { items ->
+                    swappedEpisodes = items
+                    val visible = (model.episodes.value as? Resource.Success<List<ResultEpisode>>)?.value
+                    if (visible !== items) nativeEpisodes(items) else finalPlotEpisodes = items
+                }
+                return
+            }
             val completeAio = source.source == "AIO" && source.videos.isNotEmpty() &&
                 original?.syncData?.get("metadata_swap_allowed") == "true"
             if (source.source == "AIO" && source.videos.isEmpty()) {

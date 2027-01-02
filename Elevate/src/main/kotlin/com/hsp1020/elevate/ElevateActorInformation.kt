@@ -315,8 +315,9 @@ internal object ElevateActorInformation {
         if (json != null && typed == null && token?.toLongOrNull()?.let { it > 0 } == true &&
             known["tmdb"] == null) {
             val imdb = sourceIds.imdb
-            val sourceMovie = response?.type in setOf(TvType.Movie, TvType.AnimeMovie) ||
-                json.optString("type") == "movie"
+            val sourceMovie = ElevateMediaIdentity.actualMovie(
+                response?.type in setOf(TvType.Movie, TvType.AnimeMovie) ||
+                    json.optString("type") == "movie", response, extraSync = sync)
             val mapped = if (imdb != null) ElevateIdResolver.tmdbForImdb(imdb, sourceMovie)
                 else sourceIds.anilist?.let { ElevateAnimeIdResolver.resolve("anilist", it)?.tmdb }
             if (mapped != null) known["tmdb"] = mapped
