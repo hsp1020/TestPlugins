@@ -122,62 +122,6 @@ internal object ElevateHostAccess {
         field(com.lagradost.cloudstream3.ui.player.CS3IPlayer::class.java, "simpleCache")
     }
 
-    /** Snapshot only complete existing spans. No cache hole acquisition, writes or network.
-     * A file evicted during analysis is a read failure, not an EOF. */
-    fun cachedAudioSource(location: String): android.media.MediaDataSource? {
-        val cache = runCatching {
-            mkvCacheField?.get(null) as? androidx.media3.datasource.cache.Cache
-        }.getOrNull() ?: return null
-        val length = runCatching {
-            androidx.media3.datasource.cache.ContentMetadata.getContentLength(cache.getContentMetadata(location))
-        }.getOrDefault(-1L)
-        if (length <= 0) return null
-        val spans = runCatching { cache.getCachedSpans(location).toList() }.getOrNull() ?: return null
-        var covered = 0L
-        for (span in spans) {
-            if (!span.isCached || span.file == null || span.position > covered || span.length <= 0) return null
-            if (span.position > Long.MAX_VALUE - span.length) return null
-            covered = maxOf(covered, span.position + span.length)
-            if (covered >= length) break
-        }
-        if (covered < length) return null
-        return object : android.media.MediaDataSource() {
-            private var file: java.io.RandomAccessFile? = null
-            private var filePath: java.io.File? = null
-            @Synchronized override fun readAt(position: Long, buffer: ByteArray, offset: Int, size: Int): Int {
-                if (position < 0 || offset < 0 || size < 0 || size > buffer.size - offset)
-                    throw java.io.IOException("Invalid cached read")
-                if (size == 0) return 0
-                if (position >= length) return -1
-                var pos = position
-                var written = 0
-                val required = minOf(size.toLong(), length-position).toInt()
-                while (written < required) {
-                    val r = spans.binarySearch { it.position.compareTo(pos) }
-                    val span = spans.getOrNull(if (r >= 0) r else -r-2)
-                        ?: throw java.io.IOException("Cache span unavailable")
-                    val start = pos - span.position
-                    if (start !in 0 until span.length) throw java.io.IOException("Cache hole")
-                    val path = span.file ?: throw java.io.IOException("Cache file unavailable")
-                    if (path != filePath) {
-                        file?.close()
-                        file = java.io.RandomAccessFile(path,"r")
-                        filePath = path
-                    }
-                    val count = minOf((required-written).toLong(),span.length-start).toInt()
-                    val read = file ?: throw java.io.IOException("Cache file closed")
-                    read.seek(start); read.readFully(buffer,offset+written,count)
-                    written += count; pos += count
-                }
-                return written
-            }
-            override fun getSize() = length
-            @Synchronized override fun close() {
-                file?.close(); file=null; filePath=null
-            }
-        }
-    }
-
     fun cachedMkvRanges(location: String, ranges: List<LongRange>): List<ByteArray?> {
         if (ranges.isEmpty()) return emptyList()
         fun miss(reason: String): List<ByteArray?> {

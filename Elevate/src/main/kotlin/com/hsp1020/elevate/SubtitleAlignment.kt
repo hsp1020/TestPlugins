@@ -218,12 +218,10 @@ internal object SubtitleAlignment {
         return out
     }
 
-    internal fun predictionQuality(
-        source: LongArray, mapped: LongArray, score: (LongArray) -> Double,
-    ): Double = min(score(mapped), score(projected(source, mapped)))
-
     private fun quality(a: LongArray, b: LongArray, mapped: LongArray): Double {
-        return predictionQuality(a, mapped) { scores(it, b, false).sum() } / min(a.size, b.size)
+        val actual = scores(mapped, b, false).sum()
+        val predicted = scores(projected(a, mapped), b, false).sum()
+        return min(actual, predicted) / min(a.size, b.size)
     }
 
     // Earliest feasible pairs give maximum one-to-one coverage at one second.

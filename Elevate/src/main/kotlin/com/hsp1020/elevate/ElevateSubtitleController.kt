@@ -419,17 +419,6 @@ internal class ElevateSubtitleController(
     private val ttmlReferences = mutableMapOf<Int, ElevateHostAccess.SyncTrack>()
     private var corrected: ElevateSubtitleLoader.Prepared? = null
     private var correctedFit: AutomaticSubtitleSync.Fit? = null
-    private val audioReference = AudioSubtitleReference(pluginResources)
-    private var audioProfile: AudioSubtitleReference.Profile? = null
-    private data class AudioAttempt(val generation: Int, val track: AudioSubtitleReference.Track)
-    private var audioAttempt: AudioAttempt? = null
-    private var audioActiveTrack: AudioSubtitleReference.Track? = null
-    private var audioFitTrack: AudioSubtitleReference.Track? = null
-    private var audioFitTextIds: Set<String> = emptySet()
-    private var audioReferenceConsidered = false
-    private var audioFirstFrame = false
-    private var audioAwaitFrame = false
-
 
     // Main-thread selection state. Only an explicit user edit can write the
     // persistent manual entry; the automatic alignment never writes it.
@@ -592,19 +581,19 @@ internal class ElevateSubtitleController(
         applyRememberedOffset(target, saved.initial)
     }
 
-    private fun applyRememberedOffset(target: GeneratorPlayer, offset: Long, refreshHost: Boolean = true) {
+    private fun applyRememberedOffset(target: GeneratorPlayer, offset: Long) {
         manualOwnedOffset = offset
         activeManualEdit?.takeUnless { it.dirty }?.baseline = offset
         if (target.player.getSubtitleOffset() == offset) return
         target.player.setSubtitleOffset(offset)
         refreshAppearance()
         // Same renderer refresh as the existing native/panel manual sync.
-        if (refreshHost && !isOverlaySelection(target)) target.player.seekTime(1L, PlayerEventSource.UI)
+        if (!isOverlaySelection(target)) target.player.seekTime(1L, PlayerEventSource.UI)
         selected(target)?.let { panelListener?.invoke(target, it) }
         refreshedOffsetDialog?.takeIf { it.isShowing }?.let(::syncNativeOffset)
     }
 
-    private fun resolveRememberedOffset(target: GeneratorPlayer, key: String, refreshHost: Boolean = true) {
+    private fun resolveRememberedOffset(target: GeneratorPlayer, key: String) {
         manualReference = key
         val saved = manualRestored ?: return
         traceSubtitleSync("MANUAL_RESOLVE", selected(target), "sameReference=${saved.reference == key} residualMs=${saved.residual} proposedMs=${saved.afterAlignment(key)} currentMs=${target.player.getSubtitleOffset()} ownedMs=$manualOwnedOffset revision=$manualRevision restoredRevision=$manualRestoreRevision")
@@ -613,7 +602,7 @@ internal class ElevateSubtitleController(
         // Cues are retimed against their original timestamps. Remove the
         // provisional absolute value; keep only the explicit residual for the
         // same reference. Never add the previous source's full offset twice.
-        applyRememberedOffset(target, saved.afterAlignment(key), refreshHost)
+        applyRememberedOffset(target, saved.afterAlignment(key))
         // The provisional value has now been consumed. Later user edits
         // are ordinary manual residuals, not an override of a pending fit.
         manualRestored = null
@@ -648,15 +637,8 @@ internal class ElevateSubtitleController(
         attemptedUrl = null
         corrected = null
         correctedFit = null
-        audioActiveTrack = null
-        audioFitTrack = null
-        audioFitTextIds = emptySet()
-        audioReferenceConsidered = false
-        audioAwaitFrame = false
         manualReference = null
         if (sourceChanged) {
-            audioProfile = null
-            audioAttempt = null
             references = null
             ttmlReferences.clear()
         }
@@ -695,7 +677,6 @@ internal class ElevateSubtitleController(
         val media = observedPlayer ?: return skip("no-player")
         if (media !== f.playerView?.player || media.playbackState != Player.STATE_READY) return skip("not-ready")
         val location = embedded.source
-        val selectedAudio = AudioSubtitleReference.selected(media)
         val vm = model ?: return skip("no-model")
         val instance = vm.state.instance
         val epoch = embedded.generation
@@ -723,8 +704,6 @@ internal class ElevateSubtitleController(
             selected(f) == url && f.player.getCurrentPreferredSubtitle()?.url == url
         autoJob = refreshScope.launch {
             var outcome = "unknown"
-            var isAudio = false
-            var audioManualRevision = -1L
             fun stop(reason: String) { outcome = reason }
             try {
                 val mayRestore = manualIo.withLock { ElevateMetadataDiskCache.mayHaveManualSync() }
@@ -743,35 +722,11 @@ internal class ElevateSubtitleController(
                     traceSubtitleSync("REFERENCE", url, "cached=$wasCached count=${result?.size ?: -1} cues=${result?.joinToString(",") { "${it.id}:${it.starts.size}" }.orEmpty()}")
                     return result
                 }
-                fun audioCurrent(): Boolean = current() && selectedAudio != null &&
-                    AudioSubtitleReference.selected(media) == selectedAudio
-                suspend fun canReadAudio(): Boolean {
-                    if (location == null || !audioCurrent()) return false
-                    // No decoder work before the first video frame. If the plugin
-                    // attached to a running player, its advanced position is sufficient.
-                    if (!audioFirstFrame && !(media.isPlaying && media.currentPosition > 1000)) {
-                        audioAwaitFrame = true
-                        return false
-                    }
-                    audioReferenceConsidered = true
-                    audioFitTextIds = ids.keys.map(Int::toString).toSet()
-                    val key = AudioAttempt(epoch, selectedAudio!!)
-                    if (audioProfile?.track == selectedAudio && audioAttempt == key) return true
-                    if (audioAttempt == key) return false
-                    val ok = audioReference.available(location, selectedAudio)
-                    if (!audioCurrent()) return false
-                    if (!ok) {
-                        audioAttempt = key
-                        audioFitTextIds = ids.keys.map(Int::toString).toSet()
-                    }
-                    return ok
-                }
-                // Preserve the embedded fast path; don't fetch an analysis-only
-                // subtitle when neither reference nor safe local/cache audio exists.
+                // No remembered values yet: preserve the old no-reference
+                // fast path and avoid an extra subtitle request.
                 val earlyRefs = if (!mayRestore) referenceTracks() else null
-                if (!current()) return@launch stop("stale-before-raw")
-                if (!mayRestore && earlyRefs.isNullOrEmpty() && ttmlIds.isEmpty() &&
-                    !canReadAudio()) return@launch stop("early-reference-unavailable")
+                if (!current() || (!mayRestore &&
+                        (earlyRefs == null || (earlyRefs.isEmpty() && ttmlIds.isEmpty())))) return@launch stop("early-reference-unavailable-or-stale")
                 val cached = cachedCues(url, analysis = true)
                 val raw = cached ?: run {
                     // Publish only this selected HTTP load, including decoding.
@@ -796,9 +751,9 @@ internal class ElevateSubtitleController(
                 if (cached == null) cacheResult(url, raw)
                 if (mayRestore) restoreManual(f, url, raw)
                 traceSubtitleSync("RAW", url, "cues=${raw.cues.size} manualRestored=${manualRestored != null} offsetMs=${f.player.getSubtitleOffset()}")
-                if (!current() || raw.cues.size < 10) return@launch stop("raw-too-short-or-stale")
-                val refs = if (raw.cues.size >= 40) (earlyRefs ?: referenceTracks()).orEmpty() else emptyList()
-                if (!current()) return@launch stop("reference-stale")
+                if (!current() || raw.cues.size < 40) return@launch stop("raw-too-short-or-stale")
+                val refs = earlyRefs ?: referenceTracks() ?: return@launch stop("reference-unavailable")
+                if (!current() || (refs.isEmpty() && ttmlIds.isEmpty())) return@launch stop("reference-empty-or-stale")
                 val starts = LongArray(raw.cues.size) { raw.cues[it].startTimeMs }
                 suspend fun choose(candidates: List<ElevateHostAccess.SyncTrack>) =
                     kotlinx.coroutines.withContext(Dispatchers.Default) {
@@ -823,7 +778,7 @@ internal class ElevateSubtitleController(
                 var match = if (refs.isNotEmpty()) choose(refs) else null
                 // TTML sample times identify documents, not actual dialogue. Read
                 // only when timestamp-only candidates could not produce a valid fit.
-                if (match == null && raw.cues.size >= 40 && ttmlIds.isNotEmpty() && current()) {
+                if (match == null && ttmlIds.isNotEmpty() && current()) {
                     Unit
                     fun cachedTtml() = ttmlReferences.filterKeys { it in ttmlIds }.values.toList()
                     match = choose(cachedTtml())
@@ -851,62 +806,15 @@ internal class ElevateSubtitleController(
                         if (id in ttmlReferences) match = choose(cachedTtml())
                     }
                 }
-                val referenceKey: String
-                val fit: AutomaticSubtitleSync.Fit
-                if (match != null) {
-                    val (reference, nativeFit) = match
-                    fit = nativeFit
-                    referenceKey = kotlinx.coroutines.withContext(Dispatchers.Default) {
-                        AutomaticSubtitleSync.referenceKey(starts, reference)
-                    }
-                    traceSubtitleSync("FIT", url, "ref=${reference.id} refCues=${reference.starts.size} score=${fit.score} rate=${fit.rate} shifts=${fit.shifts.size} minShiftMs=${fit.shifts.minOrNull()} maxShiftMs=${fit.shifts.maxOrNull()}")
-                } else {
-                    if (!canReadAudio() || location == null || selectedAudio == null ||
-                        raw.cues.size > 2048 || raw.cues.none { timed -> timed.cues.any { it.text?.isNotBlank() == true } })
-                        return@launch stop("no-usable-reference")
-                    isAudio = true
-                    audioManualRevision = manualRevision
-                    audioActiveTrack = selectedAudio
-                    audioFitTextIds = ids.keys.map(Int::toString).toSet()
-                    val key = AudioAttempt(epoch, selectedAudio)
-                    val cachedProfile = audioProfile?.takeIf { audioAttempt == key && it.track == selectedAudio }
-                    val profile = cachedProfile ?: run {
-                        audioAttempt = key
-                        traceSubtitleSync("AUDIO_REFERENCE_START", url)
-                        val context = f.context?.applicationContext ?: return@launch stop("audio-context")
-                        val profile = audioReference.read(context, location, selectedAudio, media.duration)
-                            ?: return@launch stop("audio-unavailable-or-incomplete")
-                        if (!audioCurrent()) return@launch stop("audio-stale")
-                        audioProfile = profile
-                        profile
-                    }
-                    if (!audioCurrent()) return@launch stop("audio-stale")
-                    val ends = LongArray(raw.cues.size) { raw.cues[it].endTimeMs }
-                    referenceKey = kotlinx.coroutines.withContext(Dispatchers.Default) {
-                        AutomaticSubtitleSync.audioReferenceKey(starts, ends, profile.referenceKey)
-                    }
-                    val cacheKey = "audio-fit-v1:$referenceKey"
-                    fit = kotlinx.coroutines.withContext(Dispatchers.Default) {
-                        ElevateMetadataDiskCache.read("subtitle_sync", cacheKey)
-                            ?.let { AutomaticSubtitleSync.decodeAudioFit(it.body, starts, ends) }
-                            ?: audioReference.align(starts, ends, profile.probabilities)?.also {
-                                ElevateMetadataDiskCache.write("subtitle_sync", cacheKey,
-                                    AutomaticSubtitleSync.encodeAudioFit(it), ElevateSubtitleTranslation.CACHE_TTL_MS)
-                            }
-                    } ?: return@launch stop("audio-insufficient-evidence")
-                    if (!audioCurrent() || audioManualRevision != manualRevision)
-                        return@launch stop("audio-fit-stale")
-                    traceSubtitleSync("AUDIO_FIT", url, "frames=${profile.probabilities.size} score=${fit.score} rate=${fit.rate}")
+                val (reference, fit) = match ?: return@launch stop("no-fit")
+                traceSubtitleSync("FIT", url, "ref=${reference.id} refCues=${reference.starts.size} score=${fit.score} rate=${fit.rate} shifts=${fit.shifts.size} minShiftMs=${fit.shifts.minOrNull()} maxShiftMs=${fit.shifts.maxOrNull()}")
+                val referenceKey = kotlinx.coroutines.withContext(Dispatchers.Default) {
+                    AutomaticSubtitleSync.referenceKey(starts, reference)
                 }
-                if (!current() || (isAudio && (!audioCurrent() || manualRevision != audioManualRevision)) || cachedCues(url, analysis = true) !== raw)
-                    return@launch stop("fit-source-changed")
+                if (!current() || cachedCues(url, analysis = true) !== raw) return@launch stop("fit-source-changed")
                 if (manualRestored != null && manualRevision != manualRestoreRevision) return@launch stop("manual-revision-changed-before-fit")
                 if (fit.alreadyAligned()) {
-                    if (isAudio) {
-                        audioFitTrack = selectedAudio
-                        audioFitTextIds = ids.keys.map(Int::toString).toSet()
-                    }
-                    resolveRememberedOffset(f, referenceKey, refreshHost = !isAudio)
+                    resolveRememberedOffset(f, referenceKey)
                     return@launch stop("already-aligned")
                 }
                 val nativeAss = ElevateLibassOverlay.support(f.player) != null
@@ -929,18 +837,14 @@ internal class ElevateSubtitleController(
                         LongArray(cues.size) { cues[it].startTimeMs }, LongArray(cues.size) { cues[it].endTimeMs }))
                 } ?: return@launch stop("retime-unavailable")
                 val prepared = result
-                if (!current() || (isAudio && (!audioCurrent() || manualRevision != audioManualRevision)) || cachedCues(url, analysis = true) !== raw || !prepared.matchesDecodingPolicy())
+                if (!current() || cachedCues(url, analysis = true) !== raw || !prepared.matchesDecodingPolicy())
                     return@launch stop("retime-stale")
                 if (manualRestored != null && manualRevision != manualRestoreRevision) return@launch stop("manual-revision-changed-after-fit")
                 correctedFit = fit
                 corrected = prepared
                 // Set the host's manual component before attaching the already
                 // retimed cues, so the initial restored value is never added twice.
-                if (isAudio) {
-                    audioFitTrack = selectedAudio
-                    audioFitTextIds = ids.keys.map(Int::toString).toSet()
-                }
-                resolveRememberedOffset(f, referenceKey, refreshHost = !isAudio)
+                resolveRememberedOffset(f, referenceKey)
                 applyOutput(f, url, prepared)
                 outcome = "fit-applied"
                 traceSubtitleSync("OUTPUT", url, "timelineActive=${refreshedOverlay.usesTimeline(f, url, prepared.timeline)} offsetMs=${f.player.getSubtitleOffset()} manualPending=${manualRestored != null}")
@@ -958,16 +862,7 @@ internal class ElevateSubtitleController(
                 outcome = "linkage:${e.javaClass.simpleName}"
                 Unit
             } finally {
-                if (isAudio && autoJob === kotlinx.coroutines.currentCoroutineContext()[Job] && audioActiveTrack == selectedAudio) audioActiveTrack = null
-                val resumeAfterFrame = audioAwaitFrame && audioFirstFrame && current() &&
-                    autoJob === kotlinx.coroutines.currentCoroutineContext()[Job]
-                if (resumeAfterFrame) {
-                    audioAwaitFrame = false
-                    attemptedUrl = null
-                    autoJob = null
-                }
                 traceSubtitleSync("END", url, "outcome=$outcome instance=$instance")
-                if (resumeAfterFrame) alignSelected(f)
             }
         }
     }
@@ -1066,40 +961,15 @@ internal class ElevateSubtitleController(
             }
             "onTracksChanged" -> {
                 bindSource()
-                val track = if (autoEnabled && audioReferenceConsidered)
-                    AudioSubtitleReference.selected(observedPlayer) else null
-                val changedAudio = (audioActiveTrack != null && audioActiveTrack != track) ||
-                    (audioFitTrack != null && audioFitTrack != track)
-                val lateEmbedded = audioReferenceConsidered && observedPlayer?.let {
-                    SubtitleLanguageNormalizer.textTracks(it.currentTracks).keys.any { id ->
-                        id.toIntOrNull() != null && id !in audioFitTextIds
-                    }
-                } == true
-                if (changedAudio || lateEmbedded) {
-                    // Same video/subtitle: preserve the user's current manual
-                    // correction. Only the automatic reference becomes stale.
-                    resetAlignment()
-                    if (changedAudio) {
-                        audioProfile = null
-                        audioAttempt = null
-                    }
-                    references = null
-                    refreshedOverlay.detach()
-                } else if (audioReferenceConsidered && audioAttempt?.track != null && audioAttempt?.track != track) {
-                    audioProfile = null
-                    audioAttempt = null
-                    if (autoEnabled && corrected == null && autoJob?.isActive != true) attemptedUrl = null
-                }
                 fragment?.let(::refreshOverlaySelection)
                 embedded.onIndexEvent()
-                if (autoEnabled && references == null && audioFitTrack == null && !audioReferenceConsidered && autoJob?.isActive != true) attemptedUrl = null
+                if (autoEnabled && references == null && autoJob?.isActive != true) attemptedUrl = null
                 if (!mirrorTransition && observedPlayer?.playbackState == Player.STATE_READY) {
                     mirrorReady = true
                     mirrorPreviousPlayer = null
                 }
                 applyMirrorSelection()
                 verifySelection?.invoke()
-                if (changedAudio || lateEmbedded) updateRefreshedSubtitle(false)
                 null
             }
             "onPlaybackStateChanged" -> {
@@ -1116,11 +986,6 @@ internal class ElevateSubtitleController(
                 null
             }
             "onRenderedFirstFrame" -> {
-                audioFirstFrame = true
-                if (audioAwaitFrame && autoJob?.isActive != true) {
-                    audioAwaitFrame = false
-                    attemptedUrl = null
-                }
                 applyPendingExternal()
                 updateRefreshedSubtitle(false)
                 null
@@ -1397,7 +1262,6 @@ internal class ElevateSubtitleController(
 
     // Player replacement during the same episode invalidates only the display.
     private fun resetPlayerOutput() {
-        audioFirstFrame = false
         resetManualSelection()
         resetAlignment(true)
         drawingReparseJob?.cancel()
@@ -1473,7 +1337,6 @@ internal class ElevateSubtitleController(
         val manage = manageEmbedded(f)
         if (embedded.willChange(f, vm, manage)) prepareMirrorChange(f)
         if (!embedded.bind(f, vm, manage)) return
-        audioFirstFrame = false
         resetManualSelection()
         resetAlignment(true)
         mirrorTransition = false
