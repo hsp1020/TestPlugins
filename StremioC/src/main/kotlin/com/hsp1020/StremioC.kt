@@ -6503,7 +6503,11 @@ open class StremioC(
 
             val hasAnimeTrackerIds = finalMalId != null || finalAniId != null ||
                 this@CatalogEntry.kitsuIdExt != null || finalKitsuId != null
-            val finalMovieType = if (isAnimeMedia && hasAnimeTrackerIds) TvType.AnimeMovie else TvType.Movie
+            val finalMovieType = when {
+                finalType?.trim().equals("tv", ignoreCase = true) -> TvType.Live
+                isAnimeMedia && hasAnimeTrackerIds -> TvType.AnimeMovie
+                else -> TvType.Movie
+            }
             val finalSeriesType = if (isAnimeMedia && hasAnimeTrackerIds) TvType.Anime else TvType.TvSeries
             val finalLogo = if (fullMetadataSync)
                 addonLogo ?: fallbackAddonLogo ?: tmdbData?.fetchedLogo?.takeIf { it.isNotBlank() }
