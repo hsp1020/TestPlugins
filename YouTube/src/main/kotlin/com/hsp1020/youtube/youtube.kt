@@ -20,6 +20,8 @@ import java.net.URLDecoder
 import java.security.MessageDigest
 import java.nio.charset.StandardCharsets
 import java.util.Collections
+import java.lang.ref.ReferenceQueue
+import java.lang.ref.WeakReference
 import java.util.LinkedHashMap
 import java.util.concurrent.ConcurrentHashMap
 import com.lagradost.cloudstream3.CloudStreamApp
@@ -298,50 +300,112 @@ class YoutubeProvider(
             }
         )
 
-        private val epMetaMapCache: MutableMap<String, String> = Collections.synchronizedMap(
-            object : LinkedHashMap<String, String>(128, 0.75f, true) {
-                override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, String>?): Boolean {
-                    return size > 500
-                }
-            }
-        )
-
         internal data class CardMetadata(val duration: String = "", val views: String = "", val date: String = "", val channel: String = "") {
             fun description(): String = listOf(duration, views, date, channel).filter { it.isNotBlank() && it != "N/A" }.joinToString(" • ")
-            fun encode(): String = listOf(duration, views, date, channel).joinToString("\u001f")
+            fun hasInfo(): Boolean = duration.isNotBlank() || views.isNotBlank() || date.isNotBlank() || channel.isNotBlank()
         }
-        @Volatile private var cardMetadataLocale: String? = null
 
+        /** CloudStream copies SearchResponse.url by reference into ImmutableSearchResponse.
+         * Bind metadata to that exact URL object, not its value or a global video-ID LRU.
+         * Each card has its own URL object (same text); no entry strongly retains it.
+         * Native rows, request results and existing cached lists keep their own records alive.
+         * A discarded/cancelled result is collectible without a listener or polling. */
+        private class MetadataOwner(url: String, val id: String, val locale: String,
+            var metadata: CardMetadata, var card: Boolean, queue: ReferenceQueue<String>) : WeakReference<String>(url, queue)
+        private val metadataQueue = ReferenceQueue<String>()
+        private val metadataLock = Any()
+        private var metadataOwners = HashMap<String, MutableList<MetadataOwner>>()
+        @Volatile private var cardMetadataLocale: String? = null
         private fun prepareMetadataLocale(locale: Loc.RequestLocale) { cardMetadataLocale = locale.key }
 
-        private fun saveCardMetadata(id: String, meta: CardMetadata, locale: String = cardMetadataLocale.orEmpty()) {
-            epMetaMapCache["$locale|$id"] = meta.encode()
+        // Only called with the registry lock held; purge exactly the dead identity.
+        private fun drainMetadataOwners() {
+            var removed = false
+            while (true) {
+                val dead = metadataQueue.poll() as? MetadataOwner ?: break
+                val owners = metadataOwners[dead.id] ?: continue
+                removed = owners.remove(dead) || removed
+                if (owners.isEmpty()) metadataOwners.remove(dead.id)
+            }
+            // Release the hash table's peak capacity too when no video objects remain.
+            if (removed && metadataOwners.isEmpty()) metadataOwners = HashMap()
         }
 
-        private fun cachedCardMetadata(id: String, locale: String = cardMetadataLocale.orEmpty()): CardMetadata? {
-            val parts = epMetaMapCache["$locale|$id"]?.split('\u001f', limit = 4) ?: return null
-            if (parts.size != 4) return null
-            return CardMetadata(parts[0], parts[1], parts[2], parts[3])
+        private fun bindCardMetadata(url: String, meta: CardMetadata, locale: String, card: Boolean) {
+            val id = YoutubeUtils.extractYoutubeId(url) ?: return
+            if (!meta.hasInfo()) return
+            synchronized(metadataLock) {
+                drainMetadataOwners()
+                val owners = metadataOwners.getOrPut(id) { ArrayList(1) }
+                val existing = owners.firstOrNull { it.get() === url }
+                if (existing != null) {
+                    // A retained result belongs to its original response locale. A later
+                    // detail request in another locale must not overwrite that result.
+                    if (existing.locale == locale) {
+                        existing.metadata = meta
+                        existing.card = existing.card || card
+                    }
+                } else owners.add(MetadataOwner(url, id, locale, meta, card, metadataQueue))
+            }
         }
 
-        internal data class CardPresentation(val title: String, val topLeft: String, val topRight: String, val bottomLeft: String, val bottomRight: String) {
+        private fun boundCardMetadata(url: String, resumeLocale: String? = null, expectedLocale: String? = null,
+            id: String? = YoutubeUtils.extractYoutubeId(url)): CardMetadata? {
+            if (id == null) return null
+            return synchronized(metadataLock) {
+                drainMetadataOwners()
+                val owners = metadataOwners[id] ?: return@synchronized null
+                // Same card (including native immutable conversion or Episode.copy) always wins.
+                owners.firstOrNull { it.get() === url && (expectedLocale == null || it.locale == expectedLocale) }?.metadata ?: if (resumeLocale != null) {
+                    // Resume is reconstructed from the existing host history; only reuse a
+                    // currently retained card in the current locale, never an evicted history.
+                    owners.lastOrNull { it.card && it.locale == resumeLocale && it.get() != null }?.metadata
+                } else null
+            }
+        }
+
+        private fun updateBoundCardMetadata(url: String, locale: String, transform: (CardMetadata) -> CardMetadata) {
+            val id = YoutubeUtils.extractYoutubeId(url) ?: return
+            synchronized(metadataLock) {
+                drainMetadataOwners()
+                metadataOwners[id]?.firstOrNull { it.get() === url && it.locale == locale }?.let {
+                    it.metadata = transform(it.metadata)
+                }
+            }
+        }
+
+        internal fun badgeDuration(seconds: Long?): String {
+            val value = seconds?.takeIf { it > 0 } ?: return ""
+            val minutes = value / 60
+            val second = (value % 60).toString().padStart(2, '0')
+            return if (minutes >= 60) "${minutes / 60}:${(minutes % 60).toString().padStart(2, '0')}:$second" else "$minutes:$second"
+        }
+
+        internal data class CardPresentation(val title: String, val topLeft: String, val topRight: String, val bottomLeft: String, val bottomRight: String, val preferLeft: Boolean = false) {
             val hasBadges: Boolean get() = topLeft.isNotBlank() || topRight.isNotBlank() || bottomLeft.isNotBlank() || bottomRight.isNotBlank()
         }
         private val shortCardPrefix = Regex("^(?:#(\\d+) )?\\[Shorts(?: \\| (.*?))?\\] ")
 
-        internal fun cardPresentation(name: String, url: String): CardPresentation? {
+        internal fun cardPresentation(name: String, url: String, resume: Boolean = false, resumeEpisode: Int? = null, resumeSeconds: Long? = null): CardPresentation? {
             val short = url.contains("/shorts/")
             if (!short && !url.contains("/watch?v=")) return null
             val id = YoutubeUtils.extractYoutubeId(url) ?: return null
-            val meta = cachedCardMetadata(id) ?: CardMetadata()
-            // Number is stored in the original per-card label, not a global video-ID index.
+            val meta = boundCardMetadata(url, if (resume) cardMetadataLocale ?: Loc.requestLocale().key else null, id = id) ?: CardMetadata()
+            // Number belongs to the specific result, never another list's matching ID.
             val prefix = if (short) shortCardPrefix.find(name) else null
-            val number = prefix?.groupValues?.getOrNull(1).orEmpty()
+            val number = prefix?.groupValues?.getOrNull(1).orEmpty().ifBlank {
+                if (resume && short) resumeEpisode?.takeIf { it > 0 }?.toString().orEmpty() else ""
+            }
             val legacyViews = prefix?.groupValues?.getOrNull(2).orEmpty().takeUnless { it == "N/A" }.orEmpty()
-            val displayTitle = if (prefix != null) name.substring(prefix.range.last + 1) else name
-            return CardPresentation(displayTitle,
-                if (number.isNotBlank()) "Short#$number" else meta.channel,
-                meta.views.ifBlank { legacyViews }, meta.date, meta.duration)
+            val displayTitle = if (prefix != null) name.substring(prefix.range.last + 1)
+                else if (short && resume && number.isNotBlank()) name.removePrefix("#$number ") else name
+            val views = meta.views.ifBlank { legacyViews }
+            val duration = meta.duration.ifBlank { if (resume) badgeDuration(resumeSeconds) else "" }
+            val left = if (number.isNotBlank()) "Short#$number" else meta.channel
+            // Shorts have two primary rows with full available width. Optional age/time
+            // are only drawn when they fit alongside the primary number/view label.
+            return if (short) CardPresentation(displayTitle, left, meta.date, views, duration, preferLeft = true)
+            else CardPresentation(displayTitle, left, views, meta.date, duration)
         }
 
         @Volatile
@@ -1863,6 +1927,11 @@ class YoutubeProvider(
         else -> false
     }
 
+    private fun newMetadataCard(title: String, url: String, poster: String?, metadata: CardMetadata?, locale: String): SearchResponse =
+        newMovieSearchResponse(title, url.toCharArray().concatToString(), TvType.Movie) {
+            posterUrl = poster
+        }.also { card -> metadata?.let { bindCardMetadata(card.url, it, locale, true) } }
+
     private fun collectFromRenderer(
         renderer: Map<*, *>?,
         seenIds: MutableSet<String>,
@@ -1893,7 +1962,6 @@ class YoutubeProvider(
                 val title = getText(videoData.getMapKey("title")) ?: "Video"
                 val channel = getText(videoData.getMapKey("ownerText"))
                     .ifBlank { meta.channel }.ifBlank { channelHint.orEmpty() }
-                saveCardMetadata(videoId, meta.copy(channel = channel), metadataLocale)
                 val membershipLabel = getMembershipLabel(videoData) ?: getMembershipLabel(renderer)
                 val finalTitle = membershipTitle(title, membershipLabel)
 
@@ -1906,13 +1974,7 @@ class YoutubeProvider(
                     "$mainUrl/watch?v=$videoId"
                 }
 
-                return newMovieSearchResponse(
-                    finalTitle,
-                    watchUrl,
-                    TvType.Movie
-                ) {
-                    this.posterUrl = poster
-                }
+                return newMetadataCard(finalTitle, watchUrl, poster, meta.copy(channel = channel), metadataLocale)
             }
             return null
         }
@@ -1945,7 +2007,6 @@ class YoutubeProvider(
                 if (title.isNullOrBlank()) title = "Shorts Clip"
 
                 val meta = getShortCardMetadata(shortsData, CardMetadata(channel = channelHint.orEmpty()))
-                saveCardMetadata(videoId, meta, metadataLocale)
                 val membershipLabel = getMembershipLabel(shortsData) ?: getMembershipLabel(renderer)
                 val labeledTitle = membershipTitle(title, membershipLabel)
 
@@ -1966,6 +2027,7 @@ class YoutubeProvider(
                         this.posterUrl = poster
                         this.description = descText
                     }
+                    bindCardMetadata(newShortEp.data, meta, metadataLocale, false)
                     addToShortsList(currentList, newShortEp)
                     val actualIndex = synchronized(currentList) {
                         currentList.indexOfFirst { it.data == finalUrl } + 1
@@ -1975,9 +2037,7 @@ class YoutubeProvider(
                     "#$displayIndex [Shorts] $labeledTitle"
                 } else "[Shorts] $labeledTitle"
                 
-                return newMovieSearchResponse(finalTitle, finalUrl, TvType.Movie) {
-                    this.posterUrl = poster
-                }
+                return newMetadataCard(finalTitle, finalUrl, poster, meta, metadataLocale)
             }
         }
 
@@ -2062,7 +2122,6 @@ class YoutubeProvider(
                 val nested = lockup.getMapKey("content")?.getMapKey("shortsLockupViewModel")
                 val baseMeta = CardMetadata(extracted.duration.ifBlank { extractDurationFromOverlays(lockup.getMapKey("content")) }, views.ifBlank { extracted.views }, date.ifBlank { extracted.date }, channel.ifBlank { extracted.channel }.ifBlank { channelHint.orEmpty() })
                 val meta = if (isShorts && nested != null) getShortCardMetadata(nested, baseMeta) else baseMeta
-                saveCardMetadata(videoId, meta, metadataLocale)
 
                 val membershipLabel = getMembershipLabel(lockup) ?: getMembershipLabel(renderer)
 
@@ -2081,6 +2140,7 @@ class YoutubeProvider(
                             this.posterUrl = YoutubeUtils.getShortsEpisodeThumbnail(videoId)
                             this.description = descText
                         }
+                        bindCardMetadata(newShortEp2.data, meta, metadataLocale, false)
                         addToShortsList(currentList, newShortEp2)
                         val actualIndex = synchronized(currentList) {
                             currentList.indexOfFirst { it.data == finalUrl } + 1
@@ -2089,23 +2149,13 @@ class YoutubeProvider(
                         val displayIndex = if (actualIndex > 0) actualIndex else currentList.size
                         "#$displayIndex [Shorts] ${membershipTitle(title, membershipLabel)}"
                     } else "[Shorts] ${membershipTitle(title, membershipLabel)}"
-                    return newMovieSearchResponse(
-                        finalTitle,
-                        finalUrl,
-                        TvType.Movie
-                    ) { this.posterUrl = poster }
+                    return newMetadataCard(finalTitle, finalUrl, poster, meta, metadataLocale)
                 } else {
                     finalTitle = membershipTitle(title, membershipLabel)
                     poster = YoutubeUtils.getBestThumbnail(
                         lockup.getMapKey("contentImage")?.getMapKey("image")?.getListKey("sources")
                     ) ?: "https://i.ytimg.com/vi/$videoId/hqdefault.jpg"
-                    return newMovieSearchResponse(
-                        finalTitle,
-                        "$mainUrl/watch?v=$videoId",
-                        TvType.Movie
-                    ) {
-                        this.posterUrl = poster
-                    }
+                    return newMetadataCard(finalTitle, "$mainUrl/watch?v=$videoId", poster, meta, metadataLocale)
                 }
             }
         }
@@ -2718,11 +2768,11 @@ class YoutubeProvider(
         val hasViews = label.startsWith("[Shorts | ")
         val title = if (hasViews || label.startsWith("[Shorts] ")) label.substringAfter("] ", label) else label
         val views = if (hasViews) label.substringAfter("[Shorts | ").substringBefore("]") else ""
-        val id = YoutubeUtils.extractYoutubeId(card.url)
+        val metadata = boundCardMetadata(card.url)
         return newEpisode(card.url) {
             name = title
             posterUrl = card.posterUrl
-            description = id?.let { cachedCardMetadata(it)?.description() }.orEmpty().ifBlank { views }
+            description = metadata?.description().orEmpty().ifBlank { views }
             episode = number
         }
     }
@@ -3168,13 +3218,12 @@ class YoutubeProvider(
                         val title = getText(playlistVideo.getMapKey("title"))
                         val thumb = YoutubeUtils.getBestThumbnail(playlistVideo.getMapKey("thumbnail")) ?: YoutubeUtils.buildThumbnailFromId(videoId)
                         val meta = getCardMetadata(playlistVideo)
-                        saveCardMetadata(videoId, meta, metadataLocale)
                         episodes.add(newEpisode("$mainUrl/watch?v=$videoId") {
                             this.name = title
                             this.episode = episodes.size + 1
                             this.posterUrl = thumb
                             this.description = meta.description()
-                        })
+                        }.also { bindCardMetadata(it.data, meta, metadataLocale, false) })
                     }
                 }
                 
@@ -3185,13 +3234,12 @@ class YoutubeProvider(
                         val title = getText(playlistPanelVideo.getMapKey("title"))
                         val thumb = YoutubeUtils.getBestThumbnail(playlistPanelVideo.getMapKey("thumbnail")) ?: YoutubeUtils.buildThumbnailFromId(videoId)
                         val meta = getCardMetadata(playlistPanelVideo)
-                        saveCardMetadata(videoId, meta, metadataLocale)
                         episodes.add(newEpisode("$mainUrl/watch?v=$videoId") {
                             this.name = title
                             this.episode = episodes.size + 1
                             this.posterUrl = thumb
                             this.description = meta.description()
-                        })
+                        }.also { bindCardMetadata(it.data, meta, metadataLocale, false) })
                     }
                 }
                 
@@ -3819,8 +3867,8 @@ class YoutubeProvider(
                     val epVidId = YoutubeUtils.extractYoutubeId(ep.data)
                     if (epVidId != null) {
                         ep.posterUrl = YoutubeUtils.getShortsEpisodeThumbnail(epVidId)
-                        val cachedMeta = cachedCardMetadata(epVidId, requestLocale.key)?.description()
-                        if (!cachedMeta.isNullOrBlank()) ep.description = cachedMeta
+                        val boundMeta = boundCardMetadata(ep.data)?.description()
+                        if (ep.description.isNullOrBlank() && !boundMeta.isNullOrBlank()) ep.description = boundMeta
                     }
                 }
             }
@@ -3848,18 +3896,16 @@ class YoutubeProvider(
             }
             
             val cViews = ep1Views.ifBlank { "Playing" }
-            val oldMeta = cachedCardMetadata(videoId, requestLocale.key) ?: CardMetadata()
-            val seconds = videoDetails?.get("lengthSeconds")?.toString()?.toLongOrNull()?.takeIf { it > 0 }
-            val detailDuration = seconds?.let { value ->
-                val minutes = value / 60
-                val second = (value % 60).toString().padStart(2, '0')
-                if (minutes >= 60) "${minutes / 60}:${(minutes % 60).toString().padStart(2, '0')}:$second" else "$minutes:$second"
-            }.orEmpty()
-            saveCardMetadata(videoId, oldMeta.copy(duration = detailDuration.ifBlank { oldMeta.duration }, views = ep1Views.ifBlank { oldMeta.views }, channel = channelName.ifBlank { oldMeta.channel }), requestLocale.key)
-
             val mainTargetEp = targetEpisodes.find { it.episode == currentEpIndex }
+            val oldMeta = mainTargetEp?.let { boundCardMetadata(it.data, expectedLocale = requestLocale.key) }
+                ?: boundCardMetadata(url, expectedLocale = requestLocale.key) ?: CardMetadata()
+            val seconds = videoDetails?.get("lengthSeconds")?.toString()?.toLongOrNull()?.takeIf { it > 0 }
+            val detailDuration = badgeDuration(seconds)
+            val detailMeta = oldMeta.copy(duration = detailDuration.ifBlank { oldMeta.duration }, views = ep1Views.ifBlank { oldMeta.views }, channel = channelName.ifBlank { oldMeta.channel })
+            updateBoundCardMetadata(url, requestLocale.key) { detailMeta }
             if (mainTargetEp != null) {
                 mainTargetEp.description = cViews
+                bindCardMetadata(mainTargetEp.data, detailMeta, requestLocale.key, false)
             }
 
             val finalTitle = "#$currentEpIndex $shortTitle".replace("##", "#")
@@ -3871,9 +3917,8 @@ class YoutubeProvider(
             for (ep in targetEpisodes) {
                 val formattedTitle = "#${ep.episode} [Shorts] ${ep.name}"
                 
-                finalRecs.add(newMovieSearchResponse(formattedTitle, ep.data, TvType.Movie) {
-                    this.posterUrl = ep.posterUrl
-                })
+                val metadata = if (ep === mainTargetEp) detailMeta else boundCardMetadata(ep.data, expectedLocale = requestLocale.key)
+                finalRecs.add(newMetadataCard(formattedTitle, ep.data, ep.posterUrl, metadata, requestLocale.key))
             }
 
             return newTvSeriesLoadResponse(finalTitle, url, TvType.TvSeries, targetEpisodes) {
@@ -4396,9 +4441,7 @@ class YoutubeProvider(
                 val episodeResponses = episodes.map { ep ->
                     val formattedTitle = "#${ep.episode} ${ep.name}"
                     
-                    newMovieSearchResponse(formattedTitle, ep.data, TvType.Movie) {
-                        this.posterUrl = ep.posterUrl
-                    }
+                    newMetadataCard(formattedTitle, ep.data, ep.posterUrl, boundCardMetadata(ep.data), requestLocale.key)
                 }
                
                 recList.addAll(episodeResponses)
@@ -4575,7 +4618,8 @@ class YoutubeProvider(
 
         val mainDescParts = listOf(cDur, cViews, cDate, cChannel).filter { it.isNotBlank() && it != "N/A" }
         val mainDescStr = mainDescParts.joinToString(" • ")
-        saveCardMetadata(videoId, CardMetadata(cDur, cViews, cDate, cChannel), requestLocale.key)
+        val detailMeta = CardMetadata(cDur, cViews, cDate, cChannel)
+        updateBoundCardMetadata(url, requestLocale.key) { old -> CardMetadata(cDur.ifBlank { old.duration }, cViews.ifBlank { old.views }, cDate.ifBlank { old.date }, cChannel.ifBlank { old.channel }) }
 
         // direct_dub 쿼리를 붙이지 않고 오리지널 URL 그대로 사용
         val episodeUrl = url
@@ -4589,13 +4633,12 @@ class YoutubeProvider(
             this.posterUrl = poster
             this.episode = 1
             this.description = mainDescStr.ifBlank { cChannel.ifBlank { "Playing" } }
-        })
+        }.also { bindCardMetadata(it.data, detailMeta, requestLocale.key, false) })
         
         var epCount = 2
         filteredRecs.forEach { rec ->
             if (rec.url.contains("watch?v=") || rec.url.contains("/shorts/")) {
-                val recVidId = YoutubeUtils.extractYoutubeId(rec.url)
-                val extraMeta = if (recVidId != null) cachedCardMetadata(recVidId, requestLocale.key)?.description() else ""
+                val extraMeta = boundCardMetadata(rec.url)?.description()
                 val cleanName = rec.name
 
                 episodes.add(newEpisode(rec.url) {

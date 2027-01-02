@@ -35,12 +35,15 @@ internal object YouTubeComposeCards {
                 }
                 if (card.apiName != "YouTube" || role !in setOf("home", "expanded", "resume", "resume-expanded")) base
                 else {
-                    val presentation = YoutubeProvider.cardPresentation(card.name, card.url)
+                    val isResume = role == "resume" || role == "resume-expanded"
+                    val presentation = YoutubeProvider.cardPresentation(card.name, card.url, isResume,
+                        card.watchEpisode?.episode, card.watchPosition?.duration?.inWholeSeconds)
                     if (presentation == null || (!presentation.hasBadges && presentation.title == card.name)) base
                     else buildMap<String, Any?> {
                         base?.let(::putAll)
                         if (presentation.hasBadges) put("posterBadges", listOf(presentation.topLeft, presentation.topRight, presentation.bottomLeft, presentation.bottomRight))
                         if (presentation.title != card.name) put("displayTitle", presentation.title)
+                        if (presentation.preferLeft) put("posterBadgePreferLeft", true)
                     }
                 }
             },

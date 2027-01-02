@@ -579,7 +579,8 @@ private data class CardSpec(
     val hideTitle: Boolean,
     val fallbackEmoji: String?,
     val posterBadges: List<String>?,
-    val displayTitle: String?
+    val displayTitle: String?,
+    val posterBadgePreferLeft: Boolean
 )
 
 @Composable
@@ -603,7 +604,8 @@ private fun rememberCardSpec(registry: Registry, response: ImmutableSearchRespon
         (policy?.get("titleMinLines") as? Number)?.toInt()?.coerceIn(1, 8), intrinsic, { value -> if (value.isFinite() && value > 0 && measured != value) measured = value },
         policy?.get("hideTitle") == true, policy?.get("fallbackEmoji") as? String,
         (policy?.get("posterBadges") as? List<*>)?.map { it as? String ?: "" }?.takeIf { it.size == 4 && it.any(String::isNotBlank) },
-        policy?.get("displayTitle") as? String)
+        policy?.get("displayTitle") as? String,
+        policy?.get("posterBadgePreferLeft") == true)
 }
 
 
@@ -665,7 +667,7 @@ private fun fitPosterBadge(text: String, available: Float, paint: TextPaint): St
     return suffix
 }
 
-private fun fitPosterBadgePair(left: String, right: String, available: Float, padding: Float, gap: Float, paint: TextPaint): Pair<String, String> {
+private fun fitPosterBadgePair(left: String, right: String, available: Float, padding: Float, gap: Float, paint: TextPaint, preferLeft: Boolean = false): Pair<String, String> {
     if (left.isBlank()) return "" to fitPosterBadge(right, available - padding * 2, paint)
     if (right.isBlank()) return fitPosterBadge(left, available - padding * 2, paint) to ""
     // Reserve the actual right badge width first; allow each side to use the remaining width.
@@ -674,6 +676,9 @@ private fun fitPosterBadgePair(left: String, right: String, available: Float, pa
     val leftWidth = paint.measureText(left)
     val rightWidth = paint.measureText(right)
     if (leftWidth + rightWidth <= total - 2f) return left to right
+    // A primary label may use the entire row. The optional secondary badge never
+    // steals width from it; it appears on sufficiently wide thumbnails only.
+    if (preferLeft) return fitPosterBadge(left, available - padding * 2 - 1f, paint) to ""
     val rightText = fitPosterBadge(right, total - minOf(leftWidth, total * 0.35f) - 2f, paint)
     val leftText = fitPosterBadge(left, total - paint.measureText(rightText) - 2f, paint)
     return leftText to rightText
@@ -690,10 +695,14 @@ class PosterBadgePainter(textSize: Float, private val lineHeight: Float, private
     private var height = 0
     private var last: List<String>? = null
     private var bottomInset = 0f
+    private var preferLeft = false
 
-    fun update(badges: List<String>, width: Int, height: Int, bottomInset: Float) {
-        if (last == badges && this.width == width && this.height == height && this.bottomInset == bottomInset) return
-        last = badges; this.width = width; this.height = height; this.bottomInset = bottomInset
+    fun update(badges: List<String>, width: Int, height: Int, bottomInset: Float) =
+        update(badges, width, height, bottomInset, false)
+
+    fun update(badges: List<String>, width: Int, height: Int, bottomInset: Float, preferLeft: Boolean) {
+        if (last == badges && this.width == width && this.height == height && this.bottomInset == bottomInset && this.preferLeft == preferLeft) return
+        last = badges; this.width = width; this.height = height; this.bottomInset = bottomInset; this.preferLeft = preferLeft
         val available = width - padding * 2
         fun layout(text: String): StaticLayout? {
             if (text.isBlank() || available <= 0) return null
@@ -702,8 +711,8 @@ class PosterBadgePainter(textSize: Float, private val lineHeight: Float, private
                 .setAlignment(Layout.Alignment.ALIGN_NORMAL).setTextDirection(TextDirectionHeuristics.FIRSTSTRONG_LTR)
                 .setIncludePad(false).setMaxLines(1).build()
         }
-        val top = fitPosterBadgePair(badges[0], badges[1], available, padding, padding, paint)
-        val bottom = fitPosterBadgePair(badges[2], badges[3], available, padding, padding, paint)
+        val top = fitPosterBadgePair(badges[0], badges[1], available, padding, padding, paint, preferLeft)
+        val bottom = fitPosterBadgePair(badges[2], badges[3], available, padding, padding, paint, preferLeft)
         labels = listOfNotNull(layout(top.first)?.let { Label(it, false, false) }, layout(top.second)?.let { Label(it, true, false) },
             layout(bottom.first)?.let { Label(it, false, true) }, layout(bottom.second)?.let { Label(it, true, true) })
     }
@@ -751,7 +760,7 @@ private fun BridgeCard(
             val badges = spec.posterBadges
             val posterModifier = if (badges == null) Modifier.fillMaxSize() else Modifier.fillMaxSize().drawWithCache {
                 val painter = PosterBadgePainter(12.sp.toPx(), 18.sp.toPx(), 4.dp.toPx(), 1.dp.toPx())
-                painter.update(badges, size.width.toInt(), size.height.toInt(), if (bottomContent != null || (config.title && !config.bottomTitle)) 50.dp.toPx() else 0f)
+                painter.update(badges, size.width.toInt(), size.height.toInt(), if (bottomContent != null || (config.title && !config.bottomTitle)) 50.dp.toPx() else 0f, spec.posterBadgePreferLeft)
                 onDrawWithContent { drawContent(); drawIntoCanvas { painter.draw(it.nativeCanvas) } }
             }
             if ((response.posterUrl.isNullOrBlank() || imageFailed) && spec.fallbackEmoji != null) {

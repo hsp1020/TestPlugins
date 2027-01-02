@@ -2071,8 +2071,10 @@ internal class YouTubeCardHook(private val app: Application) : Application.Activ
                 val title = view.findViewById<TextView>(R.id.imageText) ?: return
                 val image = view.findViewById<ImageView>(R.id.imageView) ?: return
                 val state = modified[view] ?: CardState(title, card, image).also { modified[view] = it }
-                val presentation = YoutubeProvider.cardPresentation(item.name, item.url)
-                state.applyPresentation(item.url, item.name, presentation, item is DataStoreHelper.ResumeWatchingResult)
+                val resume = item as? DataStoreHelper.ResumeWatchingResult
+                val presentation = YoutubeProvider.cardPresentation(item.name, item.url, resume != null,
+                    resume?.episode, resume?.watchPos?.duration?.div(1000L))
+                state.applyPresentation(item.url, item.name, presentation, resume != null)
                 val lines = 4
                 val titleChanged = (Build.VERSION.SDK_INT >= 29 && title.isSingleLine) ||
                     title.maxLines != lines || title.minLines != 1
@@ -2291,7 +2293,7 @@ internal class YouTubeCardHook(private val app: Application) : Application.Activ
         private var boundRawTitle: String? = null
 
         fun applyPresentation(url: String, rawTitle: String, presentation: YoutubeProvider.Companion.CardPresentation?, resume: Boolean) {
-            if (boundUrl != url || boundRawTitle != rawTitle) {
+            if (boundUrl !== url || boundRawTitle != rawTitle) {
                 // The adapter has already rebound the cell. Never restore a previous video's title here.
                 boundUrl = url; boundRawTitle = rawTitle
                 originalTitle = null; shownTitle = null
@@ -2322,6 +2324,7 @@ internal class YouTubeCardHook(private val app: Application) : Application.Activ
             badgeDrawable = null
             if (shownTitle != null && title.text.toString() == shownTitle) originalTitle?.let { title.text = it }
             shownTitle = null; originalTitle = null
+            boundUrl = null; boundRawTitle = null
         }
 
         fun setCardWidth(width: Int) {
@@ -2395,7 +2398,7 @@ internal class YouTubeCardHook(private val app: Application) : Application.Activ
             if (last == presentation && this.bottomInset == bottomInset && bounds.width() == width && bounds.height() == height) return
             last = presentation; this.bottomInset = bottomInset
             setBounds(0, 0, width, height)
-            painter.update(listOf(presentation.topLeft, presentation.topRight, presentation.bottomLeft, presentation.bottomRight), width, height, bottomInset)
+            painter.update(listOf(presentation.topLeft, presentation.topRight, presentation.bottomLeft, presentation.bottomRight), width, height, bottomInset, presentation.preferLeft)
             invalidateSelf()
         }
         override fun draw(canvas: Canvas) = painter.draw(canvas)
