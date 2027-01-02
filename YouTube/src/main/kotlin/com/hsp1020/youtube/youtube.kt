@@ -1628,7 +1628,7 @@ class YoutubeProvider(
 
     private fun getEpisodeMetaString(videoData: Map<*, *>?): String = getCardMetadata(videoData).description()
 
-    private fun getCardMetadata(videoData: Map<*, *>?): CardMetadata {
+    private fun getCardMetadata(videoData: Map<*, *>?, historyCatalog: Boolean = false): CardMetadata {
         if (videoData == null) return CardMetadata()
         
         var duration = ""
@@ -1667,7 +1667,7 @@ class YoutubeProvider(
         }
 
         if (channel.isBlank() || views.isBlank() || views == "N/A" || date.isBlank()) {
-            val (lockupChannel, lockupViews, lockupDate) = extractLockupMetadata(videoData, duration)
+            val (lockupChannel, lockupViews, lockupDate) = extractLockupMetadata(videoData, duration, historyCatalog)
             channel = channel.ifBlank { lockupChannel }
             views = views.takeUnless { it == "N/A" }.orEmpty().ifBlank { lockupViews }
             date = date.ifBlank { lockupDate }
@@ -1811,7 +1811,7 @@ class YoutubeProvider(
         }
     }
 
-    private fun extractLockupMetadata(lockup: Map<*, *>, duration: String): Triple<String, String, String> {
+    private fun extractLockupMetadata(lockup: Map<*, *>, duration: String, historyCatalog: Boolean): Triple<String, String, String> {
         val model = lockup.getMapKey("metadata")?.getMapKey("lockupMetadataViewModel")
         val rows = model?.getMapKey("metadata")?.getMapKey("contentMetadataViewModel")
             ?.get("metadataRows") as? List<*>
@@ -1852,6 +1852,8 @@ class YoutubeProvider(
                 linkedChannel >= 0 -> linkedChannel
                 viewPart > 0 -> 0
                 viewPart < 0 && first.size >= 3 -> 0
+                // History omits channel links on live cards; the first part is still the channel.
+                historyCatalog && viewPart < 0 && first.size in 1..2 && second.isEmpty() -> 0
                 else -> -1
             }
             val viewIndex = if (viewPart >= 0) viewPart else
@@ -1892,7 +1894,8 @@ class YoutubeProvider(
         rendererField: String? = null,
         recordShorts: Boolean = true,
         channelHint: String? = null,
-        metadataLocale: String = cardMetadataLocale.orEmpty()
+        metadataLocale: String = cardMetadataLocale.orEmpty(),
+        historyCatalog: Boolean = false
     ): SearchResponse? {
         if (renderer == null) return null
 
@@ -2057,7 +2060,7 @@ class YoutubeProvider(
                 if (title.isBlank()) {
                     return null
                 }
-                val extracted = getCardMetadata(lockup)
+                val extracted = getCardMetadata(lockup, historyCatalog)
                 var channel = extracted.channel
                 if (channel.isBlank()) {
                     val label = lockup.getMapKey("accessibility")?.getMapKey("accessibilityData")
@@ -2143,12 +2146,13 @@ class YoutubeProvider(
         playlistId: String? = null,
         recordShorts: Boolean = true,
         channelHint: String? = null,
-        metadataLocale: String = cardMetadataLocale.orEmpty()
+        metadataLocale: String = cardMetadataLocale.orEmpty(),
+        historyCatalog: Boolean = false
     ) {    
         if (data == null || depth > 32) return 
         if (data is Map<*, *>) {
             val extracted = collectFromRenderer(
-                data, seenIds, playlistId, isSearch, recordShorts = recordShorts, channelHint = channelHint, metadataLocale = metadataLocale
+                data, seenIds, playlistId, isSearch, recordShorts = recordShorts, channelHint = channelHint, metadataLocale = metadataLocale, historyCatalog = historyCatalog
             )
             if (extracted != null) {
                 if (!playlistMode || extracted.type == TvType.TvSeries) {
@@ -2162,20 +2166,20 @@ class YoutubeProvider(
             for (i in 0 until keysSize) {
                 val key = KEYS_TO_CHECK[i]
                 if (data.containsKey(key)) {
-                    processRecursive(data[key], outList, seenIds, playlistMode, isSearch, depth + 1, playlistId, recordShorts, channelHint, metadataLocale)
+                    processRecursive(data[key], outList, seenIds, playlistMode, isSearch, depth + 1, playlistId, recordShorts, channelHint, metadataLocale, historyCatalog)
                     foundContainer = true
                 }
             }
             if (!foundContainer) {
                 for (value in data.values) {
                     if (value is Map<*, *> || value is List<*>) {
-                        processRecursive(value, outList, seenIds, playlistMode, isSearch, depth + 1, playlistId, recordShorts, channelHint, metadataLocale)
+                        processRecursive(value, outList, seenIds, playlistMode, isSearch, depth + 1, playlistId, recordShorts, channelHint, metadataLocale, historyCatalog)
                     }
                 }
             }
         } else if (data is List<*>) {
             for (item in data) {
-                processRecursive(item, outList, seenIds, playlistMode, isSearch, depth + 1, playlistId, recordShorts, channelHint, metadataLocale)
+                processRecursive(item, outList, seenIds, playlistMode, isSearch, depth + 1, playlistId, recordShorts, channelHint, metadataLocale, historyCatalog)
             }
         }
     }
@@ -2693,7 +2697,8 @@ class YoutubeProvider(
                 isSearch = false,
                 playlistId = playlistId,
                 channelHint = channelHint,
-                metadataLocale = requestLocale.key
+                metadataLocale = requestLocale.key,
+                historyCatalog = requestData.substringBefore('?').trimEnd('/').endsWith("/feed/history", ignoreCase = true)
             )
             val next = findTokenRecursive(initialData)
 
@@ -2991,7 +2996,8 @@ class YoutubeProvider(
                             isSearch = false,
                             playlistId = playlistId,
                             channelHint = channelForUrl(requestData)?.name,
-                            metadataLocale = requestLocale.key
+                            metadataLocale = requestLocale.key,
+                            historyCatalog = requestData.substringBefore('?').trimEnd('/').endsWith("/feed/history", ignoreCase = true)
                         )
                         nextContinuation = findTokenRecursive(response)?.takeUnless { it == tokenToUse }
                     }
