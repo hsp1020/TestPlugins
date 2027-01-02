@@ -931,15 +931,22 @@ internal class ElevateSkipButtonTimer(
 
     fun onPlaybackSeek(from: Long, to: Long) {
 
-        val returned = model.state.stamps.firstOrNull {
+        val stamps = model.state.stamps
+        val returned = stamps.firstOrNull {
             to >= it.timestamp.startMs && to < it.timestamp.endMs
         }
         if (to < from && returned != null) {
             completedManualKey = null
             manualPendingKey = null
             manualPendingAtMs = 0L
-            active = false
-            intervalKey = null
+            // Preserve the countdown when seeking backward within the same interval.
+            val previous = stamps.firstOrNull {
+                from >= it.timestamp.startMs && from < it.timestamp.endMs
+            }
+            if (previous != returned) {
+                active = false
+                intervalKey = null
+            }
         } else if (manualPendingKey != null) {
             val started = model.state.stamps.firstOrNull { stampKey(it) == manualPendingKey }
             if (started == null || to < started.timestamp.endMs - 1000L) {
